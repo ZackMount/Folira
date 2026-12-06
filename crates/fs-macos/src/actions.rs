@@ -50,6 +50,10 @@ pub fn copy_files_to_pasteboard(paths: &[PathBuf]) -> io::Result<()> {
 #[derive(Default)]
 pub struct QuickLook(Option<(Child, PathBuf)>);
 impl QuickLook {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
     /// # Errors
     /// Reports launch or previous preview shutdown failures.
     pub fn quick_look(&mut self, path: &Path) -> io::Result<()> {

@@ -200,8 +200,10 @@ impl View<'_> {
             return;
         };
         let p = palette(ui.ctx());
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
+        if !ui_kit::macos::is_hidden() && store.rates().iter().any(|&r| r > 0) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        }
         c::surface(ui, c::SurfaceKind::Canvas, Space::SM, |ui| {
             let width = ui.available_width();
             if width >= 650. {
@@ -466,6 +468,20 @@ impl View<'_> {
             .ctx()
             .data_mut(|d| *d.get_temp_mut_or(baseline_id, max_seq));
         let animate_from = initial_seq.max(max_seq.saturating_sub(32));
+        // Evict expired per-event enter springs so long-running sessions stay bounded in memory.
+        let prev_id = Id::new("event-table-prev-animate-from");
+        let prev_from = ui.ctx().data_mut(|d| {
+            let slot = d.get_temp_mut_or(prev_id, animate_from);
+            let old = *slot;
+            *slot = animate_from;
+            old
+        });
+        if animate_from > prev_from {
+            let start = prev_from.max(animate_from.saturating_sub(64));
+            for expired in start..=animate_from {
+                Presence::forget(ui.ctx(), Id::new(("event-enter", expired)));
+            }
+        }
 
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
@@ -499,7 +515,8 @@ impl View<'_> {
                 {
                     c::heading_cell(ui, rect, label, RIGHT_COL[idx]);
                 }
-                let follow = self.monitor.follow && !store.paused();
+                let follow =
+                    self.monitor.follow && !store.paused() && !egui::Popup::is_any_open(ui.ctx());
                 ScrollArea::vertical()
                     .id_salt("event-rows")
                     .max_height(v_height)
@@ -671,7 +688,12 @@ fn row(ui: &mut Ui, spec: RowSpec<'_>, out: &mut Vec<Op>) {
     let detail = paint_origin_cells(ui, spec.strings, spec.event, &cols);
     ui.set_opacity(prev_opacity);
     if has_path {
-        res.context_menu(|ui| menu(ui, spec.strings, &spec.event.path, out));
+        let open = super::show_context_popup(&res, |ui| {
+            menu_body(ui, spec.strings, &spec.event.path, out);
+        });
+        super::record_context_menu(crate::commands::Panel::Events, &res, open, || {
+            super::OpenContextTarget::Event(spec.event.path.clone())
+        });
     }
     let exact = spec
         .event
@@ -682,7 +704,7 @@ fn row(ui: &mut Ui, spec: RowSpec<'_>, out: &mut Vec<Op>) {
     c::tooltip(res, format!("{time}\n{path}\n{detail}{exact}"));
 }
 
-fn menu(ui: &mut Ui, s: &Strings, path: &std::path::Path, out: &mut Vec<Op>) {
+pub(super) fn menu_body(ui: &mut Ui, s: &Strings, path: &std::path::Path, out: &mut Vec<Op>) {
     ui.set_width(196.);
     ui.spacing_mut().item_spacing.y = 2.;
     for (icon, label, enabled, action) in [

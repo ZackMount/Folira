@@ -124,7 +124,7 @@ impl Icon {
     }
 }
 
-const ATLAS_SIDE: usize = 1024;
+const ATLAS_SIDE: usize = 512;
 const PAD: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

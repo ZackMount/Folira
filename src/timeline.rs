@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -83,6 +83,7 @@ pub struct Timeline {
     pub store: Arc<RwLock<EventStore>>,
     pub journal: Feed,
     pub deep: Feed,
+    ui_listening: Arc<AtomicBool>,
     tx: Sender<Change>,
     worker: Option<thread::JoinHandle<()>>,
     export: Option<thread::JoinHandle<Result<usize>>>,
@@ -91,6 +92,8 @@ impl Timeline {
     pub fn new(ctx: egui::Context) -> Result<Self> {
         let store = Arc::new(RwLock::new(EventStore::default()));
         let shared = store.clone();
+        let ui_listening = Arc::new(AtomicBool::new(false));
+        let listening = Arc::clone(&ui_listening);
         let (journal, fs) = Feed::channel();
         let (deep, io) = Feed::channel();
         let (tx, rx) = unbounded();
@@ -99,34 +102,55 @@ impl Timeline {
             .spawn(move || {
                 loop {
                     let mut batch = VecDeque::new();
+                    let mut ui_change = false;
+                    let mut cleared = false;
                     crossbeam_channel::select! {
                         recv(rx) -> change => match change {
-                            Ok(change) => if !apply(change,&shared){break},
-                            Err(_)=>break,
+                            Ok(change) => {
+                                cleared = matches!(change, Change::Clear);
+                                if !apply(change, &shared) {
+                                    break;
+                                }
+                                if cleared {
+                                    while fs.try_recv().is_ok() {}
+                                    while io.try_recv().is_ok() {}
+                                }
+                                ui_change = true;
+                            }
+                            Err(_) => break,
                         },
-                        recv(fs) -> rows => if let Ok(rows)=rows {batch=rows;},
-                        recv(io) -> rows => if let Ok(rows)=rows {batch=rows;}
+                        recv(fs) -> rows => if let Ok(rows) = rows { batch = rows; },
+                        recv(io) -> rows => if let Ok(rows) = rows { batch = rows; }
                     }
-                    for rows in fs.try_iter().take(7).chain(io.try_iter().take(7)) {
-                        batch.extend(rows);
+                    if !cleared {
+                        for rows in fs.try_iter().take(7).chain(io.try_iter().take(7)) {
+                            batch.extend(rows);
+                        }
                     }
-                    if !batch.is_empty() {
+                    let ingested = !batch.is_empty();
+                    if ingested {
                         let mut events = shared.write().expect("event store");
                         for event in batch {
                             events.push(event);
                         }
                     }
-                    ctx.request_repaint_after(Duration::from_millis(16));
+                    if ui_change || (ingested && listening.load(Ordering::Relaxed)) {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
                 }
             })?;
         Ok(Self {
             store,
             journal,
             deep,
+            ui_listening,
             tx,
             worker: Some(worker),
             export: None,
         })
+    }
+    pub fn set_ui_listening(&self, active: bool) {
+        self.ui_listening.store(active, Ordering::Relaxed);
     }
     fn change(&self, change: Change) -> Result<()> {
         self.tx

@@ -164,7 +164,7 @@ pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let h = v.sharing;
     let s = v.strings;
     let running = h.server.is_some();
-    let panel_w = ui.available_width().max(1.);
+    let panel_w = (ui.available_width() - 2.).floor().max(1.);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {

@@ -227,7 +227,9 @@ impl ScalarTrack {
     pub fn phase(ctx: &Context, active: bool, period_seconds: f32) -> f32 {
         let l = look(ctx);
         if active && !l.reduce_motion && period_seconds > 0. {
-            ctx.request_repaint();
+            if !crate::macos::is_hidden() {
+                ctx.request_repaint();
+            }
             let period = f64::from(period_seconds / l.motion_speed);
             ((now(ctx) % period) / period) as f32
         } else {
@@ -238,7 +240,9 @@ impl ScalarTrack {
     pub fn rotation(ctx: &Context, enabled: bool) -> f32 {
         let l = look(ctx);
         if enabled && !l.reduce_motion {
-            ctx.request_repaint();
+            if !crate::macos::is_hidden() {
+                ctx.request_repaint();
+            }
             (now(ctx) * f64::from(l.motion_speed) % std::f64::consts::TAU) as f32
         } else {
             0.
@@ -336,6 +340,12 @@ impl ScalarTrack {
     }
     pub fn cancel_scroll_spring(ctx: &Context, id: Id) {
         ctx.data_mut(|d| d.remove::<SpringState>(id));
+    }
+    pub fn forget(ctx: &Context, id: Id) {
+        ctx.data_mut(|d| {
+            d.remove::<Self>(id);
+            d.remove::<SpringState>(id);
+        });
     }
 }
 pub struct RectTrack;
@@ -457,6 +467,10 @@ impl Presence {
         Self::appear_80(ctx, id, true, Spring::Smooth, slide_px)
     }
 
+    pub fn forget(ctx: &Context, id: Id) {
+        ScalarTrack::forget(ctx, id);
+    }
+
     /// 80% -> 100% spring presence for appear / disappear transitions (nothing <-> something).
     #[must_use]
     pub fn appear_80(
@@ -466,14 +480,27 @@ impl Presence {
         spring: Spring,
         slide_px: f32,
     ) -> PresenceFrame {
+        if !visible && ctx.data(|d| d.get_temp::<SpringState>(id).is_none()) {
+            return PresenceFrame {
+                progress: 0.,
+                opacity: 0.,
+                scale: 0.80,
+                slide_y: slide_px,
+                alive: false,
+            };
+        }
         let raw = ScalarTrack::spring_from(ctx, id, 0., f32::from(visible), spring);
         let clamped = raw.clamp(0., 1.);
+        let alive = visible || clamped > 0.002;
+        if !alive {
+            ctx.data_mut(|d| d.remove::<SpringState>(id));
+        }
         PresenceFrame {
             progress: clamped,
             opacity: clamped,
             scale: 0.80 + 0.20 * raw,
             slide_y: slide_px * (1. - raw),
-            alive: visible || clamped > 0.002,
+            alive,
         }
     }
 
@@ -532,12 +559,16 @@ impl Presence {
         slide_px: f32,
     ) -> PresenceFrame {
         let progress = ScalarTrack::sample_from(ctx, id, 1., 0., duration, Easing::EaseInCubic);
+        let alive = progress > 0.001;
+        if !alive {
+            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
+        }
         PresenceFrame {
             progress,
             opacity: progress,
             scale: egui::lerp(scale_from..=1., progress),
             slide_y: slide_px * (1. - progress),
-            alive: progress > 0.001,
+            alive,
         }
     }
 
@@ -551,18 +582,31 @@ impl Presence {
         scale_from: f32,
         slide_px: f32,
     ) -> PresenceFrame {
+        if !visible && ctx.data(|d| d.get_temp::<ScalarTrack>(id).is_none()) {
+            return PresenceFrame {
+                progress: 0.,
+                opacity: 0.,
+                scale: scale_from,
+                slide_y: slide_px,
+                alive: false,
+            };
+        }
         let (duration, easing) = if visible {
             (enter, Easing::EaseOutQuint)
         } else {
             (exit, Easing::EaseInCubic)
         };
         let progress = ScalarTrack::sample_from(ctx, id, 0., f32::from(visible), duration, easing);
+        let alive = visible || progress > 0.001;
+        if !alive {
+            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
+        }
         PresenceFrame {
             progress,
             opacity: progress,
             scale: egui::lerp(scale_from..=1., progress),
             slide_y: slide_px * (1. - progress),
-            alive: visible || progress > 0.001,
+            alive,
         }
     }
 }

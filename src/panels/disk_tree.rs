@@ -261,12 +261,18 @@ fn row(
         res.hovered() || model.hover == Some(key),
     );
     if is_primary && jump_serial > 0 {
-        let pulse = Presence::item_enter(
-            ui.ctx(),
-            ui.id().with(("tree-jump-pulse", jump_serial, id)),
-            true,
-            0.,
-        );
+        let pulse_key = ui.id().with(("tree-jump-pulse", jump_serial, id));
+        let last_key = egui::Id::new("tree-jump-pulse-last");
+        let prev = ui.ctx().data_mut(|d| {
+            let slot = d.get_temp_mut_or(last_key, pulse_key);
+            let old = *slot;
+            *slot = pulse_key;
+            old
+        });
+        if prev != pulse_key {
+            Presence::forget(ui.ctx(), prev);
+        }
+        let pulse = Presence::item_enter(ui.ctx(), pulse_key, true, 0.);
         if pulse.flash() > 0.01 {
             ui.painter().rect_filled(
                 rect,
@@ -288,11 +294,11 @@ fn row(
     );
     percentage(ui, ui.id().with(("tree-pct", id)), cols[1], ratio);
     numbers(ui, &cols[2..], totals, index.modified(id));
-    view.select(ui, &res, key, None, false, out);
+    view.select(crate::commands::Panel::Tree, &res, key, None, false, out);
     if res.double_clicked() && dir {
         out.push(Op::Drill(id));
     }
-    if res.hovered() {
+    if res.hovered() && !egui::Popup::is_any_open(ui.ctx()) {
         c::tooltip(
             res,
             format!(

@@ -359,13 +359,36 @@ pub fn may_contain_color_emoji(text: &str) -> bool {
     })
 }
 
+const MAX_MEASURE_CACHE: usize = 4096;
+
 struct CachedFont {
     ct: CfRef,
+    attrs: CfRef,
     metrics: FontMetrics,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LineMeasureKey {
+    text: String,
+    style: FontStyle,
+    tenths: u16,
+    system: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WrapMeasureKey {
+    text: String,
+    style: FontStyle,
+    tenths: u16,
+    system: bool,
+    width_bits: u32,
 }
 
 struct Cache {
     fonts: FxHashMap<(FontStyle, u16, bool), CachedFont>,
+    line_measures: FxHashMap<LineMeasureKey, Measure>,
+    wrap_measures: FxHashMap<WrapMeasureKey, Measure>,
+    paragraphs: [CfRef; 3],
     lang_zh: CfRef,
     gray: CGColorSpaceRef,
     rgb: CGColorSpaceRef,
@@ -399,6 +422,13 @@ impl Cache {
         assert!(!rgb.is_null(), "CGColorSpaceCreateDeviceRGB failed");
         Self {
             fonts: FxHashMap::default(),
+            line_measures: FxHashMap::default(),
+            wrap_measures: FxHashMap::default(),
+            paragraphs: [
+                make_paragraph(AlignX::Left),
+                make_paragraph(AlignX::Center),
+                make_paragraph(AlignX::Right),
+            ],
             lang_zh: cf_string("zh-Hans"),
             gray,
             rgb,
@@ -406,18 +436,33 @@ impl Cache {
         }
     }
 
-    fn font(&mut self, style: FontStyle, size: f32, system: bool) -> (CTFontRef, FontMetrics) {
+    fn paragraph(&self, align: AlignX) -> CTParagraphStyleRef {
+        match align {
+            AlignX::Left => self.paragraphs[0].as_ptr(),
+            AlignX::Center => self.paragraphs[1].as_ptr(),
+            AlignX::Right => self.paragraphs[2].as_ptr(),
+        }
+    }
+
+    fn font(
+        &mut self,
+        style: FontStyle,
+        size: f32,
+        system: bool,
+    ) -> (CTFontRef, CFDictionaryRef, FontMetrics) {
         let tenths = (size.clamp(4.0, 200.0) * 10.0).round() as u16;
         let pt = f64::from(tenths) / 10.0;
+        let lang = self.lang_zh.as_ptr();
         let entry = self
             .fonts
             .entry((style, tenths, system))
             .or_insert_with(|| {
                 let ct = create_ct_font(style, pt, system);
+                let attrs = make_attrs(ct.as_ptr(), lang, None);
                 let metrics = read_metrics(ct.as_ptr());
-                CachedFont { ct, metrics }
+                CachedFont { ct, attrs, metrics }
             });
-        (entry.ct.as_ptr(), entry.metrics)
+        (entry.ct.as_ptr(), entry.attrs.as_ptr(), entry.metrics)
     }
 }
 
@@ -536,13 +581,11 @@ fn make_paragraph(align: AlignX) -> CfRef {
     CfRef::own(ptr).expect("CTParagraphStyleCreate failed")
 }
 
-fn create_line(text: &str, font: CTFontRef, lang: CFStringRef) -> CfRef {
+fn create_line(text: &str, attrs: CFDictionaryRef) -> CfRef {
     let s = cf_string(text);
-    let attrs = make_attrs(font, lang, None);
     // SAFETY: `s` and `attrs` are valid CoreFoundation objects.
-    let astr =
-        CfRef::own(unsafe { CFAttributedStringCreate(ptr::null(), s.as_ptr(), attrs.as_ptr()) })
-            .expect("CFAttributedStringCreate failed");
+    let astr = CfRef::own(unsafe { CFAttributedStringCreate(ptr::null(), s.as_ptr(), attrs) })
+        .expect("CFAttributedStringCreate failed");
     // SAFETY: `astr` is a valid `CFAttributedStringRef`.
     CfRef::own(unsafe { CTLineCreateWithAttributedString(astr.as_ptr()) })
         .expect("CTLineCreateWithAttributedString failed")
@@ -638,14 +681,14 @@ fn render_bitmap(
 
 #[must_use]
 pub fn font_metrics(style: FontStyle, size: f32, system: bool) -> FontMetrics {
-    CACHE.with(|c| c.borrow_mut().font(style, size, system).1)
+    CACHE.with(|c| c.borrow_mut().font(style, size, system).2)
 }
 
 #[must_use]
 pub fn measure_line(text: &str, style: FontStyle, size: f32, system: bool) -> Measure {
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let (font, metrics) = cache.font(style, size, system);
+        let (_, attrs, metrics) = cache.font(style, size, system);
         if text.is_empty() {
             return Measure {
                 width_pt: 0.0,
@@ -655,19 +698,34 @@ pub fn measure_line(text: &str, style: FontStyle, size: f32, system: bool) -> Me
                 lines: 0,
             };
         }
-        let line = create_line(text, font, cache.lang_zh.as_ptr());
+        let tenths = (size.clamp(4.0, 200.0) * 10.0).round() as u16;
+        let key = LineMeasureKey {
+            text: text.to_owned(),
+            style,
+            tenths,
+            system,
+        };
+        if let Some(&hit) = cache.line_measures.get(&key) {
+            return hit;
+        }
+        let line = create_line(text, attrs);
         let (width, asc, desc, _) = line_bounds(line.as_ptr());
         let h = ((asc.max(f64::from(metrics.ascent)) + desc.max(f64::from(metrics.descent)))
             as f32)
             .ceil()
             .max(metrics.line_height);
-        Measure {
+        let measured = Measure {
             width_pt: (width as f32).max(0.0),
             height_pt: h,
             ascent_pt: metrics.ascent,
             cap_height_pt: metrics.cap_height,
             lines: 1,
+        };
+        if cache.line_measures.len() >= MAX_MEASURE_CACHE {
+            cache.line_measures.clear();
         }
+        cache.line_measures.insert(key, measured);
+        measured
     })
 }
 
@@ -685,7 +743,7 @@ pub fn measure_wrap(
 ) -> Measure {
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let (font, metrics) = cache.font(style, size, system);
+        let (font, _, metrics) = cache.font(style, size, system);
         if text.is_empty() {
             return Measure {
                 width_pt: 0.0,
@@ -695,9 +753,21 @@ pub fn measure_wrap(
                 lines: 0,
             };
         }
+        let tenths = (size.clamp(4.0, 200.0) * 10.0).round() as u16;
+        let clamped_w = max_width.max(1.0);
+        let key = WrapMeasureKey {
+            text: text.to_owned(),
+            style,
+            tenths,
+            system,
+            width_bits: clamped_w.round().to_bits(),
+        };
+        if let Some(&hit) = cache.wrap_measures.get(&key) {
+            return hit;
+        }
         let s = cf_string(text);
-        let para = make_paragraph(AlignX::Left);
-        let attrs = make_attrs(font, cache.lang_zh.as_ptr(), Some(para.as_ptr()));
+        let para = cache.paragraph(AlignX::Left);
+        let attrs = make_attrs(font, cache.lang_zh.as_ptr(), Some(para));
         // SAFETY: CoreFoundation handles are valid for the duration of these calls.
         let (fit, lines) = unsafe {
             let astr = CfRef::own(CFAttributedStringCreate(
@@ -716,7 +786,7 @@ pub fn measure_wrap(
                 },
                 ptr::null(),
                 CGSize {
-                    width: f64::from(max_width.max(1.0)),
+                    width: f64::from(clamped_w),
                     height: 16384.0,
                 },
                 ptr::null_mut(),
@@ -743,32 +813,31 @@ pub fn measure_wrap(
             CGPathRelease(path);
             (fit, usize::try_from(count.max(0)).expect("line count"))
         };
-        Measure {
-            width_pt: (fit.width as f32).ceil().min(max_width.max(1.0)),
+        let measured = Measure {
+            width_pt: (fit.width as f32).ceil().min(clamped_w),
             height_pt: (fit.height as f32).ceil().max(metrics.line_height),
             ascent_pt: metrics.ascent,
             cap_height_pt: metrics.cap_height,
             lines,
+        };
+        if cache.wrap_measures.len() >= MAX_MEASURE_CACHE {
+            cache.wrap_measures.clear();
         }
+        cache.wrap_measures.insert(key, measured);
+        measured
     })
 }
 
 fn truncate_line(
     raw_line: CfRef,
     limit: f32,
-    font: CTFontRef,
-    lang: CFStringRef,
+    attrs: CFDictionaryRef,
     ellipsis: CFStringRef,
 ) -> CfRef {
-    let attrs = make_attrs(font, lang, None);
     // SAFETY: `ellipsis`, `attrs`, and `raw_line` are valid CoreFoundation/CoreText refs.
     unsafe {
-        let tok_astr = CfRef::own(CFAttributedStringCreate(
-            ptr::null(),
-            ellipsis,
-            attrs.as_ptr(),
-        ))
-        .expect("ellipsis attributed string");
+        let tok_astr = CfRef::own(CFAttributedStringCreate(ptr::null(), ellipsis, attrs))
+            .expect("ellipsis attributed string");
         let token =
             CfRef::own(CTLineCreateWithAttributedString(tok_astr.as_ptr())).expect("ellipsis line");
         CfRef::own(CTLineCreateTruncatedLine(
@@ -797,20 +866,19 @@ pub fn rasterize_line(
 ) -> Rasterized {
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let (font, metrics) = cache.font(style, size, system);
+        let (_, attrs, metrics) = cache.font(style, size, system);
         let scale = f64::from(scale.clamp(1.0, 4.0));
         if text.is_empty() {
             return empty_rasterized(metrics);
         }
-        let lang = cache.lang_zh.as_ptr();
-        let raw_line = create_line(text, font, lang);
+        let raw_line = create_line(text, attrs);
         let (raw_width, _, _, _) = line_bounds(raw_line.as_ptr());
         let mut truncated = false;
         let line = if let Some(limit) = truncate_width
             && raw_width > f64::from(limit) + 0.5
         {
             truncated = true;
-            truncate_line(raw_line, limit, font, lang, cache.ellipsis.as_ptr())
+            truncate_line(raw_line, limit, attrs, cache.ellipsis.as_ptr())
         } else {
             raw_line
         };
@@ -879,15 +947,15 @@ pub fn rasterize_wrap(text: &str, spec: WrapSpec) -> Rasterized {
     } = spec;
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let (font, metrics) = cache.font(style, size, system);
+        let (font, _, metrics) = cache.font(style, size, system);
         let scale = f64::from(scale.clamp(1.0, 4.0));
         if text.is_empty() {
             return empty_rasterized(metrics);
         }
 
         let s = cf_string(text);
-        let para = make_paragraph(align);
-        let attrs = make_attrs(font, cache.lang_zh.as_ptr(), Some(para.as_ptr()));
+        let para = cache.paragraph(align);
+        let attrs = make_attrs(font, cache.lang_zh.as_ptr(), Some(para));
         let constraint_w = f64::from(max_width.max(1.0));
         let pad_pt = 1.0_f64;
 
@@ -984,8 +1052,8 @@ pub fn highlight_spans(
     }
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let (font, _) = cache.font(style, size, system);
-        let line = create_line(text, font, cache.lang_zh.as_ptr());
+        let (_, attrs, _) = cache.font(style, size, system);
+        let line = create_line(text, attrs);
         ranges
             .iter()
             .filter_map(|range| {

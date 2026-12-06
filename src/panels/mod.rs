@@ -12,10 +12,94 @@ use crate::{
     engine::Catalog,
     i18n::Strings,
 };
-use egui::{Id, Rect, Response, Ui};
+use egui::{Context, Id, LayerId, Rect, Response, Ui};
 use fs_index::GlobalEntryId as Key;
-use std::sync::atomic::Ordering::Relaxed;
+use std::{path::PathBuf, sync::atomic::Ordering::Relaxed};
 use ui_kit::components as c;
+
+#[derive(Clone)]
+enum OpenContextTarget {
+    File(Key),
+    Extension(u16),
+    Event(PathBuf),
+}
+
+#[derive(Clone)]
+struct OpenContextMenu {
+    popup_id: Id,
+    layer_id: LayerId,
+    last_pass: u64,
+    target: OpenContextTarget,
+}
+
+fn open_menu_slot(ctx: &Context, panel: Panel) -> Id {
+    Id::new(("panel-open-context-menu", ctx.viewport_id(), panel))
+}
+
+fn show_context_popup(res: &Response, body: impl FnOnce(&mut Ui)) -> bool {
+    let mut popup = egui::Popup::context_menu(res);
+    if res.secondary_clicked() {
+        // Re-right-clicking the same interactive surface (e.g. another Treemap block) should
+        // re-anchor and keep the menu open rather than letting CloseOnClick toggle it shut.
+        popup = popup.close_behavior(egui::PopupCloseBehavior::IgnoreClicks);
+    }
+    popup.show(body).is_some() && res.context_menu_opened()
+}
+
+fn record_context_menu(
+    panel: Panel,
+    res: &Response,
+    open: bool,
+    target: impl FnOnce() -> OpenContextTarget,
+) {
+    let ctx = &res.ctx;
+    let slot = open_menu_slot(ctx, panel);
+    let popup_id = egui::Popup::default_response_id(res);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        if open {
+            d.insert_temp(
+                slot,
+                OpenContextMenu {
+                    popup_id,
+                    layer_id: res.layer_id,
+                    last_pass: pass,
+                    target: target(),
+                },
+            );
+        } else if d
+            .get_temp::<OpenContextMenu>(slot)
+            .is_some_and(|saved| saved.popup_id == popup_id)
+        {
+            d.remove::<OpenContextMenu>(slot);
+        }
+    });
+}
+
+fn reopen_context_popup(
+    ctx: &Context,
+    popup_id: Id,
+    layer_id: LayerId,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    if !egui::Popup::is_id_open(ctx, popup_id) {
+        return false;
+    }
+    egui::Popup::new(
+        popup_id,
+        ctx.clone(),
+        egui::PopupAnchor::PointerFixed,
+        layer_id,
+    )
+    .kind(egui::PopupKind::Menu)
+    .layout(egui::Layout::top_down_justified(egui::Align::Min))
+    .style(egui::containers::menu::menu_style)
+    .gap(0.0)
+    .open_memory(None)
+    .show(body)
+    .is_some()
+        && egui::Popup::is_id_open(ctx, popup_id)
+}
 
 pub struct View<'a> {
     pub sharing: &'a crate::app::sharing::Sharing,
@@ -49,6 +133,7 @@ impl View<'_> {
                 ui_kit::layers::retained(ui, panel, self.events.store.is_some(), |ui| {
                     self.events.show(ui, out);
                 });
+                self.keep_open_menu(ui.ctx(), panel, out);
             }
             Panel::Inspector => ui_kit::layers::retained(ui, panel, self.catalog.is_some(), |ui| {
                 inspector::show(self, ui, out);
@@ -104,52 +189,113 @@ impl View<'_> {
                 _ => unreachable!("disk panels only"),
             }
         });
+        self.keep_open_menu(ui.ctx(), panel, out);
     }
-    fn menu(&self, res: &Response, key: Key, out: &mut Vec<Op>) {
-        res.context_menu(|ui| {
-            ui.set_width(228.);
-            ui.spacing_mut().item_spacing.y = 2.;
-            for cmd in Command::FILE {
-                let spec = self
-                    .table
-                    .iter()
-                    .find(|s| s.command == cmd)
-                    .expect("file command");
-                if cmd == Command::Trash {
-                    c::menu_divider(ui);
-                }
-                let glyph = match cmd {
-                    Command::OpenItem => Some(c::Icon::ExternalLink),
-                    Command::QuickLook => Some(c::Icon::Search),
-                    Command::Reveal => Some(c::Icon::Folder),
-                    Command::CopyFiles | Command::CopyPaths => Some(c::Icon::Copy),
-                    Command::Analyze => Some(c::Icon::Grid),
-                    Command::ShareFolder => Some(c::Icon::Share),
-                    Command::Trash => Some(c::Icon::Trash),
-                    _ => None,
-                };
-                let hint = spec.hint("");
-                if c::menu_item(
-                    ui,
-                    &spec.label,
-                    c::MenuItemSpec {
-                        icon: glyph,
-                        shortcut: (!hint.is_empty()).then_some(hint.as_str()),
-                        danger: cmd == Command::Trash,
-                        enabled: true,
-                    },
-                )
-                .clicked()
-                {
-                    out.push(Op::Context(key, cmd));
-                    ui.close();
-                }
+    fn file_menu_body(&self, ui: &mut Ui, key: Key, out: &mut Vec<Op>) {
+        ui.set_width(228.);
+        ui.spacing_mut().item_spacing.y = 2.;
+        for cmd in Command::FILE {
+            let spec = self
+                .table
+                .iter()
+                .find(|s| s.command == cmd)
+                .expect("file command");
+            if cmd == Command::Trash {
+                c::menu_divider(ui);
+            }
+            let glyph = match cmd {
+                Command::OpenItem => Some(c::Icon::ExternalLink),
+                Command::QuickLook => Some(c::Icon::Search),
+                Command::Reveal => Some(c::Icon::Folder),
+                Command::CopyFiles | Command::CopyPaths => Some(c::Icon::Copy),
+                Command::Analyze => Some(c::Icon::Grid),
+                Command::ShareFolder => Some(c::Icon::Share),
+                Command::Trash => Some(c::Icon::Trash),
+                _ => None,
+            };
+            let hint = spec.hint("");
+            if c::menu_item(
+                ui,
+                &spec.label,
+                c::MenuItemSpec {
+                    icon: glyph,
+                    shortcut: (!hint.is_empty()).then_some(hint.as_str()),
+                    danger: cmd == Command::Trash,
+                    enabled: true,
+                },
+            )
+            .clicked()
+            {
+                out.push(Op::Context(key, cmd));
+                ui.close();
+            }
+        }
+    }
+    fn extension_menu_body(&self, ui: &mut Ui, id: u16, out: &mut Vec<Op>) {
+        ui.set_width(216.);
+        ui.spacing_mut().item_spacing.y = 2.;
+        if c::menu_item(
+            ui,
+            self.strings.find_ext,
+            c::MenuItemSpec {
+                icon: Some(c::Icon::Search),
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            out.push(Op::FindExtension(id));
+            ui.close();
+        }
+    }
+    fn menu(&self, panel: Panel, res: &Response, key: Key, out: &mut Vec<Op>) {
+        let open = show_context_popup(res, |ui| self.file_menu_body(ui, key, out));
+        record_context_menu(panel, res, open, || OpenContextTarget::File(key));
+    }
+    fn extension_menu(&self, res: &Response, id: u16, out: &mut Vec<Op>) {
+        let open = show_context_popup(res, |ui| self.extension_menu_body(ui, id, out));
+        record_context_menu(Panel::Extensions, res, open, || {
+            OpenContextTarget::Extension(id)
+        });
+    }
+    fn keep_open_menu(&self, ctx: &Context, panel: Panel, out: &mut Vec<Op>) {
+        let slot = open_menu_slot(ctx, panel);
+        let Some(mut saved) = ctx.data(|d| d.get_temp::<OpenContextMenu>(slot)) else {
+            return;
+        };
+        let pass = ctx.cumulative_pass_nr();
+        if saved.last_pass == pass {
+            return;
+        }
+        let still_open = match &saved.target {
+            OpenContextTarget::File(key) => {
+                reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
+                    self.file_menu_body(ui, *key, out);
+                })
+            }
+            OpenContextTarget::Extension(id) => {
+                reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
+                    self.extension_menu_body(ui, *id, out);
+                })
+            }
+            OpenContextTarget::Event(path) => {
+                reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
+                    events::menu_body(ui, self.events.strings, path, out);
+                })
+            }
+        };
+        ctx.data_mut(|d| {
+            if still_open {
+                saved.last_pass = pass;
+                d.insert_temp(slot, saved);
+            } else {
+                d.remove::<OpenContextMenu>(slot);
             }
         });
     }
     fn select(
         &self,
-        ui: &Ui,
+        panel: Panel,
         res: &Response,
         key: Key,
         row: Option<usize>,
@@ -157,17 +303,19 @@ impl View<'_> {
         out: &mut Vec<Op>,
     ) {
         if res.secondary_clicked() && !self.model.selected.items.contains_key(&key) {
-            out.push(Op::Select(key, row, egui::Modifiers::NONE, reveal_in_tree));
+            // Keep secondary-click selection lightweight (no async Disk Tree reveal/rebuild)
+            // so opening a context menu never races with projection updates.
+            out.push(Op::Select(key, row, egui::Modifiers::NONE, false));
         }
         if res.clicked() {
             out.push(Op::Select(
                 key,
                 row,
-                ui.input(|i| i.modifiers),
+                res.ctx.input(|i| i.modifiers),
                 reveal_in_tree,
             ));
         }
-        self.menu(res, key, out);
+        self.menu(panel, res, key, out);
     }
 }
 use c::table_cell as cell;

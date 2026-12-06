@@ -154,7 +154,9 @@ impl Native {
                 if command == Command::Summon {
                     macos::summon(crate::NAME);
                 } else {
-                    macos::reveal_if_hidden();
+                    if command != Command::Quit {
+                        macos::reveal_if_hidden();
+                    }
                     if tx.send(command).is_err() {
                         eprintln!("menu receiver closed");
                     }

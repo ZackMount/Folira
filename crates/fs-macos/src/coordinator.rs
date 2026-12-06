@@ -1,6 +1,6 @@
 use crate::{
     apfs::{self, Policy},
-    fsevents::{Watch, current_id},
+    fsevents::{WakeCallback, Watch, current_id},
     scanner::{ScanProgress, scan_with},
 };
 use fs_events::{EventKind, LiveEvent, Origin, RawFsEvent};
@@ -74,18 +74,44 @@ impl IndexCoordinator {
     /// # Errors
     /// Reports root, journal and cache I/O failures.
     pub fn open(volume: Volume, path: &Path, progress: &ScanProgress) -> io::Result<Self> {
-        Self::start(volume, Some(path), progress)
+        Self::start(volume, Some(path), progress, None)
+    }
+    /// Open or scan `volume`, invoking `wake` whenever `FSEvents` queues a batch.
+    /// # Errors
+    /// Reports root, journal and cache I/O failures.
+    pub fn open_with_wake(
+        volume: Volume,
+        path: &Path,
+        progress: &ScanProgress,
+        wake: WakeCallback,
+    ) -> io::Result<Self> {
+        Self::start(volume, Some(path), progress, Some(wake))
     }
     /// # Errors
     /// Propagates volume access, scan and journal startup failures.
     pub fn rescan_volume(volume: Volume, progress: &ScanProgress) -> io::Result<Self> {
-        Self::start(volume, None, progress)
+        Self::start(volume, None, progress, None)
+    }
+    /// Rescan `volume`, invoking `wake` whenever `FSEvents` queues a batch.
+    /// # Errors
+    /// Propagates volume access, scan and journal startup failures.
+    pub fn rescan_volume_with_wake(
+        volume: Volume,
+        progress: &ScanProgress,
+        wake: WakeCallback,
+    ) -> io::Result<Self> {
+        Self::start(volume, None, progress, Some(wake))
     }
     #[must_use]
     pub fn pending(&self) -> bool {
         !self.watch.batches.is_empty()
     }
-    fn start(volume: Volume, path: Option<&Path>, progress: &ScanProgress) -> io::Result<Self> {
+    fn start(
+        volume: Volume,
+        path: Option<&Path>,
+        progress: &ScanProgress,
+        wake: Option<WakeCallback>,
+    ) -> io::Result<Self> {
         let policy = Policy::new(&volume.mount)?;
         let root_inode = fs::metadata(&volume.mount)?.ino();
         let cursor = current_id();
@@ -110,7 +136,7 @@ impl IndexCoordinator {
                 (scan.index, reason, scan.errors)
             }
         };
-        let watch = Watch::start(&index.volume.mount, index.last_fsevent_id)?;
+        let watch = Watch::start_with_wake(&index.volume.mount, index.last_fsevent_id, wake)?;
         index.warm_numeric();
         Ok(Self {
             index,

@@ -109,6 +109,20 @@ fn deep_feed_never_mutates_index_and_pause_keeps_syncing() -> Result<()> {
     let mut engine = Engine::new(&egui::Context::default(), &home, vec![root.clone()])?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
     until(&engine, |c| c.index(id).is_some())?;
+    // Emit one real write inside `root` so FSEvents flushes any delayed `create_dir(&root)`
+    // event and delivers `HistoryDone` (`State::Live`) even on a quiet CI runner.
+    fs::write(root.join("seed"), b"x")?;
+    until(&engine, |c| {
+        c.volumes
+            .get(&id)
+            .is_some_and(|v| v.coordinator.state == fs_macos::coordinator::State::Live)
+            && c.index(id).is_some_and(|v| v.logical(Id::ROOT) == 1)
+            && engine.timeline.store.read().unwrap().total() >= 1
+    })?;
+    engine.timeline.clear()?;
+    until(&engine, |_| {
+        engine.timeline.store.read().unwrap().total() == 0
+    })?;
     let revision = engine.catalog.read().unwrap().index(id).unwrap().revision();
     engine.timeline.deep.publish(
         [LiveEvent {
@@ -141,7 +155,7 @@ fn deep_feed_never_mutates_index_and_pause_keeps_syncing() -> Result<()> {
     until(&engine, |_| engine.timeline.store.read().unwrap().paused())?;
     fs::write(root.join("actual"), b"123456")?;
     until(&engine, |c| {
-        c.index(id).unwrap().logical(Id::ROOT) == 6
+        c.index(id).unwrap().logical(Id::ROOT) == 7
             && engine.timeline.store.read().unwrap().pending() > 0
     })?;
     assert_eq!(engine.timeline.store.read().unwrap().len(), 1);
@@ -471,4 +485,320 @@ fn scanning_shows_progress_instead_of_empty_volume_or_no_files() {
         toast_text.contains(EN.indexing_title) && toast_text.contains("42,000"),
         "toast: {toast_text}"
     );
+}
+
+#[test]
+fn mounts_diff_ignores_tiny_free_space_jitter_but_detects_real_changes() {
+    use fs_macos::volumes::Mount;
+    let base = vec![Mount {
+        path: "/".into(),
+        total: 500_000_000_000,
+        available: 200_000_000_000,
+        device: 1,
+    }];
+    let mut jitter = base.clone();
+    jitter[0].available -= 4 * 1024 * 1024;
+    assert!(!super::mounts_changed(&base, &jitter));
+
+    let mut meaningful = base.clone();
+    meaningful[0].available -= 64 * 1024 * 1024;
+    assert!(super::mounts_changed(&base, &meaningful));
+
+    let mut added = base.clone();
+    added.push(Mount {
+        path: "/Volumes/USB".into(),
+        total: 64_000_000_000,
+        available: 32_000_000_000,
+        device: 2,
+    });
+    assert!(super::mounts_changed(&base, &added));
+}
+
+#[test]
+fn hidden_worker_keeps_index_live_and_flushes_projection_on_unhide() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let root = home.join("hidden-scope");
+    fs::create_dir(&root)?;
+    fs::write(root.join("initial.txt"), b"seed")?;
+    let id = VolumeId(0);
+    let ctx = egui::Context::default();
+    let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
+    let set_visible = engine.visibility_notifier();
+    engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
+    let mut filter = Filter::default();
+    filter.enabled.insert(id);
+    let ticket = engine.query(filter)?;
+    until(&engine, |c| c.ticket == ticket && c.rows.len() == 2)?;
+    let mut request = Request::new(engine.catalog.read().unwrap().index(id).unwrap());
+    request.size = egui::vec2(640., 400.);
+    engine.disk(Some(request))?;
+    until(&engine, |c| c.disk.tree.len() == 2)?;
+
+    // Hide the app, mutate files, and verify VolumeIndex stays live while projection defers.
+    set_visible(false);
+    fs::write(root.join("background.txt"), b"while-hidden")?;
+    until(&engine, |c| {
+        c.index(id)
+            .is_some_and(|v| v.child(Id::ROOT, b"background.txt").is_some())
+    })?;
+    assert_eq!(engine.catalog.read().unwrap().disk.tree.len(), 2);
+
+    // Unhide immediately flushes deferred search and disk projections.
+    set_visible(true);
+    until(&engine, |c| c.rows.len() == 3 && c.disk.tree.len() == 3)?;
+    engine.shutdown()
+}
+
+fn pointer_button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+struct TreemapMenuFixture {
+    _tmp: tempfile::TempDir,
+    ctx: egui::Context,
+    engine: Engine,
+    model: crate::browser::Model,
+    sharing: crate::app::sharing::Sharing,
+    monitor: crate::app::events::Monitor,
+    table: Vec<crate::commands::Spec>,
+    alpha: (fs_index::GlobalEntryId, egui::Pos2),
+    beta: (fs_index::GlobalEntryId, egui::Pos2),
+}
+
+impl TreemapMenuFixture {
+    fn new() -> Result<Self> {
+        use egui::{Pos2, Rect, vec2};
+        use fs_index::GlobalEntryId as Key;
+        use ui_kit::tokens::{self, Look, Palette};
+
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        let root = home.join("treemap-menu");
+        fs::create_dir(&root)?;
+        fs::write(root.join("alpha.bin"), vec![1u8; 65_536])?;
+        fs::write(root.join("beta.bin"), vec![2u8; 65_536])?;
+
+        let ctx = egui::Context::default();
+        let look = Look::default();
+        tokens::apply(&ctx, look, Palette::new(true, look.accent));
+        let id = VolumeId(0);
+        let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
+        engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
+        let mut filter = Filter::default();
+        filter.enabled.insert(id);
+        let ticket = engine.query(filter.clone())?;
+        until(&engine, |c| c.ticket == ticket && c.rows.len() == 3)?;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 520.));
+        let mut request = Request::new(engine.catalog.read().unwrap().index(id).unwrap());
+        request.size = screen.size();
+        engine.disk(Some(request.clone()))?;
+        until(&engine, |c| c.disk.blocks.len() >= 2)?;
+
+        let (alpha, beta) = {
+            let catalog = engine.catalog.read().unwrap();
+            let v = catalog.index(id).unwrap();
+            let lookup = |name: &[u8]| {
+                let entry = v.child(Id::ROOT, name).unwrap();
+                let rect = catalog
+                    .disk
+                    .blocks
+                    .iter()
+                    .find(|b| b.id == entry)
+                    .expect("block")
+                    .rect;
+                (Key { volume: id, entry }, rect.center())
+            };
+            (lookup(b"alpha.bin"), lookup(b"beta.bin"))
+        };
+        let tiles = crate::preferences::Settings::default().tiles;
+        let table = crate::commands::table(
+            crate::i18n::Locale::EN,
+            &tiles,
+            &std::collections::BTreeMap::new(),
+            true,
+        );
+        Ok(Self {
+            _tmp: tmp,
+            ctx,
+            engine,
+            model: crate::browser::Model {
+                disk: Some(request),
+                filter,
+                ticket,
+                ..crate::browser::Model::default()
+            },
+            sharing: crate::app::sharing::Sharing::new(),
+            monitor: crate::app::events::Monitor::default(),
+            table,
+            alpha,
+            beta,
+        })
+    }
+
+    fn step(
+        &self,
+        catalog: Option<&Catalog>,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (Vec<crate::browser::Op>, String, bool) {
+        let mut ops = Vec::new();
+        ui_kit::text::begin_capture(&self.ctx);
+        let view = crate::panels::View {
+            sharing: &self.sharing,
+            events: crate::panels::events::View {
+                monitor: &self.monitor,
+                store: None,
+                drops: 0,
+                exporting: false,
+                strings: &crate::i18n::EN,
+            },
+            model: &self.model,
+            widths: [200., 280., 84., 84., 130., 80.],
+            catalog,
+            strings: &crate::i18n::EN,
+            table: &self.table,
+            fda: true,
+        };
+        let _ = self.ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800., 520.),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        view.show(crate::commands::Panel::Map, ui, &mut ops);
+                    });
+                ui_kit::layers::show_tooltip(ctx);
+            },
+        );
+        (
+            ops,
+            ui_kit::text::take_captured(&self.ctx).join(" "),
+            egui::Popup::is_any_open(&self.ctx),
+        )
+    }
+}
+
+#[test]
+fn treemap_context_menu_suppresses_tooltip_locks_target_and_survives_contention() -> Result<()> {
+    use crate::{browser::Op, commands::Command, i18n::EN};
+    use egui::{Event, Modifiers, PointerButton, vec2};
+
+    let mut fx = TreemapMenuFixture::new()?;
+    let (alpha_key, alpha_pos) = fx.alpha;
+    let (beta_key, beta_pos) = fx.beta;
+    let catalog = fx.engine.catalog.clone();
+    let catalog = catalog.read().unwrap();
+
+    // 1. Hover alpha.bin past the 0.42s dwell delay so the floating tooltip card appears.
+    let _ = fx.step(Some(&catalog), 0.0, vec![Event::PointerMoved(alpha_pos)]);
+    let _ = fx.step(Some(&catalog), 0.02, vec![Event::PointerMoved(alpha_pos)]);
+    let (ops, text, open) = fx.step(Some(&catalog), 0.50, vec![Event::PointerMoved(alpha_pos)]);
+    assert!(!open && text.contains(EN.disk_share) && text.contains("alpha.bin"));
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::Hover(Some(k)) if *k == alpha_key))
+    );
+
+    // 2. Right-click alpha.bin: tooltip vanishes immediately, menu opens without reveal_in_tree.
+    let (_, press_text, _) = fx.step(
+        Some(&catalog),
+        0.55,
+        vec![pointer_button(alpha_pos, PointerButton::Secondary, true)],
+    );
+    assert!(!press_text.contains(EN.disk_share));
+    let (ops, release_text, open) = fx.step(
+        Some(&catalog),
+        0.60,
+        vec![pointer_button(alpha_pos, PointerButton::Secondary, false)],
+    );
+    assert!(open && release_text.contains(EN.reveal) && !release_text.contains(EN.disk_share));
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::Select(k, None, _, false) if *k == alpha_key))
+    );
+    fx.model
+        .selected
+        .select(&catalog, alpha_key, None, Modifiers::NONE);
+
+    // 3. Move across beta.bin and dwell past 0.42s: menu stays open, no hover/tooltip hijacking.
+    for t in [0.70, 1.00, 1.45] {
+        let (ops, text, open) = fx.step(Some(&catalog), t, vec![Event::PointerMoved(beta_pos)]);
+        assert!(open && !text.contains(EN.disk_share));
+        assert!(!ops.iter().any(|op| matches!(op, Op::Hover(_))));
+    }
+
+    // 4. Simulate a 1-frame RwLock / retained() contention stall: menu stays open and rendered.
+    let (_, retained_text, open) = fx.step(None, 1.50, vec![]);
+    assert!(open && retained_text.contains(EN.reveal));
+    let (_, resumed_text, open) = fx.step(Some(&catalog), 1.52, vec![]);
+    assert!(open && resumed_text.contains(EN.reveal));
+
+    // 5. Re-right-clicking beta.bin moves and keeps the menu open with locked beta_key.
+    let _ = fx.step(
+        Some(&catalog),
+        1.55,
+        vec![
+            Event::PointerMoved(beta_pos),
+            pointer_button(beta_pos, PointerButton::Secondary, true),
+        ],
+    );
+    let (ops, text, open) = fx.step(
+        Some(&catalog),
+        1.60,
+        vec![pointer_button(beta_pos, PointerButton::Secondary, false)],
+    );
+    assert!(open && text.contains(EN.reveal) && !text.contains(EN.disk_share));
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::Select(k, None, _, false) if *k == beta_key))
+    );
+
+    let popup_rect = fx
+        .ctx
+        .memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Foreground)
+                .find_map(|layer| m.area_rect(layer.id))
+        })
+        .expect("open context menu rect");
+    let first_item = popup_rect.left_top() + vec2(40., 16.);
+    let _ = fx.step(
+        Some(&catalog),
+        1.65,
+        vec![
+            Event::PointerMoved(first_item),
+            pointer_button(first_item, PointerButton::Primary, true),
+        ],
+    );
+    let (ops, _, open_after) = fx.step(
+        Some(&catalog),
+        1.68,
+        vec![pointer_button(first_item, PointerButton::Primary, false)],
+    );
+    assert!(
+        ops.iter().any(
+            |op| matches!(op, Op::Context(k, cmd) if *k == beta_key && *cmd == Command::FILE[0])
+        )
+    );
+    assert!(!open_after);
+
+    drop(catalog);
+    fx.engine.shutdown()
 }

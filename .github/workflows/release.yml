@@ -130,8 +130,20 @@ jobs:
         run: |
           cd release-assets
           cat *.dmg.sha256 > SHA256SUMS.txt
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if [ -f "$GITHUB_WORKSPACE/CHANGELOG.md" ]; then
+            awk -v tag="$TAG" '
+              $0 ~ "^## " tag "([[:space:]]|$)" { found=1; next }
+              found && /^## / { exit }
+              found && NF { print }
+            ' "$GITHUB_WORKSPACE/CHANGELOG.md" > "$NOTES_FILE"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" *.dmg SHA256SUMS.txt --clobber
+          elif [ -s "$NOTES_FILE" ]; then
+            gh release create "$TAG" *.dmg SHA256SUMS.txt \
+              --title "Folira $TAG" \
+              --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" *.dmg SHA256SUMS.txt \
               --title "Folira $TAG" \

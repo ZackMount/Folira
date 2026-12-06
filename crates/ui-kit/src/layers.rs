@@ -345,6 +345,7 @@ impl ToastStack {
             let id = Id::new(("toast", e.key));
             let frame = Presence::appear_80(ctx, id, !e.closing, Spring::Smooth, -8.);
             if !frame.alive {
+                ScalarTrack::forget(ctx, id.with("slot"));
                 return false;
             }
             let y = ScalarTrack::sample(ctx, id.with("slot"), top, D::Smooth, Easing::EaseOutCubic);

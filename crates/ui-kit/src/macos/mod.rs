@@ -8,18 +8,25 @@ pub mod text;
 use block2::RcBlock;
 use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSApplication, NSFloatingWindowLevel, NSView, NSViewLayerContentsPlacement, NSWindow,
-    NSWindowButton, NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationDidHideNotification, NSApplicationDidUnhideNotification,
+    NSFloatingWindowLevel, NSView, NSViewLayerContentsPlacement, NSWindow, NSWindowButton,
+    NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
+    NSWindowWillCloseNotification, NSWorkspace, NSWorkspaceDidMountNotification,
+    NSWorkspaceDidRenameVolumeNotification, NSWorkspaceDidUnmountNotification,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
+    NSArray, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSPoint,
+    NSRect, NSSize, NSString,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::{
     ptr::NonNull,
-    sync::{Mutex, Once, OnceLock},
+    sync::{
+        Arc, Mutex, Once, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -27,6 +34,8 @@ unsafe extern "C" {
     static kCAGravityTopLeft: &'static NSString;
     static kCAGravityBottomLeft: &'static NSString;
 }
+
+static APP_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 fn tracked_windows() -> &'static Mutex<FxHashMap<isize, (f64, f64)>> {
     static TRACKED: OnceLock<Mutex<FxHashMap<isize, (f64, f64)>>> = OnceLock::new();
@@ -66,13 +75,14 @@ fn anchor_metal_layers(window: &NSWindow) {
     }
 }
 
-/// Install a process-wide `AppKit` resize observer once so traffic-light buttons stay locked
-/// to the floating titlebar synchronously inside every live-resize transaction.
+/// Install a process-wide `AppKit` resize and close observer once so traffic-light buttons stay
+/// locked to the floating titlebar synchronously inside every live-resize transaction and closed
+/// windows are evicted from tracking.
 fn ensure_resize_observer() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let center = NSNotificationCenter::defaultCenter();
-        let block = RcBlock::new(|note: NonNull<NSNotification>| {
+        let resize_block = RcBlock::new(|note: NonNull<NSNotification>| {
             // SAFETY: AppKit delivers NSWindow resize notifications on the main thread with a
             // valid `NSNotification` whose `object` is the resized `NSWindow`.
             let Some(object) = (unsafe { note.as_ref().object() }) else {
@@ -92,7 +102,21 @@ fn ensure_resize_observer() {
                 anchor_metal_layers(window);
             }
         });
-        // SAFETY: Both notification constants have process lifetime; `queue: None` delivers
+        let close_block = RcBlock::new(|note: NonNull<NSNotification>| {
+            // SAFETY: AppKit delivers NSWindowWillCloseNotification on the main thread with a
+            // valid `NSNotification` whose `object` is the closing `NSWindow`.
+            let Some(object) = (unsafe { note.as_ref().object() }) else {
+                return;
+            };
+            let Some(window) = object.downcast_ref::<NSWindow>() else {
+                return;
+            };
+            tracked_windows()
+                .lock()
+                .expect("tracked windows")
+                .remove(&window.windowNumber());
+        });
+        // SAFETY: All notification constants have process lifetime; `queue: None` delivers
         // synchronously on the posting (main) thread, and leaking the observer tokens keeps
         // them active for the lifetime of the application.
         unsafe {
@@ -104,22 +128,34 @@ fn ensure_resize_observer() {
                     Some(name),
                     None,
                     None,
-                    &block,
+                    &resize_block,
                 );
                 std::mem::forget(token);
             }
+            let close_token = center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowWillCloseNotification),
+                None,
+                None,
+                &close_block,
+            );
+            std::mem::forget(close_token);
         }
     });
 }
 
 fn configure_window(window: &NSWindow, center: f64, inset: f64) -> f64 {
     ensure_resize_observer();
-    window.setHasShadow(true);
-    tracked_windows()
+    let num = window.windowNumber();
+    let prev = tracked_windows()
         .lock()
         .expect("tracked windows")
-        .insert(window.windowNumber(), (center, inset));
-    anchor_metal_layers(window);
+        .insert(num, (center, inset));
+    // Re-anchor layers only on initial attach or bar geometry changes; live resizes re-anchor
+    // synchronously inside the AppKit resize observer.
+    if prev != Some((center, inset)) {
+        window.setHasShadow(true);
+        anchor_metal_layers(window);
+    }
     place_buttons(window, center, inset)
 }
 
@@ -251,14 +287,109 @@ pub fn dark() -> std::io::Result<bool> {
         .map(|name| *name == *dark)
         .ok_or_else(|| std::io::Error::other("unknown AppKit appearance"))
 }
+#[must_use]
+pub fn is_hidden() -> bool {
+    APP_HIDDEN.load(Ordering::Relaxed)
+}
+
+/// Install process-wide native macOS observers for appearance changes, app hide/unhide
+/// transitions, and volume mount/unmount events so the desktop never needs background polling.
+pub fn observe_system(
+    ctx: &egui::Context,
+    on_visibility: impl Fn(bool) + Send + Sync + 'static,
+    on_mounts_changed: impl Fn() + Send + Sync + 'static,
+) {
+    static INSTALL: Once = Once::new();
+    let ctx = ctx.clone();
+    let on_visibility: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(on_visibility);
+    let on_mounts_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(on_mounts_changed);
+    INSTALL.call_once(|| {
+        let theme_ctx = ctx.clone();
+        let theme_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            // AppKit updates `effectiveAppearance` right after the distributed theme notification;
+            // request an immediate repaint plus one short follow-up so the resolved palette catches it.
+            theme_ctx.request_repaint();
+            theme_ctx.request_repaint_after(Duration::from_millis(120));
+        });
+        let theme_name = NSString::from_str("AppleInterfaceThemeChangedNotification");
+        let dist = NSDistributedNotificationCenter::defaultCenter();
+
+        let hide_cb = Arc::clone(&on_visibility);
+        let hide_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            APP_HIDDEN.store(true, Ordering::Relaxed);
+            hide_cb(false);
+        });
+        let unhide_ctx = ctx.clone();
+        let unhide_cb = Arc::clone(&on_visibility);
+        let unhide_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            APP_HIDDEN.store(false, Ordering::Relaxed);
+            unhide_cb(true);
+            unhide_ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+        let center = NSNotificationCenter::defaultCenter();
+
+        let mount_cb = Arc::clone(&on_mounts_changed);
+        let mount_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            mount_cb();
+        });
+        let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+
+        // SAFETY: Notification names are valid static AppKit constants or retained `NSString`s;
+        // `queue: None` delivers on the posting thread and forgetting tokens keeps them registered
+        // for the lifetime of the application.
+        unsafe {
+            let t = dist.addObserverForName_object_queue_usingBlock(
+                Some(&theme_name),
+                None,
+                None,
+                &theme_block,
+            );
+            std::mem::forget(t);
+
+            let h = center.addObserverForName_object_queue_usingBlock(
+                Some(NSApplicationDidHideNotification),
+                None,
+                None,
+                &hide_block,
+            );
+            std::mem::forget(h);
+
+            let u = center.addObserverForName_object_queue_usingBlock(
+                Some(NSApplicationDidUnhideNotification),
+                None,
+                None,
+                &unhide_block,
+            );
+            std::mem::forget(u);
+
+            for name in [
+                NSWorkspaceDidMountNotification,
+                NSWorkspaceDidUnmountNotification,
+                NSWorkspaceDidRenameVolumeNotification,
+            ] {
+                let m = ws_center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    None,
+                    &mount_block,
+                );
+                std::mem::forget(m);
+            }
+        }
+    });
+}
+
 pub fn hide() {
+    APP_HIDDEN.store(true, Ordering::Relaxed);
     app().hide(None);
 }
 pub fn summon(title: &str) {
     let app = app();
     if app.isActive() && !app.isHidden() && app.keyWindow().is_some() {
+        APP_HIDDEN.store(true, Ordering::Relaxed);
         app.hide(None);
     } else {
+        APP_HIDDEN.store(false, Ordering::Relaxed);
         app.unhide(None);
         app.activate();
         if let Some(w) = titled(title) {
@@ -271,6 +402,7 @@ pub fn summon(title: &str) {
 }
 pub fn reveal_if_hidden() {
     if app().isHidden() {
+        APP_HIDDEN.store(false, Ordering::Relaxed);
         app().unhide(None);
         app().activate();
     }

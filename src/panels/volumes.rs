@@ -17,13 +17,16 @@ fn volume_card(
     ui: &mut Ui,
     id: fs_index::VolumeId,
     card: &crate::browser::Card,
+    card_w: f32,
     out: &mut Vec<Op>,
 ) {
     let s = view.strings;
     let p = palette(ui.ctx());
+    let inner_w = (card_w - Space::MD * 2.).max(1.);
     ui.push_id(id, |ui| {
         c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             let mut enabled = view.model.filter.enabled.contains(&id);
             let path = card.mount.path.display().to_string();
             let name = card
@@ -31,7 +34,7 @@ fn volume_card(
                 .path
                 .file_name()
                 .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-            let narrow = ui.available_width() < 156.;
+            let narrow = inner_w < 156.;
             let mut controls = |ui: &mut Ui| {
                 if c::tooltip(c::switch(ui, &mut enabled, ""), &path).changed() {
                     out.push(Op::Enable(id, enabled));
@@ -47,11 +50,15 @@ fn volume_card(
                 }
             };
             ui.horizontal(|ui| {
+                ui.set_max_width(inner_w);
                 c::glyph(ui, c::Icon::HardDrive, p.subtext);
+                // Reserve exact space for switch (34) + rescan icon button + two item gaps so
+                // the row never stretches the Inset card past the ScrollArea clip rect.
+                let controls_w = 34. + theme::BUTTON + ui.spacing().item_spacing.x * 2.;
                 let width = if narrow {
-                    ui.available_width()
+                    ui.available_width().max(24.)
                 } else {
-                    (ui.available_width() - 74.).max(24.)
+                    (ui.available_width() - controls_w).max(24.)
                 };
                 ui.allocate_ui(egui::vec2(width, theme::BUTTON), |ui| {
                     ui.set_width(width);
@@ -92,12 +99,12 @@ fn volume_card(
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let s = view.strings;
-    let panel_w = ui.available_width().max(1.);
+    let content_w = (ui.available_width() - 2.).floor().max(1.);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(panel_w);
-            ui.set_max_width(panel_w);
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             let recovery = |path: &std::path::Path| {
                 path == std::path::Path::new("/System/Volumes/Recovery")
                     || path == std::path::Path::new("/Volumes/Recovery")
@@ -116,13 +123,18 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                 if !show && recovery(&card.mount.path) && !view.model.filter.enabled.contains(&id) {
                     continue;
                 }
-                volume_card(view, ui, id, card, out);
+                volume_card(view, ui, id, card, content_w, out);
             }
             presets(view, ui, out);
             ui.separator();
-            let w = (panel_w - 2.).floor().max(1.);
-            if c::action_button_fill(ui, c::Icon::Shield, s.probe, c::Variant::Secondary, w)
-                .clicked()
+            if c::action_button_fill(
+                ui,
+                c::Icon::Shield,
+                s.probe,
+                c::Variant::Secondary,
+                content_w,
+            )
+            .clicked()
             {
                 out.push(Op::Run(Command::Probe));
             }

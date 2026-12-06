@@ -73,10 +73,21 @@ pub fn mounted() -> io::Result<Vec<Mount>> {
                 .position(|&b| b == 0)
                 .ok_or_else(|| io::Error::other("unterminated mount path"))?;
             let path = PathBuf::from(OsStr::from_bytes(&bytes[..end]));
-            if path == Path::new("/")
-                || path.parent() == Some(Path::new("/Volumes")) && !path.ends_with(".timemachine")
-            {
+            if path == Path::new("/") {
                 out.push(mount(path, info)?);
+            } else if path.parent() == Some(Path::new("/Volumes"))
+                && !path.ends_with(".timemachine")
+            {
+                match mount(path, info) {
+                    Ok(m) => out.push(m),
+                    // Skip external volumes racing with unmount or TCC denial so `/` still resolves.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));

@@ -201,3 +201,91 @@ fn segmented_thumb_glides_and_heading_aligns_numeric_columns() {
         "thumb should glide smoothly: {start} {mid} {end}"
     );
 }
+
+#[test]
+fn status_bar_breadcrumbs_center_vertically_and_filter_chips_wrap_within_bounds() {
+    let ctx = test_context(true, true);
+    let bar = Rect::from_min_size(egui::pos2(6., 200.), vec2(520., tokens::STATUS));
+    let mut chip_rects = vec![];
+    let mut status_rects = vec![];
+    let output = ctx.run(screen(600., 2., 0.), |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let wrap_box = Rect::from_min_size(egui::pos2(12., 12.), vec2(220., 160.));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(wrap_box), |ui| {
+                    ui.set_width(wrap_box.width());
+                    ui.set_max_width(wrap_box.width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(Space::XS, Space::XS);
+                        for label in [
+                            "大文件 · >100 MB",
+                            "超大文件 · >1 GB",
+                            "空间大户",
+                            "云端占位",
+                        ] {
+                            chip_rects.push(filter_chip(ui, label, false).rect);
+                        }
+                    });
+                });
+
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(bar)
+                        .layout(egui::Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        path_breadcrumbs(
+                            ui,
+                            &[
+                                ("/", true),
+                                ("Users", true),
+                                ("Aether-Windows-x64-20261120.zip", false),
+                            ],
+                            360.,
+                            "",
+                        );
+                        status_rects.push(
+                            status_chip(
+                                ui,
+                                Some(Tone::Warning),
+                                "需要完全磁盘访问权限",
+                                Tone::Warning,
+                                false,
+                            )
+                            .rect,
+                        );
+                    },
+                );
+            });
+    });
+
+    for r in &chip_rects {
+        assert!(
+            r.right() <= 12. + 220. + 0.01,
+            "filter chip overflowed container right edge: {r:?}"
+        );
+    }
+    for r in &status_rects {
+        assert!(
+            (r.center().y - bar.center().y).abs() < 0.01
+                && r.top() >= bar.top() + 2.
+                && r.bottom() <= bar.bottom() - 2.,
+            "status chip not centered inside 24pt bar: bar={bar:?} r={r:?}"
+        );
+    }
+    let bar_quads: Vec<Rect> = textured_quads(&output.shapes)
+        .into_iter()
+        .map(|(_, q)| q)
+        .filter(|q| q.top() >= bar.top() - 1. && q.bottom() <= bar.bottom() + 1.)
+        .collect();
+    assert!(
+        bar_quads.len() >= 3,
+        "expected breadcrumb quads in status bar"
+    );
+    for q in bar_quads {
+        assert!(
+            q.top() >= bar.top() + 1. && q.bottom() <= bar.bottom() - 1.,
+            "breadcrumb glyph clipped against status bar edge: bar={bar:?} quad={q:?}"
+        );
+    }
+}

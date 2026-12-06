@@ -336,7 +336,7 @@ pub fn filter_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let text_w = text::measure_line(&ctx, label, TextRole::Caption, selected)
         .width_pt
         .ceil();
-    let w = (text_w + 18.).min(ui.available_width().max(32.));
+    let w = (text_w + 18.).min(ui.max_rect().width().max(32.));
     let (r, res) = ui.allocate_exact_size(vec2(w, 24.), Sense::click());
     let res = res.on_hover_cursor(CursorIcon::PointingHand);
     let hover = ScalarTrack::hover(&ctx, res.id.with("hot"), res.hovered());
@@ -547,69 +547,70 @@ pub fn path_breadcrumbs(
         .collect();
     let widths = breadcrumb_widths(&natural, avail, total_chevrons);
     let mut clicked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        for (idx, &(label, is_dir)) in segments.iter().enumerate() {
-            if idx > 0 {
-                let (chev_rect, _) = ui.allocate_exact_size(vec2(chevron_w, 20.), Sense::hover());
-                icon(
-                    ui.painter(),
-                    Rect::from_center_size(chev_rect.center(), Vec2::splat(9.)),
-                    Icon::ChevronRight,
-                    p.overlay,
-                );
-            }
-            let seg_w = widths[idx];
-            let (r, res) = ui.allocate_exact_size(vec2(seg_w, 20.), Sense::click());
-            let res = res.on_hover_cursor(CursorIcon::PointingHand);
-            let hover = ScalarTrack::hover(&ctx, res.id.with(("crumb", idx)), res.hovered());
-            let paint = ui.painter_at(r);
-            if hover > 0.01 {
-                paint.rect_filled(r, 4., p.surface0.gamma_multiply(hover * 0.85));
-            }
-            let glyph = if idx == 0 {
-                Icon::HardDrive
-            } else if is_dir {
-                Icon::Folder
-            } else {
-                Icon::File
-            };
-            let icon_rect =
-                Rect::from_center_size(egui::pos2(r.left() + 8.5, r.center().y), Vec2::splat(11.));
+    let bar_h = 18_f32;
+    let prev_spacing = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 0.;
+    for (idx, &(label, is_dir)) in segments.iter().enumerate() {
+        if idx > 0 {
+            let (chev_rect, _) = ui.allocate_exact_size(vec2(chevron_w, bar_h), Sense::hover());
             icon(
-                &paint,
-                icon_rect,
-                glyph,
-                mix(
-                    if is_dir { p.blue } else { p.subtext },
-                    p.accent[0],
-                    hover * 0.7,
-                ),
+                ui.painter(),
+                Rect::from_center_size(chev_rect.center(), Vec2::splat(9.)),
+                Icon::ChevronRight,
+                p.overlay,
             );
-            let text_rect = Rect::from_min_max(
-                egui::pos2(r.left() + 16., r.top()),
-                egui::pos2((r.right() - 3.).max(r.left() + 17.), r.bottom()),
-            );
-            let is_last = idx + 1 == count;
-            text::paint_truncated(
-                &paint,
-                text_rect,
-                Align::Min,
-                label,
-                TextRole::Caption,
-                is_last,
-                mix(if is_last { p.text } else { p.subtext }, p.text, hover),
-            );
-            let tip = if click_tip.is_empty() {
-                label.to_owned()
-            } else {
-                format!("{label}\n{click_tip}")
-            };
-            if tooltip(res, tip).clicked() {
-                clicked = Some(idx);
-            }
         }
-    });
+        let seg_w = widths[idx];
+        let (r, res) = ui.allocate_exact_size(vec2(seg_w, bar_h), Sense::click());
+        let res = res.on_hover_cursor(CursorIcon::PointingHand);
+        let hover = ScalarTrack::hover(&ctx, res.id.with(("crumb", idx)), res.hovered());
+        let paint = ui.painter_at(r);
+        if hover > 0.01 {
+            paint.rect_filled(r, 4., p.surface0.gamma_multiply(hover * 0.85));
+        }
+        let glyph = if idx == 0 {
+            Icon::HardDrive
+        } else if is_dir {
+            Icon::Folder
+        } else {
+            Icon::File
+        };
+        let icon_rect =
+            Rect::from_center_size(egui::pos2(r.left() + 8.5, r.center().y), Vec2::splat(11.));
+        icon(
+            &paint,
+            icon_rect,
+            glyph,
+            mix(
+                if is_dir { p.blue } else { p.subtext },
+                p.accent[0],
+                hover * 0.7,
+            ),
+        );
+        let text_rect = Rect::from_min_max(
+            egui::pos2(r.left() + 16., r.top()),
+            egui::pos2((r.right() - 3.).max(r.left() + 17.), r.bottom()),
+        );
+        let is_last = idx + 1 == count;
+        text::paint_truncated(
+            &paint,
+            text_rect,
+            Align::Min,
+            label,
+            TextRole::Caption,
+            is_last,
+            mix(if is_last { p.text } else { p.subtext }, p.text, hover),
+        );
+        let tip = if click_tip.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{label}\n{click_tip}")
+        };
+        if tooltip(res, tip).clicked() {
+            clicked = Some(idx);
+        }
+    }
+    ui.spacing_mut().item_spacing.x = prev_spacing;
     clicked
 }
 
@@ -632,7 +633,7 @@ pub fn status_chip(
         .ceil();
     let dot_w = if dot.is_some() { 11. } else { 0. };
     let w = (text_w + dot_w + 16.).min(ui.available_width().max(32.));
-    let (r, res) = ui.allocate_exact_size(vec2(w, 20.), Sense::click());
+    let (r, res) = ui.allocate_exact_size(vec2(w, 18.), Sense::click());
     let res = res.on_hover_cursor(CursorIcon::PointingHand);
     let hover = ScalarTrack::hover(ui.ctx(), res.id.with("hot"), res.hovered());
     let paint = ui.painter_at(r);
@@ -675,7 +676,7 @@ pub fn status_path_button(ui: &mut Ui, kind: Icon, path_text: &str, max_width: f
     let w = (text_w + 28.)
         .min(max_width.max(60.))
         .min(ui.available_width().max(60.));
-    let (r, res) = ui.allocate_exact_size(vec2(w, 20.), Sense::click());
+    let (r, res) = ui.allocate_exact_size(vec2(w, 18.), Sense::click());
     let res = res.on_hover_cursor(CursorIcon::PointingHand);
     let hover = ScalarTrack::hover(ui.ctx(), res.id.with("hot"), res.hovered());
     let paint = ui.painter_at(r);

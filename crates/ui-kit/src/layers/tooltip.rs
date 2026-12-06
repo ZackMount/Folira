@@ -1,10 +1,10 @@
-use super::{Z, area, transform};
+use super::{Z, transform};
 use crate::{
     motion::Presence,
     text,
     tokens::{self, Radius, Space, TextRole, palette},
 };
-use egui::{Align, Context, Id, Pos2, Rect, Response, Vec2, pos2, vec2};
+use egui::{Align, Context, Id, LayerId, Order, Pos2, Rect, Response, Vec2, pos2, vec2};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const TOOLTIP_DELAY_SECS: f64 = 0.42;
@@ -24,6 +24,7 @@ struct TooltipCandidate {
     key: u64,
     anchor: Rect,
     pointer: Pos2,
+    layer_order: Order,
     content: TooltipContent,
 }
 
@@ -45,12 +46,30 @@ fn hash_key(id: Id, salt: u64) -> u64 {
     h.finish()
 }
 
+fn pointer_busy(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        let since_click = i.pointer.time_since_last_click();
+        let clicked_since_move =
+            since_click.is_finite() && since_click <= i.pointer.time_since_last_movement();
+        i.pointer.any_down()
+            || i.pointer.any_pressed()
+            || i.pointer.any_released()
+            || i.pointer.any_click()
+            || clicked_since_move
+            || i.smooth_scroll_delta.length_sq() > 0.25
+            || i.raw_scroll_delta.length_sq() > 0.25
+    })
+}
+
 pub fn offer_tooltip(res: &Response, salt: u64, build: impl FnOnce() -> TooltipContent) {
     if !res.hovered() || !res.enabled() {
         return;
     }
     let ctx = &res.ctx;
-    if ctx.input(|i| i.pointer.any_down()) {
+    // Never let background panels or chrome offer tooltips underneath an open popup/menu.
+    if (egui::Popup::is_any_open(ctx) && res.layer_id.order < Order::Foreground)
+        || pointer_busy(ctx)
+    {
         return;
     }
     let pointer = ctx.pointer_hover_pos().unwrap_or_else(|| res.rect.center());
@@ -58,6 +77,7 @@ pub fn offer_tooltip(res: &Response, salt: u64, build: impl FnOnce() -> TooltipC
         key: hash_key(res.id, salt),
         anchor: res.rect,
         pointer,
+        layer_order: res.layer_id.order,
         content: build(),
     };
     let sid = state_id(ctx);
@@ -266,55 +286,70 @@ pub fn show_tooltip(ctx: &Context) {
     let mut state = ctx
         .data(|d| d.get_temp::<TooltipState>(sid))
         .unwrap_or_default();
-    let scrolling_or_pressing = ctx.input(|i| {
-        i.pointer.any_down()
-            || i.smooth_scroll_delta.length_sq() > 0.25
-            || i.raw_scroll_delta.length_sq() > 0.25
+    let popup_open = egui::Popup::is_any_open(ctx);
+    let secondary_active = ctx.input(|i| {
+        i.pointer.secondary_down() || i.pointer.secondary_pressed() || i.pointer.secondary_clicked()
     });
-    let active_key = if state.suppressed || scrolling_or_pressing {
+    if popup_open
+        && state
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.layer_order < Order::Foreground)
+    {
+        state.candidate = None;
+    }
+    let dwell_id = sid.with("dwell");
+    let presence_id = sid.with("presence");
+    let layer_id = LayerId::new(Z::Tooltip.order(), sid.with("area"));
+    // Dismiss background tooltips immediately on right-click or open popup so they never
+    // linger or cover context menus on Order::Tooltip.
+    let hard_dismiss = secondary_active
+        || (popup_open
+            && state
+                .shown
+                .as_ref()
+                .is_some_and(|s| s.layer_order < Order::Foreground));
+    if hard_dismiss {
+        state.shown = None;
+        Presence::forget(ctx, presence_id);
+        let _ = Presence::dwell(ctx, dwell_id, None, TOOLTIP_DELAY_SECS);
+    }
+    let active_key = if state.suppressed || hard_dismiss || pointer_busy(ctx) {
         None
     } else {
         state.candidate.as_ref().map(|c| c.key)
     };
-    let dwell_id = sid.with("dwell");
     let ready_key = Presence::dwell(ctx, dwell_id, active_key, TOOLTIP_DELAY_SECS);
     let visible = ready_key.is_some();
     if visible {
         state.shown.clone_from(&state.candidate);
     }
-    let presence_id = sid.with("presence");
     let frame = Presence::tooltip(ctx, presence_id, visible && state.shown.is_some());
     if !frame.alive {
         state.shown = None;
+        ctx.set_transform_layer(layer_id, egui::emath::TSTransform::IDENTITY);
     } else if let Some(shown) = state.shown.as_ref() {
         let screen = ctx.content_rect();
         let max_w = (screen.width() - 32.).clamp(120., 360.);
         let (size, inner_w) = measure_card(ctx, &shown.content, max_w);
         let pos = place_tooltip(screen, shown, size) + vec2(0., frame.slide_y);
+        let rect = Rect::from_min_size(pos, size);
         let p = palette(ctx);
-        let card = area(sid.with("area"), Z::Tooltip)
-            .interactable(false)
-            .fixed_pos(pos)
-            .default_size(size)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(frame.opacity);
-                let rect = Rect::from_min_size(pos, size);
-                tokens::shadow(ui.painter(), rect);
-                ui.painter().rect(
-                    rect,
-                    Radius::CARD,
-                    p.base,
-                    (1., p.surface1),
-                    egui::StrokeKind::Inside,
-                );
-                let paint = ui.painter_at(rect.shrink(1.));
-                paint_tooltip_body(ctx, &paint, rect, inner_w, &shown.content);
-                ui.allocate_exact_size(size, egui::Sense::hover());
-            });
-        ctx.set_transform_layer(
-            card.response.layer_id,
-            transform(card.response.rect.center(), frame.scale, Vec2::ZERO),
+        // Paint directly to Order::Tooltip without registering an Area/WidgetRect so a
+        // floating tooltip can never steal hit-testing or close menus beneath it.
+        let mut painter = ctx.layer_painter(layer_id);
+        painter.set_opacity(frame.opacity);
+        tokens::shadow(&painter, rect);
+        painter.rect(
+            rect,
+            Radius::CARD,
+            p.base,
+            (1., p.surface1),
+            egui::StrokeKind::Inside,
         );
+        let body_painter = painter.with_clip_rect(rect.shrink(1.));
+        paint_tooltip_body(ctx, &body_painter, rect, inner_w, &shown.content);
+        ctx.set_transform_layer(layer_id, transform(rect.center(), frame.scale, Vec2::ZERO));
     }
     state.candidate = None;
     state.suppressed = false;
@@ -371,5 +406,157 @@ mod tests {
         let _ = run(0.55, true, true);
         let after_exit = run(1.20, true, true);
         assert!(after_exit.is_empty(), "{after_exit:?}");
+    }
+
+    fn pointer_btn(pos: Pos2, button: egui::PointerButton, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn run_menu_frame(
+        ctx: &Context,
+        time: f64,
+        events: Vec<Event>,
+        action_clicked: &mut bool,
+    ) -> (Vec<String>, bool, Option<Rect>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 400.));
+        let mut action_rect = None;
+        text::begin_capture(ctx);
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(screen),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (_, primary) =
+                            ui.allocate_exact_size(vec2(160., 40.), egui::Sense::click());
+                        offer_tooltip(&primary, 1, || TooltipContent::Plain("Delayed tip".into()));
+                        primary.context_menu(|ui| {
+                            let item = crate::components::menu_item(
+                                ui,
+                                "Menu action",
+                                crate::components::MenuItemSpec::default(),
+                            );
+                            action_rect = Some(item.rect);
+                            if item.clicked() {
+                                *action_clicked = true;
+                                ui.close();
+                            }
+                        });
+                        let (_, adjacent) =
+                            ui.allocate_exact_size(vec2(160., 40.), egui::Sense::click());
+                        offer_tooltip(&adjacent, 2, || {
+                            TooltipContent::Plain("Adjacent tip".into())
+                        });
+                    });
+                });
+                show_tooltip(ctx);
+            },
+        );
+        (
+            text::take_captured(ctx),
+            egui::Popup::is_any_open(ctx),
+            action_rect,
+        )
+    }
+
+    #[test]
+    fn context_menu_dismisses_tooltip_immediately_and_blocks_dwell_while_open() {
+        let ctx = Context::default();
+        apply(&ctx, Look::default(), Palette::new(true, Accent::Aurora));
+        let target_pos = pos2(80., 30.);
+        let adjacent_pos = pos2(260., 30.);
+        let mut clicked = false;
+
+        let _ = run_menu_frame(
+            &ctx,
+            0.0,
+            vec![Event::PointerMoved(target_pos)],
+            &mut clicked,
+        );
+        let _ = run_menu_frame(
+            &ctx,
+            0.02,
+            vec![Event::PointerMoved(target_pos)],
+            &mut clicked,
+        );
+        let (shown, open, _) = run_menu_frame(
+            &ctx,
+            0.50,
+            vec![Event::PointerMoved(target_pos)],
+            &mut clicked,
+        );
+        assert!(!open && shown.iter().any(|s| s.contains("Delayed tip")));
+        assert!(
+            ctx.layer_id_at(target_pos)
+                .is_none_or(|layer| layer.order != Order::Tooltip)
+        );
+
+        let (on_press, _, _) = run_menu_frame(
+            &ctx,
+            0.55,
+            vec![pointer_btn(
+                target_pos,
+                egui::PointerButton::Secondary,
+                true,
+            )],
+            &mut clicked,
+        );
+        assert!(!on_press.iter().any(|s| s.contains("Delayed tip")));
+        let (on_release, open, mut menu_rect) = run_menu_frame(
+            &ctx,
+            0.60,
+            vec![pointer_btn(
+                target_pos,
+                egui::PointerButton::Secondary,
+                false,
+            )],
+            &mut clicked,
+        );
+        assert!(open && on_release.iter().any(|s| s.contains("Menu action")));
+        assert!(!on_release.iter().any(|s| s.contains("Delayed tip")));
+
+        for t in [0.70, 0.95, 1.35, 1.80] {
+            let (captured, open, rect) = run_menu_frame(
+                &ctx,
+                t,
+                vec![Event::PointerMoved(adjacent_pos)],
+                &mut clicked,
+            );
+            assert!(open, "context menu closed unexpectedly at t={t}");
+            menu_rect = rect.or(menu_rect);
+            assert!(
+                !captured
+                    .iter()
+                    .any(|s| s.contains("Adjacent tip") || s.contains("Delayed tip")),
+                "tooltip fought open menu at t={t}: {captured:?}"
+            );
+        }
+
+        let click_pos = menu_rect.expect("menu action rect").center();
+        let _ = run_menu_frame(
+            &ctx,
+            1.85,
+            vec![
+                Event::PointerMoved(click_pos),
+                pointer_btn(click_pos, egui::PointerButton::Primary, true),
+            ],
+            &mut clicked,
+        );
+        let (_, open_after, _) = run_menu_frame(
+            &ctx,
+            1.88,
+            vec![pointer_btn(click_pos, egui::PointerButton::Primary, false)],
+            &mut clicked,
+        );
+        assert!(clicked && !open_after);
     }
 }

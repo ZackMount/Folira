@@ -184,11 +184,13 @@ impl Files {
                 self.model.extension = None;
             }
         }
-        ctx.request_repaint_after(if self.model.cards.values().any(|c| c.progress.is_some()) {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(1)
-        });
+        if !ui_kit::macos::is_hidden() {
+            if self.model.cards.values().any(|c| c.progress.is_some()) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else if self.quick.is_active() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
         Ok(errors)
     }
     fn choose(&mut self, c: &Catalog, id: VolumeId) -> Result<()> {
@@ -207,15 +209,15 @@ impl Files {
     ) -> Result<()> {
         ensure!(c.live(k), "entry removed");
         self.model.selected.select(c, k, row, mods);
-        if self
-            .model
-            .disk
-            .as_ref()
-            .is_none_or(|d| d.volume != k.volume)
-        {
-            self.choose(c, k.volume)?;
-        }
         if reveal_in_tree {
+            if self
+                .model
+                .disk
+                .as_ref()
+                .is_none_or(|d| d.volume != k.volume)
+            {
+                self.choose(c, k.volume)?;
+            }
             let v = c.volumes[&k.volume].index();
             let d = self.model.disk.as_mut().expect("selected volume");
             let parents = chain(v, k.entry);

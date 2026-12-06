@@ -92,7 +92,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                     if res.double_clicked() {
                         out.push(Op::FindExtension(id));
                     }
-                    c::tooltip(
+                    let res = c::tooltip(
                         res,
                         format!(
                             "{} · {} ({:.1}%) · {} {}",
@@ -102,24 +102,8 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                             grouped(stats.files as usize),
                             strings.files
                         ),
-                    )
-                    .context_menu(|ui| {
-                        ui.set_width(216.);
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        if c::menu_item(
-                            ui,
-                            strings.find_ext,
-                            c::MenuItemSpec {
-                                icon: Some(c::Icon::Search),
-                                ..Default::default()
-                            },
-                        )
-                        .clicked()
-                        {
-                            out.push(Op::FindExtension(id));
-                            ui.close();
-                        }
-                    });
+                    );
+                    view.extension_menu(&res, id, out);
                 }
             },
         );

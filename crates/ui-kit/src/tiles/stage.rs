@@ -326,7 +326,6 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         ui.painter()
             .rect_filled(rect, l.rounding, p.base.gamma_multiply(0.95));
         let angle = if l.loop_border && !l.reduce_motion && focus > 0. {
-            ctx.request_repaint();
             ScalarTrack::rotation(&ctx, true)
         } else {
             std::f32::consts::FRAC_PI_4

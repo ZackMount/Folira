@@ -268,7 +268,14 @@ fn row(
             false,
         );
     }
-    view.select(ui, &res, key, Some(i), true, out);
+    view.select(
+        crate::commands::Panel::Search,
+        &res,
+        key,
+        Some(i),
+        true,
+        out,
+    );
     if res.double_clicked() {
         out.push(Op::Context(key, Command::OpenItem));
     }
@@ -282,6 +289,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     ui_kit::layers::retained(ui, "search-rows", current.is_some(), |ui| {
         results(view, ui, out, current);
     });
+    view.keep_open_menu(ui.ctx(), crate::commands::Panel::Search, out);
 }
 fn results(view: &View, ui: &mut Ui, out: &mut Vec<Op>, current: Option<&Catalog>) {
     let strings = view.strings;

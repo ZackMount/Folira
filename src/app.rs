@@ -76,7 +76,6 @@ impl App {
             .get_info();
         let renderer = format!("{:?} · {}", info.backend, info.name);
         eprintln!("Folira · {renderer}");
-        ui_kit::macos::symbols::set_dock_icon_bytes(crate::APP_ICON_PNG);
         fonts::install(ctx, state.look.system_font)?;
         theme::apply(
             ctx,
@@ -91,6 +90,11 @@ impl App {
         }
         let prefs = Preferences::default();
         let files = files::Files::new(ctx, &home)?;
+        macos::observe_system(
+            ctx,
+            files.engine.visibility_notifier(),
+            files.engine.mount_notifier(),
+        );
         let access = match permissions::probe(&home) {
             Ok(a) => a,
             Err(e) => {
@@ -389,9 +393,6 @@ impl App {
         }
     }
     fn appearance(&mut self, ctx: &Context) {
-        if self.state.look.mode == ThemeMode::System {
-            ctx.request_repaint_after(Duration::from_millis(400));
-        }
         let dark = match resolve(self.state.look.mode) {
             Ok(dark) => dark,
             Err(e) => {
@@ -606,6 +607,11 @@ impl App {
         Ok(())
     }
     fn background(&mut self, ctx: &Context) {
+        let hidden = macos::is_hidden();
+        self.files
+            .engine
+            .timeline
+            .set_ui_listening(!hidden && self.state.tiles.is_open(Panel::Events));
         if let Some(crate::updater::UpdateEvent::Available(info)) = self.updater.poll() {
             self.notices.push(
                 ctx,
@@ -615,7 +621,10 @@ impl App {
                 },
             );
         }
-        if let Err(e) = self.sharing.poll(ctx) {
+        let share_visible = !hidden
+            && (self.state.tiles.is_open(Panel::Server)
+                || self.state.tiles.is_open(Panel::Transfers));
+        if let Err(e) = self.sharing.poll(ctx, share_visible) {
             self.error(ctx, &e);
         }
         match self.monitor.tick(ctx, &mut self.files.engine.timeline) {
@@ -646,8 +655,10 @@ impl App {
                 self.notices.push(ctx, Message::Indexed(total));
             }
         }
-        if (self.probe_on_focus && ctx.input(|i| i.focused))
-            || self.last_probe.elapsed() >= Duration::from_secs(30)
+        if !hidden
+            && ((self.probe_on_focus && ctx.input(|i| i.focused))
+                || (self.access != Access::LikelyGranted
+                    && self.last_probe.elapsed() >= Duration::from_secs(30)))
         {
             self.last_probe = Instant::now();
             self.probe_on_focus = false;

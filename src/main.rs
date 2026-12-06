@@ -45,6 +45,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::METAL;
+        setup.power_preference = wgpu::PowerPreference::LowPower;
+        setup.device_descriptor = std::sync::Arc::new(|_| wgpu::DeviceDescriptor {
+            label: Some("Folira Metal device"),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..wgpu::Limits::default()
+            },
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        });
     }
     eframe::run_native(
         NAME,

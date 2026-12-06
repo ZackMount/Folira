@@ -91,47 +91,84 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
         return;
     }
     let origin = rect.min.to_vec2();
-    let hovered = res
-        .hover_pos()
-        .and_then(|pos| map::hit(&blocks, pos - origin));
+    let menu_target_id = res.id.with("context-target");
+    let own_menu_open = res.context_menu_opened();
+    let any_popup_open = egui::Popup::is_any_open(ui.ctx());
+    let pointer_pos = if res.secondary_clicked() || res.clicked() || res.double_clicked() {
+        res.interact_pointer_pos().or_else(|| res.hover_pos())
+    } else {
+        res.hover_pos()
+    };
+    let hit = pointer_pos.and_then(|pos| map::hit(&blocks, pos - origin));
+    // Freeze live hover focus and tooltips while a popup/context menu is open so moving the
+    // cursor toward menu items never hijacks the target or pops up a competing tooltip card.
+    let hovered = if any_popup_open || res.secondary_clicked() {
+        None
+    } else {
+        hit
+    };
     draw_blocks(ui, index, &blocks, origin, model, hovered);
-    if let Some(b) = hovered {
+
+    let mut menu_key = if own_menu_open && !res.secondary_clicked() {
+        ui.ctx().data(|d| d.get_temp::<Key>(menu_target_id))
+    } else {
+        None
+    };
+    if let Some(b) = hit {
         let key = Key {
             volume: disk.volume,
             entry: b.id,
         };
-        out.push(Op::Hover(Some(key)));
-        view.select(ui, &res, key, None, true, out);
-        if res.double_clicked() && index.is_dir(b.id) {
-            out.push(Op::Drill(b.id));
-        }
-        c::tooltip_card(res, u64::from(b.id.0), || {
-            let title = path(index, b.id).display().to_string();
-            let subtitle = b
-                .aggregate
-                .then(|| format!("{} · {}", strings.remainder, bytes(b.weight)));
-            let rows = vec![
-                (strings.logical.to_owned(), bytes(index.logical(b.id))),
-                (strings.allocated.to_owned(), bytes(index.allocated(b.id))),
-                (
-                    strings.disk_share.to_owned(),
-                    format!(
-                        "{:.2}%",
-                        100. * fraction(
-                            b.weight,
-                            disk.metric.bytes(index, fs_index::EntryId::ROOT)
-                        )
+        if res.secondary_clicked() {
+            if !model.selected.items.contains_key(&key) {
+                out.push(Op::Select(key, None, egui::Modifiers::NONE, false));
+            }
+            menu_key = Some(key);
+            ui.ctx().data_mut(|d| d.insert_temp(menu_target_id, key));
+        } else if !any_popup_open {
+            out.push(Op::Hover(Some(key)));
+            if res.clicked() {
+                out.push(Op::Select(key, None, ui.input(|i| i.modifiers), true));
+            }
+            if res.double_clicked() && index.is_dir(b.id) {
+                out.push(Op::Drill(b.id));
+            }
+            c::tooltip_card(res.clone(), u64::from(b.id.0), || {
+                let title = path(index, b.id).display().to_string();
+                let subtitle = b
+                    .aggregate
+                    .then(|| format!("{} · {}", strings.remainder, bytes(b.weight)));
+                let rows = vec![
+                    (strings.logical.to_owned(), bytes(index.logical(b.id))),
+                    (strings.allocated.to_owned(), bytes(index.allocated(b.id))),
+                    (
+                        strings.disk_share.to_owned(),
+                        format!(
+                            "{:.2}%",
+                            100. * fraction(
+                                b.weight,
+                                disk.metric.bytes(index, fs_index::EntryId::ROOT)
+                            )
+                        ),
                     ),
-                ),
-                (
-                    strings.extension.to_owned(),
-                    ext(index, index.ext(b.id), strings),
-                ),
-            ];
-            (title, subtitle, rows)
-        });
-    } else if let Some(key) = model.selected.primary {
-        view.menu(&res, key, out);
+                    (
+                        strings.extension.to_owned(),
+                        ext(index, index.ext(b.id), strings),
+                    ),
+                ];
+                (title, subtitle, rows)
+            });
+        }
+    }
+    if let Some(key) = menu_key.or_else(|| {
+        (own_menu_open && !res.secondary_clicked())
+            .then_some(model.selected.primary)
+            .flatten()
+    }) {
+        view.menu(crate::commands::Panel::Map, &res, key, out);
+    }
+    if !res.context_menu_opened() {
+        ui.ctx().data_mut(|d| d.remove::<Key>(menu_target_id));
     }
 }
 #[derive(Clone)]

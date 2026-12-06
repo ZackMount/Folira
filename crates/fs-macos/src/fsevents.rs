@@ -1,7 +1,10 @@
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::TCFType,
-    runloop::{CFRunLoop, CFRunLoopRef, kCFRunLoopDefaultMode},
+    runloop::{
+        CFRunLoop, CFRunLoopRef, CFRunLoopTimer, CFRunLoopTimerContext, CFRunLoopTimerRef,
+        kCFRunLoopDefaultMode,
+    },
     string::{CFString, CFStringRef},
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -12,15 +15,18 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::Path,
     ptr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     thread,
     time::Duration,
 };
 type Stream = *mut c_void;
 type Batch = Vec<RawFsEvent>;
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct Sink {
+    tx: Sender<Batch>,
+    wake: Option<WakeCallback>,
+}
 #[repr(C)]
 struct Context {
     version: isize,
@@ -63,9 +69,9 @@ extern "C" fn callback(
 ) {
     // SAFETY: Without UseCFTypes Darwin supplies count NUL-terminated C paths
     // and parallel flag/id arrays for this callback. The run-loop stack owns
-    // the sender until invalidation. All path bytes are copied before return.
-    let (sender, batch) = unsafe {
-        let sender = &*info.cast::<Sender<Batch>>();
+    // `Sink` until invalidation. All path bytes are copied before return.
+    let (sink, batch) = unsafe {
+        let sink = &*info.cast::<Sink>();
         let batch = (0..count)
             .map(|i| {
                 let raw = CStr::from_ptr(*paths.cast::<*const c_char>().add(i));
@@ -76,15 +82,25 @@ extern "C" fn callback(
                 }
             })
             .collect();
-        (sender, batch)
+        (sink, batch)
     };
-    if sender.send(batch).is_err() {
+    if sink.tx.send(batch).is_err() {
         CFRunLoop::get_current().stop();
+    } else if let Some(wake) = &sink.wake {
+        wake();
     }
+}
+extern "C" fn signal_ready(_timer: CFRunLoopTimerRef, info: *mut c_void) {
+    // SAFETY: `info` borrows `Sender<io::Result<CFRunLoop>>` on the run-loop stack until
+    // `CFRunLoop::run_current()` returns, and this one-shot timer fires once inside that loop.
+    let ready = unsafe { &*info.cast::<Sender<io::Result<CFRunLoop>>>() };
+    ready
+        .send(Ok(CFRunLoop::get_current()))
+        .expect("startup receiver");
 }
 pub struct Watch {
     pub(crate) batches: Receiver<Batch>,
-    stop: Arc<AtomicBool>,
+    run_loop: CFRunLoop,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Watch {
@@ -96,29 +112,37 @@ impl Watch {
     /// # Errors
     /// Reports unsupported path encoding and stream creation or startup failure.
     pub fn start(path: &Path, since: u64) -> io::Result<Self> {
+        Self::start_with_wake(path, since, None)
+    }
+    /// Start watching `path` and invoke `wake` after each incoming `FSEvents` batch is queued.
+    /// # Errors
+    /// Reports unsupported path encoding and stream creation or startup failure.
+    pub fn start_with_wake(
+        path: &Path,
+        since: u64,
+        wake: Option<WakeCallback>,
+    ) -> io::Result<Self> {
         let path = path
             .to_str()
             .ok_or_else(|| io::Error::other("watch root requires UTF-8"))?
             .to_owned();
         let (tx, batches) = bounded(128);
         let (ready, started) = bounded(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let done = stop.clone();
         let worker = thread::Builder::new()
             .name("FSEvents".into())
-            .spawn(move || run(&path, since, &tx, &ready, &done))?;
-        started.recv().map_err(io::Error::other)??;
+            .spawn(move || run(&path, since, &Sink { tx, wake }, &ready))?;
+        let run_loop = started.recv().map_err(io::Error::other)??;
         Ok(Self {
             batches,
-            stop,
+            run_loop,
             worker: Some(worker),
         })
     }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
         self.batches = crossbeam_channel::never();
+        self.run_loop.stop();
         if let Some(h) = self.worker.take()
             && h.join().is_err()
         {
@@ -126,23 +150,17 @@ impl Drop for Watch {
         }
     }
 }
-fn run(
-    path: &str,
-    since: u64,
-    tx: &Sender<Batch>,
-    ready: &Sender<io::Result<()>>,
-    done: &AtomicBool,
-) {
+fn run(path: &str, since: u64, sink: &Sink, ready: &Sender<io::Result<CFRunLoop>>) {
     let paths = CFArray::from_CFTypes(&[CFString::new(path)]);
     let mut context = Context {
         version: 0,
-        info: ptr::from_ref(tx).cast_mut().cast(),
+        info: ptr::from_ref(sink).cast_mut().cast(),
         retain: None,
         release: None,
         describe: None,
     };
     let run_loop = CFRunLoop::get_current();
-    // SAFETY: The context borrows tx on this thread through invalidation. The
+    // SAFETY: The context borrows `sink` on this thread through invalidation. The
     // create-rule reference is released exactly once on the scheduling thread.
     // NoDefer | WatchRoot | FileEvents requests the C path-array callback ABI.
     unsafe {
@@ -171,10 +189,19 @@ fn run(
                 .send(Err(io::Error::other("FSEventStreamStart failed")))
                 .expect("startup receiver");
         } else {
-            ready.send(Ok(())).expect("startup receiver");
-            while !done.load(Ordering::Acquire) {
-                CFRunLoop::run_in_mode(kCFRunLoopDefaultMode, Duration::from_millis(100), false);
-            }
+            // Deliver the run-loop handle from inside `CFRunLoopRun` so `Watch::drop`'s
+            // `CFRunLoopStop` can never race ahead of entering the blocking run loop.
+            let mut timer_ctx = CFRunLoopTimerContext {
+                version: 0,
+                info: ptr::from_ref(ready).cast_mut().cast(),
+                retain: None,
+                release: None,
+                copyDescription: None,
+            };
+            let timer = CFRunLoopTimer::new(0.0, 0.0, 0, 0, signal_ready, &raw mut timer_ctx);
+            run_loop.add_timer(&timer, kCFRunLoopDefaultMode);
+            CFRunLoop::run_current();
+            run_loop.remove_timer(&timer, kCFRunLoopDefaultMode);
             FSEventStreamStop(stream);
         }
         FSEventStreamInvalidate(stream);

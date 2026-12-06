@@ -9,7 +9,13 @@
 
 use crate::macos::text as native;
 use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
-use std::{fs, io, path::Path};
+use rustc_hash::FxHashMap;
+use std::{
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
 #[derive(Clone, Copy, Debug)]
 struct SfntMetrics {
@@ -123,31 +129,196 @@ fn parse_face(data: &[u8], index: u32) -> Option<(Option<String>, SfntMetrics, b
     ))
 }
 
-fn load_coretext_face(path: &Path, target_ps: &str) -> io::Result<Option<(FontData, SfntMetrics)>> {
-    let bytes = fs::read(path)?;
-    let count = face_offsets(&bytes).len();
+#[derive(Clone, Copy)]
+struct TableRecord {
+    tag: [u8; 4],
+    checksum: u32,
+    offset: u32,
+    len: u32,
+}
+
+fn read_exact_at(file: &mut File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn parse_metrics_from_tables(head: &[u8], hhea: &[u8]) -> Option<SfntMetrics> {
+    let upem = f32::from(u16_be(head, 18)?);
+    let ascent = f32::from(i16_be(hhea, 4)?);
+    let descent = f32::from(i16_be(hhea, 6)?);
+    let line_gap = f32::from(i16_be(hhea, 8)?);
+    Some(SfntMetrics {
+        upem,
+        ascent,
+        descent,
+        line_gap,
+    })
+}
+
+fn read_face_directory(file: &mut File, face_off: u64) -> io::Result<([u8; 12], Vec<TableRecord>)> {
+    file.seek(SeekFrom::Start(face_off))?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)?;
+    let count = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    let mut raw = vec![0u8; count * 16];
+    file.read_exact(&mut raw)?;
+    let mut records = Vec::with_capacity(count);
+    for chunk in raw.as_chunks::<16>().0 {
+        records.push(TableRecord {
+            tag: [chunk[0], chunk[1], chunk[2], chunk[3]],
+            checksum: u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            offset: u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+            len: u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+        });
+    }
+    Ok((header, records))
+}
+
+fn extract_ttc_face(
+    file: &mut File,
+    header: [u8; 12],
+    records: &[TableRecord],
+) -> io::Result<Vec<u8>> {
+    let dir_size = 12 + records.len() * 16;
+    let total_size: usize = dir_size
+        + records
+            .iter()
+            .map(|r| (r.len as usize + 3) & !3)
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(&header);
+
+    let mut next_off = u32::try_from(dir_size).map_err(io::Error::other)?;
+    let mut head_new_off = None;
+    for rec in records {
+        if &rec.tag == b"head" {
+            head_new_off = Some(next_off as usize);
+        }
+        out.extend_from_slice(&rec.tag);
+        out.extend_from_slice(&rec.checksum.to_be_bytes());
+        out.extend_from_slice(&next_off.to_be_bytes());
+        out.extend_from_slice(&rec.len.to_be_bytes());
+        let padded = (rec.len + 3) & !3;
+        next_off = next_off.checked_add(padded).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "font table offset overflow")
+        })?;
+    }
+
+    for rec in records {
+        let start = out.len();
+        let len = rec.len as usize;
+        out.resize(start + len, 0);
+        file.seek(SeekFrom::Start(u64::from(rec.offset)))?;
+        file.read_exact(&mut out[start..start + len])?;
+        let pad = (4 - (len & 3)) & 3;
+        out.resize(start + len + pad, 0);
+    }
+
+    if let Some(head_off) = head_new_off
+        && head_off + 12 <= out.len()
+    {
+        out[head_off + 8..head_off + 12].fill(0);
+        let sum = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold(0u32, |acc, w| acc.wrapping_add(u32::from_be_bytes(*w)));
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(sum);
+        out[head_off + 8..head_off + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+
+    Ok(out)
+}
+
+fn read_single_face_bytes(
+    path: &Path,
+    target_ps: &str,
+) -> io::Result<Option<(Vec<u8>, SfntMetrics)>> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 12];
+    file.read_exact(&mut magic)?;
+    if &magic[0..4] != b"ttcf" {
+        let bytes = fs::read(path)?;
+        return Ok(parse_face(&bytes, 0)
+            .filter(|(_, _, rasterizable)| *rasterizable)
+            .map(|(_, metrics, _)| (bytes, metrics)));
+    }
+    let count = u32::from_be_bytes([magic[8], magic[9], magic[10], magic[11]]) as usize;
+    let mut raw_offsets = vec![0u8; count * 4];
+    file.read_exact(&mut raw_offsets)?;
+    let offsets: Vec<u64> = raw_offsets
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u64::from(u32::from_be_bytes(*c)))
+        .collect();
+
     let mut fallback = None;
-    for idx in 0..count {
-        let Some((ps, metrics, rasterizable)) = parse_face(&bytes, idx as u32) else {
+    for off in offsets {
+        let (header, records) = read_face_directory(&mut file, off)?;
+        let find = |tag: &[u8; 4]| records.iter().find(|r| &r.tag == tag).copied();
+        let rasterizable = find(b"glyf").is_some() || find(b"CFF ").is_some();
+        let (Some(head_rec), Some(hhea_rec)) = (find(b"head"), find(b"hhea")) else {
             continue;
         };
-        if !rasterizable {
+        if !rasterizable || head_rec.len < 20 || hhea_rec.len < 10 {
             continue;
         }
+        let head = read_exact_at(&mut file, u64::from(head_rec.offset), 20)?;
+        let hhea = read_exact_at(&mut file, u64::from(hhea_rec.offset), 10)?;
+        let Some(metrics) = parse_metrics_from_tables(&head, &hhea) else {
+            continue;
+        };
+        let ps = match find(b"name") {
+            Some(name_rec) => {
+                let name_bytes =
+                    read_exact_at(&mut file, u64::from(name_rec.offset), name_rec.len as usize)?;
+                postscript_name(&name_bytes, 0)
+            }
+            None => None,
+        };
         if ps.as_deref() == Some(target_ps) {
-            let mut data = FontData::from_owned(bytes);
-            data.index = idx as u32;
-            return Ok(Some((data, metrics)));
+            let sfnt = extract_ttc_face(&mut file, header, &records)?;
+            return Ok(Some((sfnt, metrics)));
         }
         if fallback.is_none() {
-            fallback = Some((idx as u32, metrics));
+            fallback = Some((header, records, metrics));
         }
     }
-    Ok(fallback.map(|(index, metrics)| {
-        let mut data = FontData::from_owned(bytes);
-        data.index = index;
-        (data, metrics)
-    }))
+    match fallback {
+        Some((header, records, metrics)) => {
+            let sfnt = extract_ttc_face(&mut file, header, &records)?;
+            Ok(Some((sfnt, metrics)))
+        }
+        None => Ok(None),
+    }
+}
+
+type FontCacheMap = FxHashMap<(PathBuf, String), (&'static [u8], SfntMetrics)>;
+
+fn font_cache() -> &'static Mutex<FontCacheMap> {
+    static CACHE: OnceLock<Mutex<FontCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
+
+fn load_coretext_face(path: &Path, target_ps: &str) -> io::Result<Option<(FontData, SfntMetrics)>> {
+    let key = (path.to_path_buf(), target_ps.to_owned());
+    if let Some(&(slice, metrics)) = font_cache().lock().expect("font cache").get(&key) {
+        return Ok(Some((FontData::from_static(slice), metrics)));
+    }
+    let Some((bytes, metrics)) = read_single_face_bytes(path, target_ps)? else {
+        return Ok(None);
+    };
+    // Cache extracted single-face bytes once per process so `epaint` borrows them via
+    // `ab_glyph::FontRef` instead of cloning the full font buffer on every `FontDefinitions` load.
+    let slice: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    font_cache()
+        .lock()
+        .expect("font cache")
+        .insert(key, (slice, metrics));
+    Ok(Some((FontData::from_static(slice), metrics)))
 }
 
 fn resolve_named(candidates: &[&str]) -> io::Result<Option<(FontData, SfntMetrics)>> {
@@ -330,5 +501,43 @@ mod tests {
                 "system={system} han={han:?} parens={parens:?}"
             );
         }
+    }
+
+    #[test]
+    fn ttc_extraction_isolates_single_face_as_borrowed_static_data() {
+        // Pick the first rasterizable (glyf/CFF) multi-face system `.ttc`: on macOS 15+,
+        // PingFang may ship as CFF2 while Menlo / HelveticaNeue / Hiragino remain TTCs.
+        let extracted = [
+            "PingFangSC-Regular",
+            "HiraginoSansGB-W3",
+            "HelveticaNeue",
+            "Menlo-Regular",
+        ]
+        .into_iter()
+        .find_map(|name| {
+            let (path, ps) = native::resolve_font_file(name)?;
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ttc"))
+            {
+                return None;
+            }
+            let file_len = fs::metadata(&path).ok()?.len() as usize;
+            let (data, metrics) = load_coretext_face(&path, &ps).ok()??;
+            Some((name, file_len, data, metrics))
+        })
+        .expect("at least one rasterizable system .ttc installed");
+        let (name, file_len, data, metrics) = extracted;
+        assert!(matches!(data.font, std::borrow::Cow::Borrowed(_)), "{name}");
+        assert_eq!(data.index, 0, "{name}");
+        assert!(!data.font.starts_with(b"ttcf"), "{name}: still TTC header");
+        assert!(metrics.upem > 0.0 && metrics.ascent > 0.0, "{name}");
+        // Single extracted face must be strictly smaller than the multi-face TTC container
+        // (a 2-face TTC like HiraginoSansGB.ttc is ~51% of the container; larger TTCs are smaller).
+        assert!(
+            data.font.len() < file_len,
+            "{name}: extracted={} total={file_len}",
+            data.font.len()
+        );
     }
 }

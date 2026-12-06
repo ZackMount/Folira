@@ -64,7 +64,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let id = key.entry;
     let model = index.metadata(id);
     let totals = index.totals(id);
-    let panel_w = ui.available_width().max(1.);
+    let panel_w = (ui.available_width() - 2.).floor().max(1.);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -103,7 +103,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                 }
             });
             c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                let inner_w = (panel_w - Space::MD * 2. - 2.).max(1.);
+                let inner_w = (panel_w - Space::MD * 2.).max(1.);
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.y = Space::XS;
@@ -139,7 +139,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
 }
 
 fn actions(ui: &mut Ui, strings: &crate::i18n::Strings, panel_w: f32, out: &mut Vec<Op>) {
-    let w = (panel_w - 2.).floor().max(1.);
+    let w = panel_w.max(1.);
     let gap = Space::SM;
     let half = ((w - gap) * 0.5).floor().max(1.);
     ui.spacing_mut().item_spacing.y = gap;

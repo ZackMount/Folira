@@ -16,7 +16,8 @@ use egui::{
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex};
 
-const ATLAS_SIZE: usize = 2048;
+const ATLAS_WIDTH: usize = 2048;
+const ATLAS_HEIGHT: usize = 1024;
 const MAX_ATLAS_PAGES: usize = 4;
 const RETIRED_GRACE_PASSES: u64 = 4;
 const CAPTURE_ID: &str = "folira-coretext-capture";
@@ -103,7 +104,7 @@ impl AtlasPage {
     fn new(ctx: &Context, serial: u64, page_idx: usize) -> Self {
         let texture = ctx.load_texture(
             format!("folira-coretext-atlas-{serial}-{page_idx}"),
-            ColorImage::filled([ATLAS_SIZE, ATLAS_SIZE], Color32::TRANSPARENT),
+            ColorImage::filled([ATLAS_WIDTH, ATLAS_HEIGHT], Color32::TRANSPARENT),
             TextureOptions::LINEAR,
         );
         Self {
@@ -115,15 +116,15 @@ impl AtlasPage {
     }
 
     fn alloc(&mut self, width: usize, height: usize) -> Option<(usize, usize)> {
-        if width > ATLAS_SIZE || height > ATLAS_SIZE {
+        if width > ATLAS_WIDTH || height > ATLAS_HEIGHT {
             return None;
         }
-        if self.cursor_x + width > ATLAS_SIZE {
+        if self.cursor_x + width > ATLAS_WIDTH {
             self.cursor_x = 0;
             self.cursor_y += self.row_height;
             self.row_height = 0;
         }
-        if self.cursor_y + height > ATLAS_SIZE {
+        if self.cursor_y + height > ATLAS_HEIGHT {
             return None;
         }
         let pos = (self.cursor_x, self.cursor_y);
@@ -211,7 +212,7 @@ impl Atlas {
         width: usize,
         height: usize,
     ) -> Option<(usize, usize, usize)> {
-        if width > ATLAS_SIZE || height > ATLAS_SIZE {
+        if width > ATLAS_WIDTH || height > ATLAS_HEIGHT {
             return None;
         }
         let last_idx = self.pages.len() - 1;
@@ -297,12 +298,13 @@ impl Atlas {
             TextureOptions::LINEAR,
         );
 
-        let inv = 1.0 / ATLAS_SIZE as f32;
+        let inv_w = 1.0 / ATLAS_WIDTH as f32;
+        let inv_h = 1.0 / ATLAS_HEIGHT as f32;
         let uv = Rect::from_min_max(
-            pos2((ax + 1) as f32 * inv, (ay + 1) as f32 * inv),
+            pos2((ax + 1) as f32 * inv_w, (ay + 1) as f32 * inv_h),
             pos2(
-                (ax + 1 + raster.width_px) as f32 * inv,
-                (ay + 1 + raster.height_px) as f32 * inv,
+                (ax + 1 + raster.width_px) as f32 * inv_w,
+                (ay + 1 + raster.height_px) as f32 * inv_h,
             ),
         );
         let entry = Entry {

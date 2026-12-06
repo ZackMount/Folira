@@ -73,12 +73,20 @@ impl Sharing {
         }
         Ok(())
     }
-    pub fn poll(&mut self, ctx: &egui::Context) -> Result<()> {
+    pub fn poll(&mut self, ctx: &egui::Context, visible: bool) -> Result<()> {
         if let Some(server) = &self.server {
             if server.finished() {
                 return self.stop();
             }
-            ctx.request_repaint_after(Duration::from_millis(250));
+            if visible {
+                let (active, _) = self.log.active();
+                let delay = if active.is_empty() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis(250)
+                };
+                ctx.request_repaint_after(delay);
+            }
         }
         Ok(())
     }
