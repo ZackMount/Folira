@@ -1,4 +1,4 @@
-use super::{Edit, Settings};
+use super::{Edit, MiddleClickFileAction, SearchEnterMode, Settings};
 use crate::i18n::{Language, Locale};
 use egui::Ui;
 use ui_kit::{
@@ -32,6 +32,35 @@ pub fn show(ui: &mut Ui, state: &mut Settings, launch_at_login: bool, edits: &mu
         c::tooltip(
             switch(ui, &mut state.general.auto_check_updates, ""),
             s.auto_check_updates,
+        );
+    });
+
+    ui.separator();
+    c::small(ui, s.general_navigation);
+    c::key_value_row(ui, s.search_enter_action, |ui| {
+        c::segmented(
+            ui,
+            &mut state.general.search_enter,
+            &[
+                (SearchEnterMode::FocusResults, s.search_enter_focus),
+                (SearchEnterMode::OpenFirst, s.search_enter_open),
+            ],
+        );
+    });
+    c::key_value_row(ui, s.middle_click_file, |ui| {
+        c::segmented(
+            ui,
+            &mut state.general.middle_click_file,
+            &[
+                (MiddleClickFileAction::QuickLook, s.quick_look),
+                (MiddleClickFileAction::Reveal, s.reveal),
+            ],
+        );
+    });
+    c::key_value_row(ui, s.auto_select_first, |ui| {
+        c::tooltip(
+            switch(ui, &mut state.general.auto_select_first_result, ""),
+            s.auto_select_first,
         );
     });
 }

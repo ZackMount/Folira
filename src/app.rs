@@ -1,5 +1,6 @@
 pub(crate) mod events;
 mod files;
+pub(crate) mod navigation;
 mod overlays;
 pub(crate) mod sharing;
 use crate::{
@@ -30,7 +31,9 @@ pub(crate) fn frame_read<'a, T>(
     match lock.try_read() {
         Ok(view) => Some(view),
         Err(std::sync::TryLockError::WouldBlock) => {
-            ctx.request_repaint();
+            if !macos::is_hidden() {
+                ctx.request_repaint_after(crate::engine::BACKGROUND_REPAINT);
+            }
             None
         }
         Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
@@ -68,6 +71,8 @@ pub struct App {
     launch_mode: LaunchMode,
     lifecycle: Lifecycle,
     alignment_error: bool,
+    ime: navigation::ImeState,
+    nav: navigation::PanelFocus,
 }
 fn resolve(mode: ThemeMode) -> Result<bool> {
     Ok(match mode {
@@ -81,7 +86,7 @@ impl App {
         let ctx = &cc.egui_ctx;
         let home = std::env::home_dir().context("macOS home directory")?;
         let path = home.join("Library/Application Support/Folira/preferences.json");
-        let mut state = Settings::load(&path).with_context(|| path.display().to_string())?;
+        let (mut state, recovered_err) = Settings::load_or_recover(&path);
         macos::set_dock_visible(state.general.show_in_dock, crate::APP_ICON_PNG);
         let launch_mode = if start_hidden {
             macos::mark_hidden(true);
@@ -111,11 +116,19 @@ impl App {
         );
         let mut native = Native::new(ctx, state.locale.strings(), &table)?;
         let mut notices = Notices::default();
+        if let Some(reason) = recovered_err {
+            eprintln!("Preferences recovery: {reason}");
+            notices.push(
+                ctx,
+                Message::Error(state.locale.strings().settings_recovered.into()),
+            );
+        }
         if let Err(e) = native.bind(&state.hotkey, &table, state.locale.strings()) {
             notices.push(ctx, Message::Error(format!("{e:#}")));
         }
         let prefs = Preferences::default();
-        let files = files::Files::new(ctx, &home)?;
+        let mut files = files::Files::new(ctx, &home)?;
+        files.engine.set_exclusions(&state.excluded_paths);
         macos::observe_system(
             ctx,
             files.engine.visibility_notifier(),
@@ -160,6 +173,8 @@ impl App {
             launch_mode,
             lifecycle: Lifecycle::Running,
             alignment_error: false,
+            ime: navigation::ImeState::Idle,
+            nav: navigation::PanelFocus::default(),
         })
     }
     pub(super) fn focus_panel(&mut self, panel: Panel) {
@@ -225,7 +240,7 @@ impl App {
     }
     fn focus_search_if_open(&mut self) {
         if self.state.tiles.is_open(Panel::Search) && self.overlays.host.active().is_none() {
-            self.files.model.focus_input = true;
+            self.files.model.input_focus = crate::browser::InputFocus::Focus;
         }
     }
     fn toggle_summon(&mut self) {
@@ -252,10 +267,32 @@ impl App {
                     self.state.locale.strings(),
                 )?;
             }
-            Command::FocusSearch => {
-                self.focus_panel(Panel::Search);
-                self.files.model.focus_input = true;
-            }
+            Command::FocusEventFilter
+            | Command::FocusSearch
+            | Command::DiskBack
+            | Command::DiskForward
+            | Command::DiskUp
+            | Command::JumpTop
+            | Command::JumpBottom
+            | Command::ExpandSubtree
+            | Command::FocusPaneUp
+            | Command::FocusPaneDown
+            | Command::FocusPaneLeft
+            | Command::FocusPaneRight
+            | Command::NextPane
+            | Command::PrevPane
+            | Command::ResizePaneUp
+            | Command::ResizePaneDown
+            | Command::ResizePaneLeft
+            | Command::ResizePaneRight
+            | Command::PrevTab
+            | Command::NextTab
+            | Command::NextWorkspace
+            | Command::PrevWorkspace
+            | Command::SelectAll
+            | Command::ZoomIn
+            | Command::ZoomOut
+            | Command::ZoomReset => self.run_nav_command(ctx, cmd),
             Command::Rescan
             | Command::OpenItem
             | Command::QuickLook
@@ -292,9 +329,30 @@ impl App {
             }
             Command::Notifications => self.open_overlay(ctx, overlays::Kind::Drawer),
             Command::Clear => self.notices.clear(),
+            Command::Workspace(_)
+            | Command::NewWorkspace
+            | Command::Open(_)
+            | Command::Maximize
+            | Command::Detach
+            | Command::Close
+            | Command::DockAll
+            | Command::Reset => self.run_tile_command(ctx, cmd),
+            Command::Probe => self.refresh_access(ctx, true)?,
+            Command::Privacy => {
+                permissions::open_settings()?;
+                self.probe_on_focus = true;
+            }
+            Command::PermissionGuide => self.open_fda_guide(),
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
+    fn run_tile_command(&mut self, ctx: &Context, cmd: Command) {
+        match cmd {
             Command::Workspace(i) => {
                 if i < self.state.tiles.len() {
                     self.state.tiles.switch(i);
+                    self.on_workspace_switched(ctx);
                 }
             }
             Command::NewWorkspace => {
@@ -322,15 +380,8 @@ impl App {
                 self.state.tiles.reset(commands::defaults());
                 self.notices.push(ctx, Message::Reset);
             }
-            Command::Probe => self.refresh_access(ctx, true)?,
-            Command::Privacy => {
-                permissions::open_settings()?;
-                self.probe_on_focus = true;
-            }
-            Command::PermissionGuide => self.open_fda_guide(),
+            _ => unreachable!("tile command"),
         }
-        ctx.request_repaint();
-        Ok(())
     }
     fn dispatch(&mut self, ctx: &Context, action: Action) {
         let command = match action {
@@ -350,6 +401,21 @@ impl App {
             Action::Browse(crate::browser::Op::Width(i, w)) => {
                 self.state.widths[i] = w;
                 ctx.request_repaint();
+                return;
+            }
+            Action::Browse(crate::browser::Op::MiddleClickFile(key)) => {
+                let cmd = match self.state.general.middle_click_file {
+                    crate::preferences::MiddleClickFileAction::QuickLook => Command::QuickLook,
+                    crate::preferences::MiddleClickFileAction::Reveal => Command::Reveal,
+                };
+                self.dispatch(ctx, Action::Browse(crate::browser::Op::Context(key, cmd)));
+                return;
+            }
+            Action::Browse(crate::browser::Op::DragFiles(key)) => {
+                let paths = self.files.drag_paths(key);
+                if !paths.is_empty() {
+                    let _started = ui_kit::macos::drag::begin_files_drag(crate::NAME, &paths);
+                }
                 return;
             }
             Action::Browse(op) => match self.files.apply(ctx, op, self.state.locale.strings()) {
@@ -712,7 +778,10 @@ impl App {
             }
             Err(e) => self.error(ctx, &e),
         }
-        match self.files.tick(ctx) {
+        match self
+            .files
+            .tick(ctx, self.state.general.auto_select_first_result)
+        {
             Ok(errors) => {
                 for error in errors {
                     self.notices.push(ctx, Message::Error(error));
@@ -798,6 +867,7 @@ impl App {
                     drops: timeline.journal.dropped() + timeline.deep.dropped(),
                     exporting: timeline.exporting(),
                     strings: s,
+                    focused: self.nav.active_panel == Some(Panel::Events),
                 },
                 model: &self.files.model,
                 widths: self.state.widths,
@@ -805,6 +875,7 @@ impl App {
                 strings: s,
                 table,
                 fda: self.access == Access::LikelyGranted,
+                focus: self.nav,
             },
             unread: self.notices.unread() || self.scan_activity().is_some(),
             workspace: self.state.tiles.current(),
@@ -897,9 +968,11 @@ impl eframe::App for App {
         if self.native.take_summoned() {
             self.focus_search_if_open();
         }
+        self.update_ime_state(ctx);
         let active = self.monitor.active();
         let selected = self.files.model.selected.primary.is_some();
         self.background(ctx);
+        self.handle_mouse_shortcuts(ctx);
         let mut table = commands::table(
             self.state.locale.resolve(),
             &self.state.tiles,
@@ -911,6 +984,7 @@ impl eframe::App for App {
             self.state.locale.strings(),
             self.monitor.active(),
         );
+        self.handle_keyboard_navigation(ctx, &table);
         let mut commands: Vec<_> = if self.prefs.is_recording() {
             for _ in self.native.incoming.try_iter() {}
             Vec::new()
@@ -922,7 +996,8 @@ impl eframe::App for App {
             &table,
             self.overlays.host.active().is_some()
                 || self.confirmation().is_some()
-                || self.prefs.is_recording(),
+                || self.prefs.is_recording()
+                || self.ime.is_composing(),
         ) {
             if !commands.contains(&cmd) {
                 commands.push(cmd);

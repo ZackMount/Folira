@@ -11,18 +11,25 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 #[derive(Default)]
-pub struct Generation(AtomicU64);
+pub struct Generation {
+    ticket: AtomicU64,
+    suspended: AtomicBool,
+}
 impl Generation {
+    pub fn set_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::Release);
+    }
     pub fn next(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed) + 1
+        self.ticket.fetch_add(1, Ordering::Relaxed) + 1
     }
     /// # Errors
     /// Returns cancellation for a superseded request.
     pub fn check(&self, ticket: u64) -> Result<(), Cancelled> {
-        if self.0.load(Ordering::Relaxed) == ticket {
+        if self.ticket.load(Ordering::Relaxed) == ticket && !self.suspended.load(Ordering::Acquire)
+        {
             Ok(())
         } else {
             Err(Cancelled)
@@ -32,8 +39,8 @@ impl Generation {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("superseded query")]
 pub struct Cancelled;
-pub enum Matches<'a> {
-    Cached(Rows<'a>),
+pub enum Matches {
+    Cached(Rows),
     Filtered(Arc<Vec<Id>>),
 }
 struct Previous {
@@ -213,15 +220,15 @@ fn target_bytes<'a>(
 impl Search {
     /// # Errors
     /// Returns cancellation when another keystroke supersedes this generation.
-    pub fn run<'index>(
+    pub fn run(
         &mut self,
-        index: &'index Index,
+        index: &Index,
         query: &Query,
         col: SortColumn,
         order: SortOrder,
         generation: &Generation,
         ticket: u64,
-    ) -> Result<Matches<'index>, Cancelled> {
+    ) -> Result<Matches, Cancelled> {
         generation.check(ticket)?;
         if matches!(&query.0,Expr::All(xs) if xs.is_empty()) {
             self.previous = None;

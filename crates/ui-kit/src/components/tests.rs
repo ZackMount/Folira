@@ -509,3 +509,40 @@ fn overlay_header_centers_icon_vertically_with_title() {
         "overlay_header icon not centered with title: icon={icon_q:?} title={title_q:?}"
     );
 }
+
+#[test]
+fn highlight_pill_stays_tight_without_overlapping_preceding_glyph() {
+    let ctx = test_context(true, true);
+    let label = "麦当劳.app";
+    let start = label.find(".app").expect("match offset");
+    let span = start..label.len();
+    let ranges = std::slice::from_ref(&span);
+    let spans = text::highlight_spans(&ctx, label, TextRole::Body, ranges);
+    assert_eq!(spans.len(), 1);
+    let (x0, x1) = spans[0];
+    let cell = Rect::from_min_size(egui::pos2(0., 0.), vec2(220., 26.));
+    let out = ctx.run(screen(300., 2., 0.), |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                highlighted_cell(ui, cell, label, ranges);
+            });
+    });
+    let pill_rect = out
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            egui::Shape::Rect(r) if r.stroke.width > 0. => Some(r.rect),
+            _ => None,
+        })
+        .expect("highlight pill rect");
+    let inner_left = cell.left() + 6.;
+    assert!(
+        (pill_rect.left() - (inner_left + x0)).abs() <= 0.6,
+        "pill left bled into preceding glyph: pill={pill_rect:?} x0={x0}"
+    );
+    assert!(
+        (pill_rect.right() - (inner_left + x1)).abs() <= 0.6,
+        "pill right bled too far: pill={pill_rect:?} x1={x1}"
+    );
+}

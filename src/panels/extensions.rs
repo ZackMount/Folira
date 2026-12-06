@@ -1,6 +1,8 @@
-use super::{View, percentage, row_bg};
+use super::{View, keep_row_visible, percentage, row_bg};
 use crate::{
+    app::navigation::{EXT_PAGE_ROWS_KEY, ExtensionsFocus},
     browser::{Op, bytes, color, compact_count, ext, fraction, grouped},
+    commands::Panel,
     disk::{ExtSort, Metric},
 };
 use egui::{Rect, ScrollArea, Sense, Ui, Vec2, vec2};
@@ -42,71 +44,126 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let density = Density::from_width(width);
     header_row(ui, width, density, disk, strings, p, out);
     ui.spacing_mut().item_spacing.y = 0.;
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show_rows(
-            ui,
-            theme::ROW,
-            catalog.disk.extensions.len(),
-            |ui, range| {
-                for i in range {
-                    let id = catalog.disk.extensions[i];
-                    let stats = index.extension_stats()[id as usize];
-                    let (row, res) =
-                        ui.allocate_exact_size(vec2(width, theme::ROW), Sense::click());
-                    if stats.files == 0 {
-                        continue;
-                    }
-                    let n = if disk.metric == Metric::Allocated {
-                        stats.allocated
-                    } else {
-                        stats.logical
-                    };
-                    let selected = model.extension == Some(id);
-                    row_bg(ui, row, i, selected, res.hovered());
-                    let cols = columns(row, density);
-                    let name = ext(index, id, strings);
-                    let label = if id == 0 { strings.no_ext_short } else { &name };
-                    extension_cell(ui, cols[0], color(p, index.extension(id)), label);
-                    if cols[1].is_positive() {
-                        percentage(
-                            ui,
-                            ui.id().with(("ext-pct", id)),
-                            cols[1],
-                            fraction(n, total),
-                        );
-                    }
-                    c::compact_cell(ui, cols[2], &bytes(n), p.text, true);
-                    if cols[3].is_positive() {
-                        c::compact_cell(
-                            ui,
-                            cols[3],
-                            &compact_count(u64::from(stats.files)),
-                            p.subtext,
-                            true,
-                        );
-                    }
-                    if res.clicked() {
-                        out.push(Op::Extension((!selected).then_some(id)));
-                    }
-                    if res.double_clicked() {
-                        out.push(Op::FindExtension(id));
-                    }
-                    let res = c::tooltip(
-                        res,
-                        format!(
-                            "{} · {} ({:.1}%) · {} {}",
-                            name,
-                            bytes(n),
-                            fraction(n, total) * 100.,
-                            grouped(stats.files as usize),
-                            strings.files
-                        ),
-                    );
-                    view.extension_menu(&res, id, out);
-                }
-            },
+    let scroll_id = ui.id().with("ext-rows-scroll");
+    let metrics_key = scroll_id.with("metrics");
+    let (last_off, last_view) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f32, f32)>(metrics_key))
+        .unwrap_or((0., ui.available_height().max(theme::ROW)));
+    let mut scroll = ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .auto_shrink([false, false]);
+    if let Some(target_row) = model.selected.scroll_ext {
+        let next = keep_row_visible(last_off, last_view, target_row, theme::ROW);
+        if (next - last_off).abs() > 0.5 {
+            scroll = scroll.vertical_scroll_offset(next);
+        }
+        out.push(Op::ExtScrolled);
+    }
+    let layout = ExtLayout {
+        width,
+        density,
+        total,
+    };
+    let output = scroll.show_rows(
+        ui,
+        theme::ROW,
+        catalog.disk.extensions.len(),
+        |ui, range| {
+            for i in range {
+                ext_row(view, ui, index, catalog.disk.extensions[i], i, layout, out);
+            }
+        },
+    );
+    let page_rows = ((output.inner_rect.height() / theme::ROW).floor() as usize).max(1);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            metrics_key,
+            (output.state.offset.y, output.inner_rect.height()),
         );
+        d.insert_temp(egui::Id::new(EXT_PAGE_ROWS_KEY), page_rows);
+    });
+}
+
+#[derive(Clone, Copy)]
+struct ExtLayout {
+    width: f32,
+    density: Density,
+    total: u64,
+}
+
+fn ext_row(
+    view: &View<'_>,
+    ui: &mut Ui,
+    index: &fs_index::VolumeIndex,
+    id: u16,
+    i: usize,
+    layout: ExtLayout,
+    out: &mut Vec<Op>,
+) {
+    let strings = view.strings;
+    let p = palette(ui.ctx());
+    let model = view.model;
+    let disk = model.disk.as_ref().expect("ready");
+    let stats = index.extension_stats()[id as usize];
+    let (row, res) = ui.allocate_exact_size(vec2(layout.width, theme::ROW), Sense::click());
+    if stats.files == 0 {
+        return;
+    }
+    let n = if disk.metric == Metric::Allocated {
+        stats.allocated
+    } else {
+        stats.logical
+    };
+    let selected = model.extension == Some(id);
+    row_bg(
+        ui,
+        row,
+        i,
+        selected,
+        res.hovered(),
+        view.focus.active_panel == Some(Panel::Extensions),
+    );
+    let cols = columns(row, layout.density);
+    let name = ext(index, id, strings);
+    let label = if id == 0 { strings.no_ext_short } else { &name };
+    extension_cell(ui, cols[0], color(p, index.extension(id)), label);
+    if cols[1].is_positive() {
+        percentage(
+            ui,
+            ui.id().with(("ext-pct", id)),
+            cols[1],
+            fraction(n, layout.total),
+        );
+    }
+    c::compact_cell(ui, cols[2], &bytes(n), p.text, true);
+    if cols[3].is_positive() {
+        c::compact_cell(
+            ui,
+            cols[3],
+            &compact_count(u64::from(stats.files)),
+            p.subtext,
+            true,
+        );
+    }
+    if res.clicked() {
+        out.push(Op::Extension((!selected).then_some(id)));
+    }
+    if res.double_clicked() {
+        out.push(Op::FindExtension(id));
+    }
+    let res = c::tooltip(
+        res,
+        format!(
+            "{} · {} ({:.1}%) · {} {}",
+            name,
+            bytes(n),
+            fraction(n, layout.total) * 100.,
+            grouped(stats.files as usize),
+            strings.files
+        ),
+    );
+    view.extension_menu(&res, id, out);
 }
 
 fn header_row(
@@ -170,10 +227,17 @@ fn controls(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     if let Some(id) = model.extension {
         c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if c::secondary(ui, strings.find_ext).clicked() {
+                let active_ext = view.focus.active_panel == Some(Panel::Extensions);
+                let find_f = active_ext && view.focus.extensions == ExtensionsFocus::Control(0);
+                let find_btn = c::secondary(ui, strings.find_ext);
+                c::paint_focus_ring_if(ui, find_btn.rect, theme::Radius::CONTROL, find_f);
+                if find_btn.clicked() || (find_f && view.focus.activate) {
                     out.push(Op::FindExtension(id));
                 }
-                if c::ghost(ui, strings.clear).clicked() {
+                let clear_f = active_ext && view.focus.extensions == ExtensionsFocus::Control(1);
+                let clear_btn = c::ghost(ui, strings.clear);
+                c::paint_focus_ring_if(ui, clear_btn.rect, theme::Radius::CONTROL, clear_f);
+                if clear_btn.clicked() || (clear_f && view.focus.activate) {
                     out.push(Op::Extension(None));
                 }
             });

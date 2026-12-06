@@ -99,7 +99,7 @@ pub fn read(
     dir: &File,
     buf: &mut [u8],
     cancelled: &std::sync::atomic::AtomicBool,
-    mut visit: impl FnMut(&[u8], io::Result<(u64, Metadata)>),
+    mut visit: impl FnMut(&[u8], io::Result<(u64, Metadata)>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut attrs = libc::attrlist {
         bitmapcount: 5,
@@ -139,7 +139,7 @@ pub fn read(
             }
             let (record, tail) = rest.split_at_checked(len).ok_or_else(bad)?;
             let (name, result) = decode(record)?;
-            visit(name, result);
+            visit(name, result)?;
             rest = tail;
         }
     }

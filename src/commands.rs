@@ -58,9 +58,9 @@ pub fn defaults() -> Tiles<Panel> {
         (
             split(
                 Across,
-                0.19,
+                0.165,
                 t(Volumes),
-                split(Across, 0.72, t(Search), t(Inspector)),
+                split(Across, 0.765, t(Search), t(Inspector)),
             ),
             Search,
         ),
@@ -95,6 +95,31 @@ pub enum Command {
     Deep,
     FocusSearch,
     Rescan,
+    DiskBack,
+    DiskForward,
+    DiskUp,
+    JumpTop,
+    JumpBottom,
+    ExpandSubtree,
+    FocusEventFilter,
+    FocusPaneUp,
+    FocusPaneDown,
+    FocusPaneLeft,
+    FocusPaneRight,
+    NextPane,
+    PrevPane,
+    ResizePaneUp,
+    ResizePaneDown,
+    ResizePaneLeft,
+    ResizePaneRight,
+    PrevTab,
+    NextTab,
+    NextWorkspace,
+    PrevWorkspace,
+    SelectAll,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     OpenItem,
     Reveal,
     CopyFiles,
@@ -138,11 +163,95 @@ impl Command {
     pub fn file(self) -> bool {
         Self::FILE.contains(&self)
     }
+    pub fn is_pane_nav(self) -> bool {
+        matches!(
+            self,
+            Self::FocusPaneUp
+                | Self::FocusPaneDown
+                | Self::FocusPaneLeft
+                | Self::FocusPaneRight
+                | Self::NextPane
+                | Self::PrevPane
+                | Self::ResizePaneUp
+                | Self::ResizePaneDown
+                | Self::ResizePaneLeft
+                | Self::ResizePaneRight
+                | Self::PrevTab
+                | Self::NextTab
+        )
+    }
+    /// Commands dispatched directly by the context-aware keyboard navigator rather than the
+    /// generic fallback pass in [`pressed`].
+    pub fn handled_by_navigation(self) -> bool {
+        self.is_pane_nav() || matches!(self, Self::JumpTop | Self::JumpBottom | Self::ExpandSubtree)
+    }
+    /// Commands whose shortcuts overlap standard macOS text-editing keys (`⌘A`, `⌘C`, `⌘↑`,
+    /// `Enter`, `Space`, `⌘⌫`, `⌥Arrows`) and therefore yield whenever a text field has focus
+    /// (and are not registered as `AppKit` menu bar accelerators).
+    pub fn yields_to_text_input(self) -> bool {
+        self.file()
+            || self.is_pane_nav()
+            || matches!(
+                self,
+                Self::SelectAll
+                    | Self::DiskUp
+                    | Self::JumpTop
+                    | Self::JumpBottom
+                    | Self::ExpandSubtree
+            )
+    }
+    /// Whether this command may be bound to a bare key (or Shift+key without Cmd/Opt/Ctrl).
+    pub fn allows_bare_key(self) -> bool {
+        self.file()
+            || matches!(
+                self,
+                Self::DiskUp
+                    | Self::JumpTop
+                    | Self::JumpBottom
+                    | Self::ExpandSubtree
+                    | Self::EventPause
+            )
+    }
+    /// Whether two commands can fire in overlapping UI contexts and therefore cannot share a binding.
+    pub fn conflicts_with(self, other: Self) -> bool {
+        if self == other {
+            return false;
+        }
+        !matches!(
+            (self, other),
+            (Self::DiskUp, Self::JumpTop) | (Self::JumpTop, Self::DiskUp)
+        )
+    }
     pub fn shortcut_id(self) -> Option<String> {
         let name = match self {
             Self::FocusSearch => "focus_search",
             Self::ToggleHttpServer => "toggle_http",
             Self::Rescan => "rescan",
+            Self::DiskBack => "disk_back",
+            Self::DiskForward => "disk_forward",
+            Self::DiskUp => "disk_up",
+            Self::JumpTop => "jump_top",
+            Self::JumpBottom => "jump_bottom",
+            Self::ExpandSubtree => "expand_subtree",
+            Self::FocusEventFilter => "focus_event_filter",
+            Self::FocusPaneUp => "focus_pane_up",
+            Self::FocusPaneDown => "focus_pane_down",
+            Self::FocusPaneLeft => "focus_pane_left",
+            Self::FocusPaneRight => "focus_pane_right",
+            Self::NextPane => "next_pane",
+            Self::PrevPane => "prev_pane",
+            Self::ResizePaneUp => "resize_pane_up",
+            Self::ResizePaneDown => "resize_pane_down",
+            Self::ResizePaneLeft => "resize_pane_left",
+            Self::ResizePaneRight => "resize_pane_right",
+            Self::PrevTab => "prev_tab",
+            Self::NextTab => "next_tab",
+            Self::NextWorkspace => "next_workspace",
+            Self::PrevWorkspace => "prev_workspace",
+            Self::SelectAll => "select_all",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+            Self::ZoomReset => "zoom_reset",
             Self::OpenItem => "open_item",
             Self::Reveal => "reveal",
             Self::QuickLook => "quick_look",
@@ -170,6 +279,20 @@ impl Command {
             Self::ExportJson => "export_json",
             Self::Deep => "deep_io",
             Self::Workspace(i) if i < 9 => return Some(format!("workspace_{}", i + 1)),
+            Self::Open(panel) => {
+                let suffix = match panel {
+                    Panel::Volumes => "volumes",
+                    Panel::Search => "search",
+                    Panel::Inspector => "inspector",
+                    Panel::Tree => "tree",
+                    Panel::Extensions => "extensions",
+                    Panel::Map => "map",
+                    Panel::Events => "events",
+                    Panel::Server => "server",
+                    Panel::Transfers => "transfers",
+                };
+                return Some(format!("open_panel_{suffix}"));
+            }
             _ => return None,
         };
         Some(name.into())
@@ -178,6 +301,7 @@ impl Command {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
+    Navigation,
     Monitor,
     App,
     File,
@@ -194,8 +318,18 @@ impl Group {
         Self::Panels,
         Self::Window,
     ];
+    pub const SHORTCUT_GROUPS: [Self; 7] = [
+        Self::View,
+        Self::Navigation,
+        Self::File,
+        Self::Window,
+        Self::Monitor,
+        Self::Panels,
+        Self::App,
+    ];
     pub fn title(self, s: &Strings) -> &'static str {
         match self {
+            Self::Navigation => s.nav_group,
             Self::Monitor => s.events,
             Self::App => crate::NAME,
             Self::File => s.files,
@@ -274,6 +408,10 @@ const KEY_TABLE: &[(egui::Key, &str, Code)] = &[
     (egui::Key::ArrowDown, "ArrowDown", Code::ArrowDown),
     (egui::Key::ArrowLeft, "ArrowLeft", Code::ArrowLeft),
     (egui::Key::ArrowRight, "ArrowRight", Code::ArrowRight),
+    (egui::Key::Home, "Home", Code::Home),
+    (egui::Key::End, "End", Code::End),
+    (egui::Key::PageUp, "PageUp", Code::PageUp),
+    (egui::Key::PageDown, "PageDown", Code::PageDown),
 ];
 
 fn key_entry(key: egui::Key) -> Option<(egui::Key, &'static str, Code)> {
@@ -363,7 +501,7 @@ impl Binding {
     }
 
     pub fn is_valid_for(self, allow_bare: bool) -> bool {
-        let is_fn = matches!(
+        let is_special = matches!(
             self.key,
             egui::Key::F1
                 | egui::Key::F2
@@ -377,8 +515,12 @@ impl Binding {
                 | egui::Key::F10
                 | egui::Key::F11
                 | egui::Key::F12
+                | egui::Key::Home
+                | egui::Key::End
+                | egui::Key::PageUp
+                | egui::Key::PageDown
         );
-        allow_bare || is_fn || (self.mods & (MOD_CMD | MOD_ALT | MOD_CTRL)) != 0
+        allow_bare || is_special || (self.mods & (MOD_CMD | MOD_ALT | MOD_CTRL)) != 0
     }
 
     fn code(self) -> Code {
@@ -457,12 +599,34 @@ impl Binding {
         parts.join("+")
     }
 
-    fn matches(self, key: egui::Key, m: egui::Modifiers) -> bool {
+    pub fn matches(self, key: egui::Key, m: egui::Modifiers) -> bool {
         key == self.key
             && m.command == (self.mods & MOD_CMD != 0)
             && m.ctrl == (self.mods & MOD_CTRL != 0)
             && m.alt == (self.mods & MOD_ALT != 0)
             && m.shift == (self.mods & MOD_SHIFT != 0)
+    }
+
+    pub fn matches_with_extra_shift(self, key: egui::Key, m: egui::Modifiers) -> Option<bool> {
+        if key != self.key
+            || m.command != (self.mods & MOD_CMD != 0)
+            || m.ctrl != (self.mods & MOD_CTRL != 0)
+            || m.alt != (self.mods & MOD_ALT != 0)
+        {
+            return None;
+        }
+        let expects_shift = self.mods & MOD_SHIFT != 0;
+        if m.shift == expects_shift {
+            Some(false)
+        } else if !expects_shift && m.shift {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_option_horiz_arrow(self) -> bool {
+        self.mods == MOD_ALT && matches!(self.key, egui::Key::ArrowLeft | egui::Key::ArrowRight)
     }
 }
 
@@ -529,6 +693,10 @@ impl Spec {
     pub fn customized(&self) -> bool {
         self.binding != self.default_binding
     }
+    pub fn matches_event(&self, key: egui::Key, m: egui::Modifiers) -> bool {
+        self.binding.is_some_and(|b| b.matches(key, m))
+            || self.alternate.is_some_and(|b| b.matches(key, m))
+    }
     pub fn hint(&self, global: &str) -> String {
         if let Some(other) = self.alternate
             && let Some(primary) = self.binding
@@ -543,6 +711,59 @@ impl Spec {
     }
 }
 
+pub fn spec_for(table: &[Spec], cmd: Command) -> Option<&Spec> {
+    table.iter().find(|s| s.command == cmd)
+}
+
+pub fn consume_command(
+    ctx: &egui::Context,
+    table: &[Spec],
+    cmd: Command,
+    allow_repeat: bool,
+) -> bool {
+    let Some(spec) = spec_for(table, cmd) else {
+        return false;
+    };
+    ctx.input_mut(|i| {
+        let mut matched = false;
+        i.events.retain(|ev| {
+            if matched {
+                return true;
+            }
+            if let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = ev
+                && (allow_repeat || !*repeat)
+                && spec.matches_event(*key, *modifiers)
+            {
+                matched = true;
+                return false;
+            }
+            true
+        });
+        matched
+    })
+}
+
+fn binding_alt(key: egui::Key, shift: bool) -> Binding {
+    let mut mods = MOD_ALT;
+    if shift {
+        mods |= MOD_SHIFT;
+    }
+    Binding { key, mods }
+}
+
+fn binding_cmd_alt(key: egui::Key) -> Binding {
+    Binding {
+        key,
+        mods: MOD_CMD | MOD_ALT,
+    }
+}
+
 fn binding(key: egui::Key, shift: bool, command: bool) -> Binding {
     let mut mods = 0_u8;
     if shift {
@@ -550,6 +771,14 @@ fn binding(key: egui::Key, shift: bool, command: bool) -> Binding {
     }
     if command {
         mods |= MOD_CMD;
+    }
+    Binding { key, mods }
+}
+
+fn binding_ctrl(key: egui::Key, shift: bool) -> Binding {
+    let mut mods = MOD_CTRL;
+    if shift {
+        mods |= MOD_SHIFT;
     }
     Binding { key, mods }
 }
@@ -599,8 +828,8 @@ pub fn table(
 ) -> Vec<Spec> {
     use Command::{
         About, CheckUpdates, Clear, Close, Detach, DockAll, Hide, Maximize, NewWorkspace,
-        Notifications, Open, PermissionGuide, Preferences, Privacy, Probe, Quit, Reset, Summon,
-        Theme, Workspace,
+        NextWorkspace, Notifications, Open, PermissionGuide, Preferences, PrevWorkspace, Privacy,
+        Probe, Quit, Reset, Summon, Theme, Workspace,
     };
     use Group::{App, Panels, View, Window};
     use egui::Key;
@@ -610,6 +839,8 @@ pub fn table(
         let enabled = match command {
             Maximize | Detach | Close => tiles.focused().is_some(),
             DockAll => tiles.has_windows(),
+            Workspace(i) => i < tiles.len(),
+            NextWorkspace | PrevWorkspace => tiles.len() > 1,
             cmd if cmd.file() => selected,
             _ => true,
         };
@@ -650,14 +881,11 @@ pub fn table(
     add(Theme, View, s.theme.into(), shift(Key::T));
     add(Notifications, View, s.notifications.into(), None);
     add(Clear, View, s.clear.into(), None);
-    for i in 0..tiles.len() {
-        let name = workspace_name(tiles, i, s);
-        add(
-            Workspace(i),
-            View,
-            locale.workspace(&name),
-            WORKSPACE_KEYS.get(i).copied().and_then(cmd),
-        );
+    // Expose fixed positional Layout 1..9 shortcut slots (⌘1..⌘9); layouts beyond 9 are
+    // switched via the scrollable bar or Next/Previous layout commands without cluttering settings.
+    for (i, key) in WORKSPACE_KEYS.into_iter().enumerate() {
+        let slot_name = format!("{} {}", s.layout_prefix, i + 1);
+        add(Workspace(i), View, locale.workspace(&slot_name), cmd(key));
     }
     add(NewWorkspace, View, s.new_workspace.into(), None);
     add(Probe, View, s.probe.into(), None);
@@ -681,6 +909,8 @@ pub fn table(
     add(Close, Window, s.close.into(), None);
     add(DockAll, Window, s.dock_all.into(), None);
     add(Reset, Window, s.reset.into(), None);
+    rows.extend(nav_commands(s, overrides, tiles.len() > 1));
+    rows.extend(pane_nav_commands(s, overrides));
     rows.extend(file_commands(s, overrides, selected));
     rows.extend(event_commands(s, overrides));
     rows
@@ -694,6 +924,151 @@ pub fn capture_label(table: &mut [Spec], s: &Strings, active: bool) {
             .expect("deep command")
             .label = s.stop_io.into();
     }
+}
+
+fn nav_commands(
+    s: &Strings,
+    overrides: &ShortcutMap,
+    multi_ws: bool,
+) -> impl Iterator<Item = Spec> {
+    use Command::{
+        DiskBack, DiskForward, DiskUp, NextWorkspace, PrevWorkspace, SelectAll, ZoomIn, ZoomOut,
+        ZoomReset,
+    };
+    use egui::Key;
+    let cmd = |key| Some(binding(key, false, true));
+    [
+        (
+            DiskBack,
+            Group::View,
+            s.disk_back,
+            cmd(Key::OpenBracket),
+            true,
+        ),
+        (
+            DiskForward,
+            Group::View,
+            s.disk_forward,
+            cmd(Key::CloseBracket),
+            true,
+        ),
+        (DiskUp, Group::View, s.disk_up, cmd(Key::ArrowUp), true),
+        (
+            Command::JumpTop,
+            Group::Navigation,
+            s.jump_top,
+            cmd(Key::ArrowUp),
+            true,
+        ),
+        (
+            Command::JumpBottom,
+            Group::Navigation,
+            s.jump_bottom,
+            cmd(Key::ArrowDown),
+            true,
+        ),
+        (
+            Command::ExpandSubtree,
+            Group::Navigation,
+            s.expand_subtree,
+            Some(binding(Key::ArrowRight, true, false)),
+            true,
+        ),
+        (
+            NextWorkspace,
+            Group::View,
+            s.next_workspace,
+            Some(binding_ctrl(Key::Tab, false)),
+            multi_ws,
+        ),
+        (
+            PrevWorkspace,
+            Group::View,
+            s.prev_workspace,
+            Some(binding_ctrl(Key::Tab, true)),
+            multi_ws,
+        ),
+        (ZoomIn, Group::View, s.zoom_in, cmd(Key::Equals), true),
+        (ZoomOut, Group::View, s.zoom_out, cmd(Key::Minus), true),
+        (ZoomReset, Group::View, s.zoom_reset, cmd(Key::Num0), true),
+        (SelectAll, Group::File, s.select_all, cmd(Key::A), true),
+    ]
+    .into_iter()
+    .map(
+        move |(command, group, label, default_binding, enabled)| Spec {
+            command,
+            group,
+            label: label.into(),
+            binding: resolve_binding(command, default_binding, overrides),
+            default_binding,
+            alternate: None,
+            enabled,
+        },
+    )
+}
+
+fn pane_nav_commands(s: &Strings, overrides: &ShortcutMap) -> impl Iterator<Item = Spec> {
+    use Command::{
+        FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, NextPane, NextTab, PrevPane,
+        PrevTab, ResizePaneDown, ResizePaneLeft, ResizePaneRight, ResizePaneUp,
+    };
+    use egui::Key;
+    [
+        (
+            FocusPaneUp,
+            s.focus_pane_up,
+            binding_alt(Key::ArrowUp, false),
+        ),
+        (
+            FocusPaneDown,
+            s.focus_pane_down,
+            binding_alt(Key::ArrowDown, false),
+        ),
+        (
+            FocusPaneLeft,
+            s.focus_pane_left,
+            binding_alt(Key::ArrowLeft, false),
+        ),
+        (
+            FocusPaneRight,
+            s.focus_pane_right,
+            binding_alt(Key::ArrowRight, false),
+        ),
+        (NextPane, s.next_pane, binding_alt(Key::Tab, false)),
+        (PrevPane, s.prev_pane, binding_alt(Key::Tab, true)),
+        (
+            ResizePaneUp,
+            s.resize_pane_up,
+            binding_alt(Key::ArrowUp, true),
+        ),
+        (
+            ResizePaneDown,
+            s.resize_pane_down,
+            binding_alt(Key::ArrowDown, true),
+        ),
+        (
+            ResizePaneLeft,
+            s.resize_pane_left,
+            binding_alt(Key::ArrowLeft, true),
+        ),
+        (
+            ResizePaneRight,
+            s.resize_pane_right,
+            binding_alt(Key::ArrowRight, true),
+        ),
+        (PrevTab, s.prev_tab, binding_cmd_alt(Key::OpenBracket)),
+        (NextTab, s.next_tab, binding_cmd_alt(Key::CloseBracket)),
+    ]
+    .into_iter()
+    .map(move |(command, label, default_binding)| Spec {
+        command,
+        group: Group::Navigation,
+        label: label.into(),
+        binding: resolve_binding(command, Some(default_binding), overrides),
+        default_binding: Some(default_binding),
+        alternate: None,
+        enabled: true,
+    })
 }
 
 fn file_commands(
@@ -716,33 +1091,43 @@ fn file_commands(
         (Command::Trash, s.trash, cmd(Key::Backspace)),
     ]
     .into_iter()
-    .map(move |(command, label, default_binding)| Spec {
-        command,
-        group: Group::File,
-        label: label.into(),
-        binding: resolve_binding(command, default_binding, overrides),
-        default_binding,
-        alternate: None,
-        enabled: selected,
+    .map(move |(command, label, default_binding)| {
+        let active_binding = resolve_binding(command, default_binding, overrides);
+        let alternate = (command == Command::OpenItem && active_binding == default_binding)
+            .then_some(binding(Key::O, false, true));
+        Spec {
+            command,
+            group: Group::File,
+            label: label.into(),
+            binding: active_binding,
+            default_binding,
+            alternate,
+            enabled: selected,
+        }
     })
 }
 
 fn event_commands(s: &Strings, overrides: &ShortcutMap) -> impl Iterator<Item = Spec> {
     [
-        (Command::EventPause, s.toggle_pause),
-        (Command::EventFollow, s.follow),
-        (Command::EventClear, s.clear_events),
-        (Command::ExportCsv, s.export_csv),
-        (Command::ExportJson, s.export_json),
-        (Command::Deep, s.deep),
+        (
+            Command::FocusEventFilter,
+            s.focus_event_filter,
+            Some(binding_cmd_alt(egui::Key::F)),
+        ),
+        (Command::EventPause, s.toggle_pause, None),
+        (Command::EventFollow, s.follow, None),
+        (Command::EventClear, s.clear_events, None),
+        (Command::ExportCsv, s.export_csv, None),
+        (Command::ExportJson, s.export_json, None),
+        (Command::Deep, s.deep, None),
     ]
     .into_iter()
-    .map(move |(command, label)| Spec {
+    .map(move |(command, label, default_binding)| Spec {
         command,
         label: label.into(),
         group: Group::Monitor,
-        binding: resolve_binding(command, None, overrides),
-        default_binding: None,
+        binding: resolve_binding(command, default_binding, overrides),
+        default_binding,
         alternate: None,
         enabled: true,
     })
@@ -769,7 +1154,8 @@ pub fn pressed(ctx: &egui::Context, table: &[Spec], blocked: bool) -> Vec<Comman
                 } => {
                     let spec = table.iter().find(|s| {
                         s.enabled
-                            && (!(editing && s.command.file())
+                            && !s.command.handled_by_navigation()
+                            && (!(editing && s.command.yields_to_text_input())
                                 && s.binding.is_some_and(|b| b.matches(*key, *modifiers))
                                 || !editing
                                     && s.alternate.is_some_and(|b| b.matches(*key, *modifiers)))
@@ -811,18 +1197,27 @@ mod tests {
             true,
         );
         assert_eq!(en.len(), zh.len());
-        let mut keys = HashSet::new();
         let mut commands = HashSet::new();
-        for (a, b) in en.iter().zip(&zh) {
+        for (i, (a, b)) in en.iter().zip(&zh).enumerate() {
             assert_eq!(a.command, b.command);
             assert!(commands.insert(a.command));
             assert_ne!(a.label, b.label);
             assert_eq!(a.hint("global"), b.hint("global"));
             if let Some(binding) = a.binding {
-                assert!(keys.insert(binding.accelerator().id()));
+                for other in &en[..i] {
+                    if a.command.conflicts_with(other.command) {
+                        assert_ne!(
+                            other.binding.map(|x| x.accelerator().id()),
+                            Some(binding.accelerator().id()),
+                            "default shortcut collision between {:?} and {:?}",
+                            a.command,
+                            other.command
+                        );
+                    }
+                }
             }
         }
-        for i in 0..4 {
+        for i in 0..9 {
             assert!(commands.contains(&Command::Workspace(i)));
         }
     }
@@ -832,25 +1227,40 @@ mod tests {
         let mut tiles = defaults();
         tiles.rename_space(0, "Finder");
         assert!(tiles.remove_space(1));
-        tiles.add_space(
-            "Custom".into(),
-            Some(super::Node::tile(super::Panel::Events)),
-            Some(super::Panel::Events),
-        );
-        tiles.add_space(
-            "Extra".into(),
-            Some(super::Node::tile(super::Panel::Search)),
-            Some(super::Panel::Search),
-        );
-        assert_eq!(tiles.len(), 5);
+        for n in 0..10 {
+            tiles.add_space(
+                format!("Extra {n}"),
+                Some(super::Node::tile(super::Panel::Search)),
+                Some(super::Panel::Search),
+            );
+        }
+        assert_eq!(tiles.len(), 13);
         let en = table(Locale::EN, &tiles, &ShortcutMap::new(), false);
+        let ws_specs: Vec<_> = en
+            .iter()
+            .filter(|s| matches!(s.command, Command::Workspace(_)))
+            .collect();
+        // Fixed 9 positional slots (Layout 1..9) even when 13 layouts exist.
+        assert_eq!(ws_specs.len(), 9);
+        assert!(ws_specs[0].label.contains("Layout 1"));
+        assert!(ws_specs[0].hint("").contains('1'));
+        assert!(ws_specs[8].label.contains("Layout 9"));
+        assert!(ws_specs[8].hint("").contains('9'));
+        assert!(ws_specs.iter().all(|s| s.enabled));
+
+        // When fewer than 9 layouts exist, slots beyond `tiles.len()` remain visible in settings
+        // for binding customization but disabled for execution.
+        let small = defaults();
+        let small_table = table(Locale::EN, &small, &ShortcutMap::new(), false);
         assert!(
-            en.iter()
-                .any(|s| s.command == Command::Workspace(0) && s.label.contains("Finder"))
+            small_table
+                .iter()
+                .any(|s| s.command == Command::Workspace(3) && s.enabled)
         );
         assert!(
-            en.iter()
-                .any(|s| s.command == Command::Workspace(4) && s.hint("").contains('5'))
+            small_table
+                .iter()
+                .any(|s| s.command == Command::Workspace(4) && !s.enabled)
         );
     }
 

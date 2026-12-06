@@ -1,7 +1,11 @@
 use super::{Command, Op, View};
 use crate::{
-    app::sharing::{Action as A, Mode},
+    app::{
+        navigation::{ControlSlots, panel_control_slots_key},
+        sharing::{Action as A, Mode},
+    },
     browser::bytes,
+    commands::Panel,
 };
 use egui::{Align, Id, Layout, Rect, ScrollArea, Sense, Ui, vec2};
 use ui_kit::{
@@ -17,9 +21,9 @@ fn edit(
     secret: bool,
     action: impl FnOnce(String) -> A,
     out: &mut Vec<Op>,
-) {
+) -> egui::Response {
     let mut text = value.to_owned();
-    if c::text_input(
+    let res = c::text_input(
         ui,
         &mut text,
         c::TextInputSpec {
@@ -27,11 +31,11 @@ fn edit(
             monospace: true,
             ..c::TextInputSpec::new(ui.next_auto_id())
         },
-    )
-    .changed()
-    {
+    );
+    if res.changed() {
         out.push(Op::Share(action(text)));
     }
+    res
 }
 fn qr(ui: &mut Ui, width: usize, modules: &[bool], scale_anim: f32, opacity: f32) {
     let scale = ui.ctx().pixels_per_point();
@@ -72,9 +76,11 @@ struct CachedShareSession {
 }
 
 fn live_share_reveal(
+    v: &View<'_>,
     ui: &mut Ui,
     server: Option<&fs_http::Server>,
     copy_tip: &str,
+    slots: &mut ControlSlots,
     out: &mut Vec<Op>,
 ) {
     let ctx = ui.ctx().clone();
@@ -145,7 +151,16 @@ fn live_share_reveal(
     let url_color = palette(inner.ctx()).text;
     inner.horizontal(|ui| {
         ui.set_max_width(slot.width());
-        if c::icon_button(ui, c::Icon::Copy, copy_tip, false).clicked() {
+        let copy_btn = c::icon_button(ui, c::Icon::Copy, copy_tip, false);
+        let act = server.is_some()
+            && v.control_slot(
+                ui,
+                Panel::Server,
+                slots,
+                copy_btn.rect,
+                theme::Radius::CONTROL,
+            );
+        if copy_btn.clicked() || act {
             out.push(Op::Share(A::Copy));
         }
         c::tooltip(c::truncate_mono(ui, &cached.url, url_color), &cached.url);
@@ -164,78 +179,118 @@ pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let h = v.sharing;
     let s = v.strings;
     let running = h.server.is_some();
-    let panel_w = (ui.available_width() - 2.).floor().max(1.);
+    let panel_w = (ui.available_width() - 10.).floor().max(1.);
+    let mut slots = ControlSlots::default();
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(panel_w);
-            ui.set_max_width(panel_w);
-            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                ui.set_width(ui.available_width());
-                c::banner(ui, Tone::Warning, s.plain_http, None, false);
-                if h.mode == Mode::None {
-                    c::banner(ui, Tone::Danger, s.no_auth, None, false);
-                }
-                ui.horizontal(|ui| {
-                    if c::button(
-                        ui,
-                        if running { s.stop_http } else { s.start_http },
-                        c::ButtonSpec {
-                            enabled: h.pending.is_none(),
-                            ..c::ButtonSpec::variant(if running {
-                                c::Variant::Danger
-                            } else {
-                                c::Variant::Primary
-                            })
-                        },
-                    )
-                    .clicked()
-                    {
-                        out.push(Op::Run(Command::ToggleHttpServer));
-                    }
-                    if h.mode == Mode::Pin {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !running
-                                && c::icon_button(ui, c::Icon::Refresh, s.rotate, false).clicked()
-                            {
-                                out.push(Op::Share(A::Rotate));
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.set_max_width(panel_w);
+                    c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                        ui.set_width(ui.available_width());
+                        c::banner(ui, Tone::Warning, s.plain_http, None, false);
+                        if h.mode == Mode::None {
+                            c::banner(ui, Tone::Danger, s.no_auth, None, false);
+                        }
+                        ui.horizontal(|ui| {
+                            let toggle_btn = c::button(
+                                ui,
+                                if running { s.stop_http } else { s.start_http },
+                                c::ButtonSpec {
+                                    enabled: h.pending.is_none(),
+                                    ..c::ButtonSpec::variant(if running {
+                                        c::Variant::Danger
+                                    } else {
+                                        c::Variant::Primary
+                                    })
+                                },
+                            );
+                            let act = v.control_slot(
+                                ui,
+                                Panel::Server,
+                                &mut slots,
+                                toggle_btn.rect,
+                                theme::Radius::CONTROL,
+                            );
+                            if toggle_btn.clicked() || (act && h.pending.is_none()) {
+                                out.push(Op::Run(Command::ToggleHttpServer));
                             }
-                            c::badge(ui, format!("PIN  {}", h.pin), Tone::Accent);
+                            if h.mode == Mode::Pin {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !running {
+                                        let rot =
+                                            c::icon_button(ui, c::Icon::Refresh, s.rotate, false);
+                                        if rot.clicked()
+                                            || v.control_slot(
+                                                ui,
+                                                Panel::Server,
+                                                &mut slots,
+                                                rot.rect,
+                                                theme::Radius::CONTROL,
+                                            )
+                                        {
+                                            out.push(Op::Share(A::Rotate));
+                                        }
+                                    }
+                                    c::badge(ui, format!("PIN  {}", h.pin), Tone::Accent);
+                                });
+                            }
                         });
-                    }
+                        live_share_reveal(v, ui, h.server.as_ref(), s.copy_url, &mut slots, out);
+                    });
+                    ui.add_enabled_ui(!running, |ui| {
+                        c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                            connection(v, ui, &mut slots, !running, out);
+                        });
+                        c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                            folders(v, ui, &mut slots, !running, out);
+                        });
+                    });
                 });
-                live_share_reveal(ui, h.server.as_ref(), s.copy_url, out);
-            });
-            ui.add_enabled_ui(!running, |ui| {
-                c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                    connection(v, ui, out);
-                });
-                c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                    folders(v, ui, out);
-                });
-            });
         });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Server), slots));
 }
-fn connection(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+fn connection(
+    v: &View<'_>,
+    ui: &mut Ui,
+    slots: &mut ControlSlots,
+    editable: bool,
+    out: &mut Vec<Op>,
+) {
     let h = v.sharing;
     let s = v.strings;
     ui.set_width(ui.available_width());
     c::section_header(ui, s.network_auth, |ui| {
-        if c::ghost(ui, s.detect).clicked() {
+        let det = c::ghost(ui, s.detect);
+        let det_act =
+            editable && v.control_slot(ui, Panel::Server, slots, det.rect, theme::Radius::CONTROL);
+        if det.clicked() || det_act {
             out.push(Op::Share(A::Detect));
         }
     });
     c::key_value_row(ui, s.address, |ui| {
-        edit(ui, &h.address, false, A::Address, out);
+        let res = edit(ui, &h.address, false, A::Address, out);
+        if editable {
+            v.control_text_slot(ui, Panel::Server, slots, &res);
+        }
     });
     c::key_value_row(ui, s.port, |ui| {
         let mut port = u32::from(h.port);
-        if c::numeric_input(ui, "http-port", &mut port, 1..=65535, 110.) {
+        let (res, changed) = c::numeric_input_response(ui, "http-port", &mut port, 1..=65535, 110.);
+        if changed {
             out.push(Op::Share(A::Port(port as u16)));
+        }
+        if editable {
+            v.control_text_slot(ui, Panel::Server, slots, &res);
         }
     });
     let mut mode = h.mode;
-    if c::segmented(
+    let seg_start = ui.cursor().min;
+    let seg_changed = c::segmented(
         ui,
         &mut mode,
         &[
@@ -243,36 +298,68 @@ fn connection(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
             (Mode::Basic, "Basic Auth"),
             (Mode::None, s.anonymous),
         ],
-    ) {
+    );
+    let seg_rect = Rect::from_min_size(seg_start, vec2(ui.available_width(), theme::BUTTON));
+    let seg_act =
+        editable && v.control_slot(ui, Panel::Server, slots, seg_rect, theme::Radius::CONTROL);
+    if seg_changed {
         out.push(Op::Share(A::Mode(mode)));
+    } else if seg_act {
+        let next = match h.mode {
+            Mode::Pin => Mode::Basic,
+            Mode::Basic => Mode::None,
+            Mode::None => Mode::Pin,
+        };
+        out.push(Op::Share(A::Mode(next)));
     }
     if h.mode == Mode::Basic {
-        c::key_value_row(ui, s.user_name, |ui| edit(ui, &h.user, false, A::User, out));
+        c::key_value_row(ui, s.user_name, |ui| {
+            let res = edit(ui, &h.user, false, A::User, out);
+            if editable {
+                v.control_text_slot(ui, Panel::Server, slots, &res);
+            }
+        });
         c::key_value_row(ui, s.secret, |ui| {
-            edit(ui, &h.password, true, A::Password, out);
+            let res = edit(ui, &h.password, true, A::Password, out);
+            if editable {
+                v.control_text_slot(ui, Panel::Server, slots, &res);
+            }
         });
     }
 }
-fn folders(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+fn folders(v: &View<'_>, ui: &mut Ui, slots: &mut ControlSlots, editable: bool, out: &mut Vec<Op>) {
     let h = v.sharing;
     let s = v.strings;
     let p = palette(ui.ctx());
     ui.set_width(ui.available_width());
     c::section_header(ui, s.shared_folders, |ui| {
-        if c::secondary(ui, s.add_folder).clicked() {
+        let add = c::secondary(ui, s.add_folder);
+        let act =
+            editable && v.control_slot(ui, Panel::Server, slots, add.rect, theme::Radius::CONTROL);
+        if add.clicked() || act {
             out.push(Op::Share(A::Pick));
         }
     });
     c::wrap_caption(ui, s.readonly_help, p.subtext);
     let mut enabled = h.upload;
-    if c::switch(ui, &mut enabled, s.allow_writes).changed() {
+    let up_sw = c::switch(ui, &mut enabled, s.allow_writes);
+    let up_act =
+        editable && v.control_slot(ui, Panel::Server, slots, up_sw.rect, theme::Radius::CONTROL);
+    if up_sw.changed() {
         out.push(Op::Share(A::Upload(enabled)));
+    } else if up_act {
+        out.push(Op::Share(A::Upload(!enabled)));
     }
     if enabled {
         c::key_value_row(ui, s.upload_cap, |ui| {
             let mut cap = h.cap;
-            if c::numeric_input(ui, "http-cap", &mut cap, 1..=1_048_576, 120.) {
+            let (res, changed) =
+                c::numeric_input_response(ui, "http-cap", &mut cap, 1..=1_048_576, 120.);
+            if changed {
                 out.push(Op::Share(A::Cap(cap)));
+            }
+            if editable {
+                v.control_text_slot(ui, Panel::Server, slots, &res);
             }
         });
     }
@@ -284,15 +371,37 @@ fn folders(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                 c::surface(ui, c::SurfaceKind::Card, Space::SM, |ui| {
                     let path = root.path().display().to_string();
                     c::tooltip(c::truncate_label(ui, &path, p.text), path);
-                    edit(ui, &root.alias, false, |value| A::Alias(i, value), out);
+                    let alias_res = edit(ui, &root.alias, false, |value| A::Alias(i, value), out);
+                    if editable {
+                        v.control_text_slot(ui, Panel::Server, slots, &alias_res);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         let mut write = root.allow_upload;
-                        if c::switch(ui, &mut write, s.allow_writes).changed() {
+                        let sw = c::switch(ui, &mut write, s.allow_writes);
+                        let sw_act = editable
+                            && v.control_slot(
+                                ui,
+                                Panel::Server,
+                                slots,
+                                sw.rect,
+                                theme::Radius::CONTROL,
+                            );
+                        if sw.changed() {
                             out.push(Op::Share(A::Write(i, write)));
+                        } else if sw_act {
+                            out.push(Op::Share(A::Write(i, !write)));
                         }
-                        if c::button(ui, s.unshare, c::ButtonSpec::variant(c::Variant::Danger))
-                            .clicked()
-                        {
+                        let rm =
+                            c::button(ui, s.unshare, c::ButtonSpec::variant(c::Variant::Danger));
+                        let rm_act = editable
+                            && v.control_slot(
+                                ui,
+                                Panel::Server,
+                                slots,
+                                rm.rect,
+                                theme::Radius::CONTROL,
+                            );
+                        if rm.clicked() || rm_act {
                             out.push(Op::Share(A::Remove(i)));
                         }
                     });

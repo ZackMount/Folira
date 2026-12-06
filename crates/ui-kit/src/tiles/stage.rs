@@ -195,7 +195,7 @@ fn child(ui: &mut Ui, id: Id, r: Rect, layout: Layout) -> Ui {
 /// Mask the tiny exterior corner spandrels outside a flush tile's bottom rounded arcs so
 /// full-bleed panels reach the bottom border cleanly without poking past the outer corners.
 fn mask_bottom_outer_corners(painter: &egui::Painter, rect: Rect, radius: f32, bg: egui::Color32) {
-    const STEPS: usize = 8;
+    const STEPS: usize = 16;
     let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
     if r <= 0.5 {
         return;
@@ -363,7 +363,21 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         let idle_edge = theme::mix(p.surface1, p.surface2, tile_hover * 0.65);
         let inner = rect.shrink(l.border + 1.);
         let (header, content) = inner.split_top_bottom_at_y(inner.top() + theme::HEADER);
-        self.header(ui, id, header, tile, interaction);
+        if focus > 0.001 {
+            let wash = p.accent[0].gamma_multiply(if p.dark { 0.10 } else { 0.055 } * focus);
+            let top_r = (l.rounding - l.border - 1.).max(0.).round() as u8;
+            ui.painter().rect_filled(
+                header.expand2(vec2(0., 0.5)),
+                egui::CornerRadius {
+                    nw: top_r,
+                    ne: top_r,
+                    sw: 0,
+                    se: 0,
+                },
+                wash,
+            );
+        }
+        self.header(ui, id, header, tile, focus, interaction);
         ui.painter().line_segment(
             [header.left_bottom(), header.right_bottom()],
             (theme::LINE, p.surface0),
@@ -475,10 +489,10 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         id: Id,
         header: Rect,
         tile: &Placed<P>,
+        focus: f32,
         interaction: &mut Interaction<'_, P>,
     ) {
         let p = palette(ui.ctx());
-        let l = look(ui.ctx());
         let tabs_rect = self.controls(ui, id, header, tile, interaction);
         let mut tabs = child(
             ui,
@@ -509,7 +523,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             }
             let hover = ScalarTrack::hover(ui.ctx(), res.id.with("tab-hover"), res.hovered());
             let icon_color = if active {
-                p.subtext
+                theme::mix(p.subtext, p.accent[0], focus)
             } else {
                 theme::mix(p.overlay, p.subtext, hover)
             };
@@ -544,6 +558,9 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             if res.clicked() {
                 self.focus(panel);
             }
+            if res.middle_clicked() {
+                interaction.actions.push(Intent::Close(panel));
+            }
             if res.double_clicked() {
                 interaction.actions.push(Intent::Maximize(panel));
             }
@@ -552,20 +569,15 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             }
             tooltip(res, caption);
         }
-        if tile.tabs.len() > 1
-            && let Some(active_rect) = active_tab_rect
-        {
-            let tracked = RectTrack::spring(
-                ui.ctx(),
-                id.with("tab-indicator"),
-                active_rect.translate(-origin.to_vec2()),
-                true,
-                Spring::Smooth,
-            )
-            .translate(origin.to_vec2());
-            tabs.painter().line_segment(
-                [tracked.left_bottom(), tracked.right_bottom()],
-                (l.border, p.accent[0]),
+        if let Some(active_rect) = active_tab_rect {
+            paint_tab_indicator(
+                &tabs,
+                id,
+                header,
+                origin,
+                active_rect,
+                tile.tabs.len() > 1,
+                focus,
             );
         }
     }
@@ -639,6 +651,40 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                 d.remove::<(P, Pos2)>(drag_id);
             }
         });
+    }
+}
+fn paint_tab_indicator(
+    tabs: &Ui,
+    id: Id,
+    header: Rect,
+    origin: Pos2,
+    active_rect: Rect,
+    multi_tab: bool,
+    focus: f32,
+) {
+    let p = palette(tabs.ctx());
+    let l = look(tabs.ctx());
+    if multi_tab {
+        let tracked = RectTrack::spring(
+            tabs.ctx(),
+            id.with("tab-indicator"),
+            active_rect.translate(-origin.to_vec2()),
+            true,
+            Spring::Smooth,
+        )
+        .translate(origin.to_vec2());
+        tabs.painter().line_segment(
+            [tracked.left_bottom(), tracked.right_bottom()],
+            (l.border.max(2.), p.accent[0]),
+        );
+    } else if focus > 0.01 {
+        let bar_w = (active_rect.width() - 16.).max(20.) * focus;
+        let bar = Rect::from_min_size(
+            egui::pos2(active_rect.left() + 8., header.bottom() - 2.0),
+            vec2(bar_w, 2.0),
+        );
+        tabs.painter()
+            .rect_filled(bar, 1.0, p.accent[0].gamma_multiply(focus));
     }
 }
 struct Interaction<'a, P> {

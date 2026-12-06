@@ -1,0 +1,293 @@
+use super::{
+    ListNav, SEARCH_PAGE_ROWS_KEY, SearchFocus, clear_egui_focus, consume_list_key, consume_tab,
+};
+use crate::{
+    app::{Action, App, Command, Context},
+    browser::{InputFocus, Op},
+    preferences::SearchEnterMode,
+};
+use egui::{Id, Key, Modifiers};
+use ui_kit::components as c;
+
+impl App {
+    pub(super) fn handle_search_input_keys(
+        &mut self,
+        ctx: &Context,
+        table: &[crate::commands::Spec],
+    ) {
+        let reveal_pressed = crate::commands::consume_command(ctx, table, Command::Reveal, false);
+        let (tab, shift_tab, down, enter, esc) = ctx.input_mut(|i| {
+            let mut enter = false;
+            i.events.retain(|ev| {
+                if !enter
+                    && let egui::Event::Key {
+                        key: Key::Enter,
+                        modifiers,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } = ev
+                    && *modifiers == Modifiers::NONE
+                {
+                    enter = true;
+                    return false;
+                }
+                true
+            });
+            (
+                i.consume_key(Modifiers::NONE, Key::Tab),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                enter,
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if tab {
+            clear_egui_focus(ctx);
+            c::set_keyboard_focus_visible(ctx, true);
+            self.files.model.input_focus = InputFocus::Blur;
+            self.nav.search = SearchFocus::Filter(0);
+            ctx.request_repaint();
+            return;
+        }
+        if shift_tab {
+            clear_egui_focus(ctx);
+            c::set_keyboard_focus_visible(ctx, true);
+            self.focus_search_results(ctx, false);
+            return;
+        }
+        if esc {
+            if self.files.model.filter.text.is_empty() {
+                crate::app::macos::hide_main(crate::NAME);
+            } else {
+                self.dispatch(ctx, Action::Browse(Op::Text(String::new())));
+                self.files.model.input_focus = InputFocus::Focus;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if !down && !enter && !reveal_pressed {
+            return;
+        }
+        c::set_keyboard_focus_visible(ctx, true);
+        let catalog = self.files.engine.catalog.clone();
+        let Ok(c) = catalog.try_read() else {
+            return;
+        };
+        if c.rows_pending || c.rows.is_empty() {
+            return;
+        }
+        let target_row = if down {
+            usize::from(self.files.model.selected.search_cursor == Some(0) && c.rows.len() > 1)
+        } else {
+            self.files
+                .model
+                .selected
+                .search_cursor
+                .filter(|&r| r < c.rows.len())
+                .unwrap_or(0)
+        };
+        let key = c.at(target_row);
+        if !c.live(key) {
+            return;
+        }
+        self.files
+            .model
+            .selected
+            .select(&c, key, Some(target_row), Modifiers::NONE);
+        self.files.model.selected.scroll_search = Some(target_row);
+        let sync_res = self.files.sync_quick_look(&c);
+        drop(c);
+        if let Err(e) = sync_res {
+            self.error(ctx, &e);
+        }
+        if reveal_pressed {
+            clear_egui_focus(ctx);
+            self.files.model.input_focus = InputFocus::Blur;
+            self.nav.search = SearchFocus::Results;
+            self.dispatch(ctx, Action::Run(Command::Reveal));
+        } else if enter && self.state.general.search_enter == SearchEnterMode::OpenFirst {
+            self.dispatch(ctx, Action::Run(Command::OpenItem));
+        } else {
+            clear_egui_focus(ctx);
+            self.files.model.input_focus = InputFocus::Blur;
+            self.nav.search = SearchFocus::Results;
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn focus_search_results(&mut self, ctx: &Context, select_if_empty: bool) {
+        clear_egui_focus(ctx);
+        self.files.model.input_focus = InputFocus::Blur;
+        self.nav.search = SearchFocus::Results;
+        if select_if_empty && self.files.model.selected.primary.is_none() {
+            let catalog = self.files.engine.catalog.clone();
+            if let Ok(c) = catalog.try_read()
+                && !c.rows_pending
+                && !c.rows.is_empty()
+            {
+                let key = c.at(0);
+                if c.live(key) {
+                    self.files
+                        .model
+                        .selected
+                        .select(&c, key, Some(0), Modifiers::NONE);
+                    self.files.model.selected.scroll_search = Some(0);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn handle_search_panel_keys(
+        &mut self,
+        ctx: &Context,
+        table: &[crate::commands::Spec],
+    ) {
+        if let SearchFocus::Filter(idx) = self.nav.search {
+            self.handle_search_filter_keys(ctx, idx);
+            return;
+        }
+        if let Some(reverse) = consume_tab(ctx) {
+            c::set_keyboard_focus_visible(ctx, true);
+            if reverse {
+                self.nav.search = SearchFocus::Filter(3);
+            } else {
+                self.nav.search = SearchFocus::Input;
+                self.files.model.input_focus = InputFocus::Focus;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        self.handle_search_list_keys(ctx, table);
+    }
+
+    fn handle_search_filter_keys(&mut self, ctx: &Context, idx: u8) {
+        let (tab, shift_tab, left, right, up, down, activate, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Tab),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(Modifiers::NONE, Key::ArrowRight),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::Space)
+                    || i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if tab || right {
+            c::set_keyboard_focus_visible(ctx, true);
+            if idx < 3 {
+                self.nav.search = SearchFocus::Filter(idx + 1);
+            } else {
+                self.focus_search_results(ctx, true);
+            }
+            ctx.request_repaint();
+        } else if shift_tab || left {
+            c::set_keyboard_focus_visible(ctx, true);
+            if idx > 0 {
+                self.nav.search = SearchFocus::Filter(idx - 1);
+            } else {
+                self.nav.search = SearchFocus::Input;
+                self.files.model.input_focus = InputFocus::FocusEnd;
+            }
+            ctx.request_repaint();
+        } else if up {
+            c::set_keyboard_focus_visible(ctx, true);
+            self.nav.search = SearchFocus::Input;
+            self.files.model.input_focus = InputFocus::FocusEnd;
+            ctx.request_repaint();
+        } else if down {
+            c::set_keyboard_focus_visible(ctx, true);
+            self.focus_search_results(ctx, true);
+        } else if activate {
+            c::set_keyboard_focus_visible(ctx, true);
+            self.nav.activate = true;
+            ctx.request_repaint();
+        } else if esc {
+            self.nav.search = SearchFocus::Input;
+            self.files.model.input_focus = InputFocus::Focus;
+            ctx.request_repaint();
+        }
+    }
+
+    fn handle_search_list_keys(&mut self, ctx: &Context, table: &[crate::commands::Spec]) {
+        let page = ctx
+            .data(|d| d.get_temp::<usize>(Id::new(SEARCH_PAGE_ROWS_KEY)))
+            .unwrap_or(15)
+            .max(1);
+        let Some(action) = consume_list_key(ctx, table, true, true) else {
+            return;
+        };
+        c::set_keyboard_focus_visible(ctx, true);
+        self.nav.search = SearchFocus::Results;
+        match action {
+            ListNav::Escape => {
+                self.files.model.selected.clear();
+                self.nav.search = SearchFocus::Input;
+                self.files.model.input_focus = InputFocus::Focus;
+                ctx.request_repaint();
+                return;
+            }
+            ListNav::Horiz(dx) => {
+                self.files.model.selected.search_horiz_delta += dx;
+                ctx.request_repaint();
+                return;
+            }
+            _ => {}
+        }
+        let catalog = self.files.engine.catalog.clone();
+        let Ok(c) = catalog.try_read() else {
+            return;
+        };
+        if c.rows_pending || c.rows.is_empty() {
+            return;
+        }
+        let len = c.rows.len();
+        let current = self
+            .files
+            .model
+            .selected
+            .search_cursor
+            .filter(|&row| row < len && self.files.model.selected.primary == Some(c.at(row)));
+        let (target, shift) = match action {
+            ListNav::Up(s) => {
+                if !s && current == Some(0) {
+                    drop(c);
+                    self.nav.search = SearchFocus::Input;
+                    self.files.model.input_focus = InputFocus::FocusEnd;
+                    ctx.request_repaint();
+                    return;
+                }
+                (current.map_or(0, |r| r.saturating_sub(1)), s)
+            }
+            ListNav::Down(s) => (current.map_or(0, |r| (r + 1).min(len - 1)), s),
+            ListNav::PageUp(s) => (current.map_or(0, |r| r.saturating_sub(page)), s),
+            ListNav::PageDown(s) => (current.map_or(0, |r| (r + page).min(len - 1)), s),
+            ListNav::Home(s) => (0, s),
+            ListNav::End(s) => (len - 1, s),
+            ListNav::Escape | ListNav::Horiz(_) => return,
+        };
+        let key = c.at(target);
+        if !c.live(key) {
+            return;
+        }
+        let mods = if shift {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        self.files
+            .model
+            .selected
+            .select(&c, key, Some(target), mods);
+        self.files.model.selected.scroll_search = Some(target);
+        let sync_res = self.files.sync_quick_look(&c);
+        drop(c);
+        if let Err(e) = sync_res {
+            self.error(ctx, &e);
+        }
+        ctx.request_repaint();
+    }
+}

@@ -71,6 +71,16 @@ pub fn reveal_in_finder(path: &Path) {
 /// allowing the user to drop `Folira.app` straight into System Settings -> Full Disk Access.
 #[must_use]
 pub fn begin_file_drag(window_title: &str, path: &Path) -> bool {
+    begin_files_drag(window_title, &[path.to_path_buf()])
+}
+
+/// Start a native macOS `AppKit` `NSDraggingSession` carrying one or more file URLs so the
+/// user can drag files directly from Folira into Finder, chat apps, editors, or Trash.
+#[must_use]
+pub fn begin_files_drag(window_title: &str, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
@@ -84,20 +94,26 @@ pub fn begin_file_drag(window_title: &str, path: &Path) -> bool {
     let Some(view) = window.contentView() else {
         return false;
     };
-    let ns_path = NSString::from_str(&path.to_string_lossy());
-    let url = NSURL::fileURLWithPath(&ns_path);
-    let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
-    let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
-    let icon = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
     let loc = view.convertPoint_fromView(event.locationInWindow(), None);
-    let frame = NSRect::new(
-        NSPoint::new(loc.x - 28., loc.y - 28.),
-        NSSize::new(56., 56.),
-    );
-    let icon_obj: &AnyObject = icon.as_ref();
-    // SAFETY: `icon` is a valid `NSImage` accepted as `NSDraggingItem`'s contents object.
-    unsafe { item.setDraggingFrame_contents(frame, Some(icon_obj)) };
-    let items = NSArray::from_retained_slice(&[item]);
+    let workspace = NSWorkspace::sharedWorkspace();
+    let mut drag_items = Vec::with_capacity(paths.len().min(64));
+    for (idx, path) in paths.iter().take(64).enumerate() {
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
+        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+        let icon = workspace.iconForFile(&ns_path);
+        let stack = (idx.min(4) as f64) * 3.0;
+        let frame = NSRect::new(
+            NSPoint::new(loc.x - 24. + stack, loc.y - 24. - stack),
+            NSSize::new(48., 48.),
+        );
+        let icon_obj: &AnyObject = icon.as_ref();
+        // SAFETY: `icon` is a valid `NSImage` accepted as `NSDraggingItem`'s contents object.
+        unsafe { item.setDraggingFrame_contents(frame, Some(icon_obj)) };
+        drag_items.push(item);
+    }
+    let items = NSArray::from_retained_slice(&drag_items);
     // Keep the drag source pinned for the main thread's lifetime so AppKit always has a live delegate.
     let source = DRAG_SOURCE.with(|slot| {
         slot.borrow_mut()

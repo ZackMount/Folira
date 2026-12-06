@@ -11,7 +11,7 @@ use fs_index::{
 };
 use fs_macos::{actions::Target, scanner::ScanProgress, volumes::Mount};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     os::unix::ffi::OsStringExt,
     path::PathBuf,
@@ -39,15 +39,77 @@ impl Stamp {
         self.instance == v.revision().0 && self.object.current(v)
     }
 }
+const MAX_DISK_HISTORY: usize = 64;
+
+#[derive(Default, Clone, Debug)]
+pub struct DiskHistory {
+    back: VecDeque<(VolumeId, Object)>,
+    forward: VecDeque<(VolumeId, Object)>,
+}
+
+impl DiskHistory {
+    pub fn push(&mut self, current: (VolumeId, Object)) {
+        if self.back.back() == Some(&current) {
+            return;
+        }
+        if self.back.len() >= MAX_DISK_HISTORY {
+            self.back.pop_front();
+        }
+        self.back.push_back(current);
+        self.forward.clear();
+    }
+
+    pub fn back(&mut self, current: (VolumeId, Object)) -> Option<(VolumeId, Object)> {
+        let target = self.back.pop_back()?;
+        if self.forward.len() >= MAX_DISK_HISTORY {
+            self.forward.pop_front();
+        }
+        self.forward.push_back(current);
+        Some(target)
+    }
+
+    pub fn forward(&mut self, current: (VolumeId, Object)) -> Option<(VolumeId, Object)> {
+        let target = self.forward.pop_back()?;
+        if self.back.len() >= MAX_DISK_HISTORY {
+            self.back.pop_front();
+        }
+        self.back.push_back(current);
+        Some(target)
+    }
+
+    #[must_use]
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct Selection {
     pub items: HashMap<Key, Stamp>,
     pub primary: Option<Key>,
     pub anchor: Option<(usize, Key)>,
+    pub search_cursor: Option<usize>,
+    pub tree_anchor: Option<(usize, Key)>,
     pub scroll_tree: bool,
+    pub scroll_tree_row: Option<usize>,
+    pub scroll_search: Option<usize>,
+    pub scroll_ext: Option<usize>,
+    pub search_horiz_delta: f32,
     pub jump_serial: u64,
 }
 impl Selection {
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.primary = None;
+        self.anchor = None;
+        self.search_cursor = None;
+        self.tree_anchor = None;
+    }
     pub fn retain(&mut self, c: &Catalog) {
         self.items
             .retain(|key, stamp| c.index(key.volume).is_some_and(|v| stamp.current(v)));
@@ -81,10 +143,54 @@ impl Selection {
         } else {
             self.anchor = row.map(|i| (i, key));
             if !(modifiers.command && self.items.remove(&key).is_some()) {
+                self.items.insert(
+                    key,
+                    Stamp::new(c.volumes[&key.volume].index(), k_entry(key)),
+                );
+            }
+        }
+        self.search_cursor = row;
+        self.primary = if self.items.contains_key(&key) {
+            Some(key)
+        } else {
+            self.items.keys().next().copied()
+        };
+    }
+    pub fn select_tree(
+        &mut self,
+        c: &Catalog,
+        key: Key,
+        row: Option<usize>,
+        modifiers: egui::Modifiers,
+    ) {
+        if !modifiers.command {
+            self.items.clear();
+        }
+        if modifiers.shift
+            && let (Some(end), Some((start, anchor))) = (row, self.tree_anchor)
+            && end < c.disk.tree.len()
+            && start < c.disk.tree.len()
+            && c.disk.tree[start].0.id == anchor.entry
+            && anchor.volume == key.volume
+            && let Some(v) = c.index(key.volume)
+        {
+            for &(obj, _) in &c.disk.tree[start.min(end)..=start.max(end)] {
+                if obj.current(v) {
+                    let k = Key {
+                        volume: key.volume,
+                        entry: obj.id,
+                    };
+                    self.items.insert(k, Stamp::new(v, obj.id));
+                }
+            }
+        } else {
+            self.tree_anchor = row.map(|i| (i, key));
+            if !(modifiers.command && self.items.remove(&key).is_some()) {
                 self.items
                     .insert(key, Stamp::new(c.volumes[&key.volume].index(), key.entry));
             }
         }
+        self.search_cursor = row;
         self.primary = if self.items.contains_key(&key) {
             Some(key)
         } else {
@@ -92,12 +198,24 @@ impl Selection {
         };
     }
 }
+const fn k_entry(key: Key) -> Id {
+    key.entry
+}
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum MountVisibility {
     #[default]
     User,
     All,
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum InputFocus {
+    #[default]
+    Idle,
+    Focus,
+    FocusEnd,
+    Blur,
+}
+
 #[derive(Default)]
 pub struct Model {
     pub mounts: MountVisibility,
@@ -105,10 +223,12 @@ pub struct Model {
     pub filter: Filter,
     pub ticket: u64,
     pub disk: Option<Request>,
+    pub history: DiskHistory,
     pub extension: Option<u16>,
     pub selected: Selection,
 
-    pub focus_input: bool,
+    pub input_focus: InputFocus,
+    pub auto_select_pending: bool,
     pub fda_dismissed: bool,
     pub hover: Option<Key>,
     pub reset_scroll: bool,
@@ -133,7 +253,10 @@ pub enum Op {
     Sort(SortColumn),
     Width(usize, f32),
     Focused,
+    InputBlurred,
     Scrolled,
+    SearchScrolled,
+    ExtScrolled,
     HideFda,
     Enable(VolumeId, bool),
     Rescan(VolumeId),
@@ -142,14 +265,22 @@ pub enum Op {
     TreeSort(TreeSort),
     ExtSort(ExtSort),
     Expand(Id),
+    ExpandSubtree(Id),
     Drill(Id),
+    DiskBack,
+    DiskForward,
+    DiskUp,
     JumpFolder(VolumeId, Id),
     MapSize(Vec2),
     Extension(Option<u16>),
     FindExtension(u16),
     Hover(Option<Key>),
     TreeScrolled,
+    ClearSelection,
     Select(Key, Option<usize>, egui::Modifiers, bool),
+    SelectTree(Key, Option<usize>, egui::Modifiers),
+    MiddleClickFile(Key),
+    DragFiles(Key),
     Context(Key, Command),
     Confirm,
     Cancel,

@@ -23,16 +23,29 @@ pub struct Criteria {
 pub enum Action {
     Filter(Criteria),
     Run(Command),
+    Select(Option<u64>),
+    Scrolled,
+    FilterFocused,
     Copy(PathBuf),
     Reveal(PathBuf),
     Search(PathBuf),
     Authorize,
     Cancel,
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum FilterFocus {
+    #[default]
+    Idle,
+    Focus,
+}
+
 pub struct Monitor {
     pub criteria: Criteria,
     pub invalid: Option<String>,
     pub follow: bool,
+    pub selected_seq: Option<u64>,
+    pub scroll_row: Option<usize>,
+    pub focus_filter: FilterFocus,
     pub stats: Arc<Stats>,
     pub stopping: bool,
     pub confirm: bool,
@@ -44,6 +57,9 @@ impl Default for Monitor {
             criteria: Criteria::default(),
             invalid: None,
             follow: true,
+            selected_seq: None,
+            scroll_row: None,
+            focus_filter: FilterFocus::Idle,
             stats: Arc::default(),
             stopping: false,
             confirm: false,
@@ -142,6 +158,14 @@ impl Monitor {
                     Err(e) => self.invalid = Some(e.to_string()),
                 }
             }
+            Action::Select(seq) => {
+                self.selected_seq = seq;
+                if seq.is_some() {
+                    self.follow = false;
+                }
+            }
+            Action::Scrolled => self.scroll_row = None,
+            Action::FilterFocused => self.focus_filter = FilterFocus::Idle,
             Action::Copy(path) => ctx.copy_text(path.to_string_lossy().into_owned()),
             Action::Reveal(path) => actions::reveal_in_finder(&[path])?,
             Action::Search(path) => return Ok(Some(path)),

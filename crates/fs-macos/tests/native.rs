@@ -110,6 +110,7 @@ fn live_history_replay_and_gap_recovery() -> Result<()> {
         path: sub,
     }])?;
     assert_eq!(c.index.logical(Id::ROOT), 3);
+    assert_eq!(c.events().back().unwrap().size_delta(), Some(3));
     Ok(())
 }
 
@@ -265,5 +266,232 @@ fn observed_deltas_and_coalesced_remove() -> Result<()> {
         changes == paired || changes == split,
         "unexpected delta sequence {changes:?} from {events:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn partial_repair_keeps_live_cursor_and_readable_siblings() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("scope");
+    let locked = root.join("locked");
+    fs::create_dir_all(&locked)?;
+    fs::write(locked.join("existing"), b"old")?;
+    let volume = apfs::volume(VolumeId(1), &root)?;
+    let mut c = IndexCoordinator::rescan_volume(volume.clone(), &ScanProgress::default())?;
+    fs::write(root.join("readable"), b"new")?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    let denied = fs::File::open(&locked).is_err();
+    let id = c.index.last_fsevent_id;
+    let result = c.apply(&[
+        RawFsEvent {
+            path: root.clone(),
+            flags: 16,
+            id,
+        },
+        RawFsEvent {
+            path: root.clone(),
+            flags: 1,
+            id,
+        },
+    ]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+    result?;
+    if denied {
+        assert!(c.denied_events > 0);
+    }
+    assert_eq!(c.state, State::Live);
+    let dir = c.index.child(Id::ROOT, b"locked").unwrap();
+    assert!(c.index.child(dir, b"existing").is_some());
+    assert!(c.index.child(Id::ROOT, b"readable").is_some());
+    let file = base.join("partial.idx");
+    c.checkpoint_available(&file)?;
+    assert_eq!(fs_index::VolumeIndex::load(volume, &file)?.count(), 4);
+    Ok(())
+}
+#[test]
+fn custom_exclusions_cover_non_boot_scan_journal_and_gap() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let excluded = root.join("cache");
+    fs::create_dir(&excluded)?;
+    fs::write(excluded.join("old"), b"hidden")?;
+    fs::create_dir(root.join("cache-other"))?;
+    let mut c = IndexCoordinator::configured(
+        apfs::volume(VolumeId(0), &root)?,
+        None,
+        &ScanProgress::default(),
+        None,
+        std::slice::from_ref(&excluded),
+    )?;
+    assert!(c.index.child(Id::ROOT, b"cache").is_none());
+    fs::write(excluded.join("new"), b"hidden")?;
+    for (path, flags) in [(excluded.join("new"), 0x10100), (root.clone(), 1)] {
+        c.apply(&[RawFsEvent {
+            path,
+            flags,
+            id: c.index.last_fsevent_id,
+        }])?;
+        assert!(c.index.child(Id::ROOT, b"cache").is_none());
+        assert!(c.index.child(Id::ROOT, b"cache-other").is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_releases_a_full_repair_pipe() -> Result<()> {
+    use std::sync::Arc;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    for i in 0..20 {
+        fs::create_dir(root.join(i.to_string()))?;
+    }
+    let c = IndexCoordinator::rescan_volume(
+        apfs::volume(VolumeId(1), &root)?,
+        &ScanProgress::default(),
+    )?;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let stream = c
+        .repair(root, "gap")
+        .start(Arc::new(move || tx.send(()).unwrap()))?;
+    for _ in 0..8 {
+        rx.recv_timeout(Duration::from_secs(3))?;
+    }
+    let job = stream.cancel();
+    let result = job.join().expect("repair worker");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn journal_edit_wins_over_buffered_repair_page() -> Result<()> {
+    use fs_macos::coordinator::Ready;
+    use std::sync::Arc;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let file = root.join("live");
+    fs::write(&file, b"old")?;
+    let mut c = IndexCoordinator::rescan_volume(
+        apfs::volume(VolumeId(1), &root)?,
+        &ScanProgress::default(),
+    )?;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut stream = c
+        .repair(root, "gap")
+        .start(Arc::new(move || tx.send(()).unwrap()))?;
+    for _ in 0..3 {
+        rx.recv_timeout(Duration::from_secs(3))?;
+    }
+    fs::write(&file, b"new contents")?;
+    assert!(stream.accept_file(&c, &file, 0x11000));
+    c.apply(&[RawFsEvent {
+        path: file,
+        flags: 0x11000,
+        id: c.index.last_fsevent_id,
+    }])?;
+    loop {
+        match stream.ready() {
+            Ready::Waiting => rx.recv_timeout(Duration::from_secs(3))?,
+            Ready::Finished => break,
+            Ready::Slice => {
+                if stream.commit(&mut c)? {
+                    stream.advance();
+                }
+            }
+        }
+    }
+    stream.finish()?;
+    assert_eq!(c.index.logical(Id::ROOT), 12);
+    Ok(())
+}
+
+#[test]
+fn journal_batch_publishes_once_and_counts_each_change() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut c = IndexCoordinator::rescan_volume(
+        apfs::volume(VolumeId(1), &root)?,
+        &ScanProgress::default(),
+    )?;
+    let revision = c.index.revision().1;
+    let edits = c.index.edits();
+    let mut events = vec![];
+    for i in 0..64 {
+        let path = root.join(i.to_string());
+        fs::write(&path, b"abc")?;
+        events.push(RawFsEvent {
+            path,
+            flags: 0x10100,
+            id: c.index.last_fsevent_id,
+        });
+    }
+    c.apply(&events)?;
+    assert_eq!(c.index.logical(Id::ROOT), 192);
+    assert_eq!(c.index.revision().1, revision + 1);
+    assert_eq!(c.index.edits() - edits, 64);
+    Ok(())
+}
+
+#[test]
+fn boot_firmlinks_match_lstat_identity_on_snapshot_load() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cache = tmp.path().join("boot.idx");
+    let boot = apfs::volume(VolumeId(0), std::path::Path::new("/"))?;
+    let root_stat = fs::symlink_metadata("/")?;
+    let users_stat = fs::symlink_metadata("/Users")?;
+    // Seed a snapshot mimicking a legacy getattrlistbulk stub inode on `/Users`.
+    let mut index = fs_index::VolumeIndex::new(
+        boot.clone(),
+        fs_index::Metadata {
+            inode: root_stat.ino(),
+            flags: F::IS_DIR,
+            ..Default::default()
+        },
+    )?;
+    let users_id = index.insert(
+        Id::ROOT,
+        b"Users",
+        fs_index::Metadata {
+            inode: users_stat.ino().wrapping_add(1_000_000),
+            flags: F::IS_DIR,
+            ..Default::default()
+        },
+    )?;
+    let keep = index.insert(
+        users_id,
+        b"marker.bin",
+        fs_index::Metadata {
+            inode: 77,
+            logical: 4096,
+            allocated: 4096,
+            flags: F::empty(),
+            ..Default::default()
+        },
+    )?;
+    index.last_fsevent_id = fs_macos::fsevents::current_id();
+    index.save(&cache)?;
+
+    let mut c = IndexCoordinator::open(boot, &cache, &ScanProgress::default())?;
+    assert!(c.discarded.is_none());
+    assert_eq!(c.index.metadata(users_id).inode, users_stat.ino());
+    assert_eq!(c.index.child(users_id, b"marker.bin"), Some(keep));
+
+    // A live metadata event on `/Users` must NOT classify it as a replaced tree.
+    let probes = c.plan(&[RawFsEvent {
+        id: c.index.last_fsevent_id,
+        flags: 0x20400,
+        path: std::path::PathBuf::from("/Users"),
+    }]);
+    let observations = probes
+        .into_iter()
+        .map(fs_macos::coordinator::Probe::inspect)
+        .collect::<io::Result<Vec<_>>>()?;
+    let repairs = c.commit(observations)?;
+    assert!(
+        repairs.is_empty(),
+        "firmlink event must not trigger destructive subtree repair"
+    );
+    assert_eq!(c.index.child(users_id, b"marker.bin"), Some(keep));
     Ok(())
 }

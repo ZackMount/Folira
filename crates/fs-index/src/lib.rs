@@ -31,7 +31,7 @@ mod rollup;
 pub mod snapshot;
 pub mod sort;
 use hashbrown::HashTable;
-pub use names::fold;
+pub use names::{NameCompaction, fold};
 use names::{Names, Span};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use sort::SortedViews;
@@ -60,17 +60,21 @@ pub struct Totals {
     pub files: u32,
     pub dirs: u32,
 }
-#[derive(Debug)]
-struct Sibling {
-    id: EntryId,
-    previous: EntryId,
+// A wide directory hashes each name to its predecessor. The linked list
+// supplies the entry ID, saving one u32 per bucket without linear unlinking.
+fn successor(next: &[EntryId], first: EntryId, previous: EntryId) -> EntryId {
+    if previous == EntryId::NONE {
+        first
+    } else {
+        next[previous.i()]
+    }
 }
 const LOOKUP_THRESHOLD: u32 = 128;
 struct Dir {
     revision: u64,
     upper: [u64; 2],
     direct: u32,
-    lookup: Option<Box<HashTable<Sibling>>>,
+    lookup: Option<Box<HashTable<EntryId>>>,
     first: EntryId,
     files: u32,
     dirs: u32,
@@ -82,7 +86,7 @@ struct Columns {
 
     span: Vec<Span>,
     flags: Vec<u16>,
-    logical: Vec<u64>,
+    logical: Packed<1>,
     allocated: Packed<512>,
     modified: Packed<1>,
     created: Packed<1>,
@@ -92,6 +96,7 @@ pub struct VolumeIndex {
     pub volume: Volume,
     pub last_fsevent_id: u64,
     generation: u64,
+    edits: u64,
     identity: u64,
     c: Columns,
     names: Names,
@@ -100,6 +105,8 @@ pub struct VolumeIndex {
     inodes: HashTable<EntryId>,
 
     views: SortedViews,
+    batch: Option<rollup::Batch>,
+    changes: sort::Changes,
 }
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -109,6 +116,7 @@ impl VolumeIndex {
             volume,
             last_fsevent_id: 0,
             generation: 0,
+            edits: 0,
             identity: NEXT.fetch_add(1, Ordering::Relaxed),
             c: Columns::default(),
             names: Names::default(),
@@ -117,6 +125,8 @@ impl VolumeIndex {
             inodes: HashTable::new(),
 
             views: SortedViews::default(),
+            batch: None,
+            changes: sort::Changes::default(),
         }
     }
     /// # Errors
@@ -164,7 +174,7 @@ impl VolumeIndex {
     }
     #[must_use]
     pub fn logical(&self, id: EntryId) -> u64 {
-        self.c.logical[id.i()]
+        self.c.logical.get(id)
     }
     #[must_use]
     pub fn allocated(&self, id: EntryId) -> u64 {
@@ -204,6 +214,11 @@ impl VolumeIndex {
     pub fn directory_revision(&self, id: EntryId) -> u64 {
         self.dirs[&id].revision
     }
+    #[must_use]
+    pub fn next_sibling(&self, id: EntryId) -> Option<EntryId> {
+        let next = self.c.next[id.i()];
+        (next != EntryId::NONE).then_some(next)
+    }
     pub fn children(&self, id: EntryId) -> impl Iterator<Item = EntryId> + '_ {
         std::iter::successors(self.dirs.get(&id).map(|d| d.first), |n| {
             (*n != EntryId::NONE).then(|| self.c.next[n.i()])
@@ -214,9 +229,12 @@ impl VolumeIndex {
     pub fn child(&self, parent: EntryId, name: &[u8]) -> Option<EntryId> {
         let dir = self.dirs.get(&parent)?;
         if let Some(table) = &dir.lookup {
+            let entry = |prev| successor(&self.c.next, dir.first, prev);
             return table
-                .find(FxBuildHasher.hash_one(name), |s| self.name(s.id) == name)
-                .map(|s| s.id);
+                .find(FxBuildHasher.hash_one(name), |&prev| {
+                    self.name(entry(prev)) == name
+                })
+                .map(|&prev| entry(prev));
         }
         self.children(parent).find(|&n| self.name(n) == name)
     }
@@ -236,18 +254,13 @@ impl VolumeIndex {
             let next = self.c.next[n.i()];
             if next != EntryId::NONE {
                 table
-                    .find_mut(hash(next), |s| s.id == next)
+                    .find_mut(hash(next), |&prev| prev == EntryId::NONE)
                     .expect("previous head")
-                    .previous = n;
+                    .clone_from(&n);
             }
-            table.insert_unique(
-                hash(n),
-                Sibling {
-                    id: n,
-                    previous: EntryId::NONE,
-                },
-                |s| hash(s.id),
-            );
+            table.insert_unique(hash(n), EntryId::NONE, |&prev| {
+                hash(successor(&self.c.next, n, prev))
+            });
         } else if dir.direct == LOOKUP_THRESHOLD {
             self.build_lookup(parent);
         }
@@ -256,8 +269,9 @@ impl VolumeIndex {
         let mut table = HashTable::with_capacity(self.dirs[&parent].direct as usize);
         let mut previous = EntryId::NONE;
         for id in self.children(parent) {
-            table.insert_unique(self.name_hash(id), Sibling { id, previous }, |s| {
-                self.name_hash(s.id)
+            let first = self.dirs[&parent].first;
+            table.insert_unique(self.name_hash(id), previous, |&prev| {
+                self.name_hash(successor(&self.c.next, first, prev))
             });
             previous = id;
         }
@@ -270,17 +284,17 @@ impl VolumeIndex {
         dir.direct -= 1;
         let previous = if let Some(table) = &mut dir.lookup {
             let (link, _vacant) = table
-                .find_entry(hash, |s| s.id == n)
+                .find_entry(hash, |&prev| successor(&self.c.next, dir.first, prev) == n)
                 .expect("registered component")
                 .remove();
             if next != EntryId::NONE {
                 let key = FxBuildHasher.hash_one(self.names.original(next, self.c.span[next.i()]));
                 table
-                    .find_mut(key, |s| s.id == next)
+                    .find_mut(key, |&prev| prev == n)
                     .expect("next sibling")
-                    .previous = link.previous;
+                    .clone_from(&link);
             }
-            link.previous
+            link
         } else if dir.first == n {
             EntryId::NONE
         } else {

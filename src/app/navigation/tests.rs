@@ -1,0 +1,377 @@
+use super::{
+    clear_egui_focus, consume_tab, controls::pick_control_neighbor, disk::pick_treemap_neighbor,
+};
+use crate::{
+    browser::DiskHistory,
+    disk::Object,
+    map::Block,
+    panels::keep_row_visible,
+    preferences::{MiddleClickFileAction, SearchEnterMode, Settings},
+};
+use egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
+use fs_index::{EntryId, VolumeId};
+use ui_kit::{
+    components as c,
+    tiles::{Axis, NavDir, Node, Tiles},
+};
+
+#[test]
+fn disk_history_navigates_back_forward_and_caps_depth() {
+    let mut h = DiskHistory::default();
+    let obj = |n: u32| {
+        (
+            VolumeId(0),
+            Object {
+                id: EntryId(n),
+                inode: u64::from(n),
+                created: 0,
+                data: false,
+            },
+        )
+    };
+    assert!(!h.can_back());
+    assert!(!h.can_forward());
+    h.push(obj(1));
+    h.push(obj(2));
+    assert!(h.can_back());
+    assert_eq!(h.back(obj(3)), Some(obj(2)));
+    assert!(h.can_forward());
+    assert_eq!(h.back(obj(2)), Some(obj(1)));
+    assert!(!h.can_back());
+    assert_eq!(h.forward(obj(1)), Some(obj(2)));
+    h.push(obj(2));
+    assert!(!h.can_forward());
+
+    for n in 10..200 {
+        h.push(obj(n));
+    }
+    let mut steps = 0;
+    let mut cur = obj(200);
+    while let Some(prev) = h.back(cur) {
+        cur = prev;
+        steps += 1;
+    }
+    assert_eq!(steps, 64);
+}
+
+#[test]
+fn keep_row_visible_moves_only_when_row_exits_viewport() {
+    assert!((keep_row_visible(100., 200., 5, 24.) - 100.).abs() < 1e-4);
+    assert!((keep_row_visible(100., 200., 2, 24.) - 48.).abs() < 1e-4);
+    assert!((keep_row_visible(100., 200., 13, 24.) - 136.).abs() < 1e-4);
+}
+
+#[test]
+fn settings_ignore_unknown_fields_and_recover_corrupt_files_with_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preferences.json");
+    let defaults = Settings::default();
+    assert_eq!(defaults.general.search_enter, SearchEnterMode::FocusResults);
+    assert_eq!(
+        defaults.general.middle_click_file,
+        MiddleClickFileAction::QuickLook
+    );
+    assert!(!defaults.general.auto_select_first_result);
+
+    defaults.save(&path).unwrap();
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    val["future_v99_setting"] = serde_json::json!(true);
+    std::fs::write(&path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+    let (loaded, recovered) = Settings::load_or_recover(&path);
+    assert!(recovered.is_none());
+    assert_eq!(loaded.general, defaults.general);
+
+    std::fs::write(&path, b"{ \"look\": { \"accent\": \"FutureNeon\" } }").unwrap();
+    let (fallback, recovered) = Settings::load_or_recover(&path);
+    assert!(recovered.is_some());
+    assert_eq!(fallback.look, defaults.look);
+    assert!(path.with_extension("json.bak").exists());
+}
+
+#[test]
+fn tiles_cycle_focus_wraps_forward_and_backward() {
+    let mut tiles = Tiles::new([(
+        Node::split(
+            Axis::Across,
+            0.5,
+            Node::tile(1u8),
+            Node::split(Axis::Down, 0.5, Node::tile(2u8), Node::tile(3u8)),
+        ),
+        1u8,
+    )]);
+    assert_eq!(tiles.focused(), Some(1));
+    assert_eq!(tiles.cycle_focus(false), Some(2));
+    assert_eq!(tiles.cycle_focus(false), Some(3));
+    assert_eq!(tiles.cycle_focus(false), Some(1));
+    assert_eq!(tiles.cycle_focus(true), Some(3));
+}
+
+#[test]
+fn treemap_spatial_navigation_moves_across_grid_blocks() {
+    let mk = |id, x0, y0, x1, y1| Block {
+        id: EntryId(id),
+        rect: Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)),
+        aggregate: false,
+        expanded: false,
+        weight: 100,
+    };
+    let a = mk(1, 0., 0., 100., 50.);
+    let b = mk(2, 100., 0., 200., 50.);
+    let c = mk(3, 0., 50., 100., 100.);
+    let d = mk(4, 100., 50., 200., 100.);
+    let leaves = [a, b, c, d];
+    assert_eq!(
+        pick_treemap_neighbor(&leaves, a, NavDir::Right).map(|x| x.id),
+        Some(b.id)
+    );
+    assert_eq!(
+        pick_treemap_neighbor(&leaves, b, NavDir::Down).map(|x| x.id),
+        Some(d.id)
+    );
+    assert_eq!(
+        pick_treemap_neighbor(&leaves, d, NavDir::Left).map(|x| x.id),
+        Some(c.id)
+    );
+    assert_eq!(
+        pick_treemap_neighbor(&leaves, c, NavDir::Up).map(|x| x.id),
+        Some(a.id)
+    );
+    assert!(pick_treemap_neighbor(&leaves, a, NavDir::Left).is_none());
+}
+
+#[test]
+fn spatial_control_navigation_handles_two_column_grid_and_wrapped_chips() {
+    // Model Inspector layout: [0: Copy] above 2x2 grid [1,2; 3,4] above full-width [5: Trash].
+    let rects = [
+        Rect::from_min_size(pos2(0., 0.), vec2(28., 28.)),
+        Rect::from_min_size(pos2(0., 60.), vec2(110., 30.)),
+        Rect::from_min_size(pos2(120., 60.), vec2(110., 30.)),
+        Rect::from_min_size(pos2(0., 100.), vec2(110., 30.)),
+        Rect::from_min_size(pos2(120., 100.), vec2(110., 30.)),
+        Rect::from_min_size(pos2(0., 140.), vec2(230., 30.)),
+    ];
+    assert_eq!(pick_control_neighbor(&rects, 0, NavDir::Down), Some(1));
+    assert_eq!(pick_control_neighbor(&rects, 1, NavDir::Right), Some(2));
+    assert_eq!(pick_control_neighbor(&rects, 2, NavDir::Down), Some(4));
+    assert_eq!(pick_control_neighbor(&rects, 4, NavDir::Left), Some(3));
+    assert_eq!(pick_control_neighbor(&rects, 3, NavDir::Down), Some(5));
+    assert_eq!(pick_control_neighbor(&rects, 5, NavDir::Down), None);
+    assert_eq!(pick_control_neighbor(&rects, 5, NavDir::Up), Some(3));
+    assert_eq!(pick_control_neighbor(&rects, 2, NavDir::Right), Some(3));
+    assert_eq!(pick_control_neighbor(&rects, 0, NavDir::Left), Some(5));
+}
+
+#[test]
+fn repeated_tab_never_lets_egui_buttons_steal_keyboard_focus() {
+    let ctx = egui::Context::default();
+    let look = ui_kit::theme::Look::default();
+    ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(false, look.accent));
+    let mut text = String::new();
+    let mut cursor = 0usize;
+    let mut search_id = None;
+
+    // Frame 0: render a TextEdit and 4 buttons, focus the TextEdit.
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(600., 300.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let edit = c::text_input(ui, &mut text, c::TextInputSpec::new("q"));
+                edit.request_focus();
+                search_id = Some(edit.id);
+                for label in ["Aa", ".*", "Files", "Folders"] {
+                    let _ = c::pill(ui, label, false);
+                }
+            });
+        },
+    );
+    assert!(c::is_text_input_focused(&ctx));
+    assert_eq!(ctx.memory(egui::Memory::focused), search_id);
+
+    // Frames 1..=6: press Tab 6 consecutive times with our focus-disarm guard.
+    // Every single Tab must advance our cursor, and egui must NEVER assign Memory::focused()
+    // to any of the non-text pill buttons.
+    for step in 1..=6 {
+        let mut saw_tab = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(600., 300.))),
+                events: vec![Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                if let Some(id) = ctx.memory(egui::Memory::focused)
+                    && !c::is_text_input_id(ctx, id)
+                {
+                    clear_egui_focus(ctx);
+                }
+                if consume_tab(ctx).is_some() {
+                    saw_tab = true;
+                    clear_egui_focus(ctx);
+                    cursor = (cursor + 1) % 4;
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = c::text_input(ui, &mut text, c::TextInputSpec::new("q"));
+                    for label in ["Aa", ".*", "Files", "Folders"] {
+                        let _ = c::pill(ui, label, false);
+                    }
+                });
+            },
+        );
+        assert!(saw_tab, "Tab press #{step} was dropped");
+        assert_eq!(cursor, step % 4, "Tab press #{step} did not advance cursor");
+        assert!(
+            ctx.memory(egui::Memory::focused).is_none(),
+            "Tab press #{step} leaked egui focus to a non-text widget: {:?}",
+            ctx.memory(egui::Memory::focused)
+        );
+        assert!(!c::is_text_input_focused(&ctx));
+    }
+}
+
+#[test]
+fn non_text_button_focus_is_cleared_while_text_input_focus_is_preserved() {
+    let ctx = egui::Context::default();
+    let look = ui_kit::theme::Look::default();
+    ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(false, look.accent));
+    let mut text = String::new();
+    let mut text_id = None;
+    let mut btn_id = None;
+
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 200.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                text_id = Some(c::text_input(ui, &mut text, c::TextInputSpec::new("addr")).id);
+                btn_id = Some(c::secondary(ui, "Detect").id);
+            });
+        },
+    );
+    let text_id = text_id.unwrap();
+    let btn_id = btn_id.unwrap();
+
+    assert!(c::is_text_input_id(&ctx, text_id));
+    assert!(!c::is_text_input_id(&ctx, btn_id));
+    assert!(c::text_input_frame_rect(&ctx, text_id).is_some());
+
+    // Simulate egui giving focus to a regular button: our guard must identify and clear it.
+    ctx.memory_mut(|m| m.request_focus(btn_id));
+    assert!(!c::is_text_input_focused(&ctx));
+    if let Some(id) = ctx.memory(egui::Memory::focused)
+        && !c::is_text_input_id(&ctx, id)
+    {
+        clear_egui_focus(&ctx);
+    }
+    assert!(ctx.memory(egui::Memory::focused).is_none());
+
+    // Real text input focus must be preserved and reported as text_input_focused.
+    ctx.memory_mut(|m| m.request_focus(text_id));
+    assert!(c::is_text_input_focused(&ctx));
+}
+
+#[test]
+fn cmd_arrows_jump_list_top_bottom_and_open_item_ignores_repeat() {
+    let table = crate::commands::table(
+        crate::i18n::Locale::EN,
+        &crate::commands::defaults(),
+        &crate::commands::ShortcutMap::new(),
+        true,
+    );
+    // Every pane/tab/list/tree/panel shortcut must be editable in Shortcuts settings.
+    for cmd in [
+        crate::commands::Command::FocusPaneUp,
+        crate::commands::Command::FocusPaneDown,
+        crate::commands::Command::FocusPaneLeft,
+        crate::commands::Command::FocusPaneRight,
+        crate::commands::Command::NextPane,
+        crate::commands::Command::PrevPane,
+        crate::commands::Command::ResizePaneUp,
+        crate::commands::Command::ResizePaneDown,
+        crate::commands::Command::ResizePaneLeft,
+        crate::commands::Command::ResizePaneRight,
+        crate::commands::Command::PrevTab,
+        crate::commands::Command::NextTab,
+        crate::commands::Command::JumpTop,
+        crate::commands::Command::JumpBottom,
+        crate::commands::Command::ExpandSubtree,
+        crate::commands::Command::FocusEventFilter,
+        crate::commands::Command::Open(crate::commands::Panel::Search),
+    ] {
+        assert!(
+            cmd.shortcut_id().is_some(),
+            "{cmd:?} missing shortcut_id for Shortcuts settings"
+        );
+    }
+
+    let ctx = egui::Context::default();
+    let press = |key, modifiers, repeat| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers,
+    };
+
+    // Cmd+Down in Search list jumps to bottom (End) and does NOT trigger OpenItem.
+    let mut got_nav = None;
+    let mut open_fired = false;
+    let _ = ctx.run(
+        RawInput {
+            events: vec![press(Key::ArrowDown, Modifiers::COMMAND, false)],
+            ..Default::default()
+        },
+        |ctx| {
+            got_nav = super::consume_list_key(ctx, &table, true, true);
+            open_fired = crate::commands::consume_command(
+                ctx,
+                &table,
+                crate::commands::Command::OpenItem,
+                false,
+            );
+        },
+    );
+    assert!(matches!(got_nav, Some(super::ListNav::End(false))));
+    assert!(!open_fired);
+
+    // Cmd+O triggers OpenItem on first press only, ignoring key auto-repeat.
+    let mut first = false;
+    let mut second = false;
+    let _ = ctx.run(
+        RawInput {
+            events: vec![
+                press(Key::O, Modifiers::COMMAND, false),
+                press(Key::O, Modifiers::COMMAND, true),
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            first = crate::commands::consume_command(
+                ctx,
+                &table,
+                crate::commands::Command::OpenItem,
+                false,
+            );
+            second = crate::commands::consume_command(
+                ctx,
+                &table,
+                crate::commands::Command::OpenItem,
+                false,
+            );
+        },
+    );
+    assert!(first);
+    assert!(!second);
+}

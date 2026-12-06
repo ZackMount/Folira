@@ -22,13 +22,32 @@ const fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchEnterMode {
+    #[default]
+    FocusResults,
+    OpenFirst,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MiddleClickFileAction {
+    #[default]
+    QuickLook,
+    Reveal,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GeneralSettings {
     #[serde(default = "default_true")]
     pub show_in_dock: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub search_enter: SearchEnterMode,
+    #[serde(default)]
+    pub middle_click_file: MiddleClickFileAction,
+    #[serde(default)]
+    pub auto_select_first_result: bool,
 }
 
 impl Default for GeneralSettings {
@@ -36,13 +55,17 @@ impl Default for GeneralSettings {
         Self {
             show_in_dock: true,
             auto_check_updates: true,
+            search_enter: SearchEnterMode::FocusResults,
+            middle_click_file: MiddleClickFileAction::QuickLook,
+            auto_select_first_result: false,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub excluded_paths: Vec<std::path::PathBuf>,
     #[serde(default)]
     pub locale: Language,
     pub look: Look,
@@ -65,12 +88,15 @@ pub struct Settings {
     #[serde(default)]
     pub general: GeneralSettings,
 }
+const LEGACY_COLUMNS: [f32; 6] = [220., 260., 112., 112., 158., 84.];
+
 fn default_widths() -> [f32; 6] {
     theme::COLUMNS
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            excluded_paths: vec![],
             locale: Language::System,
             look: Look::default(),
             hotkey: commands::DEFAULT_HOTKEY.into(),
@@ -101,6 +127,9 @@ impl Settings {
                 .all(|v| (theme::COLUMN_MIN..=theme::COLUMN_MAX).contains(v)),
             "Invalid column widths"
         );
+        if state.widths == LEGACY_COLUMNS {
+            state.widths = theme::COLUMNS;
+        }
         let l = state.look;
         ensure!(state.tiles.valid(), "Invalid workspace tree");
         ensure!(
@@ -115,6 +144,20 @@ impl Settings {
         );
         state.normalize_color_presets();
         Ok(state)
+    }
+    pub fn load_or_recover(path: &Path) -> (Self, Option<String>) {
+        match Self::load(path) {
+            Ok(state) => (state, None),
+            Err(err) => {
+                let backup = path.with_extension("json.bak");
+                if path.exists()
+                    && let Err(copy_err) = fs::copy(path, &backup)
+                {
+                    eprintln!("backup preferences failed: {copy_err}");
+                }
+                (Self::default(), Some(format!("{err:#}")))
+            }
+        }
     }
     pub fn save(&self, path: &Path) -> Result<()> {
         let dir = path.parent().expect("settings path has parent");
@@ -437,13 +480,13 @@ impl Preferences {
                 edits.push(Edit::Bind(encoded));
             }
             RecordTarget::Local(cmd) => {
-                if !candidate.is_valid_for(cmd.file()) {
+                if !candidate.is_valid_for(cmd.allows_bare_key()) {
                     self.shortcut_error = Some(s.shortcut_need_mod.into());
                     return;
                 }
-                let conflicts_local = table
-                    .iter()
-                    .any(|spec| spec.command != cmd && spec.binding == Some(candidate));
+                let conflicts_local = table.iter().any(|spec| {
+                    spec.command.conflicts_with(cmd) && spec.binding == Some(candidate)
+                });
                 let conflicts_global = crate::native::shortcut_hotkey(&state.hotkey)
                     .is_some_and(|hk| candidate.accelerator().matches(hk.mods, hk.key));
                 if conflicts_local || conflicts_global {
@@ -539,58 +582,105 @@ impl Preferences {
         }
         ui.add_space(theme::Space::XS);
 
-        // Full-width macOS System Settings style rows: label flush-left, keycaps flush-right.
-        let editable: Vec<_> = table
-            .iter()
-            .filter(|spec| spec.command.shortcut_id().is_some())
-            .collect();
-        for (idx, spec) in editable.iter().enumerate() {
-            let is_rec = self.recording == Some(RecordTarget::Local(spec.command));
-            let hint = spec.hint(&state.hotkey);
-            let row_resp = ui.horizontal(|ui| {
-                ui.set_min_height(32.);
-                c::label(ui, &spec.label);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = theme::Space::XS;
-                    if is_rec
-                        && spec.binding.is_some()
-                        && c::icon_button(ui, c::Icon::Close, s.shortcut_clear, false).clicked()
-                    {
-                        self.stop_recording();
-                        edits.push(Edit::Shortcut(spec.command, None));
-                    } else if !is_rec
-                        && spec.customized()
-                        && c::icon_button(ui, c::Icon::Refresh, s.shortcut_reset, false).clicked()
-                    {
-                        self.shortcut_error = None;
-                        edits.push(Edit::ResetShortcut(spec.command));
-                    }
-                    let rec = c::shortcut_recorder(
-                        ui,
-                        ("sc-rec", spec.command),
-                        &hint,
-                        is_rec,
-                        s.shortcut_record,
-                        s.shortcut_unset,
-                    );
-                    let rec = if is_rec {
-                        rec
-                    } else {
-                        c::tooltip(rec, s.shortcut_click_tip)
-                    };
-                    if rec.clicked() {
-                        self.shortcut_error = None;
-                        self.recording = (!is_rec).then_some(RecordTarget::Local(spec.command));
-                    }
-                });
-            });
-            if idx + 1 < editable.len() {
-                let r = row_resp.response.rect;
-                ui.painter().line_segment(
-                    [r.left_bottom(), r.right_bottom()],
-                    (1_f32, p.surface0.gamma_multiply(0.55)),
-                );
+        // Grouped macOS System Settings style rows: section heading, label flush-left, keycaps flush-right.
+        let mut first_group = true;
+        for group in commands::Group::SHORTCUT_GROUPS {
+            let group_specs: Vec<_> = table
+                .iter()
+                .filter(|spec| spec.group == group && spec.command.shortcut_id().is_some())
+                .collect();
+            if group_specs.is_empty() {
+                continue;
             }
+            if !first_group {
+                ui.add_space(theme::Space::SM);
+            }
+            first_group = false;
+            c::small(ui, group.title(s));
+            ui.add_space(2.);
+            for (idx, spec) in group_specs.iter().enumerate() {
+                let is_rec = self.recording == Some(RecordTarget::Local(spec.command));
+                let hint = spec.hint(&state.hotkey);
+                let row_resp = ui.horizontal(|ui| {
+                    ui.set_min_height(32.);
+                    c::label(ui, &spec.label);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = theme::Space::XS;
+                        if is_rec
+                            && spec.binding.is_some()
+                            && c::icon_button(ui, c::Icon::Close, s.shortcut_clear, false).clicked()
+                        {
+                            self.stop_recording();
+                            edits.push(Edit::Shortcut(spec.command, None));
+                        } else if !is_rec
+                            && spec.customized()
+                            && c::icon_button(ui, c::Icon::Refresh, s.shortcut_reset, false)
+                                .clicked()
+                        {
+                            self.shortcut_error = None;
+                            edits.push(Edit::ResetShortcut(spec.command));
+                        }
+                        let rec = c::shortcut_recorder(
+                            ui,
+                            ("sc-rec", spec.command),
+                            &hint,
+                            is_rec,
+                            s.shortcut_record,
+                            s.shortcut_unset,
+                        );
+                        let rec = if is_rec {
+                            rec
+                        } else {
+                            c::tooltip(rec, s.shortcut_click_tip)
+                        };
+                        if rec.clicked() {
+                            self.shortcut_error = None;
+                            self.recording = (!is_rec).then_some(RecordTarget::Local(spec.command));
+                        }
+                    });
+                });
+                if idx + 1 < group_specs.len() {
+                    let r = row_resp.response.rect;
+                    ui.painter().line_segment(
+                        [r.left_bottom(), r.right_bottom()],
+                        (1_f32, p.surface0.gamma_multiply(0.55)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_window_keys(&mut self, ctx: &egui::Context) {
+        if self.is_recording() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let pages = [
+            (egui::Key::Num1, Page::General),
+            (egui::Key::Num2, Page::Appearance),
+            (egui::Key::Num3, Page::Layouts),
+            (egui::Key::Num4, Page::Motion),
+            (egui::Key::Num5, Page::Indexing),
+            (egui::Key::Num6, Page::Shortcuts),
+            (egui::Key::Num7, Page::About),
+        ];
+        let wants_kb = c::is_text_input_focused(ctx);
+        let (close_win, picked) = ctx.input_mut(|i| {
+            let close = i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+                || (!wants_kb && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            let mut page = None;
+            for (key, target) in pages {
+                if i.consume_key(egui::Modifiers::COMMAND, key) {
+                    page = Some(target);
+                    break;
+                }
+            }
+            (close, page)
+        });
+        if let Some(target) = picked {
+            self.page = target;
+        }
+        if close_win {
+            self.open = false;
         }
     }
 
@@ -607,6 +697,7 @@ impl Preferences {
         if self.page != Page::Shortcuts {
             self.stop_recording();
         }
+        self.handle_window_keys(ui.ctx());
         let room = ui.available_rect_before_wrap();
         let height = room.height().max(240.);
         let nav_w = 176_f32.min((room.width() * 0.28).max(132.));

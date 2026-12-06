@@ -25,6 +25,10 @@ fn display_key(raw: &str) -> &str {
         "ArrowDown" => "↓",
         "ArrowLeft" => "←",
         "ArrowRight" => "→",
+        "Home" => "↖",
+        "End" => "↘",
+        "PageUp" => "⇞",
+        "PageDown" => "⇟",
         other => other,
     }
 }

@@ -638,7 +638,7 @@ fn toggle(ui: &mut Ui, on: &mut bool, label: &str, slider: bool) -> Response {
     let width = w + if label.is_empty() {
         0.
     } else {
-        text_w + Space::SM
+        text_w + Space::SM + 4.
     };
     let (r, mut res) =
         ui.allocate_exact_size(vec2(width.min(ui.available_width()), 22.), Sense::click());
@@ -792,6 +792,7 @@ pub fn text_input(ui: &mut Ui, text_value: &mut String, spec: TextInputSpec<'_>)
         (1. + 0.5 * t, mix(p.surface1, p.accent[0], t)),
         StrokeKind::Inside,
     );
+    record_text_input(ui.ctx(), id, frame.response.rect);
     frame.inner
 }
 pub fn glyph(ui: &mut Ui, g: Icon, color: Color32) {
@@ -838,6 +839,155 @@ pub fn status_dot(ui: &mut Ui, tone: Tone) {
     let (r, _res) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
     ui.painter()
         .circle_filled(r.center(), 3., palette(ui.ctx()).tone(tone).fg);
+}
+const KB_FOCUS_VISIBLE_KEY: &str = "ui-kit-kb-focus-visible";
+
+#[derive(Default, Clone)]
+struct TextInputRegistry {
+    last_pass: u64,
+    prev: Vec<(Id, Rect)>,
+    cur: Vec<(Id, Rect)>,
+}
+
+fn text_input_registry_key(ctx: &egui::Context) -> Id {
+    Id::new(("ui-kit-text-input-registry", ctx.viewport_id()))
+}
+
+fn record_text_input(ctx: &egui::Context, id: Id, frame_rect: Rect) {
+    let pass = ctx.cumulative_pass_nr();
+    let key = text_input_registry_key(ctx);
+    ctx.data_mut(|d| {
+        let mut reg = d.get_temp::<TextInputRegistry>(key).unwrap_or_default();
+        if reg.last_pass != pass {
+            reg.prev = std::mem::take(&mut reg.cur);
+            reg.last_pass = pass;
+        }
+        if let Some(slot) = reg.cur.iter_mut().find(|(existing, _)| *existing == id) {
+            slot.1 = frame_rect;
+        } else {
+            reg.cur.push((id, frame_rect));
+        }
+        d.insert_temp(key, reg);
+    });
+}
+
+/// Returns `true` when `id` belongs to a rendered [`text_input`] (or [`numeric_input`]) in this viewport.
+#[must_use]
+pub fn is_text_input_id(ctx: &egui::Context, id: Id) -> bool {
+    let key = text_input_registry_key(ctx);
+    ctx.data(|d| {
+        d.get_temp::<TextInputRegistry>(key).is_some_and(|reg| {
+            reg.cur.iter().any(|(x, _)| *x == id) || reg.prev.iter().any(|(x, _)| *x == id)
+        })
+    })
+}
+
+/// Returns `true` only when egui keyboard focus currently sits inside a real [`text_input`] widget,
+/// never on buttons, switches, or pills.
+#[must_use]
+pub fn is_text_input_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(egui::Memory::focused)
+        .is_some_and(|id| is_text_input_id(ctx, id))
+}
+
+/// Returns the outer visual frame rect recorded for a [`text_input`] widget.
+#[must_use]
+pub fn text_input_frame_rect(ctx: &egui::Context, id: Id) -> Option<Rect> {
+    let key = text_input_registry_key(ctx);
+    ctx.data(|d| {
+        d.get_temp::<TextInputRegistry>(key).and_then(|reg| {
+            reg.cur
+                .iter()
+                .chain(reg.prev.iter())
+                .find(|(x, _)| *x == id)
+                .map(|(_, r)| *r)
+        })
+    })
+}
+
+/// Mark whether keyboard focus rings (`:focus-visible` style) should be rendered.
+pub fn set_keyboard_focus_visible(ctx: &egui::Context, visible: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(KB_FOCUS_VISIBLE_KEY), visible));
+}
+
+#[must_use]
+pub fn keyboard_focus_visible(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new(KB_FOCUS_VISIBLE_KEY)))
+        .unwrap_or(false)
+}
+
+/// Paint a crisp double-contrast keyboard focus ring around `rect` so focused buttons, pills,
+/// chips, and switches remain unmistakable even on high-contrast monochrome surfaces.
+pub fn focus_ring(painter: &egui::Painter, rect: Rect, radius: f32, p: tokens::Palette) {
+    let halo = rect.expand(1.0);
+    let ring = rect.expand(2.5);
+    painter.rect_stroke(
+        halo,
+        radius + 1.0,
+        (1.5, p.base.gamma_multiply(0.92)),
+        StrokeKind::Outside,
+    );
+    painter.rect_stroke(ring, radius + 2.5, (2.0, p.accent[0]), StrokeKind::Inside);
+}
+
+/// Paint [`focus_ring`] when `focused` is true and keyboard navigation is active.
+pub fn paint_focus_ring_if(ui: &Ui, rect: Rect, radius: f32, focused: bool) {
+    if focused && keyboard_focus_visible(ui.ctx()) {
+        // Expand clip slightly so full-width buttons flush with a ScrollArea keep all 4 ring edges even.
+        let paint = ui.painter().with_clip_rect(ui.clip_rect().expand(3.0));
+        focus_ring(&paint, rect, radius, palette(ui.ctx()));
+    }
+}
+
+pub fn edge_fade(painter: &egui::Painter, rect: Rect, left: bool, right: bool, bg: Color32) {
+    let w = 20.0_f32.min(rect.width() * 0.25);
+    if w <= 1.0 {
+        return;
+    }
+    let clear = Color32::TRANSPARENT;
+    let add_quad = |r: Rect, c_left: Color32, c_right: Color32| {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(r.left_top(), c_left);
+        mesh.colored_vertex(r.right_top(), c_right);
+        mesh.colored_vertex(r.right_bottom(), c_right);
+        mesh.colored_vertex(r.left_bottom(), c_left);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    };
+    if left {
+        add_quad(
+            Rect::from_min_max(
+                egui::pos2(rect.left() - 0.5, rect.top()),
+                egui::pos2(rect.left(), rect.bottom()),
+            ),
+            bg,
+            bg,
+        );
+        add_quad(
+            Rect::from_min_max(rect.left_top(), egui::pos2(rect.left() + w, rect.bottom())),
+            bg,
+            clear,
+        );
+    }
+    if right {
+        add_quad(
+            Rect::from_min_max(
+                egui::pos2(rect.right() - w, rect.top()),
+                rect.right_bottom(),
+            ),
+            clear,
+            bg,
+        );
+        add_quad(
+            Rect::from_min_max(
+                rect.right_top(),
+                egui::pos2(rect.right() + 0.5, rect.bottom()),
+            ),
+            bg,
+            bg,
+        );
+    }
 }
 pub fn workspace_pill(ui: &mut Ui, index: usize, name: &str, selected: bool) -> Response {
     let p = palette(ui.ctx());

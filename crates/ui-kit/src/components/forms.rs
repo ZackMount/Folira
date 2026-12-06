@@ -507,13 +507,13 @@ pub fn setting_slider(
     });
 }
 
-pub fn numeric_input(
+pub fn numeric_input_response(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
     value: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     width: f32,
-) -> bool {
+) -> (Response, bool) {
     let id = ui.make_persistent_id(id_salt);
     let buf_id = id.with("buf");
     let focused = ui.memory(|m| m.has_focus(id));
@@ -550,7 +550,17 @@ pub fn numeric_input(
     } else {
         ui.ctx().data_mut(|d| d.remove::<String>(buf_id));
     }
-    changed
+    (res, changed)
+}
+
+pub fn numeric_input(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    width: f32,
+) -> bool {
+    numeric_input_response(ui, id_salt, value, range, width).1
 }
 
 pub fn single_line_value(ui: &mut Ui, full: &str, short: &str) {

@@ -1,6 +1,6 @@
 use super::{EntryId, VolumeIndex};
 use rayon::prelude::*;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortColumn {
@@ -18,33 +18,55 @@ pub enum SortOrder {
 }
 #[derive(Default)]
 pub(super) struct SortedViews {
-    columns: [OnceLock<Arc<Vec<EntryId>>>; 6],
+    recent: Mutex<Vec<(SortColumn, Arc<Vec<EntryId>>)>>,
+    explicit_warm: bool,
 }
-#[derive(Clone, Copy)]
-pub struct Rows<'a> {
-    ids: &'a Arc<Vec<EntryId>>,
+#[derive(Clone)]
+pub struct Rows {
+    ids: Arc<Vec<EntryId>>,
     order: SortOrder,
 }
-impl Rows<'_> {
+impl Rows {
     #[must_use]
-    pub fn shared(self) -> Arc<Vec<EntryId>> {
-        Arc::clone(self.ids)
+    pub fn shared(&self) -> Arc<Vec<EntryId>> {
+        self.ids.clone()
     }
     #[must_use]
-    pub fn len(self) -> usize {
+    pub fn len(&self) -> usize {
         self.ids.len()
     }
     #[must_use]
-    pub fn is_empty(self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
     #[must_use]
-    pub fn at(self, row: usize) -> EntryId {
+    pub fn at(&self, row: usize) -> EntryId {
         self.ids[if self.order == SortOrder::Asc {
             row
         } else {
             self.len() - 1 - row
         }]
+    }
+}
+// Revision stamps distinguish membership/name changes from independent metadata keys.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changes {
+    pub entries: u64,
+    pub logical: u64,
+    pub allocated: u64,
+    pub modified: u64,
+    pub dataless: u64,
+}
+impl Changes {
+    #[must_use]
+    pub fn affects(self, old: Self, column: SortColumn) -> bool {
+        self.entries != old.entries
+            || match column {
+                SortColumn::LogicalSize => self.logical != old.logical,
+                SortColumn::AllocSize => self.allocated != old.allocated,
+                SortColumn::Modified => self.modified != old.modified,
+                _ => false,
+            }
     }
 }
 // Each worker owns its scatter buffer. Disjoint output buckets can then
@@ -168,42 +190,77 @@ impl VolumeIndex {
             }
         }
     }
+    #[must_use]
+    pub fn changes(&self) -> Changes {
+        self.changes
+    }
     pub(super) fn changed(&mut self) {
-        self.generation += 1;
-        for column in &mut self.views.columns {
-            if column.get().is_some() {
-                column.take();
-            }
-        }
+        self.changes.entries = self.generation + 1;
+        self.invalidate();
     }
-    pub(super) fn metadata_changed(&mut self, logical: bool, allocated: bool, modified: bool) {
-        self.generation += 1;
-        for (changed, column) in [
-            (logical, SortColumn::LogicalSize),
-            (allocated, SortColumn::AllocSize),
-            (modified, SortColumn::Modified),
-        ] {
-            if changed {
-                self.views.columns[column as usize].take();
-            }
-        }
+    /// Mutation count for checkpoint scheduling, independent of publication batches.
+    #[must_use]
+    pub fn edits(&self) -> u64 {
+        self.edits
     }
-    pub fn sorted(&self, column: SortColumn, order: SortOrder) -> Rows<'_> {
-        let ids = self.views.columns[column as usize].get_or_init(|| {
-            let mut ids = Vec::with_capacity(self.count());
-            ids.extend(self.ids());
-            self.sort_ids(&mut ids, column);
-            Arc::new(ids)
-        });
+    pub(super) fn invalidate(&mut self) {
+        self.edits += 1;
+        if let Some(batch) = &mut self.batch {
+            batch.changed = true;
+            return;
+        }
+        self.publish_changes();
+    }
+    pub(super) fn publish_changes(&mut self) {
+        let prior = self.generation;
+        let changes = self.changes;
+        self.views
+            .recent
+            .get_mut()
+            .expect("exclusive sort cache")
+            .retain(|(column, _)| {
+                changes.entries <= prior
+                    && match column {
+                        SortColumn::LogicalSize => changes.logical <= prior,
+                        SortColumn::AllocSize => changes.allocated <= prior,
+                        SortColumn::Modified => changes.modified <= prior,
+                        _ => true,
+                    }
+            });
+        self.generation += 1;
+    }
+    /// # Panics
+    /// A previous panic poisoned the sort cache.
+    pub fn sorted(&self, column: SortColumn, order: SortOrder) -> Rows {
+        if let Some(rows) = self.cached(column, order) {
+            return rows;
+        }
+        let mut ids = Vec::with_capacity(self.count());
+        ids.extend(self.ids());
+        self.sort_ids(&mut ids, column);
+        let ids = Arc::new(ids);
+        let mut recent = self.views.recent.lock().expect("sort cache");
+        recent.retain(|(key, _)| *key != column);
+        recent.push((column, ids.clone()));
+        // Explicit warm_numeric callers retain three numeric views plus one text view.
+        if recent.len() > if self.views.explicit_warm { 4 } else { 2 } {
+            recent.remove(0);
+        }
         Rows { ids, order }
     }
+    /// # Panics
+    /// A previous panic poisoned the sort cache.
     #[must_use]
-    pub fn cached(&self, column: SortColumn, order: SortOrder) -> Option<Rows<'_>> {
-        self.views.columns[column as usize]
-            .get()
-            .map(|ids| Rows { ids, order })
+    pub fn cached(&self, column: SortColumn, order: SortOrder) -> Option<Rows> {
+        let mut recent = self.views.recent.lock().expect("sort cache");
+        let i = recent.iter().position(|(key, _)| *key == column)?;
+        let entry = recent.remove(i);
+        let ids = entry.1.clone();
+        recent.push(entry);
+        Some(Rows { ids, order })
     }
     pub fn warm_numeric(&mut self) {
+        self.views.explicit_warm = true;
         for col in [
             SortColumn::LogicalSize,
             SortColumn::AllocSize,

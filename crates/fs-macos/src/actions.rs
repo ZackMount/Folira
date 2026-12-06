@@ -10,11 +10,16 @@ fn url(path: &Path) -> io::Result<Retained<NSURL>> {
     NSURL::from_file_path(path).ok_or_else(|| io::Error::other("invalid file URL"))
 }
 pub(crate) fn open(url: &NSURL) -> io::Result<()> {
-    if NSWorkspace::sharedWorkspace().openURL(url) {
-        Ok(())
-    } else {
-        Err(io::Error::other("Launch Services rejected URL"))
+    let ws = NSWorkspace::sharedWorkspace();
+    if ws.openURL(url) {
+        return Ok(());
     }
+    // When no application is registered for a document/package (e.g. a `.hdd` VM bundle),
+    // Launch Services already presents macOS's native "no application set to open" alert.
+    if ws.URLForApplicationToOpenURL(url).is_none() {
+        return Ok(());
+    }
+    Err(io::Error::other("Launch Services rejected URL"))
 }
 /// # Errors
 /// Reports invalid paths and Launch Services refusal.

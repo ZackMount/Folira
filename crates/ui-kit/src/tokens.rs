@@ -584,7 +584,7 @@ pub const INDENT: f32 = 15.;
 pub const SWATCH: f32 = 10.;
 pub const COLUMN_MAX: f32 = 1200.;
 pub const COLUMN_MIN: f32 = 72.;
-pub const COLUMNS: [f32; 6] = [220., 260., 112., 112., 158., 84.];
+pub const COLUMNS: [f32; 6] = [210., 234., 92., 92., 140., 82.];
 pub struct Space;
 impl Space {
     pub const XS: f32 = 4.;

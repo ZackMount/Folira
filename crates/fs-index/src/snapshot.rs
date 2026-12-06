@@ -24,6 +24,7 @@ pub fn cache_path(home: &Path, uuid: &str) -> PathBuf {
     home.join("Library/Caches/Folira/snapshots")
         .join(format!("{uuid}.idx"))
 }
+const SIZE_CHUNK: usize = 128 * 1024;
 struct Encoder<'a> {
     file: BufWriter<&'a fs::File>,
     hash: blake3::Hasher,
@@ -41,6 +42,27 @@ impl Encoder<'_> {
         let bytes = bytemuck::cast_slice(data);
         self.bytes(bytes)?;
         self.bytes(&[0; 7][..bytes.len().wrapping_neg() % 8])
+    }
+    // AEFS0001 stores both sizes as u64. Use large contiguous hash/write
+    // batches while keeping expansion independent of the volume size.
+    fn sizes<const UNIT: u64>(
+        &mut self,
+        values: &super::Packed<UNIT>,
+        buf: &mut [u64],
+    ) -> io::Result<()> {
+        self.word(values.compact.len())?;
+        for (page, words) in values.compact.chunks(buf.len()).enumerate() {
+            let start = page * buf.len();
+            for (i, &value) in words.iter().enumerate() {
+                buf[i] = if value == u32::MAX {
+                    values.wide[&Id((start + i) as u32)]
+                } else {
+                    u64::from(value) * UNIT
+                };
+            }
+            self.bytes(bytemuck::cast_slice(&buf[..words.len()]))?;
+        }
+        Ok(())
     }
     fn seconds(&mut self, t: &super::Packed<1>) -> io::Result<()> {
         self.column(&t.compact)?;
@@ -97,6 +119,22 @@ impl Decoder {
         }
         Ok(data)
     }
+    fn sizes<const UNIT: u64>(&mut self, n: usize) -> Result<super::Packed<UNIT>> {
+        if self.word()? != n || n as u64 > self.remaining / 8 {
+            return Err(Corrupted);
+        }
+        let mut result = super::Packed::default();
+        result.compact.resize(n, 0);
+        let mut chunk = vec![0u64; SIZE_CHUNK.min(n)];
+        for start in (0..n).step_by(chunk.len()) {
+            let len = chunk.len().min(n - start);
+            self.bytes(bytemuck::cast_slice_mut(&mut chunk[..len]))?;
+            for (i, &value) in chunk[..len].iter().enumerate() {
+                result.set(Id((start + i) as u32), value);
+            }
+        }
+        Ok(result)
+    }
     fn seconds(&mut self, n: usize) -> Result<super::Packed<1>> {
         let compact = self.fixed(n)?;
         let count = self.word()?;
@@ -119,7 +157,9 @@ impl VolumeIndex {
     /// # Errors
     /// Propagates write, sync and atomic replacement failures.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let tmp = path.with_added_extension("tmp");
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_added_extension(format!("{}.{}.tmp", std::process::id(), serial));
         let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -156,7 +196,7 @@ impl VolumeIndex {
         out.column(&self.names.lower)?;
         out.column(&self.names.originals)?;
         out.word(self.names.exceptions.len())?;
-        for (id, span) in &self.names.exceptions {
+        for (id, span) in self.names.exceptions.iter() {
             out.word(id.i())?;
             out.bytes(bytemuck::bytes_of(span))?;
         }
@@ -164,18 +204,10 @@ impl VolumeIndex {
         out.column(&c.parent)?;
         out.column(&c.span)?;
         out.column(&c.flags)?;
-        out.column(&c.logical)?;
-        // Keep AEFS0001 byte-compatible. Stream the original u64 column
-        // without expanding the entire in-memory allocation column.
-        out.word(self.slots())?;
-        let mut chunk = vec![0u64; 8192];
-        for start in (0..self.slots()).step_by(chunk.len()) {
-            let len = chunk.len().min(self.slots() - start);
-            for (i, n) in chunk[..len].iter_mut().enumerate() {
-                *n = self.allocated(Id((start + i) as u32));
-            }
-            out.bytes(bytemuck::cast_slice(&chunk[..len]))?;
-        }
+
+        let mut chunk = vec![0u64; SIZE_CHUNK.min(self.slots())];
+        out.sizes(&c.logical, &mut chunk)?;
+        out.sizes(&c.allocated, &mut chunk)?;
         out.seconds(&c.modified)?;
         out.seconds(&c.created)?;
         out.column(&c.inode)?;
@@ -232,7 +264,8 @@ impl VolumeIndex {
             let mut bytes = [0; 8];
             input.bytes(&mut bytes)?;
             let span: Span = bytemuck::pod_read_unaligned(&bytes);
-            if span.range().end > index.names.originals.len()
+            if span.len == 0
+                || span.range().end > index.names.originals.len()
                 || index.names.exceptions.insert(id, span).is_some()
             {
                 return Err(Corrupted);
@@ -242,19 +275,8 @@ impl VolumeIndex {
         c.parent = input.fixed(n)?;
         c.span = input.fixed(n)?;
         c.flags = input.fixed(n)?;
-        c.logical = input.fixed(n)?;
-        if input.word()? != n {
-            return Err(Corrupted);
-        }
-        c.allocated.compact.resize(n, 0);
-        let mut chunk = vec![0u64; 8192];
-        for start in (0..n).step_by(chunk.len()) {
-            let len = chunk.len().min(n - start);
-            input.bytes(bytemuck::cast_slice_mut(&mut chunk[..len]))?;
-            for (i, &value) in chunk[..len].iter().enumerate() {
-                c.allocated.set(Id((start + i) as u32), value);
-            }
-        }
+        c.logical = input.sizes(n)?;
+        c.allocated = input.sizes(n)?;
         c.modified = input.seconds(n)?;
         c.created = input.seconds(n)?;
         c.inode = input.fixed(n)?;
@@ -267,6 +289,8 @@ impl VolumeIndex {
             return Err(Corrupted);
         }
         index.restore_tree()?;
+        index.recount_names()?;
+        index.trim();
         Ok(index)
     }
     fn restore_tree(&mut self) -> Result<()> {
@@ -281,10 +305,14 @@ impl VolumeIndex {
         let dirs = &mut self.dirs;
         let (inodes, tree) = rayon::join(
             || {
-                let mut table = hashbrown::HashTable::with_capacity(n);
+                let files = flags
+                    .iter()
+                    .filter(|&&bits| bits & (F::TOMBSTONE | F::IS_DIR).bits() == 0)
+                    .count();
+                let mut table = hashbrown::HashTable::with_capacity(files);
                 let hash = |id: Id| super::hash_inode(inode[id.i()], flags[id.i()]);
                 for (i, &bits) in flags.iter().enumerate() {
-                    if bits & F::TOMBSTONE.bits() == 0 {
+                    if bits & (F::TOMBSTONE | F::IS_DIR).bits() == 0 {
                         let id = Id(i as u32);
                         table.insert_unique(hash(id), id, |x| hash(*x));
                     }

@@ -1,5 +1,7 @@
 //! A panel keeps its slot while detached so docking restores its split and tabs.
+mod nav;
 mod stage;
+pub use nav::NavDir;
 use serde::{Deserialize, Serialize};
 pub use stage::Labels;
 use std::{collections::HashSet, hash::Hash};
@@ -89,6 +91,8 @@ pub struct Tiles<P> {
     layout_animate: bool,
     #[serde(skip)]
     transition: Option<WorkspaceTransition>,
+    #[serde(skip)]
+    prev_focus: Option<P>,
 }
 impl<P: PartialEq> PartialEq for Tiles<P> {
     fn eq(&self, other: &Self) -> bool {
@@ -144,6 +148,7 @@ impl<P> TryFrom<Saved<P>> for Tiles<P> {
             next: max + 1,
             layout_animate: false,
             transition: None,
+            prev_focus: None,
         };
         tiles.assign(false);
         Ok(tiles)
@@ -341,6 +346,7 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
             next: 1,
             layout_animate: false,
             transition: None,
+            prev_focus: None,
         };
         tiles.assign(false);
         tiles
@@ -620,6 +626,9 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
         if let Some(root) = &mut s.root
             && root.select(p)
         {
+            if s.focus != Some(p) {
+                self.prev_focus = s.focus;
+            }
             s.focus = Some(p);
             if s.max.is_some() {
                 s.max = Some(p);
@@ -673,6 +682,32 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
         let was = self.spaces[self.current].max == Some(p);
         self.focus(p);
         self.spaces[self.current].max = (!was).then_some(p);
+    }
+    /// Cycle focus to the next (or previous) docked panel in the active workspace.
+    pub fn cycle_focus(&mut self, reverse: bool) -> Option<P> {
+        let hidden: Vec<_> = self.windows.iter().map(|w| w.panel).collect();
+        let mut visible = Vec::new();
+        if let Some(root) = &self.spaces[self.current].root {
+            root.collect(&mut visible);
+        }
+        visible.retain(|p| !hidden.contains(p));
+        if visible.is_empty() {
+            return None;
+        }
+        let next = if let Some(cur) = self.focused()
+            && let Some(pos) = visible.iter().position(|&p| p == cur)
+        {
+            if reverse {
+                (pos + visible.len() - 1) % visible.len()
+            } else {
+                (pos + 1) % visible.len()
+            }
+        } else {
+            0
+        };
+        let target = visible[next];
+        self.focus(target);
+        Some(target)
     }
     /// # Panics
     /// Both panels must belong to the current workspace.

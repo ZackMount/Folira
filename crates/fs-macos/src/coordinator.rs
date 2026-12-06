@@ -1,3 +1,5 @@
+mod journal;
+mod merge;
 use crate::{
     apfs::{self, Policy},
     fsevents::{WakeCallback, Watch, current_id},
@@ -5,16 +7,19 @@ use crate::{
 };
 use fs_events::{EventKind, LiveEvent, Origin, RawFsEvent};
 use fs_index::{EntryFlags as F, EntryId as Id, Volume, VolumeIndex, snapshot::SnapshotError};
+pub use journal::{Observation, Probe};
+pub use merge::{Ready, Repair, RepairStream};
+use std::sync::Arc;
 use std::{
+    ffi::OsStr,
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 const HISTORY: u32 = 0x10;
 const GAP: u32 = 7;
 const INVALIDATED: u32 = 8 | 32;
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     CatchingUp,
     Live,
@@ -24,12 +29,15 @@ pub struct IndexCoordinator {
     pub index: VolumeIndex,
     pending_events: std::collections::VecDeque<LiveEvent>,
     lost_events: u64,
+    deferred: std::collections::VecDeque<LiveEvent>,
     pub state: State,
     pub discarded: Option<String>,
     pub scan_errors: Vec<(PathBuf, io::Error)>,
     pub denied_events: u64,
+    pub local_errors: u64,
+    pub vanished: u64,
     pub last_denial: Option<PathBuf>,
-    policy: Policy,
+    policy: Arc<Policy>,
     watch: Watch,
 }
 fn kind(flags: u32, before: Option<u64>, after: Option<u64>) -> EventKind {
@@ -104,7 +112,7 @@ impl IndexCoordinator {
     }
     #[must_use]
     pub fn pending(&self) -> bool {
-        !self.watch.batches.is_empty()
+        self.watch.inbox.pending()
     }
     fn start(
         volume: Volume,
@@ -112,7 +120,18 @@ impl IndexCoordinator {
         progress: &ScanProgress,
         wake: Option<WakeCallback>,
     ) -> io::Result<Self> {
-        let policy = Policy::new(&volume.mount)?;
+        Self::configured(volume, path, progress, wake, &[])
+    }
+    /// # Errors
+    /// Reports invalid exclusion settings, volume and journal failures.
+    pub fn configured(
+        volume: Volume,
+        path: Option<&Path>,
+        progress: &ScanProgress,
+        wake: Option<WakeCallback>,
+        excluded: &[PathBuf],
+    ) -> io::Result<Self> {
+        let policy = Arc::new(Policy::with_exclusions(&volume.mount, excluded)?);
         let root_inode = fs::metadata(&volume.mount)?.ino();
         let cursor = current_id();
         let loaded = match path.map(|path| VolumeIndex::load(volume.clone(), path)) {
@@ -128,27 +147,33 @@ impl IndexCoordinator {
                 Err(e) => Err(Some(e.to_string())),
             },
         };
-        let (mut index, discarded, scan_errors) = match loaded {
-            Ok(v) => (v, None, vec![]),
+        let (index, discarded, scan_errors, vanished) = match loaded {
+            Ok(mut v) => {
+                reconcile_firmlinks(&mut v, &policy);
+                (v, None, vec![], 0)
+            }
             Err(reason) => {
                 let mut scan = scan_with(volume, progress, &policy)?;
                 scan.index.last_fsevent_id = cursor;
-                (scan.index, reason, scan.errors)
+                (scan.index, reason, scan.errors, scan.vanished)
             }
         };
         let watch = Watch::start_with_wake(&index.volume.mount, index.last_fsevent_id, wake)?;
-        index.warm_numeric();
+
         Ok(Self {
             index,
             discarded,
             scan_errors,
             denied_events: 0,
+            local_errors: 0,
+            vanished,
             last_denial: None,
             policy,
             watch,
             state: State::CatchingUp,
             pending_events: std::collections::VecDeque::new(),
             lost_events: 0,
+            deferred: std::collections::VecDeque::new(),
         })
     }
     #[must_use]
@@ -190,12 +215,15 @@ impl IndexCoordinator {
         stop: crossbeam_channel::Receiver<()>,
         mut observe: impl FnMut(&Self) + Send + 'static,
     ) -> io::Result<std::thread::JoinHandle<io::Result<Self>>> {
-        std::thread::Builder::new().name("IndexCoordinator".into()).spawn(move||{
-            loop{crossbeam_channel::select!{
-                recv(stop) -> _signal => return Ok(self),
-                recv(self.watch.batches) -> batch => {self.apply(&batch.map_err(io::Error::other)?)?;observe(&self);}
-            }}
-        })
+        std::thread::Builder::new()
+            .name("IndexCoordinator".into())
+            .spawn(move || {
+                while let Some(batch) = self.watch.inbox.select(&stop)? {
+                    self.apply(&batch)?;
+                    observe(&self);
+                }
+                Ok(self)
+            })
     }
     /// Pump on the owning background thread. A timeout leaves the cursor unchanged.
     /// # Errors
@@ -210,149 +238,106 @@ impl IndexCoordinator {
             Err(e) => Err(io::Error::other(e)),
         }
     }
-    /// # Errors
-    /// A failed batch invalidates the checkpoint until a fresh scan.
-    pub fn apply(&mut self, batch: &[RawFsEvent]) -> io::Result<()> {
-        if self.state == State::NeedsRescan {
-            return Err(io::Error::other("invalidated index"));
-        }
-        if let Err(error) = self.commit(batch) {
-            self.state = State::NeedsRescan;
-            self.index.last_fsevent_id = 0;
-            return Err(error);
-        }
-        Ok(())
+    #[must_use]
+    pub fn inbox(&self) -> crate::fsevents::Inbox {
+        self.watch.inbox.clone()
     }
-    fn commit(&mut self, batch: &[RawFsEvent]) -> io::Result<()> {
-        let mut gaps = std::collections::HashSet::new();
-        let mut pending = batch.iter().peekable();
-        while let Some(event) = pending.next() {
-            let path = self.policy.visible(&event.path);
-            if let Some(next) = pending.peek()
-                && self.paired_move(event, &path, next)?
+    /// Drop the returned stream owner after unlocking the catalog.
+    pub fn detach_watch(&mut self) -> Option<crate::fsevents::Running> {
+        self.watch.detach()
+    }
+    #[must_use]
+    pub fn has_deferred_events(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+    /// Complete a bounded page of journal deltas once directory sizes are known.
+    pub fn finish_events(&mut self) -> bool {
+        for _ in 0..128 {
+            let Some(mut event) = self.deferred.pop_front() else {
+                return false;
+            };
+            if let Origin::Journal {
+                flags,
+                ext_id,
+                before,
+                after,
+                ..
+            } = &mut event.origin
             {
-                self.index.last_fsevent_id = self.index.last_fsevent_id.max(next.id);
-                pending.next();
-            } else if (event.flags & (INVALIDATED | HISTORY) != 0
-                || event.flags & GAP == 0
-                || gaps.insert(path.clone()))
-                && let Err(error) = self.one(event, &path)
-            {
-                if error.kind() != io::ErrorKind::PermissionDenied {
-                    return Err(error);
+                let current = self.lookup(&event.path);
+                *after = current.map(|id| self.index.logical(id));
+                if let Some(id) = current {
+                    *ext_id = self.index.ext(id);
                 }
-                // TCC may deny a single subtree while unrelated paths remain live.
-                // An incomplete volume must never be checkpointed.
-                self.denied_events += 1;
-                self.last_denial = Some(path);
+                event.kind = kind(*flags, *before, *after);
             }
+            self.publish(event);
+        }
+        self.has_deferred_events()
+    }
+    /// Synchronous entry point for standalone journal consumers.
+    /// # Errors
+    /// Reports volume invalidation or an incomplete reconciliation.
+    pub fn apply(&mut self, batch: &[RawFsEvent]) -> io::Result<()> {
+        let probes = self.plan(batch);
+        let observations = probes
+            .into_iter()
+            .map(Probe::inspect)
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut requests = self.commit(observations)?;
+        requests.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut covered = None;
+        for repair in requests {
+            if covered
+                .as_ref()
+                .is_some_and(|p: &PathBuf| repair.path.starts_with(p))
+            {
+                continue;
+            }
+            covered = Some(repair.path.clone());
+            repair.run_inline(self)?;
+        }
+        while self.finish_events() {}
+        for event in batch {
             self.index.last_fsevent_id = self.index.last_fsevent_id.max(event.id);
         }
         Ok(())
     }
-    // Darwin can coalesce or split rename notifications. Only preserve IDs
-    // when adjacent endpoints agree with the indexed device and inode.
-    fn paired_move(&mut self, old: &RawFsEvent, from: &Path, new: &RawFsEvent) -> io::Result<bool> {
-        let rename = |flags: u32| flags & (0x800 | INVALIDATED | HISTORY | GAP) == 0x800;
-        if !rename(old.flags) || !rename(new.flags) {
-            return Ok(false);
-        }
-        let Some(id) = self.lookup(from) else {
-            return Ok(false);
-        };
-        let to = self.policy.visible(&new.path);
-        if self.policy.excluded(&to)
-            || self.lookup(&to).is_some()
-            || !to
-                .parent()
-                .and_then(|p| self.lookup(p))
-                .is_some_and(|p| self.index.is_dir(p))
-        {
-            return Ok(false);
-        }
-        let disk = match fs::symlink_metadata(&to) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        let meta = apfs::metadata(&disk, &self.policy);
-        if !self.policy.accepts(disk.dev())
-            || !same_object(self.index.metadata(id), meta)
-            || meta.flags.contains(F::MULTILINK)
-        {
-            return Ok(false);
-        }
-        let (parent, name) = self.destination(&to)?;
-        let before = self.index.logical(id);
-        let ext = self.index.ext(id);
-        self.index.move_entry(id, parent, name)?;
-        self.index.update(id, meta);
-        self.record(old, from, ext, Some(before), None, EventKind::Renamed)?;
-        self.record(
-            new,
-            &to,
-            self.index.ext(id),
-            None,
-            Some(self.index.logical(id)),
-            EventKind::Renamed,
-        )?;
-        Ok(true)
+    fn invalidate(&mut self, why: &str) -> io::Error {
+        self.state = State::NeedsRescan;
+        self.index.last_fsevent_id = 0;
+        io::Error::other(why)
     }
-    fn one(&mut self, event: &RawFsEvent, path: &Path) -> io::Result<()> {
-        if event.flags & INVALIDATED != 0 {
-            return Err(io::Error::other("journal wrapped or watched root changed"));
+    fn issue(&mut self, path: PathBuf, error: io::Error) {
+        self.local_errors += 1;
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            self.denied_events += 1;
+            self.last_denial = Some(path.clone());
         }
-        if event.flags & HISTORY != 0 {
-            self.state = State::Live;
-            return Ok(());
+        if self.scan_errors.len() < 1024 {
+            self.scan_errors.push((path, error));
         }
-        if self.policy.excluded(path) || !path.starts_with(&self.index.volume.mount) {
-            return Ok(());
-        }
-        let old = self.lookup(path);
-        let size_before = old.map(|n| self.index.logical(n));
-        let old_ext = old.map(|n| self.index.ext(n));
-        self.refresh(path, event.flags & GAP != 0)?;
-        let new = self.lookup(path);
-        let size_after = new.map(|n| self.index.logical(n));
-        let ext_id = new
-            .map(|n| self.index.ext(n))
-            .or(old_ext)
-            .unwrap_or(u16::MIN);
-        self.record(
-            event,
-            path,
-            ext_id,
-            size_before,
-            size_after,
-            kind(event.flags, size_before, size_after),
-        )
     }
-    fn record(
-        &mut self,
-        event: &RawFsEvent,
-        path: &Path,
-        ext_id: u16,
-        size_before: Option<u64>,
-        size_after: Option<u64>,
-        kind: EventKind,
-    ) -> io::Result<()> {
-        let timestamp_us = i64::try_from(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_micros(),
-        )
-        .map_err(io::Error::other)?;
+    fn publish(&mut self, event: LiveEvent) {
         if self.pending_events.len() == fs_events::CAPACITY {
             self.pending_events.pop_front();
             self.lost_events += 1;
         }
-        self.pending_events.push_back(LiveEvent {
+        self.pending_events.push_back(event);
+    }
+    fn journal_event(
+        &self,
+        timestamp_us: i64,
+        event: &RawFsEvent,
+        ext_id: u16,
+        size_before: Option<u64>,
+        size_after: Option<u64>,
+        kind: EventKind,
+    ) -> LiveEvent {
+        LiveEvent {
             timestamp_us,
             kind,
-            path: path.to_owned(),
+            path: event.path.clone(),
             origin: Origin::Journal {
                 volume: self.index.volume.id.0,
                 id: event.id,
@@ -362,66 +347,10 @@ impl IndexCoordinator {
                 before: size_before,
                 after: size_after,
             },
-        });
-        Ok(())
+        }
     }
     fn lookup(&self, path: &Path) -> Option<Id> {
-        path.strip_prefix(&self.index.volume.mount)
-            .ok()?
-            .iter()
-            .try_fold(Id::ROOT, |p, name| {
-                self.index.child(p, name.as_encoded_bytes())
-            })
-    }
-    fn refresh(&mut self, path: &Path, gap: bool) -> io::Result<()> {
-        let mut target = path;
-        while target != self.index.volume.mount
-            && target.parent().is_some_and(|p| self.lookup(p).is_none())
-        {
-            target = target
-                .parent()
-                .ok_or_else(|| io::Error::other("missing parent"))?;
-        }
-        if target != self.index.volume.mount
-            && target
-                .parent()
-                .and_then(|p| self.lookup(p))
-                .is_some_and(|n| !self.index.is_dir(n))
-        {
-            return Ok(());
-        }
-        let old = self.lookup(target);
-        let m = match fs::symlink_metadata(target) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && target != self.index.volume.mount => {
-                if let Some(n) = old {
-                    self.index.remove(n);
-                }
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        if !self.policy.accepts(m.dev()) {
-            if let Some(n) = old.filter(|n| *n != Id::ROOT) {
-                self.index.remove(n);
-            }
-            return Ok(());
-        }
-        let meta = apfs::metadata(&m, &self.policy);
-        let same = old.filter(|&n| same_object(self.index.metadata(n), meta));
-        if m.is_dir() && (gap || same.is_none()) && !meta.flags.contains(F::IS_DATALESS) {
-            return self.rescan(target, old);
-        }
-        if let Some(n) = same {
-            self.index.update(n, meta);
-            return Ok(());
-        }
-        let (parent, name) = self.destination(target)?;
-        if let Some(n) = old {
-            self.index.remove(n);
-        }
-        self.index.insert(parent, name, meta)?;
-        Ok(())
+        lookup_in(&self.index, path)
     }
     fn destination<'a>(&self, path: &'a Path) -> io::Result<(Id, &'a [u8])> {
         let parent = path
@@ -433,66 +362,45 @@ impl IndexCoordinator {
             .ok_or_else(|| io::Error::other("missing component"))?;
         Ok((parent, name.as_encoded_bytes()))
     }
-    fn rescan(&mut self, path: &Path, old: Option<Id>) -> io::Result<()> {
-        let mut volume = self.index.volume.clone();
-        path.clone_into(&mut volume.mount);
-        let scan = scan_with(volume, &ScanProgress::default(), &self.policy)?;
-        if let Some((p, e)) = scan.errors.into_iter().next() {
-            return Err(io::Error::new(e.kind(), format!("{}: {e}", p.display())));
+}
+fn lookup_in(index: &VolumeIndex, path: &Path) -> Option<Id> {
+    let Ok(relative) = path.strip_prefix(&index.volume.mount) else {
+        return None;
+    };
+    relative
+        .iter()
+        .try_fold(Id::ROOT, |p, name| index.child(p, name.as_encoded_bytes()))
+}
+fn reconcile_firmlinks(index: &mut VolumeIndex, policy: &Policy) {
+    if !policy.is_boot() {
+        return;
+    }
+    let mut paths: Vec<PathBuf> = index
+        .children(Id::ROOT)
+        .filter(|&id| index.is_dir(id))
+        .map(|id| Path::new("/").join(OsStr::from_bytes(index.name(id))))
+        .collect();
+    for path in policy.firmlinks() {
+        if !paths.iter().any(|p| p == path) {
+            paths.push(path.to_owned());
         }
-        let source = scan.index;
-        let root_meta = source.metadata(Id::ROOT);
-        let root = if let Some(n) = old.filter(|&n| same_object(self.index.metadata(n), root_meta))
-        {
-            self.index.update(n, root_meta);
-            n
-        } else {
-            let (parent, name) = self.destination(path)?;
-            if let Some(n) = old {
-                self.index.remove(n);
-            }
-            self.index.insert(parent, name, root_meta)?
+    }
+    for path in paths {
+        let Some(id) = lookup_in(index, &path) else {
+            continue;
         };
-        let mut stack = vec![(Id::ROOT, root)];
-        while let Some((from, to)) = stack.pop() {
-            let removed: Vec<_> = self
-                .index
-                .children(to)
-                .filter(|&id| source.child(from, self.index.name(id)).is_none())
-                .collect();
-            for id in removed {
-                self.index.remove(id);
-            }
-            for child in source.children(from) {
-                let name = source.name(child);
-                let mut meta = source.metadata(child);
-                if meta.flags.contains(F::IS_HARDLINK_DUP) {
-                    meta.allocated = source
-                        .links(child)
-                        .map(|x| source.allocated(x))
-                        .max()
-                        .expect("link group");
-                }
-                let existing = self.index.child(to, name);
-                let id = if let Some(id) =
-                    existing.filter(|&id| same_object(self.index.metadata(id), meta))
-                {
-                    if self.index.metadata(id) != meta {
-                        self.index.update(id, meta);
-                    }
-                    id
-                } else {
-                    if let Some(id) = existing {
-                        self.index.remove(id);
-                    }
-                    self.index.insert(to, name, meta)?
-                };
-                if source.is_dir(child) {
-                    stack.push((child, id));
-                }
+        if !index.is_dir(id) {
+            continue;
+        }
+        if let Ok(stat) = fs::symlink_metadata(&path)
+            && stat.is_dir()
+            && policy.accepts(stat.dev())
+        {
+            let meta = apfs::metadata(&stat, policy);
+            if !same_object(index.metadata(id), meta) {
+                index.rekey_directory(id, meta);
             }
         }
-        Ok(())
     }
 }
 fn same_object(before: fs_index::Metadata, after: fs_index::Metadata) -> bool {

@@ -11,7 +11,72 @@ fn accumulate(sum: &mut Totals, upper: &mut [u64; 2], value: Totals) {
     upper[0] = upper[0].max(value.logical);
     upper[1] = upper[1].max(value.allocated);
 }
+#[derive(Default)]
+pub(super) struct Batch {
+    pub changed: bool,
+    parent: Option<(Id, Totals)>,
+}
 impl VolumeIndex {
+    // Adjacent sibling edits update their direct parent immediately. Higher ancestors
+    // receive one net delta when the parent changes or the slice is published.
+    fn flush_parent(&mut self) {
+        let Some((child, old)) = self.batch.as_mut().and_then(|b| b.parent.take()) else {
+            return;
+        };
+        let new = self.totals(child);
+        let mut parent = self.parent(child);
+        let mut bounds = [new.logical, new.allocated];
+        while parent != Id::NONE {
+            let logical = self.logical(parent) - old.logical + new.logical;
+            let allocated = self.allocated(parent) - old.allocated + new.allocated;
+            let dir = self.dirs.get_mut(&parent).expect("ancestor");
+            dir.files = dir.files - old.files + new.files;
+            dir.dirs = dir.dirs - old.dirs + new.dirs;
+            dir.revision = self.generation + 1;
+            dir.upper = [dir.upper[0].max(bounds[0]), dir.upper[1].max(bounds[1])];
+            self.c.logical.set(parent, logical);
+            self.c.allocated.set(parent, allocated);
+            bounds = [logical, allocated];
+            parent = self.parent(parent);
+        }
+    }
+    /// Apply one bounded sibling slice. Read aggregate values only after the slice returns.
+    pub fn edit_batch<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
+        self.begin_batch();
+        let result = edit(self);
+        self.finish_batch();
+        result
+    }
+    /// For owners that also mutate journal state. Pair with `finish_batch` on
+    /// both success and error before exposing the index to readers.
+    pub fn begin_batch(&mut self) {
+        self.batch = Some(Batch::default());
+    }
+    pub fn finish_batch(&mut self) {
+        self.flush_parent();
+        if self.batch.take().is_some_and(|b| b.changed) {
+            self.publish_changes();
+        }
+        self.compact_if_needed();
+    }
+    /// A directory event can observe sibling changes earlier in the same batch.
+    pub fn observed_logical(&mut self, id: Id) -> u64 {
+        if self.is_dir(id) {
+            self.flush_parent();
+        }
+        self.logical(id)
+    }
+    /// Append a directory from the cold scanner. Finish with `finish_build`.
+    /// # Errors
+    /// Propagates invalid names and capacity limits.
+    pub fn append_scanned(&mut self, parent: Id, name: &[u8], meta: Metadata) -> io::Result<Id> {
+        self.insert_inner(parent, name, meta, false)
+    }
+    pub fn finish_build(&mut self) {
+        self.rebuild_rollups();
+        self.trim();
+    }
+
     pub(super) fn attach(&mut self, n: Id, p: Id) {
         self.c.parent[n.i()] = p;
 
@@ -33,6 +98,15 @@ impl VolumeIndex {
         t
     }
     fn propagate(&mut self, n: Id, add: bool) {
+        let parent = self.parent(n);
+        if self.batch.is_some()
+            && parent != Id::NONE
+            && self.batch.as_ref().and_then(|b| b.parent).map(|v| v.0) != Some(parent)
+        {
+            self.flush_parent();
+            let old = self.totals(parent);
+            self.batch.as_mut().expect("active batch").parent = Some((parent, old));
+        }
         let t = self.contribution(n);
         if !self.is_dir(n) {
             let e = self.ext(n) as usize;
@@ -52,11 +126,16 @@ impl VolumeIndex {
             }
             adjust(&mut d.files, t.files, add);
             adjust(&mut d.dirs, t.dirs, add);
-            adjust(&mut self.c.logical[p.i()], t.logical, add);
+            let mut logical = self.logical(p);
+            adjust(&mut logical, t.logical, add);
+            self.c.logical.set(p, logical);
             let mut allocated = self.c.allocated.get(p);
             adjust(&mut allocated, t.allocated, add);
             self.c.allocated.set(p, allocated);
-            child = [self.c.logical[p.i()], allocated];
+            if self.batch.is_some() {
+                break;
+            }
+            child = [logical, allocated];
             p = self.parent(p);
         }
     }
@@ -78,7 +157,7 @@ impl VolumeIndex {
             ext: 0,
         });
         c.flags.push(F::TOMBSTONE.bits());
-        c.logical.push(0);
+        c.logical.compact.push(0);
         c.allocated.compact.push(0);
         c.modified.compact.push(0);
         c.created.compact.push(0);
@@ -92,6 +171,7 @@ impl VolumeIndex {
         meta: Metadata,
         incremental: bool,
     ) -> io::Result<Id> {
+        self.ensure_name_space(name.len())?;
         let n = self.allocate()?;
         let i = n.i();
         let dir = meta.flags.contains(F::IS_DIR);
@@ -132,7 +212,7 @@ impl VolumeIndex {
             self.c.flags[first.i()] |= F::MULTILINK.bits();
             self.c.flags[i] |= F::IS_HARDLINK_DUP.bits();
         }
-        self.c.logical[i] = if dir { 0 } else { meta.logical };
+        self.c.logical.set(n, if dir { 0 } else { meta.logical });
         let allocated = if dir || dup || meta.flags.contains(F::IS_DATALESS) {
             0
         } else {
@@ -140,12 +220,14 @@ impl VolumeIndex {
         };
         self.c.allocated.set(n, allocated);
         self.attach(n, p);
-        self.register(n);
+        if !dir {
+            self.register(n);
+        }
 
         if incremental {
             self.propagate(n, true);
+            self.changed();
         }
-        self.changed();
         Ok(n)
     }
     /// Parent must be a live directory and the component unique.
@@ -162,7 +244,7 @@ impl VolumeIndex {
 
         c.span.reserve_exact(entries);
         c.flags.reserve_exact(entries);
-        c.logical.reserve_exact(entries);
+        c.logical.compact.reserve_exact(entries);
         c.allocated.compact.reserve_exact(entries);
         c.modified.compact.reserve_exact(entries);
         c.created.compact.reserve_exact(entries);
@@ -186,7 +268,7 @@ impl VolumeIndex {
         for (p, name, m) in rows {
             v.insert_inner(p, name, m, false)?;
         }
-        v.rebuild_rollups();
+        v.finish_build();
         Ok(v)
     }
     fn subtree(&self, n: Id) -> Vec<Id> {
@@ -221,7 +303,7 @@ impl VolumeIndex {
                 dir.dirs = totals.dirs;
                 dir.upper = *upper;
                 dir.revision = self.generation + 1;
-                self.c.logical[parent.i()] = totals.logical;
+                self.c.logical.set(*parent, totals.logical);
                 self.c.allocated.set(*parent, totals.allocated);
                 stack.pop();
                 visited += 1;
@@ -258,6 +340,7 @@ impl VolumeIndex {
     /// # Errors
     /// Rejects cycles, moving the root, invalid components and arena exhaustion.
     pub fn move_entry(&mut self, n: Id, p: Id, name: &[u8]) -> io::Result<()> {
+        self.flush_parent();
         let mut a = p;
         while a != Id::NONE {
             if a == n {
@@ -269,9 +352,13 @@ impl VolumeIndex {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let old_hash = self.name_hash(n);
+        self.ensure_name_space(name.len())?;
+        let previous = self.c.span[n.i()];
         let span = self.names.add(n, name, self.is_dir(n))?;
+        self.names.dead_lower += usize::from(previous.len);
 
         self.propagate(n, false);
+        self.flush_parent();
         self.detach(n, old_hash);
         self.c.span[n.i()] = span;
         self.set_name_flags(n, false);
@@ -279,16 +366,25 @@ impl VolumeIndex {
 
         self.propagate(n, true);
         self.changed();
+        self.compact_if_needed();
         Ok(())
     }
     /// Refresh an existing inode. Replacement and type changes use remove/insert.
     pub fn update(&mut self, n: Id, m: Metadata) {
-        let links: Vec<_> = self.links(n).collect();
+        let linked = (self.flags(n) | m.flags).contains(F::MULTILINK) && !self.is_dir(n);
+        let links = if linked {
+            self.links(n).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let multi = links.len() > 1 || m.flags.contains(F::MULTILINK);
         let mut logical = false;
         let mut allocated = false;
         let mut modified = false;
-        for x in links {
+        let mut dataless = false;
+        let mut changed = false;
+        for x in links.into_iter().chain((!linked).then_some(n)) {
+            let before = self.metadata(x);
             let i = x.i();
             let dup = self.flags(x) & F::IS_HARDLINK_DUP;
             let bytes = if dup.is_empty() && !m.flags.contains(F::IS_DATALESS) {
@@ -302,7 +398,7 @@ impl VolumeIndex {
                 logical |= self.logical(x) != m.logical;
                 allocated |= self.allocated(x) != bytes;
                 self.propagate(x, false);
-                self.c.logical[i] = m.logical;
+                self.c.logical.set(x, m.logical);
                 self.c.allocated.set(x, bytes);
                 self.propagate(x, true);
             }
@@ -314,16 +410,54 @@ impl VolumeIndex {
                 self.c.flags[i] |= F::MULTILINK.bits();
             }
             self.set_name_flags(x, m.flags.contains(F::IS_HIDDEN));
+            dataless |= (before.flags ^ self.flags(x)).contains(F::IS_DATALESS);
+            changed |= before != self.metadata(x);
         }
-        self.metadata_changed(logical, allocated, modified);
+        if changed {
+            let next = self.generation + 1;
+            if logical {
+                self.changes.logical = next;
+            }
+            if allocated {
+                self.changes.allocated = next;
+            }
+            if modified {
+                self.changes.modified = next;
+            }
+            if dataless {
+                self.changes.dataless = next;
+            }
+            self.invalidate();
+        }
+    }
+    /// Refresh a live directory's inode/device identity in place (e.g. reconciling
+    /// macOS APFS firmlink stub inodes from `getattrlistbulk` with `lstat` targets)
+    /// without removing children or disturbing rollups.
+    /// # Panics
+    /// The target entry must be a live directory.
+    pub fn rekey_directory(&mut self, n: Id, m: Metadata) {
+        assert!(self.live(n) && self.is_dir(n));
+        let before = self.generation;
+        let inode_changed = self.c.inode[n.i()] != m.inode;
+        self.c.inode[n.i()] = m.inode;
+        self.update(n, m);
+        if inode_changed && self.generation == before {
+            self.invalidate();
+        }
     }
     /// Remove a non-root subtree. Transfer physical ownership before subtracting
     /// the subtree so links on either side of its boundary remain balanced.
     /// # Panics
     /// The entry must be live, registered and non-root.
     pub fn remove(&mut self, n: Id) {
+        if self.is_dir(n) {
+            self.flush_parent();
+        }
         let nodes = self.subtree(n);
         for &x in &nodes {
+            if self.is_dir(x) {
+                continue;
+            }
             let hash = self.inode_hash(x);
             self.inodes
                 .find_entry(hash, |&y| x == y)
@@ -340,6 +474,9 @@ impl VolumeIndex {
             }
         }
         self.propagate(n, false);
+        if self.is_dir(n) {
+            self.flush_parent();
+        }
         self.detach(n, self.name_hash(n));
         for x in nodes {
             if x != n && !self.is_dir(x) {
@@ -352,10 +489,11 @@ impl VolumeIndex {
             }
 
             self.dirs.remove(&x);
-            self.names.exceptions.remove(&x);
+            self.names.retire(x, self.c.span[x.i()]);
             self.c.flags[x.i()] = F::TOMBSTONE.bits();
             self.free.push(x);
         }
         self.changed();
+        self.compact_if_needed();
     }
 }

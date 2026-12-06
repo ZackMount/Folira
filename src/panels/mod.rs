@@ -110,8 +110,83 @@ pub struct View<'a> {
     pub strings: &'static Strings,
     pub table: &'a [Spec],
     pub fda: bool,
+    pub focus: crate::app::navigation::PanelFocus,
 }
+pub(super) fn control_slot_with(
+    ui: &Ui,
+    focus: crate::app::navigation::PanelFocus,
+    panel: Panel,
+    slots: &mut crate::app::navigation::ControlSlots,
+    rect: Rect,
+    radius: f32,
+) -> bool {
+    let slot = slots.rects.len();
+    slots.rects.push(rect);
+    let focused = focus.active_panel == Some(panel)
+        && match panel {
+            Panel::Inspector => focus.inspector == slot,
+            Panel::Volumes => focus.volumes == slot,
+            Panel::Server => focus.server == slot,
+            Panel::Events => focus.events == crate::app::navigation::EventsFocus::Control(slot),
+            _ => false,
+        };
+    c::paint_focus_ring_if(ui, rect, radius, focused);
+    if focused && focus.scroll_to_control && c::keyboard_focus_visible(ui.ctx()) {
+        ui.scroll_to_rect(rect.expand(8.), None);
+    }
+    focused && focus.activate
+}
+
+pub(super) fn control_text_slot_with(
+    ui: &Ui,
+    focus: crate::app::navigation::PanelFocus,
+    panel: Panel,
+    slots: &mut crate::app::navigation::ControlSlots,
+    res: &Response,
+) {
+    let slot = slots.rects.len();
+    let frame_rect = c::text_input_frame_rect(ui.ctx(), res.id).unwrap_or(res.rect);
+    slots.rects.push(frame_rect);
+    slots.text_inputs.push((slot, res.id));
+    let focused = focus.active_panel == Some(panel)
+        && match panel {
+            Panel::Server => focus.server == slot,
+            Panel::Events => focus.events == crate::app::navigation::EventsFocus::Control(slot),
+            _ => false,
+        };
+    if focused && !res.has_focus() {
+        c::paint_focus_ring_if(ui, frame_rect, ui_kit::theme::Radius::CONTROL, true);
+    }
+    if focused && focus.scroll_to_control && c::keyboard_focus_visible(ui.ctx()) {
+        ui.scroll_to_rect(frame_rect.expand(8.), None);
+    }
+    if focused && focus.activate {
+        res.request_focus();
+    }
+}
+
 impl View<'_> {
+    pub(super) fn control_slot(
+        &self,
+        ui: &Ui,
+        panel: Panel,
+        slots: &mut crate::app::navigation::ControlSlots,
+        rect: Rect,
+        radius: f32,
+    ) -> bool {
+        control_slot_with(ui, self.focus, panel, slots, rect, radius)
+    }
+
+    pub(super) fn control_text_slot(
+        &self,
+        ui: &Ui,
+        panel: Panel,
+        slots: &mut crate::app::navigation::ControlSlots,
+        res: &Response,
+    ) {
+        control_text_slot_with(ui, self.focus, panel, slots, res);
+    }
+
     pub fn scanning_count(&self) -> Option<usize> {
         let mut active = false;
         let mut total = 0usize;
@@ -131,7 +206,7 @@ impl View<'_> {
             Panel::Transfers => http_panel::log(self, ui, out),
             Panel::Events => {
                 ui_kit::layers::retained(ui, panel, self.events.store.is_some(), |ui| {
-                    self.events.show(ui, out);
+                    self.events.show(ui, self.focus, out);
                 });
                 self.keep_open_menu(ui.ctx(), panel, out);
             }
@@ -319,8 +394,39 @@ impl View<'_> {
     }
 }
 use c::table_cell as cell;
-fn row_bg(ui: &Ui, r: Rect, i: usize, selected: bool, hovered: bool) {
-    c::table_row(ui, r, i, hovered, selected);
+fn row_bg(ui: &Ui, r: Rect, i: usize, selected: bool, hovered: bool, active_focus: bool) {
+    c::table_row_focused(ui, r, i, hovered, selected, active_focus);
+}
+/// Minimal vertical scroll adjustment so `row_idx` stays cleanly inside the visible viewport
+/// during keyboard arrow navigation without jarring center jumps.
+pub(crate) fn keep_row_visible(offset: f32, viewport: f32, row_idx: usize, row_h: f32) -> f32 {
+    let top = row_idx as f32 * row_h;
+    let bottom = top + row_h;
+    if top < offset {
+        top
+    } else if bottom > offset + viewport {
+        (bottom - viewport).max(0.)
+    } else {
+        offset
+    }
+}
+/// Convert `Shift + vertical mouse wheel` into horizontal scroll delta for wide tables.
+pub(super) fn shift_horiz_delta(ctx: &Context, rect: Option<Rect>) -> f32 {
+    let Some(rect) = rect else {
+        return 0.;
+    };
+    ctx.input(|i| {
+        if i.modifiers.shift
+            && !i.modifiers.command
+            && i.pointer.hover_pos().is_some_and(|pos| rect.contains(pos))
+            && i.smooth_scroll_delta.y.abs() > 0.1
+            && i.smooth_scroll_delta.x.abs() <= 0.1
+        {
+            -i.smooth_scroll_delta.y
+        } else {
+            0.
+        }
+    })
 }
 fn percentage(ui: &Ui, id: Id, rect: Rect, ratio: f32) {
     let p = ui_kit::tokens::palette(ui.ctx());

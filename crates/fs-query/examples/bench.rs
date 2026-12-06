@@ -79,17 +79,19 @@ fn make() -> Result<VolumeIndex> {
     Ok(v)
 }
 fn main() -> Result<()> {
-    let mut v = make()?;
+    let v = make()?;
     if std::env::args().nth(1).as_deref() == Some("resident") {
         rss("index")?;
-        v.warm_numeric();
-        rss("three numeric views")?;
+        black_box(v.sorted(Col::AllocSize, Order::Desc));
+        rss("one desktop view")?;
+        black_box(v.sorted(Col::LogicalSize, Order::Desc));
+        rss("two desktop views")?;
         for col in [Col::Name, Col::Extension] {
             let start = Instant::now();
             black_box(v.sorted(col, Order::Asc));
             println!("{col:?} cold {:?}", start.elapsed());
         }
-        rss("five desktop views")?;
+        rss("after switching through four columns")?;
         black_box(&v);
         return Ok(());
     }

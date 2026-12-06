@@ -1,7 +1,8 @@
 use super::View;
 use crate::{
+    app::navigation::{ControlSlots, panel_control_slots_key},
     browser::{Op, bytes, fraction, grouped},
-    commands::Command,
+    commands::Panel,
 };
 use egui::{ScrollArea, Ui};
 use fs_macos::coordinator::State;
@@ -18,6 +19,7 @@ fn volume_card(
     id: fs_index::VolumeId,
     card: &crate::browser::Card,
     card_w: f32,
+    slots: &mut ControlSlots,
     out: &mut Vec<Op>,
 ) {
     let s = view.strings;
@@ -36,16 +38,27 @@ fn volume_card(
                 .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
             let narrow = inner_w < 156.;
             let mut controls = |ui: &mut Ui| {
-                if c::tooltip(c::switch(ui, &mut enabled, ""), &path).changed() {
+                let sw = c::tooltip(c::switch(ui, &mut enabled, ""), &path);
+                let sw_act =
+                    view.control_slot(ui, Panel::Volumes, slots, sw.rect, sw.rect.height() * 0.5);
+                if sw.changed() {
                     out.push(Op::Enable(id, enabled));
+                } else if sw_act {
+                    out.push(Op::Enable(id, !enabled));
                 }
-                if ui
+                let rescan = ui
                     .add_enabled_ui(card.progress.is_none(), |ui| {
                         c::icon_button(ui, c::Icon::Refresh, s.rescan, false)
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                let rs_act = view.control_slot(
+                    ui,
+                    Panel::Volumes,
+                    slots,
+                    rescan.rect,
+                    theme::Radius::CONTROL,
+                );
+                if rescan.clicked() || (rs_act && card.progress.is_none()) {
                     out.push(Op::Rescan(id));
                 }
             };
@@ -106,48 +119,57 @@ fn volume_card(
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let s = view.strings;
-    let content_w = (ui.available_width() - 2.).floor().max(1.);
+    let content_w = (ui.available_width() - 10.).floor().max(1.);
+    let mut slots = ControlSlots::default();
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(content_w);
-            ui.set_max_width(content_w);
-            let recovery = |path: &std::path::Path| {
-                path == std::path::Path::new("/System/Volumes/Recovery")
-                    || path == std::path::Path::new("/Volumes/Recovery")
-            };
-            let mut show = view.model.mounts == crate::browser::MountVisibility::All;
-            if view
-                .model
-                .cards
-                .values()
-                .any(|card| recovery(&card.mount.path))
-                && c::checkbox(ui, &mut show, s.auxiliary).changed()
-            {
-                out.push(Op::ShowRecovery(show));
-            }
-            for (&id, card) in &view.model.cards {
-                if !show && recovery(&card.mount.path) && !view.model.filter.enabled.contains(&id) {
-                    continue;
-                }
-                volume_card(view, ui, id, card, content_w, out);
-            }
-            presets(view, ui, out);
-            ui.separator();
-            if c::action_button_fill(
-                ui,
-                c::Icon::Shield,
-                s.probe,
-                c::Variant::Secondary,
-                content_w,
-            )
-            .clicked()
-            {
-                out.push(Op::Run(Command::Probe));
-            }
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+                    let recovery = |path: &std::path::Path| {
+                        path == std::path::Path::new("/System/Volumes/Recovery")
+                            || path == std::path::Path::new("/Volumes/Recovery")
+                    };
+                    let mut show = view.model.mounts == crate::browser::MountVisibility::All;
+                    if view
+                        .model
+                        .cards
+                        .values()
+                        .any(|card| recovery(&card.mount.path))
+                    {
+                        let cb = c::checkbox(ui, &mut show, s.auxiliary);
+                        let cb_act = view.control_slot(
+                            ui,
+                            Panel::Volumes,
+                            &mut slots,
+                            cb.rect,
+                            theme::Radius::CONTROL,
+                        );
+                        if cb.changed() {
+                            out.push(Op::ShowRecovery(show));
+                        } else if cb_act {
+                            out.push(Op::ShowRecovery(!show));
+                        }
+                    }
+                    for (&id, card) in &view.model.cards {
+                        if !show
+                            && recovery(&card.mount.path)
+                            && !view.model.filter.enabled.contains(&id)
+                        {
+                            continue;
+                        }
+                        volume_card(view, ui, id, card, content_w, &mut slots, out);
+                    }
+                    presets(view, ui, &mut slots, out);
+                });
         });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Volumes), slots));
 }
-fn presets(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
+fn presets(view: &View, ui: &mut Ui, slots: &mut ControlSlots, out: &mut Vec<Op>) {
     let s = view.strings;
     c::strong(ui, s.presets);
     let presets = [
@@ -172,13 +194,20 @@ fn presets(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(Space::XS, Space::XS);
             for &(label, query) in group {
-                if c::filter_chip(
+                let chip = c::filter_chip(
                     ui,
                     label,
                     view.model.filter.text == query
                         && view.model.filter.options == fs_query::parser::Options::default(),
-                )
-                .clicked()
+                );
+                if chip.clicked()
+                    || view.control_slot(
+                        ui,
+                        Panel::Volumes,
+                        slots,
+                        chip.rect,
+                        chip.rect.height() * 0.5,
+                    )
                 {
                     out.push(Op::Preset(query));
                 }
@@ -188,7 +217,6 @@ fn presets(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
 }
 
 fn status(ui: &mut Ui, s: &crate::i18n::Strings, c: &fs_macos::coordinator::IndexCoordinator) {
-    let p = palette(ui.ctx());
     let (label, tone) = match c.state {
         State::Live => (
             format!("{} {}", grouped(c.index.count()), s.items),
@@ -215,28 +243,6 @@ fn status(ui: &mut Ui, s: &crate::i18n::Strings, c: &fs_macos::coordinator::Inde
             Tone::Warning,
         );
         c::tooltip(badge, path.display().to_string());
-    }
-    if !c.scan_errors.is_empty() {
-        let button = c::pill(
-            ui,
-            format!("{} · {}", s.partial, grouped(c.scan_errors.len())),
-            false,
-        );
-        egui::Popup::menu(&button).show(|ui| {
-            ui.set_width(360.);
-            ScrollArea::vertical().max_height(150.).show_rows(
-                ui,
-                theme::ROW,
-                c.scan_errors.len(),
-                |ui, range| {
-                    for i in range {
-                        let (path, error) = &c.scan_errors[i];
-                        let text = format!("{} · {error}", path.display());
-                        c::tooltip(c::truncate_label(ui, &text, p.text), text);
-                    }
-                },
-            );
-        });
     }
 }
 

@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
 };
 
 #[derive(Clone)]
@@ -134,8 +133,10 @@ impl Timeline {
                             events.push(event);
                         }
                     }
-                    if ui_change || (ingested && listening.load(Ordering::Relaxed)) {
-                        ctx.request_repaint_after(Duration::from_millis(16));
+                    if (ui_change || (ingested && listening.load(Ordering::Relaxed)))
+                        && !ui_kit::macos::is_hidden()
+                    {
+                        ctx.request_repaint_after(crate::engine::BACKGROUND_REPAINT);
                     }
                 }
             })?;
@@ -179,7 +180,9 @@ impl Timeline {
                 let result = fs_events::export(&path, format, &rows)
                     .map(|()| rows.len())
                     .map_err(Into::into);
-                ctx.request_repaint();
+                if !ui_kit::macos::is_hidden() {
+                    ctx.request_repaint();
+                }
                 result
             },
         )?);

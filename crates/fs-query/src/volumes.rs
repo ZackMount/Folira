@@ -11,6 +11,13 @@ use std::{cmp::Ordering, collections::HashMap, ops::Range, sync::Arc};
 #[derive(Default)]
 pub struct VolumeSearch {
     sessions: HashMap<VolumeId, Search>,
+    recent: Vec<MergedOrder>,
+}
+struct MergedOrder {
+    column: SortColumn,
+    order: SortOrder,
+    sources: Vec<Source>,
+    root: Arc<Node>,
 }
 #[derive(Clone)]
 struct Source {
@@ -30,56 +37,71 @@ impl Source {
         }
     }
 }
-pub struct MergedRows {
-    sources: Vec<Source>,
-    column: SortColumn,
-    order: SortOrder,
+// Each merge level records one source bit per result and the rank at each
+// word boundary. Paging an older view never compares mutable names or paths.
+struct Word {
+    right: u64,
+    before: usize,
 }
-impl Default for MergedRows {
-    fn default() -> Self {
-        Self {
-            sources: vec![],
-            column: SortColumn::Name,
-            order: SortOrder::Asc,
+enum Node {
+    Leaf(Source),
+    Pair {
+        left: Arc<Node>,
+        right: Arc<Node>,
+        words: Vec<Word>,
+        len: usize,
+    },
+}
+impl Node {
+    fn len(&self) -> usize {
+        match self {
+            Self::Leaf(source) => source.ids.len(),
+            Self::Pair { len, .. } => *len,
+        }
+    }
+    fn at(&self, i: usize) -> Key {
+        match self {
+            Self::Leaf(source) => source.at(i),
+            Self::Pair {
+                left, right, words, ..
+            } => {
+                let word = &words[i / 64];
+                let bit = 1u64 << (i % 64);
+                let rank = word.before + (word.right & (bit - 1)).count_ones() as usize;
+                if word.right & bit == 0 {
+                    left.at(i - rank)
+                } else {
+                    right.at(rank)
+                }
+            }
         }
     }
 }
-struct Cursor<'a> {
-    source: Source,
-    index: &'a VolumeIndex,
-    range: Range<usize>,
-}
 struct Merge<'a> {
-    cursors: Vec<Cursor<'a>>,
+    indices: HashMap<VolumeId, &'a VolumeIndex>,
     column: SortColumn,
     order: SortOrder,
     left: Vec<u8>,
     right: Vec<u8>,
+    generation: &'a Generation,
+    ticket: u64,
 }
 impl Merge<'_> {
-    fn compare(&mut self, first: usize, row_a: usize, second: usize, row_b: usize) -> Ordering {
-        if first == second {
-            return row_a.cmp(&row_b);
-        }
-        let a = &self.cursors[first];
-        let b = &self.cursors[second];
-        let left = a.source.at(row_a);
-        let right = b.source.at(row_b);
-        let (id_a, id_b) = (left.entry, right.entry);
+    fn compare(&mut self, left: Key, right: Key) -> Ordering {
+        let a = self.indices[&left.volume];
+        let b = self.indices[&right.volume];
+        let (x, y) = (left.entry, right.entry);
         let cmp = match self.column {
-            SortColumn::Name => a.index.lower(id_a).cmp(b.index.lower(id_b)),
+            SortColumn::Name => a.lower(x).cmp(b.lower(y)),
             SortColumn::Path => {
-                a.index.write_path(id_a, true, &mut self.left);
-                b.index.write_path(id_b, true, &mut self.right);
+                a.write_path(x, true, &mut self.left);
+                b.write_path(y, true, &mut self.right);
                 self.left.cmp(&self.right)
             }
-            SortColumn::Extension => a
-                .index
-                .extension(a.index.ext(id_a))
-                .cmp(b.index.extension(b.index.ext(id_b))),
-            SortColumn::LogicalSize => a.index.logical(id_a).cmp(&b.index.logical(id_b)),
-            SortColumn::AllocSize => a.index.allocated(id_a).cmp(&b.index.allocated(id_b)),
-            SortColumn::Modified => a.index.modified(id_a).cmp(&b.index.modified(id_b)),
+            SortColumn::Extension => a.extension(a.ext(x)).cmp(b.extension(b.ext(y))),
+            SortColumn::LogicalSize => a.logical(x).cmp(&b.logical(y)),
+            SortColumn::AllocSize => a.allocated(x).cmp(&b.allocated(y)),
+            SortColumn::Modified => a.modified(x).cmp(&b.modified(y)),
         };
         let ordered = if self.order == SortOrder::Asc {
             cmp
@@ -88,120 +110,67 @@ impl Merge<'_> {
         };
         ordered.then_with(|| left.volume.cmp(&right.volume))
     }
-    fn seek(&mut self, mut skip: usize) {
-        // Partition every sorted slice at a pivot from the widest remaining slice.
-        // Discard a whole prefix or suffix each round. A volume tie-break gives
-        // equal-sized files an unambiguous rank without changing local order.
-        let mut cuts = vec![0; self.cursors.len()];
-        while skip > 0 {
-            let pivot = (0..self.cursors.len())
-                .max_by_key(|&i| self.cursors[i].range.len())
-                .expect("nonempty page");
-            let r = &self.cursors[pivot].range;
-            let mid = r.start + r.len() / 2;
-            let mut below = 0;
-            for (i, cut) in cuts.iter_mut().enumerate() {
-                let range = self.cursors[i].range.clone();
-                let (mut lo, mut hi) = (range.start, range.end);
-                while lo < hi {
-                    let m = lo + (hi - lo) / 2;
-                    if self.compare(i, m, pivot, mid).is_lt() {
-                        lo = m + 1;
-                    } else {
-                        hi = m;
-                    }
-                }
-                *cut = lo;
-                below += lo - range.start;
+    fn build(&mut self, sources: &[Source]) -> Result<Arc<Node>, Cancelled> {
+        if let [only] = sources {
+            return Ok(Arc::new(Node::Leaf(only.clone())));
+        }
+        let (a, b) = sources.split_at(sources.len() / 2);
+        let left = self.build(a)?;
+        let right = self.build(b)?;
+        let len = left.len() + right.len();
+        let mut words = Vec::with_capacity(len.div_ceil(64));
+        let (mut x, mut y) = (0, 0);
+        for start in (0..len).step_by(64) {
+            if start % 8192 == 0 {
+                self.generation.check(self.ticket)?;
             }
-            if below <= skip {
-                for (cursor, &cut) in self.cursors.iter_mut().zip(&cuts) {
-                    cursor.range.start = cut;
-                }
-                if below == skip {
-                    break;
-                }
-                self.cursors[pivot].range.start += 1;
-                skip -= below + 1;
-            } else {
-                for (cursor, &cut) in self.cursors.iter_mut().zip(&cuts) {
-                    cursor.range.end = cut;
+            let mut word = Word {
+                right: 0,
+                before: y,
+            };
+            for bit in 0..(len - start).min(64) {
+                if x == left.len()
+                    || y < right.len() && self.compare(left.at(x), right.at(y)).is_gt()
+                {
+                    word.right |= 1 << bit;
+                    y += 1;
+                } else {
+                    x += 1;
                 }
             }
+            words.push(word);
         }
-        // Suffixes excluded during rank selection still follow the requested row.
-        for cursor in &mut self.cursors {
-            cursor.range.end = cursor.source.ids.len();
-        }
+        Ok(Arc::new(Node::Pair {
+            left,
+            right,
+            words,
+            len,
+        }))
     }
 }
-impl Iterator for Merge<'_> {
-    type Item = Key;
-    fn next(&mut self) -> Option<Key> {
-        let mut best: Option<usize> = None;
-        for i in 0..self.cursors.len() {
-            if self.cursors[i].range.is_empty() {
-                continue;
-            }
-            if best.is_none_or(|j| {
-                self.compare(
-                    i,
-                    self.cursors[i].range.start,
-                    j,
-                    self.cursors[j].range.start,
-                )
-                .is_lt()
-            }) {
-                best = Some(i);
-            }
-        }
-        let cursor = &mut self.cursors[best?];
-        let row = cursor.range.next()?;
-        Some(cursor.source.at(row))
-    }
+#[derive(Default)]
+pub struct MergedRows {
+    root: Option<Arc<Node>>,
 }
 impl MergedRows {
     #[must_use]
-    pub fn requires_comparison(&self) -> bool {
-        self.sources.len() > 1
-    }
-    #[must_use]
     pub fn len(&self) -> usize {
-        self.sources.iter().map(|s| s.ids.len()).sum()
+        self.root.as_ref().map_or(0, |r| r.len())
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.sources.iter().all(|s| s.ids.is_empty())
+        self.len() == 0
     }
-    /// For merged volumes supply the original revisions. Single-volume pages only
-    /// slice the shared IDs and let the caller resolve live entries.
+    /// # Panics
+    /// A nonempty page must have a merge root.
     pub fn page<'a, F: Fn(VolumeId) -> &'a VolumeIndex>(
         &self,
         range: Range<usize>,
-        index: F,
-    ) -> impl Iterator<Item = Key> + 'a + use<'a, F> {
-        let cursors = self
-            .sources
-            .iter()
-            .map(|s| Cursor {
-                source: s.clone(),
-                index: index(s.volume),
-                range: 0..s.ids.len(),
-            })
-            .collect();
-        let mut merge = Merge {
-            cursors,
-            column: self.column,
-            order: self.order,
-            left: vec![],
-            right: vec![],
-        };
-        if let [only] = merge.cursors.as_mut_slice() {
-            only.range.start = range.start;
-        } else if !range.is_empty() {
-            merge.seek(range.start);
-        }
-        merge.take(range.len())
+        _index: F,
+    ) -> impl Iterator<Item = Key> + use<F> {
+        let root = self.root.clone();
+        let end = range.end.min(self.len());
+        (range.start..end).map(move |i| root.as_ref().expect("nonempty page").at(i))
     }
 }
 impl VolumeSearch {
@@ -218,8 +187,10 @@ impl VolumeSearch {
     ) -> Result<MergedRows, Cancelled> {
         generation.check(ticket)?;
         let mut sources = vec![];
+        let mut volumes = HashMap::new();
         for index in indices {
             let volume = index.volume.id;
+            volumes.insert(volume, index);
             let (ids, reverse) = match self
                 .sessions
                 .entry(volume)
@@ -237,11 +208,58 @@ impl VolumeSearch {
         }
         self.sessions
             .retain(|id, _| sources.iter().any(|s| s.volume == *id));
-        Ok(MergedRows {
-            sources,
-            column,
-            order,
-        })
+        // A cached per-volume permutation has stable Arc identity. Reuse the
+        // interleaving only when every source (including direction) still matches.
+        self.recent.retain(|entry| {
+            entry.sources.len() == sources.len()
+                && entry
+                    .sources
+                    .iter()
+                    .zip(&sources)
+                    .all(|(a, b)| a.volume == b.volume)
+        });
+        let root = match sources.as_slice() {
+            [] => None,
+            [only] => Some(Arc::new(Node::Leaf(only.clone()))),
+            _ => {
+                let hit = self.recent.iter().position(|entry| {
+                    entry.column == column
+                        && entry.order == order
+                        && entry
+                            .sources
+                            .iter()
+                            .zip(&sources)
+                            .all(|(a, b)| a.reverse == b.reverse && Arc::ptr_eq(&a.ids, &b.ids))
+                });
+                let root = if let Some(i) = hit {
+                    self.recent.remove(i).root
+                } else {
+                    Merge {
+                        indices: volumes,
+                        column,
+                        order,
+                        left: vec![],
+                        right: vec![],
+                        generation,
+                        ticket,
+                    }
+                    .build(&sources)?
+                };
+                self.recent
+                    .retain(|entry| entry.column != column || entry.order != order);
+                self.recent.push(MergedOrder {
+                    column,
+                    order,
+                    sources,
+                    root: root.clone(),
+                });
+                if self.recent.len() > 2 {
+                    self.recent.remove(0);
+                }
+                Some(root)
+            }
+        };
+        Ok(MergedRows { root })
     }
     /// # Errors
     /// Returns cancellation before publishing any partial result.

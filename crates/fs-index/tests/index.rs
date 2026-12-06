@@ -268,6 +268,7 @@ fn allocation_escape_values_and_signed_dates_round_trip() -> Result<()> {
             format!("item-{i}").as_bytes(),
             Metadata {
                 allocated,
+                logical: allocated + 1,
                 created: -42,
                 modified: 1 << 40,
                 ..item(i as u64 + 2, F::empty())
@@ -282,5 +283,87 @@ fn allocation_escape_values_and_signed_dates_round_trip() -> Result<()> {
         assert_eq!(v.metadata(id), loaded.metadata(id));
     }
     check(&loaded);
+    Ok(())
+}
+
+#[test]
+fn churn_compacts_both_arenas_and_preserves_snapshot() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let dir = v.insert(Id::ROOT, b"Mixed", item(2, F::IS_DIR))?;
+    let keep = v.insert(dir, "Über.TXT".as_bytes(), item(3, F::empty()))?;
+    let moving = v.insert(dir, b"moving", item(4, F::empty()))?;
+    for i in 0..24_000 {
+        let name = format!("{}-{i}.LOG", "Ab".repeat(100));
+        let id = v.insert(dir, name.as_bytes(), item(5, F::empty()))?;
+        v.remove(id);
+        v.move_entry(moving, dir, name.as_bytes())?;
+    }
+    let (lower, originals) = v.name_bytes();
+    assert!(lower < 4_200_000 && originals < 4_200_000);
+    v.defer_compaction();
+    for i in 0..22_000 {
+        let name = format!("{}-{i}.LOG", "Ab".repeat(100));
+        v.move_entry(moving, dir, name.as_bytes())?;
+    }
+    let replacement = v.pending_compaction().expect("deferred arena reclamation");
+    drop(v.install_compaction(replacement));
+    assert!(v.pending_compaction().is_none());
+    assert!(v.name_bytes().0 < 512 && v.name_bytes().1 < 512);
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("churn.idx");
+    v.save(&path)?;
+    let loaded = VolumeIndex::load(volume(), &path)?;
+    for index in [&v, &loaded] {
+        assert_eq!(index.child(dir, "Über.TXT".as_bytes()), Some(keep));
+        assert_eq!(index.lower(keep), "über.txt".as_bytes());
+        let mut full = vec![];
+        index.write_path(keep, false, &mut full);
+        assert_eq!(full, "/测试/Mixed/Über.TXT".as_bytes());
+        assert_eq!(index.name(moving), v.name(moving));
+        check(index);
+    }
+    Ok(())
+}
+#[test]
+fn bounded_cache_and_batched_sibling_rollups() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let dir = v.insert(Id::ROOT, b"dir", item(2, F::IS_DIR))?;
+    let before = v.revision().1;
+    v.edit_batch(|index| -> std::io::Result<()> {
+        for n in 0..512 {
+            index.insert(dir, n.to_string().as_bytes(), item(n + 3, F::empty()))?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(v.revision().1, before + 1);
+    check(&v);
+    let saved = v.sorted(Col::Name, Order::Asc);
+    v.sorted(Col::Modified, Order::Asc);
+    v.sorted(Col::AllocSize, Order::Asc);
+    assert!(v.cached(Col::Name, Order::Asc).is_none());
+    assert_eq!(saved.len(), 514);
+    let ids: Vec<_> = v.children(dir).collect();
+    v.edit_batch(|index| {
+        for id in ids {
+            index.remove(id);
+        }
+    });
+    assert_eq!(v.totals(Id::ROOT).files, 0);
+    check(&v);
+    Ok(())
+}
+
+#[test]
+fn rekey_directory_updates_inode_without_disturbing_children_or_rollups() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let dir = v.insert(Id::ROOT, b"Users", item(999_999, F::IS_DIR))?;
+    let child = v.insert(dir, b"doc.txt", item(50, F::empty()))?;
+    let before = v.totals(Id::ROOT);
+    v.rekey_directory(dir, item(18_471, F::IS_DIR | F::DATA_DEVICE));
+    assert_eq!(v.metadata(dir).inode, 18_471);
+    assert!(v.flags(dir).contains(F::DATA_DEVICE));
+    assert_eq!(v.child(dir, b"doc.txt"), Some(child));
+    assert_eq!(v.totals(Id::ROOT), before);
+    check(&v);
     Ok(())
 }

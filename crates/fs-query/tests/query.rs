@@ -449,3 +449,49 @@ fn bash_wildcard_globs_match_filenames_and_paths() -> Result<()> {
     assert_eq!(hl.ranges(name, false), [] as [std::ops::Range<usize>; 0]);
     Ok(())
 }
+
+#[test]
+fn published_pages_keep_their_order_across_mutation() -> Result<()> {
+    use fs_query::volumes::VolumeSearch;
+    let a = fixture()?;
+    let mut b = fixture()?;
+    b.volume.id = VolumeId(2);
+    let mut search = VolumeSearch::default();
+    let generation = Generation::default();
+    let query = parse("")?;
+    let old = search.prepare(
+        [&a, &b],
+        &query,
+        SortColumn::LogicalSize,
+        SortOrder::Desc,
+        &generation,
+        generation.next(),
+    )?;
+    let before: Vec<_> = old
+        .page(0..old.len(), |_| {
+            panic!("published order must not read live keys")
+        })
+        .collect();
+    let removed = b.children(Id::ROOT).next().unwrap();
+    b.remove(removed);
+    assert_eq!(
+        old.page(0..old.len(), |_| panic!("stale page read a deleted slot"))
+            .collect::<Vec<_>>(),
+        before
+    );
+    let fresh = search.prepare(
+        [&a, &b],
+        &query,
+        SortColumn::LogicalSize,
+        SortOrder::Desc,
+        &generation,
+        generation.next(),
+    )?;
+    assert!(fresh.len() < old.len());
+    assert!(
+        fresh
+            .page(0..fresh.len(), |_| &a)
+            .all(|key| key.volume != b.volume.id || b.live(key.entry))
+    );
+    Ok(())
+}

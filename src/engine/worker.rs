@@ -1,0 +1,308 @@
+use super::{
+    Arc, Atomic, Duration, Instant, MOUNT_POLL_INTERVAL, Notice, Ordering, Projection, Receiver,
+    Refresh, Result, Rows, Task, Worker, json, mounts_changed, parser,
+};
+#[derive(Default, Clone, Copy)]
+struct Cycle(u8);
+impl Cycle {
+    const QUERY: u8 = 1;
+    const DISK: u8 = 2;
+    const PUMP: u8 = 4;
+    const MOUNTS: u8 = 8;
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+    fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+}
+impl Worker {
+    pub(super) fn notify(&self, n: Notice) {
+        if self.send.send(n).is_err() {
+            eprintln!("desktop receiver closed");
+        }
+        if self.ui_visible.load(Atomic::Acquire) {
+            self.ctx
+                .request_repaint_after(crate::engine::BACKGROUND_REPAINT);
+        }
+    }
+    fn discover_mounts(&mut self) {
+        let mounts = if self.roots.is_empty() {
+            fs_macos::volumes::mounted()
+        } else {
+            self.roots
+                .iter()
+                .map(|p| fs_macos::volumes::inspect(p))
+                .collect()
+        };
+        match mounts {
+            Ok(list) => {
+                let changed = self
+                    .last_mounts
+                    .as_deref()
+                    .is_none_or(|prev| mounts_changed(prev, &list));
+                if changed {
+                    self.last_mounts = Some(list.clone());
+                    self.notify(Notice::Mounts(Ok(list)));
+                }
+            }
+            Err(err) => {
+                self.last_mounts = None;
+                self.notify(Notice::Mounts(Err(err)));
+            }
+        }
+    }
+    fn next_wait(
+        visible: bool,
+        pump_more: bool,
+        discovery: Option<Instant>,
+        search_refresh: &Refresh,
+        disk_refresh: &Refresh,
+    ) -> Option<Duration> {
+        if pump_more {
+            return Some(Duration::from_millis(16));
+        }
+        if !visible {
+            // Hidden in menu bar: block with zero timer wakeups until FSEvents, mount
+            // change, unhide, or shutdown arrives.
+            return None;
+        }
+        let now = Instant::now();
+        let mut soonest = discovery.map_or(Duration::ZERO, |last| {
+            MOUNT_POLL_INTERVAL.saturating_sub(now.duration_since(last))
+        });
+        for rem in [search_refresh.remaining(now), disk_refresh.remaining(now)]
+            .into_iter()
+            .flatten()
+        {
+            soonest = soonest.min(rem);
+        }
+        Some(soonest)
+    }
+    fn handle_task(
+        &mut self,
+        task: Task,
+        discovery: Option<Instant>,
+        search_refresh: &Refresh,
+        disk_refresh: &Refresh,
+        cycle: &mut Cycle,
+    ) -> bool {
+        match task {
+            #[cfg(test)]
+            Task::Gap(id, queued) => {
+                self.inject_gap(id);
+                queued.send(()).expect("test waiting for dispatch");
+            }
+            #[cfg(test)]
+            Task::CheckpointDue(id) => self.activity.checkpoint_due(id),
+            Task::Stop => return false,
+            Task::Wake => cycle.set(Cycle::PUMP),
+            Task::RefreshMounts => cycle.set(Cycle::MOUNTS),
+            Task::Visible(now_visible) => {
+                if now_visible {
+                    cycle.set(Cycle::PUMP);
+                    if search_refresh.dirty {
+                        cycle.set(Cycle::QUERY);
+                    }
+                    if disk_refresh.dirty {
+                        cycle.set(Cycle::DISK);
+                    }
+                    if discovery.is_some_and(|last| last.elapsed() >= Duration::from_secs(5)) {
+                        cycle.set(Cycle::MOUNTS);
+                    }
+                }
+            }
+            Task::Query(f, t) => {
+                self.filter = f;
+                self.ticket = t;
+                cycle.set(Cycle::QUERY);
+            }
+            Task::Disk(r) => {
+                self.disk = r;
+                cycle.set(Cycle::DISK);
+            }
+            Task::Remove(id) => {
+                self.activity.remove(id);
+                let mut c = self.catalog.write().expect("catalog");
+                let removed = c.volumes.remove(&id);
+                c.epoch += 1;
+                c.rows_pending = true;
+                drop(c);
+                drop(removed);
+                cycle.set(Cycle::QUERY | Cycle::DISK);
+            }
+            Task::Load(_, progress, _) if progress.cancelled.load(Atomic::Relaxed) => (),
+            Task::Load(id, _, Err(e)) => self.notify(Notice::Failed(id, format!("{e:#}"))),
+            Task::Load(id, _, Ok(mut v)) => {
+                v.coordinator.index.defer_compaction();
+                let cold = v.cold;
+                self.activity.install(id, &v);
+                self.log
+                    .info(|| json!({"event":"state","volume":id.0,"state":"CatchingUp"}));
+                let reason = v.coordinator.discarded.clone();
+                {
+                    let mut c = self.catalog.write().expect("catalog");
+                    let old = c.volumes.insert(id, *v);
+                    c.epoch += 1;
+                    c.rows_pending = true;
+                    drop(c);
+                    drop(old);
+                }
+                if cold && let Err(e) = self.checkpoint(id, "initial") {
+                    self.failure(id, &e);
+                }
+                self.notify(Notice::Loaded(id, reason));
+                cycle.set(Cycle::PUMP | Cycle::QUERY | Cycle::DISK);
+            }
+        }
+        true
+    }
+    pub(super) fn run(mut self, rx: &Receiver<Task>) -> Result<()> {
+        let mut discovery: Option<Instant> = None;
+        let mut disk_refresh = Refresh::default();
+        let mut search_refresh = Refresh::default();
+        let mut pump_more = false;
+        loop {
+            let visible = self.ui_visible.load(Atomic::Acquire);
+            if discovery.is_none()
+                || (visible && discovery.is_some_and(|last| last.elapsed() >= MOUNT_POLL_INTERVAL))
+            {
+                discovery = Some(Instant::now());
+                self.discover_mounts();
+            }
+            let wait = Self::next_wait(
+                visible,
+                pump_more,
+                discovery,
+                &search_refresh,
+                &disk_refresh,
+            );
+            let wait = wait
+                .into_iter()
+                .chain(self.activity.delay(Instant::now()))
+                .min();
+            let first = match wait {
+                Some(timeout) => match rx.recv_timeout(timeout) {
+                    Ok(t) => Some(t),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return self.stop(),
+                },
+                None => match rx.recv() {
+                    Ok(t) => Some(t),
+                    Err(_) => return self.stop(),
+                },
+            };
+            let mut cycle = Cycle(if pump_more { Cycle::PUMP } else { 0 });
+            for task in first.into_iter().chain(rx.try_iter()) {
+                if !self.handle_task(task, discovery, &search_refresh, &disk_refresh, &mut cycle) {
+                    return self.stop();
+                }
+            }
+            if cycle.has(Cycle::MOUNTS) {
+                discovery = Some(Instant::now());
+                self.discover_mounts();
+            }
+            if cycle.has(Cycle::PUMP) {
+                self.wake_pending.store(false, Atomic::Release);
+            }
+            pump_more = self.pump(&mut search_refresh, &mut disk_refresh);
+            let want_query = cycle.has(Cycle::QUERY);
+            let want_disk = cycle.has(Cycle::DISK);
+            search_refresh.dirty |= want_query;
+            disk_refresh.dirty |= want_disk;
+            if !self.ui_visible.load(Atomic::Acquire) {
+                continue;
+            }
+            let run_search = search_refresh.due(Instant::now(), want_query);
+            if run_search && self.search() {
+                search_refresh.published(Instant::now());
+            }
+            let project = self.ui_visible.load(Atomic::Acquire)
+                && disk_refresh.due(Instant::now(), want_disk);
+            if project {
+                self.project();
+                disk_refresh.published(Instant::now());
+            }
+            if self.ui_visible.load(Atomic::Acquire) && (run_search || project) {
+                if want_query || want_disk {
+                    self.ctx.request_repaint();
+                } else {
+                    self.ctx
+                        .request_repaint_after(crate::engine::BACKGROUND_REPAINT);
+                }
+            }
+        }
+    }
+    fn search(&mut self) -> bool {
+        self.metrics.searches.fetch_add(1, Atomic::Relaxed);
+        let start = Instant::now();
+        let result = parser::parse_with(&self.filter.text, self.filter.options);
+        self.query = result.as_ref().map_or_else(|_| None, |q| Some(q.clone()));
+        let mut highlights = parser::Highlights::default();
+        let (rows, error) = match result {
+            Err(e) => (Rows::default(), Some(e)),
+            Ok(query) => {
+                let c = self.catalog.read().expect("catalog");
+                let indices: Vec<_> = c
+                    .volumes
+                    .iter()
+                    .filter(|(id, _)| self.filter.enabled.contains(id))
+                    .map(|(_, v)| v.index())
+                    .collect();
+                match query.highlights() {
+                    Ok(h) => highlights = h,
+                    Err(e) => self.notify(Notice::Error(e.to_string())),
+                }
+                let col = self.filter.column;
+                let order = self.filter.order;
+                let g = &self.generation;
+                let ticket = self.ticket;
+                let Ok(rows) = self.multi.prepare(indices, &query, col, order, g, ticket) else {
+                    return false;
+                };
+                (rows, None)
+            }
+        };
+        if self.generation.check(self.ticket).is_err() {
+            return false;
+        }
+        let mut c = self.catalog.write().expect("catalog");
+        let old = std::mem::replace(&mut c.rows, rows);
+        c.rows_pending = false;
+        let old_highlights = std::mem::replace(&mut c.highlights, highlights);
+        c.query_error = error;
+        c.elapsed = start.elapsed();
+        c.ticket = self.ticket;
+        drop(c);
+        drop((old, old_highlights));
+        self.log
+            .debug(|| json!({"event":"search","elapsed_us":start.elapsed().as_micros()}));
+        true
+    }
+    fn project(&mut self) {
+        self.metrics.projects.fetch_add(1, Atomic::Relaxed);
+        let c = self.catalog.read().expect("catalog");
+        let next = if let Some(r) = &self.disk
+            && let Some(v) = c.index(r.volume)
+            && v.revision().0 == r.instance
+            && r.root.current(v)
+            && v.is_dir(r.root.id)
+        {
+            let mut next = if c.disk.revision.is_some_and(|rev| rev.0 == r.instance) {
+                (*c.disk).clone()
+            } else {
+                self.order = Ordering::default();
+                Projection::default()
+            };
+            next.build(v, r, &mut self.order);
+            next
+        } else {
+            self.order = Ordering::default();
+            Projection::default()
+        };
+        drop(c);
+        let next = Arc::new(next);
+        let old = std::mem::replace(&mut self.catalog.write().expect("catalog").disk, next);
+        drop(old);
+    }
+}

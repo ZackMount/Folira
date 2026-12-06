@@ -221,6 +221,9 @@ impl App {
                 crate::updater::ui::UpdateAction::Dismiss => close = true,
             }
         }
+        if action.is_none() {
+            action = confirm_enter_action(ctx, kind);
+        }
         if action.is_some() {
             self.overlays.after = action;
             close = true;
@@ -242,6 +245,21 @@ impl App {
                 self.dispatch(ctx, a);
             }
         }
+    }
+}
+
+fn confirm_enter_action(ctx: &Context, kind: Kind) -> Option<Action> {
+    if !matches!(kind, Kind::Trash | Kind::Deep | Kind::Share) || ctx.wants_keyboard_input() {
+        return None;
+    }
+    if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+        return None;
+    }
+    match kind {
+        Kind::Trash => Some(Action::Browse(Op::Confirm)),
+        Kind::Deep => Some(Action::Browse(Op::Event(events::Action::Authorize))),
+        Kind::Share => Some(Action::Browse(Op::Share(sharing::Action::Confirm))),
+        Kind::Drawer | Kind::Update => None,
     }
 }
 

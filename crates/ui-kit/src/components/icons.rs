@@ -30,6 +30,7 @@ pub enum Icon {
     Dock,
     Check,
     Globe,
+    ChevronLeft,
     ChevronRight,
     ChevronDown,
     ChevronUp,
@@ -47,7 +48,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Search,
         Self::Grid,
         Self::Stack,
@@ -67,6 +68,7 @@ impl Icon {
         Self::Dock,
         Self::Check,
         Self::Globe,
+        Self::ChevronLeft,
         Self::ChevronRight,
         Self::ChevronDown,
         Self::ChevronUp,
@@ -106,6 +108,7 @@ impl Icon {
             Self::Dock => "arrow.down.backward.square",
             Self::Check => "checkmark.circle",
             Self::Globe => "globe",
+            Self::ChevronLeft => "chevron.left",
             Self::ChevronRight => "chevron.right",
             Self::ChevronDown => "chevron.down",
             Self::ChevronUp => "chevron.up",

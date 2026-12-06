@@ -1,7 +1,11 @@
+use super::{control_slot_with, control_text_slot_with};
 use crate::{
-    app::events::{Action, Monitor},
+    app::{
+        events::{Action, Monitor},
+        navigation::{ControlSlots, EVENTS_PAGE_ROWS_KEY, PanelFocus, panel_control_slots_key},
+    },
     browser::{Op, grouped},
-    commands::Command,
+    commands::{Command, Panel},
     i18n::Strings,
 };
 use egui::{Align, Id, Mesh, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, Ui, pos2, vec2};
@@ -21,6 +25,7 @@ pub struct View<'a> {
     pub drops: u64,
     pub exporting: bool,
     pub strings: &'static Strings,
+    pub focused: bool,
 }
 fn send(out: &mut Vec<Op>, action: Action) {
     out.push(Op::Event(action));
@@ -187,9 +192,15 @@ fn spark(ui: &mut Ui, store: &EventStore, strings: &Strings) {
 }
 
 impl View<'_> {
-    pub fn show(&self, ui: &mut Ui, out: &mut Vec<Op>) {
+    pub fn show(&self, ui: &mut Ui, focus: PanelFocus, out: &mut Vec<Op>) {
         let s = self.strings;
         let Some(store) = self.store else {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    panel_control_slots_key(Panel::Events),
+                    ControlSlots::default(),
+                );
+            });
             c::empty_state(ui, c::Icon::Pulse, s.events, s.updating, None);
             if self.monitor.active()
                 && !self.monitor.stopping
@@ -221,14 +232,14 @@ impl View<'_> {
                     ui.allocate_ui_with_layout(
                         vec2(ui.available_width(), 88.),
                         egui::Layout::top_down(Align::Min),
-                        |ui| self.controls(ui, store, out),
+                        |ui| self.controls(ui, store, focus, out),
                     );
                 });
             } else {
                 c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
                     spark(ui, store, s);
                 });
-                self.controls(ui, store, out);
+                self.controls(ui, store, focus, out);
             }
         });
         ui.separator();
@@ -244,11 +255,14 @@ impl View<'_> {
         }
         self.table(ui, store, out);
     }
-    fn controls(&self, ui: &mut Ui, store: &EventStore, out: &mut Vec<Op>) {
+    fn controls(&self, ui: &mut Ui, store: &EventStore, focus: PanelFocus, out: &mut Vec<Op>) {
         let s = self.strings;
+        let mut slots = ControlSlots::default();
         ui.spacing_mut().item_spacing.x = Space::XS;
-        self.toolbar(ui, store, out);
-        self.filters(ui, out);
+        self.toolbar(ui, store, focus, &mut slots, out);
+        self.filters(ui, focus, &mut slots, out);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Events), slots));
         ui.horizontal_wrapped(|ui| {
             c::caption(
                 ui,
@@ -283,43 +297,55 @@ impl View<'_> {
             }
         });
     }
-    fn toolbar(&self, ui: &mut Ui, store: &EventStore, out: &mut Vec<Op>) {
+    fn toolbar(
+        &self,
+        ui: &mut Ui,
+        store: &EventStore,
+        focus: PanelFocus,
+        slots: &mut ControlSlots,
+        out: &mut Vec<Op>,
+    ) {
         let s = self.strings;
         let m = self.monitor;
+        let slot = |ui: &Ui, slots: &mut ControlSlots, rect: Rect, r: f32| {
+            control_slot_with(ui, focus, Panel::Events, slots, rect, r)
+        };
         ui.horizontal_wrapped(|ui| {
-            if pill(
+            let pause_res = pill(
                 ui,
                 if store.paused() { s.resume } else { s.pause },
                 store.paused(),
-            )
-            .clicked()
-            {
+            );
+            if pause_res.clicked() || slot(ui, slots, pause_res.rect, theme::BUTTON / 2.) {
                 send(out, Action::Run(Command::EventPause));
             }
-            if pill(ui, s.follow, m.follow).clicked() {
+            let follow_res = pill(ui, s.follow, m.follow);
+            if follow_res.clicked() || slot(ui, slots, follow_res.rect, theme::BUTTON / 2.) {
                 send(out, Action::Run(Command::EventFollow));
             }
-            if c::tooltip(c::secondary(ui, s.clear), s.clear_events).clicked() {
+            let clear_res = c::tooltip(c::secondary(ui, s.clear), s.clear_events);
+            if clear_res.clicked() || slot(ui, slots, clear_res.rect, theme::Radius::CONTROL) {
                 send(out, Action::Run(Command::EventClear));
             }
+            let export_on = !self.exporting && m.invalid.is_none();
             for (label, cmd) in [
                 (s.export_csv, Command::ExportCsv),
                 (s.export_json, Command::ExportJson),
             ] {
-                if c::button(
+                let res = c::button(
                     ui,
                     label,
                     c::ButtonSpec {
-                        enabled: !self.exporting && m.invalid.is_none(),
+                        enabled: export_on,
                         ..Default::default()
                     },
-                )
-                .clicked()
+                );
+                if res.clicked() || (slot(ui, slots, res.rect, theme::Radius::CONTROL) && export_on)
                 {
                     send(out, Action::Run(cmd));
                 }
             }
-            if c::button(
+            let deep_res = c::button(
                 ui,
                 if m.active() { s.stop_io } else { s.deep_short },
                 c::ButtonSpec {
@@ -331,30 +357,28 @@ impl View<'_> {
                     enabled: !m.stopping,
                     ..Default::default()
                 },
-            )
-            .clicked()
+            );
+            if deep_res.clicked()
+                || (slot(ui, slots, deep_res.rect, theme::Radius::CONTROL) && !m.stopping)
             {
                 send(out, Action::Run(Command::Deep));
             }
             if m.active() {
-                c::badge(
-                    ui,
-                    if m.stopping {
-                        s.stopping
-                    } else if m.running() {
-                        s.io_on
-                    } else {
-                        s.authorizing
-                    },
-                    Tone::Warning,
-                );
+                let badge_label = if m.stopping {
+                    s.stopping
+                } else if m.running() {
+                    s.io_on
+                } else {
+                    s.authorizing
+                };
+                c::badge(ui, badge_label, Tone::Warning);
             }
         });
     }
     fn deep_controls(&self) -> bool {
         self.monitor.active() || self.monitor.stats.tracer.load(Relaxed) != 0
     }
-    fn filters(&self, ui: &mut Ui, out: &mut Vec<Op>) {
+    fn filters(&self, ui: &mut Ui, focus: PanelFocus, slots: &mut ControlSlots, out: &mut Vec<Op>) {
         let s = self.strings;
         let mut f = self.monitor.criteria.clone();
         ui.horizontal_wrapped(|ui| {
@@ -363,12 +387,31 @@ impl View<'_> {
                 (Source::Journal, "FSEvents"),
                 (Source::Deep, "fs_usage"),
             ];
-            c::segmented(
-                ui,
-                &mut f.source,
-                &options[..if self.deep_controls() { 3 } else { 2 }],
+            let shown = &options[..if self.deep_controls() { 3 } else { 2 }];
+            let seg_start = ui.cursor().min;
+            c::segmented(ui, &mut f.source, shown);
+            let seg_rect = Rect::from_min_max(
+                seg_start,
+                pos2(
+                    ui.cursor().left() - ui.spacing().item_spacing.x,
+                    seg_start.y + theme::BUTTON,
+                ),
             );
-            c::text_input(
+            if control_slot_with(
+                ui,
+                focus,
+                Panel::Events,
+                slots,
+                seg_rect,
+                theme::Radius::CONTROL,
+            ) {
+                let pos = shown
+                    .iter()
+                    .position(|(src, _)| *src == f.source)
+                    .unwrap_or(0);
+                f.source = shown[(pos + 1) % shown.len()].0;
+            }
+            let path_edit = c::text_input(
                 ui,
                 &mut f.path,
                 c::TextInputSpec {
@@ -379,11 +422,19 @@ impl View<'_> {
                     ..c::TextInputSpec::new("path-filter")
                 },
             );
-            if c::tooltip(c::mono_pill(ui, ".*", f.regex), s.regex).clicked() {
+            control_text_slot_with(ui, focus, Panel::Events, slots, &path_edit);
+            if self.monitor.focus_filter == crate::app::events::FilterFocus::Focus {
+                path_edit.request_focus();
+                send(out, Action::FilterFocused);
+            }
+            let rx = c::tooltip(c::mono_pill(ui, ".*", f.regex), s.regex);
+            if rx.clicked()
+                || control_slot_with(ui, focus, Panel::Events, slots, rx.rect, theme::BUTTON / 2.)
+            {
                 f.regex = !f.regex;
             }
             if self.deep_controls() {
-                c::text_input(
+                let proc_edit = c::text_input(
                     ui,
                     &mut f.process,
                     c::TextInputSpec {
@@ -393,47 +444,68 @@ impl View<'_> {
                         ..c::TextInputSpec::new("process-filter")
                     },
                 );
+                control_text_slot_with(ui, focus, Panel::Events, slots, &proc_edit);
             }
-            let filter = c::icon_button(ui, c::Icon::Filter, s.event_type, f.mask != 0);
-            egui::Popup::menu(&filter)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| {
-                    ui.set_width(300.);
-                    ui.horizontal_wrapped(|ui| {
-                        if pill(ui, s.all, f.mask == 0).clicked() {
-                            f.mask = 0;
-                        }
-                        for kind in Kind::ALL {
-                            if !self.deep_controls()
-                                && matches!(
-                                    kind,
-                                    Kind::IoRead
-                                        | Kind::IoWrite
-                                        | Kind::IoOpen
-                                        | Kind::IoClose
-                                        | Kind::IoStat
-                                        | Kind::IoFsync
-                                        | Kind::IoRename
-                                        | Kind::IoUnlink
-                                )
-                            {
-                                continue;
-                            }
-                            let label = match kind {
-                                Kind::IoRename => "rename",
-                                Kind::IoUnlink => "unlink",
-                                _ => title(s, kind),
-                            };
-                            if pill(ui, label, f.mask & kind.bit() != 0).clicked() {
-                                f.mask ^= kind.bit();
-                            }
-                        }
-                    });
-                });
+            self.event_type_filter(ui, focus, slots, &mut f.mask);
         });
         if f != self.monitor.criteria {
             send(out, Action::Filter(f));
         }
+    }
+    fn event_type_filter(
+        &self,
+        ui: &mut Ui,
+        focus: PanelFocus,
+        slots: &mut ControlSlots,
+        mask: &mut u32,
+    ) {
+        let s = self.strings;
+        let filter = c::icon_button(ui, c::Icon::Filter, s.event_type, *mask != 0);
+        if control_slot_with(
+            ui,
+            focus,
+            Panel::Events,
+            slots,
+            filter.rect,
+            theme::Radius::CONTROL,
+        ) {
+            egui::Popup::toggle_id(ui.ctx(), egui::Popup::default_response_id(&filter));
+        }
+        egui::Popup::menu(&filter)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(300.);
+                ui.horizontal_wrapped(|ui| {
+                    if pill(ui, s.all, *mask == 0).clicked() {
+                        *mask = 0;
+                    }
+                    for kind in Kind::ALL {
+                        if !self.deep_controls()
+                            && matches!(
+                                kind,
+                                Kind::IoRead
+                                    | Kind::IoWrite
+                                    | Kind::IoOpen
+                                    | Kind::IoClose
+                                    | Kind::IoStat
+                                    | Kind::IoFsync
+                                    | Kind::IoRename
+                                    | Kind::IoUnlink
+                            )
+                        {
+                            continue;
+                        }
+                        let label = match kind {
+                            Kind::IoRename => "rename",
+                            Kind::IoUnlink => "unlink",
+                            _ => title(s, kind),
+                        };
+                        if pill(ui, label, *mask & kind.bit() != 0).clicked() {
+                            *mask ^= kind.bit();
+                        }
+                    }
+                });
+            });
     }
     fn stats(&self, ui: &mut Ui) {
         let s = self.strings;
@@ -487,61 +559,117 @@ impl View<'_> {
         let avail_h = ui.available_height();
         let h_scroll = width > avail_w + 1.;
         let v_height = (avail_h - theme::HEADER - if h_scroll { 12. } else { 0. }).max(theme::ROW);
+        let h_id = ui.id().with("event-columns");
+        let h_rect_key = h_id.with("rect");
+        let prev_h_rect = ui.ctx().data(|d| d.get_temp::<Rect>(h_rect_key));
+        let shift_dx = super::shift_horiz_delta(ui.ctx(), prev_h_rect);
+        let mut h_area = ScrollArea::horizontal()
+            .id_salt(h_id)
+            .auto_shrink([false, false]);
+        if shift_dx.abs() > 0.1
+            && let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id))
+        {
+            h_area = h_area.horizontal_scroll_offset((st.offset.x + shift_dx).max(0.));
+        }
+        let h_out = h_area.show(ui, |ui| {
+            ui.set_min_width(width);
+            ui.spacing_mut().item_spacing.y = 0.;
+            let (r, _response) = ui.allocate_exact_size(vec2(width, theme::HEADER), Sense::hover());
+            c::table_header(ui, r);
+            for (idx, (rect, label)) in columns(r, deep)
+                .into_iter()
+                .take(if deep { 8 } else { 5 })
+                .zip([
+                    s.time,
+                    s.source,
+                    s.event_type,
+                    s.path,
+                    s.delta,
+                    s.process,
+                    s.requested,
+                    s.elapsed,
+                ])
+                .enumerate()
+            {
+                c::heading_cell(ui, rect, label, RIGHT_COL[idx]);
+            }
+            self.event_rows(ui, store, (width, v_height), deep, animate_from, out);
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
+    }
+    fn event_rows(
+        &self,
+        ui: &mut Ui,
+        store: &EventStore,
+        (width, v_height): (f32, f32),
+        deep: bool,
+        animate_from: u64,
+        out: &mut Vec<Op>,
+    ) {
         let total = store.len();
         let pad_rows = usize::from((total as f32 * theme::ROW) > v_height - theme::ROW);
-        ScrollArea::horizontal()
-            .id_salt("event-columns")
+        let follow = self.monitor.follow && !store.paused() && !egui::Popup::is_any_open(ui.ctx());
+        let v_id = ui.id().with("event-rows");
+        let v_metrics_key = v_id.with("metrics");
+        let (last_off, last_view) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(f32, f32)>(v_metrics_key))
+            .unwrap_or((0., v_height));
+        let mut v_area = ScrollArea::vertical()
+            .id_salt(v_id)
+            .max_height(v_height)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_min_width(width);
-                ui.spacing_mut().item_spacing.y = 0.;
-                let (r, _response) =
-                    ui.allocate_exact_size(vec2(width, theme::HEADER), Sense::hover());
-                c::table_header(ui, r);
-                for (idx, (rect, label)) in columns(r, deep)
-                    .into_iter()
-                    .take(if deep { 8 } else { 5 })
-                    .zip([
-                        s.time,
-                        s.source,
-                        s.event_type,
-                        s.path,
-                        s.delta,
-                        s.process,
-                        s.requested,
-                        s.elapsed,
-                    ])
-                    .enumerate()
-                {
-                    c::heading_cell(ui, rect, label, RIGHT_COL[idx]);
+            .stick_to_bottom(follow);
+        if let Some(target_row) = self.monitor.scroll_row {
+            let next = super::keep_row_visible(last_off, last_view, target_row, theme::ROW);
+            if (next - last_off).abs() > 0.5 {
+                v_area = v_area.vertical_scroll_offset(next);
+            }
+            send(out, Action::Scrolled);
+        }
+        let v_out = v_area.show_rows(ui, theme::ROW, total + pad_rows, |ui, range| {
+            for index in range {
+                if index >= total {
+                    if ui
+                        .allocate_exact_size(vec2(width, theme::ROW), Sense::click())
+                        .1
+                        .clicked()
+                    {
+                        send(out, Action::Select(None));
+                    }
+                    continue;
                 }
-                let follow =
-                    self.monitor.follow && !store.paused() && !egui::Popup::is_any_open(ui.ctx());
-                ScrollArea::vertical()
-                    .id_salt("event-rows")
-                    .max_height(v_height)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(follow)
-                    .show_rows(ui, theme::ROW, total + pad_rows, |ui, range| {
-                        for index in range {
-                            if index >= total {
-                                ui.allocate_exact_size(vec2(width, theme::ROW), Sense::hover());
-                                continue;
-                            }
-                            let (seq, event) = store.row(index);
-                            let spec = RowSpec {
-                                strings: s,
-                                seq,
-                                event,
-                                index,
-                                width,
-                                deep,
-                                is_new: seq > animate_from,
-                            };
-                            ui.push_id(seq, |ui| row(ui, spec, out));
+                let (seq, event) = store.row(index);
+                let spec = RowSpec {
+                    strings: self.strings,
+                    seq,
+                    event,
+                    index,
+                    width,
+                    deep,
+                    is_new: seq > animate_from,
+                    selection: if self.monitor.selected_seq == Some(seq) {
+                        if self.focused {
+                            RowSelection::Active
+                        } else {
+                            RowSelection::Muted
                         }
-                    });
-            });
+                    } else {
+                        RowSelection::None
+                    },
+                };
+                ui.push_id(seq, |ui| row(ui, spec, out));
+            }
+        });
+        let page_rows = ((v_out.inner_rect.height() / theme::ROW).floor() as usize).max(1);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                v_metrics_key,
+                (v_out.state.offset.y, v_out.inner_rect.height()),
+            );
+            d.insert_temp(Id::new(EVENTS_PAGE_ROWS_KEY), page_rows);
+        });
     }
 }
 fn columns(r: Rect, deep: bool) -> [Rect; 8] {
@@ -563,6 +691,13 @@ fn columns(r: Rect, deep: bool) -> [Rect; 8] {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSelection {
+    None,
+    Muted,
+    Active,
+}
+
 #[derive(Clone, Copy)]
 struct RowSpec<'a> {
     strings: &'a Strings,
@@ -572,6 +707,7 @@ struct RowSpec<'a> {
     width: f32,
     deep: bool,
     is_new: bool,
+    selection: RowSelection,
 }
 
 fn paint_origin_cells(
@@ -653,7 +789,20 @@ fn row(ui: &mut Ui, spec: RowSpec<'_>, out: &mut Vec<Op>) {
         spec.is_new,
         10.,
     );
-    super::row_bg(ui, rect, spec.index, false, res.hovered());
+    super::row_bg(
+        ui,
+        rect,
+        spec.index,
+        spec.selection != RowSelection::None,
+        res.hovered(),
+        spec.selection == RowSelection::Active,
+    );
+    if res.clicked() {
+        send(out, Action::Select(Some(spec.seq)));
+    }
+    if res.double_clicked() && spec.event.path.is_absolute() {
+        send(out, Action::Reveal(spec.event.path.clone()));
+    }
     if enter.flash() > 0.01 {
         let tint = pal.tone(tone(spec.event.kind)).bg;
         ui.painter()
@@ -767,6 +916,7 @@ fn release_virtual_event_frames() {
         drops: 0,
         exporting: false,
         strings: &crate::i18n::EN,
+        focused: false,
     };
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(1240., 800.));
     let mut samples = vec![];
@@ -786,7 +936,8 @@ fn release_virtual_event_frames() {
         };
         let start = Instant::now();
         let output = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| view.show(ui, &mut vec![]));
+            egui::CentralPanel::default()
+                .show(ctx, |ui| view.show(ui, PanelFocus::default(), &mut vec![]));
         });
         let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
         assert!(black_box(jobs.len()) > 0);

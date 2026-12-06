@@ -61,6 +61,16 @@ pub fn table_header(ui: &Ui, r: Rect) {
         .line_segment([r.left_bottom(), r.right_bottom()], (1., p.surface0));
 }
 pub fn table_row(ui: &Ui, r: Rect, index: usize, hover: bool, selected: bool) {
+    table_row_focused(ui, r, index, hover, selected, true);
+}
+pub fn table_row_focused(
+    ui: &Ui,
+    r: Rect,
+    index: usize,
+    hover: bool,
+    selected: bool,
+    active_focus: bool,
+) {
     let p = palette(ui.ctx());
     let base = if index.is_multiple_of(2) {
         p.mantle
@@ -68,7 +78,11 @@ pub fn table_row(ui: &Ui, r: Rect, index: usize, hover: bool, selected: bool) {
         p.base
     };
     let bg = if selected {
-        mix(p.base, p.accent[0], 0.20)
+        if active_focus {
+            mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 })
+        } else {
+            mix(base, p.surface1, 0.55)
+        }
     } else if hover {
         mix(base, p.surface0, 0.85)
     } else {
@@ -76,11 +90,20 @@ pub fn table_row(ui: &Ui, r: Rect, index: usize, hover: bool, selected: bool) {
     };
     ui.painter().rect_filled(r, 0., bg);
     if selected {
+        let bar_w = if active_focus { 3.0 } else { 2.0 };
+        let bar_color = if active_focus { p.accent[0] } else { p.overlay };
         ui.painter().rect_filled(
-            Rect::from_min_size(r.min, vec2(2.5, r.height())),
+            Rect::from_min_size(r.min, vec2(bar_w, r.height())),
             0.,
-            p.accent[0],
+            bar_color,
         );
+        if active_focus {
+            let line = p.accent[0].gamma_multiply(if p.dark { 0.36 } else { 0.24 });
+            ui.painter()
+                .line_segment([r.left_top(), r.right_top()], (1., line));
+            ui.painter()
+                .line_segment([r.left_bottom(), r.right_bottom()], (1., line));
+        }
     }
 }
 pub fn table_cell(ui: &Ui, r: Rect, text_str: impl std::fmt::Display, color: Color32, right: bool) {
@@ -144,15 +167,15 @@ pub fn highlighted_cell(ui: &Ui, r: Rect, text_str: &str, ranges: &[std::ops::Ra
     let pill_bg = mix(p.base, p.highlight, if p.dark { 0.34 } else { 0.28 });
     let pill_border = p.highlight.gamma_multiply(if p.dark { 0.78 } else { 0.58 });
     for (x0, x1) in text::highlight_spans(ui.ctx(), text_str, TextRole::Body, ranges) {
-        let left = inner.left() + x0 - 2.;
-        let right = (inner.left() + x1 + 2.).min(inner.right());
+        let left = (inner.left() + x0 - 0.5).max(inner.left());
+        let right = (inner.left() + x1 + 0.5).min(inner.right());
         if right > left {
             paint.rect(
                 Rect::from_min_max(
                     pos2(left, r.center().y - pill_h / 2.),
                     pos2(right, r.center().y + pill_h / 2.),
                 ),
-                4.,
+                3.5,
                 pill_bg,
                 (1., pill_border),
                 egui::StrokeKind::Inside,

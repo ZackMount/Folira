@@ -65,7 +65,7 @@ fn tray_icon() -> Result<tray_icon::Icon> {
 }
 
 fn menu_accelerator(spec: &Spec) -> Option<Accelerator> {
-    if spec.command.file() {
+    if spec.command.yields_to_text_input() {
         None
     } else {
         spec.binding.map(super::commands::Binding::accelerator)

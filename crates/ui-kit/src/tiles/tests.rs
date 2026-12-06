@@ -452,3 +452,39 @@ fn export_import_multi_layout_bundle_and_reorder() {
         .is_err()
     );
 }
+
+#[test]
+fn spatial_focus_and_keyboard_resize_work_in_2d_layouts() {
+    use super::NavDir;
+    // Recreate Disk layout: ( (Tree(1) | Ext(2)) / Map(3) ) | Inspector(4)
+    let tree = Node::split(
+        Axis::Across,
+        0.78,
+        Node::split(
+            Axis::Down,
+            0.48,
+            Node::split(Axis::Across, 0.70, Node::tile(1u8), Node::tile(2u8)),
+            Node::tile(3u8),
+        ),
+        Node::tile(4u8),
+    );
+    let mut t = Tiles::new([(tree, 1u8)]);
+    assert_eq!(t.focus_direction(NavDir::Right), Some(2));
+    assert_eq!(t.focus_direction(NavDir::Right), Some(4));
+    assert_eq!(t.focus_direction(NavDir::Right), None);
+    assert_eq!(t.focus_direction(NavDir::Left), Some(2));
+    assert_eq!(t.focus_direction(NavDir::Down), Some(3));
+    assert_eq!(t.focus_direction(NavDir::Up), Some(2));
+    assert_eq!(t.focus_direction(NavDir::Left), Some(1));
+    assert_eq!(t.focus_direction(NavDir::Left), None);
+
+    // Resize horizontal and vertical split ratios cleanly via keyboard.
+    assert!(t.resize_focused(NavDir::Right, 0.05));
+    assert!(t.resize_focused(NavDir::Down, 0.05));
+
+    // Multi-tab cycling inside a merged tile.
+    t.relocate(2, 1, Side::Center);
+    assert_eq!(t.focused(), Some(2));
+    assert_eq!(t.cycle_tab(false), Some(1));
+    assert_eq!(t.cycle_tab(true), Some(2));
+}

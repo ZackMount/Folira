@@ -1,11 +1,11 @@
 use super::View;
 use crate::{
+    app::navigation::TREEMAP_BLOCKS_KEY,
     browser::{Op, bytes, color, ext, fraction, name, path},
+    commands::Panel,
     map::{self, Block},
 };
-use egui::{
-    CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
-};
+use egui::{Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use fs_index::{GlobalEntryId as Key, VolumeIndex as Index};
 use std::sync::Arc;
 use ui_kit::{
@@ -75,7 +75,7 @@ fn clip_corner_arc(
     radius: f32,
     start_angle: f32,
 ) -> Vec<(Pos2, [f32; 4])> {
-    const STEPS: usize = 8;
+    const STEPS: usize = 16;
     for step in 0..STEPS {
         let a0 = start_angle + step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
         let a1 = start_angle + (step + 1) as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
@@ -100,33 +100,53 @@ fn to_color32(c: [f32; 4]) -> egui::Color32 {
     )
 }
 
-/// Concentric bottom-left and bottom-right corner radii shared by both the treemap mesh
-/// clipper and hover/selection outlines so nested gutter blocks never poke out under strokes.
-fn block_bottom_radii(rect: Rect, bounds: Rect, corner_r: f32) -> (f32, f32) {
-    // `map::layout` reserves at most 1.5 pt of nested directory gutters (`1.0 + 0.5`) while
-    // every sibling block is at least `map::MIN = 2.0 pt` wide/tall, so `< 1.95` uniquely
-    // identifies true corner blocks without rounding adjacent siblings.
-    const CORNER_GUTTER_LIMIT: f32 = 1.95;
-    if corner_r <= 0.5 {
-        return (0., 0.);
+/// Clip a block polygon concentrically against the treemap tile's bottom-left and bottom-right
+/// inner arcs so corner blocks adapt smoothly all the way to `20 pt` rounding regardless of
+/// individual block height or nested directory gutters (`<= 1.5 pt`).
+fn clip_concentric_bottom_corners(
+    mut poly: Vec<(Pos2, [f32; 4])>,
+    block_rect: Rect,
+    bounds: Rect,
+    corner_r: f32,
+    extra_inset: f32,
+) -> Vec<(Pos2, [f32; 4])> {
+    const MAX_GUTTER: f32 = 1.5;
+    if corner_r <= 0.5 || poly.len() < 3 {
+        return poly;
     }
-    let max_r = rect.width().min(rect.height()) * 0.5;
-    let dx_left = (rect.left() - bounds.left()).max(0.);
-    let dx_right = (bounds.right() - rect.right()).max(0.);
-    let dy_bottom = (bounds.bottom() - rect.bottom()).max(0.);
-    let sw = if dx_left < CORNER_GUTTER_LIMIT && dy_bottom < CORNER_GUTTER_LIMIT {
-        (corner_r - dx_left.max(dy_bottom)).clamp(0., max_r).floor()
-    } else {
-        0.
-    };
-    let se = if dx_right < CORNER_GUTTER_LIMIT && dy_bottom < CORNER_GUTTER_LIMIT {
-        (corner_r - dx_right.max(dy_bottom))
-            .clamp(0., max_r)
-            .floor()
-    } else {
-        0.
-    };
-    (sw, se)
+    let dy_bottom = (bounds.bottom() - block_rect.bottom()).max(0.);
+    if block_rect.left() < bounds.left() + corner_r
+        && block_rect.bottom() > bounds.bottom() - corner_r
+    {
+        let dx_left = (block_rect.left() - bounds.left()).max(0.);
+        let gutter = dx_left.min(dy_bottom).min(MAX_GUTTER);
+        let r_left = (corner_r - gutter - extra_inset).max(0.);
+        if r_left > 0.5 {
+            poly = clip_corner_arc(
+                poly,
+                bounds.left_bottom() + vec2(corner_r, -corner_r),
+                r_left,
+                std::f32::consts::FRAC_PI_2,
+            );
+        }
+    }
+    if poly.len() >= 3
+        && block_rect.right() > bounds.right() - corner_r
+        && block_rect.bottom() > bounds.bottom() - corner_r
+    {
+        let dx_right = (bounds.right() - block_rect.right()).max(0.);
+        let gutter = dx_right.min(dy_bottom).min(MAX_GUTTER);
+        let r_right = (corner_r - gutter - extra_inset).max(0.);
+        if r_right > 0.5 {
+            poly = clip_corner_arc(
+                poly,
+                bounds.right_bottom() - vec2(corner_r, corner_r),
+                r_right,
+                0.0,
+            );
+        }
+    }
+    poly
 }
 
 pub(crate) fn mesh(
@@ -152,18 +172,13 @@ pub(crate) fn mesh(
         let block_rect = block.rect.translate(origin);
         let r = block_rect.shrink(seam);
         let colors = shades(index, block, palette_values, extension);
-        // Derive radii from the unshrunk block rect and subtract `seam` so the filled mesh
-        // shares the exact arc center of the hover/selection stroke and never pokes underneath.
-        let (left_r, right_r) = block_bottom_radii(block_rect, bounds, corner_r);
-        let sw = (left_r - seam).max(0.);
-        let se = (right_r - seam).max(0.);
         let touches_left_corner = corner_r > 0.5
-            && r.left() < bounds.left() + corner_r
-            && r.bottom() > bounds.bottom() - corner_r;
+            && block_rect.left() < bounds.left() + corner_r
+            && block_rect.bottom() > bounds.bottom() - corner_r;
         let touches_right_corner = corner_r > 0.5
-            && r.right() > bounds.right() - corner_r
-            && r.bottom() > bounds.bottom() - corner_r;
-        if sw <= 0.5 && se <= 0.5 && !touches_left_corner && !touches_right_corner {
+            && block_rect.right() > bounds.right() - corner_r
+            && block_rect.bottom() > bounds.bottom() - corner_r;
+        if !touches_left_corner && !touches_right_corner {
             let start = mesh.vertices.len() as u32;
             for (point, ink) in [
                 r.left_top(),
@@ -180,7 +195,7 @@ pub(crate) fn mesh(
             mesh.add_triangle(start, start + 2, start + 3);
             continue;
         }
-        let mut poly: Vec<(Pos2, [f32; 4])> = [
+        let poly: Vec<(Pos2, [f32; 4])> = [
             r.left_top(),
             r.right_top(),
             r.right_bottom(),
@@ -196,36 +211,7 @@ pub(crate) fn mesh(
             )
         })
         .collect();
-        // Apply exact concentric block corner rounding first so corner leaf blocks hug the
-        // rounded tile arc even when inset inside nested directory gutters, then trim against
-        // the outer canvas arc so adjacent slivers never poke past the tile border either.
-        if sw > 0.5 {
-            poly = clip_corner_arc(
-                poly,
-                r.left_bottom() + vec2(sw, -sw),
-                sw,
-                std::f32::consts::FRAC_PI_2,
-            );
-        }
-        if se > 0.5 && poly.len() >= 3 {
-            poly = clip_corner_arc(poly, r.right_bottom() - vec2(se, se), se, 0.0);
-        }
-        if touches_left_corner && poly.len() >= 3 {
-            poly = clip_corner_arc(
-                poly,
-                bounds.left_bottom() + vec2(corner_r, -corner_r),
-                corner_r,
-                std::f32::consts::FRAC_PI_2,
-            );
-        }
-        if touches_right_corner && poly.len() >= 3 {
-            poly = clip_corner_arc(
-                poly,
-                bounds.right_bottom() - vec2(corner_r, corner_r),
-                corner_r,
-                0.0,
-            );
-        }
+        let poly = clip_concentric_bottom_corners(poly, block_rect, bounds, corner_r, seam);
         if poly.len() >= 3 {
             let start = mesh.vertices.len() as u32;
             for (pt, col) in &poly {
@@ -253,11 +239,13 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
 fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
     let model = view.model;
-    let (rect, res) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+    let (rect, res) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let disk = model.disk.as_ref().expect("published request");
     let catalog = view.catalog.expect("ready");
     let index = catalog.volumes[&disk.volume].index();
     let blocks = visible(ui, &catalog.disk, index, rect.size());
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(TREEMAP_BLOCKS_KEY), blocks.clone()));
     if blocks.is_empty() {
         c::empty_state(ui, c::Icon::Grid, strings.map, strings.empty_disk, None);
         return;
@@ -266,7 +254,12 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     let menu_target_id = res.id.with("context-target");
     let own_menu_open = res.context_menu_opened();
     let any_popup_open = egui::Popup::is_any_open(ui.ctx());
-    let pointer_pos = if res.secondary_clicked() || res.clicked() || res.double_clicked() {
+    let pointer_pos = if res.secondary_clicked()
+        || res.clicked()
+        || res.double_clicked()
+        || res.middle_clicked()
+        || res.drag_started()
+    {
         res.interact_pointer_pos().or_else(|| res.hover_pos())
     } else {
         res.hover_pos()
@@ -279,7 +272,15 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     } else {
         hit
     };
-    draw_blocks(ui, index, &blocks, rect, model, hovered);
+    draw_blocks(
+        ui,
+        index,
+        &blocks,
+        rect,
+        model,
+        hovered,
+        view.focus.active_panel == Some(Panel::Map),
+    );
 
     let mut menu_key = if own_menu_open && !res.secondary_clicked() {
         ui.ctx().data(|d| d.get_temp::<Key>(menu_target_id))
@@ -298,38 +299,7 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
             menu_key = Some(key);
             ui.ctx().data_mut(|d| d.insert_temp(menu_target_id, key));
         } else if !any_popup_open {
-            out.push(Op::Hover(Some(key)));
-            if res.clicked() {
-                out.push(Op::Select(key, None, ui.input(|i| i.modifiers), true));
-            }
-            if res.double_clicked() && index.is_dir(b.id) {
-                out.push(Op::Drill(b.id));
-            }
-            c::tooltip_card(res.clone(), u64::from(b.id.0), || {
-                let title = path(index, b.id).display().to_string();
-                let subtitle = b
-                    .aggregate
-                    .then(|| format!("{} · {}", strings.remainder, bytes(b.weight)));
-                let rows = vec![
-                    (strings.logical.to_owned(), bytes(index.logical(b.id))),
-                    (strings.allocated.to_owned(), bytes(index.allocated(b.id))),
-                    (
-                        strings.disk_share.to_owned(),
-                        format!(
-                            "{:.2}%",
-                            100. * fraction(
-                                b.weight,
-                                disk.metric.bytes(index, fs_index::EntryId::ROOT)
-                            )
-                        ),
-                    ),
-                    (
-                        strings.extension.to_owned(),
-                        ext(index, index.ext(b.id), strings),
-                    ),
-                ];
-                (title, subtitle, rows)
-            });
+            handle_hit(view, ui, index, disk, &res, b, out);
         }
     }
     if let Some(key) = menu_key.or_else(|| {
@@ -342,6 +312,66 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     if !res.context_menu_opened() {
         ui.ctx().data_mut(|d| d.remove::<Key>(menu_target_id));
     }
+}
+fn handle_hit(
+    view: &View,
+    ui: &Ui,
+    index: &Index,
+    disk: &crate::disk::Request,
+    res: &egui::Response,
+    b: Block,
+    out: &mut Vec<Op>,
+) {
+    let strings = view.strings;
+    let key = Key {
+        volume: disk.volume,
+        entry: b.id,
+    };
+    out.push(Op::Hover(Some(key)));
+    if res.clicked() {
+        out.push(Op::Select(key, None, ui.input(|i| i.modifiers), true));
+    }
+    if res.drag_started() {
+        out.push(Op::DragFiles(key));
+    }
+    if res.middle_clicked() {
+        if index.is_dir(b.id) {
+            out.push(Op::Drill(b.id));
+        } else {
+            out.push(Op::MiddleClickFile(key));
+        }
+    }
+    if res.double_clicked() {
+        if ui.input(|i| i.modifiers.command) {
+            out.push(Op::Context(key, crate::commands::Command::Reveal));
+        } else if index.is_dir(b.id) {
+            out.push(Op::Drill(b.id));
+        } else {
+            out.push(Op::Context(key, crate::commands::Command::OpenItem));
+        }
+    }
+    c::tooltip_card(res.clone(), u64::from(b.id.0), || {
+        let title = path(index, b.id).display().to_string();
+        let subtitle = b
+            .aggregate
+            .then(|| format!("{} · {}", strings.remainder, bytes(b.weight)));
+        let rows = vec![
+            (strings.logical.to_owned(), bytes(index.logical(b.id))),
+            (strings.allocated.to_owned(), bytes(index.allocated(b.id))),
+            (
+                strings.disk_share.to_owned(),
+                format!(
+                    "{:.2}%",
+                    100. * fraction(b.weight, disk.metric.bytes(index, fs_index::EntryId::ROOT))
+                ),
+            ),
+            (
+                strings.extension.to_owned(),
+                ext(index, index.ext(b.id), strings),
+            ),
+        ];
+        (title, subtitle, rows)
+    });
 }
 #[derive(Clone)]
 struct Visible {
@@ -420,14 +450,39 @@ fn paint(
     };
     ui.painter().add(Shape::Mesh(painted));
 }
-fn corner_rounding(rect: Rect, bounds: Rect, bottom_radius: f32, inset: f32) -> CornerRadius {
+fn stroke_concentric_block(
+    painter: &egui::Painter,
+    rect: Rect,
+    bounds: Rect,
+    bottom_radius: f32,
+    shrink_in: f32,
+    stroke: Stroke,
+) {
     let corner_r = bottom_radius.clamp(0., bounds.width().min(bounds.height()) * 0.5);
-    let (sw, se) = block_bottom_radii(rect, bounds, corner_r);
-    CornerRadius {
-        nw: 0,
-        ne: 0,
-        sw: (sw - inset).max(0.).round() as u8,
-        se: (se - inset).max(0.).round() as u8,
+    let touches_corner = corner_r > 0.5
+        && rect.bottom() > bounds.bottom() - corner_r
+        && (rect.left() < bounds.left() + corner_r || rect.right() > bounds.right() - corner_r);
+    if !touches_corner {
+        painter.rect_stroke(rect.shrink(shrink_in), 0., stroke, StrokeKind::Inside);
+        return;
+    }
+    let inset = shrink_in + stroke.width * 0.5;
+    let mid = rect.shrink(inset);
+    if !mid.is_positive() {
+        return;
+    }
+    let poly = [
+        (mid.left_top(), [0.; 4]),
+        (mid.right_top(), [0.; 4]),
+        (mid.right_bottom(), [0.; 4]),
+        (mid.left_bottom(), [0.; 4]),
+    ]
+    .into_iter()
+    .collect();
+    let clipped = clip_concentric_bottom_corners(poly, rect, bounds, corner_r, inset);
+    if clipped.len() >= 3 {
+        let pts = clipped.into_iter().map(|(p, _)| p).collect();
+        painter.add(Shape::closed_line(pts, stroke));
     }
 }
 pub(crate) fn draw_blocks(
@@ -437,6 +492,7 @@ pub(crate) fn draw_blocks(
     bounds: Rect,
     model: &crate::browser::Model,
     hovered: Option<Block>,
+    panel_focused: bool,
 ) {
     let palette_values = palette(ui.ctx());
     let l = theme::look(ui.ctx());
@@ -470,13 +526,33 @@ pub(crate) fn draw_blocks(
             Spring::Snappy,
         )
         .translate(origin);
-        let cr = corner_rounding(tracked, bounds, bottom_radius, 0.);
-        ui.painter().rect_stroke(
-            tracked,
-            cr,
-            Stroke::new(2_f32, palette_values.text),
-            StrokeKind::Inside,
-        );
+        if panel_focused {
+            stroke_concentric_block(
+                ui.painter(),
+                tracked,
+                bounds,
+                bottom_radius,
+                0.,
+                Stroke::new(3.5_f32, palette_values.crust.gamma_multiply(0.9)),
+            );
+            stroke_concentric_block(
+                ui.painter(),
+                tracked,
+                bounds,
+                bottom_radius,
+                1.0,
+                Stroke::new(2.0_f32, palette_values.accent[0]),
+            );
+        } else {
+            stroke_concentric_block(
+                ui.painter(),
+                tracked,
+                bounds,
+                bottom_radius,
+                0.,
+                Stroke::new(2_f32, palette_values.text),
+            );
+        }
     }
     if let Some(b) = hovered {
         let tracked = RectTrack::spring(
@@ -487,19 +563,21 @@ pub(crate) fn draw_blocks(
             Spring::Snappy,
         )
         .translate(origin);
-        let cr_outer = corner_rounding(tracked, bounds, bottom_radius, 0.);
-        let cr_inner = corner_rounding(tracked, bounds, bottom_radius, 1.);
-        ui.painter().rect_stroke(
+        stroke_concentric_block(
+            ui.painter(),
             tracked,
-            cr_outer,
+            bounds,
+            bottom_radius,
+            0.,
             Stroke::new(3_f32, palette_values.crust.gamma_multiply(0.85)),
-            StrokeKind::Inside,
         );
-        ui.painter().rect_stroke(
-            tracked.shrink(1.),
-            cr_inner,
+        stroke_concentric_block(
+            ui.painter(),
+            tracked,
+            bounds,
+            bottom_radius,
+            1.,
             Stroke::new(1.75_f32, palette_values.accent[0]),
-            StrokeKind::Inside,
         );
     }
 }
@@ -720,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_gutter_corner_block_matches_hover_arc_and_spares_siblings() {
+    fn nested_gutter_corner_block_adapts_past_15pt_and_spares_siblings() {
         let mut index = Index::new(
             Volume {
                 id: VolumeId(0),
@@ -739,21 +817,11 @@ mod tests {
             .unwrap();
 
         let bounds = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(240., 120.));
-        let bottom_radius = 9.0_f32;
-        // Recreate a 2-level nested gutter block (`1.0 + 0.5 = 1.5 pt` inset from left & bottom)
-        // plus an immediate right sibling (`dx_left >= 2.0`) that must not get a false notch.
-        let corner_local = egui::Rect::from_min_max(egui::pos2(1.5, 86.5), egui::pos2(80., 118.5));
+        // Rounding = 20 pt, border = 2 pt -> bottom_radius = 17 pt, even on a short 22 pt block!
+        let bottom_radius = 17.0_f32;
+        let corner_local = egui::Rect::from_min_max(egui::pos2(1.5, 96.5), egui::pos2(80., 118.5));
         let sibling_local =
-            egui::Rect::from_min_max(egui::pos2(80.5, 86.5), egui::pos2(160., 118.5));
-        let corner_world = corner_local.translate(bounds.min.to_vec2());
-        let sibling_world = sibling_local.translate(bounds.min.to_vec2());
-
-        let hover_cr = super::corner_rounding(corner_world, bounds, bottom_radius, 0.);
-        assert_eq!(hover_cr.sw, 7);
-        assert_eq!(hover_cr.se, 0);
-        let sibling_cr = super::corner_rounding(sibling_world, bounds, bottom_radius, 0.);
-        assert_eq!(sibling_cr.sw, 0);
-        assert_eq!(sibling_cr.se, 0);
+            egui::Rect::from_min_max(egui::pos2(80.5, 96.5), egui::pos2(160., 118.5));
 
         let blocks = [Block {
             id: corner_id,
@@ -770,22 +838,30 @@ mod tests {
             bounds,
             bottom_radius,
         );
-        let stroke_r = f32::from(hover_cr.sw);
-        let arc_center = corner_world.left_bottom() + egui::vec2(stroke_r, -stroke_r);
+        let arc_center = bounds.left_bottom() + egui::vec2(bottom_radius, -bottom_radius);
+        let expected_r = bottom_radius - 1.5 - 0.35;
         let mut curved_vertices = 0;
+        let mut min_arc_y = f32::INFINITY;
         for v in &built.vertices {
             if v.pos.x < arc_center.x && v.pos.y > arc_center.y {
                 curved_vertices += 1;
+                min_arc_y = min_arc_y.min(v.pos.y);
                 assert!(
-                    v.pos.distance(arc_center) <= stroke_r - 0.25,
-                    "nested corner mesh vertex {:?} pokes outside hover stroke arc (center={arc_center:?}, r={stroke_r})",
+                    v.pos.distance(arc_center) <= expected_r + 0.15,
+                    "corner vertex {:?} poked outside concentric 17 pt arc (center={arc_center:?}, r={expected_r})",
                     v.pos
                 );
             }
         }
         assert!(
-            curved_vertices >= 6,
-            "expected curved bottom-left arc vertices, got {curved_vertices}"
+            curved_vertices >= 12,
+            "expected smooth 16-step arc vertices, got {curved_vertices}"
+        );
+        // Curve must reach well above the old h/2 = 11 pt cap (within 2 pt of bounds.bottom - 17).
+        assert!(
+            bounds.bottom() - min_arc_y > 14.5,
+            "corner curve plateaued at {} pt above bottom instead of adapting to 17 pt",
+            bounds.bottom() - min_arc_y
         );
 
         let sibling_mesh = mesh(

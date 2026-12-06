@@ -262,6 +262,7 @@ fn rendered(
             drops: 0,
             exporting: false,
             strings: &EN,
+            focused: false,
         },
         model,
         widths: ui_kit::tokens::COLUMNS,
@@ -269,6 +270,7 @@ fn rendered(
         strings: &EN,
         table: &[],
         fda: true,
+        focus: crate::app::navigation::PanelFocus::default(),
     };
     let output = ctx.run(
         egui::RawInput {
@@ -677,6 +679,7 @@ impl TreemapMenuFixture {
                 drops: 0,
                 exporting: false,
                 strings: &crate::i18n::EN,
+                focused: false,
             },
             model: &self.model,
             widths: [200., 280., 84., 84., 130., 80.],
@@ -684,6 +687,7 @@ impl TreemapMenuFixture {
             strings: &crate::i18n::EN,
             table: &self.table,
             fda: true,
+            focus: crate::app::navigation::PanelFocus::default(),
         };
         let _ = self.ctx.run(
             egui::RawInput {
@@ -821,3 +825,5 @@ fn treemap_context_menu_suppresses_tooltip_locks_target_and_survives_contention(
     drop(catalog);
     fx.engine.shutdown()
 }
+
+mod performance;

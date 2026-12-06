@@ -119,9 +119,10 @@ impl Files {
         self.model.ticket = self.engine.query(self.model.filter.clone())?;
         self.model.reset_scroll = true;
         self.model.selected.anchor = None;
+        self.model.auto_select_pending = true;
         Ok(())
     }
-    pub fn tick(&mut self, ctx: &Context) -> Result<Vec<String>> {
+    pub fn tick(&mut self, ctx: &Context, auto_select_first: bool) -> Result<Vec<String>> {
         self.quick.reap()?;
         let mut errors = vec![];
 
@@ -150,7 +151,9 @@ impl Files {
         let c = match catalog.try_read() {
             Ok(c) => c,
             Err(std::sync::TryLockError::WouldBlock) => {
-                ctx.request_repaint();
+                if !ui_kit::macos::is_hidden() {
+                    ctx.request_repaint_after(crate::engine::BACKGROUND_REPAINT);
+                }
                 return Ok(errors);
             }
             Err(std::sync::TryLockError::Poisoned(e)) => {
@@ -184,6 +187,17 @@ impl Files {
                 self.model.extension = None;
             }
         }
+        if self.model.auto_select_pending && !c.rows_pending {
+            self.model.auto_select_pending = false;
+            if auto_select_first && !c.rows.is_empty() && self.model.selected.primary.is_none() {
+                let first = c.at(0);
+                if c.live(first) {
+                    self.model
+                        .selected
+                        .select(&c, first, Some(0), egui::Modifiers::NONE);
+                }
+            }
+        }
         if !ui_kit::macos::is_hidden() {
             if self.model.cards.values().any(|c| c.progress.is_some()) {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -194,10 +208,47 @@ impl Files {
         Ok(errors)
     }
     fn choose(&mut self, c: &Catalog, id: VolumeId) -> Result<()> {
+        if let Some(prev) = &self.model.disk
+            && prev.volume != id
+        {
+            self.model.history.push((prev.volume, prev.root));
+        }
         let v = c.index(id).context("volume removed")?;
         self.model.disk = Some(self.model.request_for(v));
         self.model.extension = None;
         Ok(())
+    }
+    pub(super) fn sync_quick_look(&mut self, c: &Catalog) -> Result<()> {
+        if !self.quick.is_active() {
+            return Ok(());
+        }
+        if let Some(primary) = self.model.selected.primary
+            && c.live(primary)
+            && let Some(loaded) = c.volumes.get(&primary.volume)
+        {
+            let target = target(loaded, primary.entry);
+            if target.verify().is_ok() {
+                self.quick.quick_look(&target.path)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn drag_paths(&self, fallback: Key) -> Vec<PathBuf> {
+        let Ok(c) = self.engine.catalog.try_read() else {
+            return Vec::new();
+        };
+        let keys: Vec<Key> = if self.model.selected.items.contains_key(&fallback) {
+            self.model.selected.items.keys().copied().collect()
+        } else {
+            vec![fallback]
+        };
+        keys.into_iter()
+            .filter_map(|k| {
+                let loaded = c.volumes.get(&k.volume)?;
+                c.live(k)
+                    .then(|| crate::browser::path(loaded.index(), k.entry))
+            })
+            .collect()
     }
     fn select(
         &mut self,
@@ -284,11 +335,22 @@ impl Files {
                 request.size = size;
                 self.engine.disk(Some(request.clone()))?;
             }
-            Op::Focused => self.model.focus_input = false,
+            Op::Focused | Op::InputBlurred => {
+                self.model.input_focus = crate::browser::InputFocus::Idle;
+            }
             Op::Scrolled => self.model.reset_scroll = false,
+            Op::SearchScrolled => {
+                self.model.selected.scroll_search = None;
+                self.model.selected.search_horiz_delta = 0.;
+            }
+            Op::ExtScrolled => self.model.selected.scroll_ext = None,
             Op::HideFda => self.model.fda_dismissed = true,
             Op::Hover(key) => self.model.hover = key,
-            Op::TreeScrolled => self.model.selected.scroll_tree = false,
+            Op::TreeScrolled => {
+                self.model.selected.scroll_tree = false;
+                self.model.selected.scroll_tree_row = None;
+            }
+            Op::ClearSelection => self.model.selected.clear(),
             Op::Cancel => self.confirmation = None,
             action => {
                 let result = self.index_action(action, s)?;
@@ -324,6 +386,16 @@ impl Files {
             Op::Select(key, row, mods, reveal_in_tree) => {
                 ensure!(c.epoch == self.epoch, s.changed);
                 self.select(&c, key, row, mods, reveal_in_tree)?;
+                self.sync_quick_look(&c)?;
+            }
+            Op::SelectTree(key, row, mods) => {
+                ensure!(c.epoch == self.epoch, s.changed);
+                ensure!(c.live(key), "entry removed");
+                self.model.selected.select_tree(&c, key, row, mods);
+                self.sync_quick_look(&c)?;
+            }
+            Op::MiddleClickFile(_) | Op::DragFiles(_) => {
+                unreachable!("routed by App::dispatch")
             }
             Op::Context(key, cmd) => {
                 ensure!(c.epoch == self.epoch, s.changed);
@@ -390,6 +462,9 @@ impl Files {
             self.choose(c, vol)?;
         }
         if let Some(d) = self.model.disk.as_mut() {
+            if d.root.id != dir {
+                self.model.history.push((d.volume, d.root));
+            }
             d.root = Object::new(v, dir);
             d.expanded.clear();
             self.engine.disk(Some(d.clone()))?;
@@ -456,9 +531,52 @@ impl Files {
                     d.expanded.insert(item);
                 }
             }
+            Op::ExpandSubtree(id) => {
+                toggle_subtree(v, id, &mut d.expanded);
+            }
             Op::Drill(id) => {
-                d.root = Object::new(v, id);
-                d.expanded.clear();
+                if d.root.id != id {
+                    self.model.history.push((d.volume, d.root));
+                    d.root = Object::new(v, id);
+                    d.expanded.clear();
+                }
+            }
+            Op::DiskUp => {
+                if d.root.id != Id::ROOT {
+                    self.model.history.push((d.volume, d.root));
+                    d.root = Object::new(v, v.parent(d.root.id));
+                    d.expanded.clear();
+                }
+            }
+            Op::DiskBack => {
+                let cur = (d.volume, d.root);
+                if let Some((vol, obj)) = self.model.history.back(cur)
+                    && let Some(target_v) = c.index(vol)
+                    && obj.current(target_v)
+                    && target_v.is_dir(obj.id)
+                {
+                    let mut next = self.model.request_for(target_v);
+                    next.root = obj;
+                    self.model.disk = Some(next);
+                    self.model.extension = None;
+                    return self.engine.disk(self.model.disk.clone());
+                }
+                return Ok(());
+            }
+            Op::DiskForward => {
+                let cur = (d.volume, d.root);
+                if let Some((vol, obj)) = self.model.history.forward(cur)
+                    && let Some(target_v) = c.index(vol)
+                    && obj.current(target_v)
+                    && target_v.is_dir(obj.id)
+                {
+                    let mut next = self.model.request_for(target_v);
+                    next.root = obj;
+                    self.model.disk = Some(next);
+                    self.model.extension = None;
+                    return self.engine.disk(self.model.disk.clone());
+                }
+                return Ok(());
             }
             _ => unreachable!(),
         }
@@ -488,17 +606,22 @@ impl Files {
         }
         if cmd == Command::Analyze {
             let v = c.volumes[&primary.volume].index();
-            self.choose(&c, primary.volume)?;
-            let d = self.model.disk.as_mut().expect("selected volume");
-            d.root = Object::new(
-                v,
-                if v.is_dir(primary.entry) {
-                    primary.entry
-                } else {
-                    v.parent(primary.entry)
-                },
-            );
-            self.engine.disk(Some(d.clone()))?;
+            let target_dir = if v.is_dir(primary.entry) {
+                primary.entry
+            } else {
+                v.parent(primary.entry)
+            };
+            if let Some(prev) = &self.model.disk
+                && (prev.volume != primary.volume || prev.root.id != target_dir)
+            {
+                self.model.history.push((prev.volume, prev.root));
+            }
+            let next_v = c.volumes[&primary.volume].index();
+            let mut next = self.model.request_for(next_v);
+            next.root = Object::new(next_v, target_dir);
+            self.model.disk = Some(next);
+            self.model.extension = None;
+            self.engine.disk(self.model.disk.clone())?;
             return Ok(());
         }
         if cmd == Command::Trash {
@@ -597,6 +720,39 @@ impl Files {
         ui_kit::components::wrap_caption(ui, s.trash_note, p.subtext);
         ui_kit::components::confirm_buttons(ui, s.cancel, s.trash, true)
             .map(|yes| if yes { Op::Confirm } else { Op::Cancel })
+    }
+}
+
+fn toggle_subtree(v: &fs_index::VolumeIndex, root: Id, expanded: &mut HashSet<Object>) {
+    const MAX_EXPAND: usize = 512;
+    let obj = Object::new(v, root);
+    let mut stack = vec![root];
+    if expanded.contains(&obj) {
+        while let Some(id) = stack.pop() {
+            expanded.remove(&Object::new(v, id));
+            for child in v.children(id) {
+                if v.is_dir(child) {
+                    stack.push(child);
+                }
+            }
+        }
+        return;
+    }
+    let mut added = 0usize;
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(id) = queue.pop_front() {
+        if added >= MAX_EXPAND {
+            break;
+        }
+        if v.is_dir(id) {
+            expanded.insert(Object::new(v, id));
+            added += 1;
+            for child in v.children(id) {
+                if v.is_dir(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
     }
 }
 

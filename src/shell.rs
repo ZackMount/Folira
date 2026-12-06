@@ -1,14 +1,16 @@
+mod bar;
+
 use crate::{
     browser::{Op, bytes, chain, grouped, name, path},
-    commands::{Command, Panel, Spec, workspace_name},
+    commands::{Command, Panel, Spec},
     i18n::Strings,
     panels,
     preferences::Settings,
 };
-use egui::{Align, Context, Layout, Sense, Ui, vec2};
+use egui::{Align, Context, Layout, Ui, vec2};
 use ui_kit::{
-    components::{self as c, Icon, icon_button},
-    theme::{self, look, palette},
+    components::{self as c, Icon},
+    theme::{self, look},
     tiles::{Intent, Labels, Tiles},
     tokens::Tone,
 };
@@ -40,191 +42,6 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    fn hint(&self, c: Command) -> String {
-        self.table
-            .iter()
-            .find(|x| x.command == c)
-            .and_then(|x| x.binding)
-            .map_or_else(String::new, super::commands::Binding::text)
-    }
-
-    fn bar(&self, ui: &mut Ui, inset: f32, tiles: &Tiles<Panel>, out: &mut Vec<Action>) {
-        let p = palette(ui.ctx());
-        let s = self.s;
-        self.pills(ui, inset, tiles, out);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            for (glyph, label, cmd) in [
-                (Icon::Settings, s.prefs, Command::Preferences),
-                (Icon::Bell, s.notifications, Command::Notifications),
-            ] {
-                let res = icon_button(
-                    ui,
-                    glyph,
-                    &format!("{label}  {}", self.hint(cmd)),
-                    cmd == Command::Notifications && self.unread,
-                );
-                if res.clicked() {
-                    out.push(Action::Run(cmd));
-                }
-            }
-            if c::morph_icon_button(
-                ui,
-                "theme-toggle-morph",
-                p.dark,
-                Icon::Moon,
-                Icon::Sun,
-                &format!("{}  {}", s.theme, self.hint(Command::Theme)),
-                false,
-            )
-            .clicked()
-            {
-                out.push(Action::Run(Command::Theme));
-            }
-            if ui.available_width() > 80.
-                && icon_button(
-                    ui,
-                    Icon::Refresh,
-                    &format!("{}  {}", s.rescan, self.hint(Command::Rescan)),
-                    false,
-                )
-                .clicked()
-            {
-                out.push(Action::Run(Command::Rescan));
-            }
-            let drag = ui.allocate_response(ui.available_size(), Sense::click_and_drag());
-            if drag.drag_started() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if drag.double_clicked() {
-                let max = ui.ctx().input(|i| i.viewport().maximized == Some(true));
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-            }
-        });
-    }
-
-    fn pills(&self, ui: &mut Ui, inset: f32, tiles: &Tiles<Panel>, out: &mut Vec<Action>) {
-        let s = self.s;
-        ui.add_space(inset);
-        for i in 0..tiles.len() {
-            let name = workspace_name(tiles, i, s);
-            let res = c::workspace_pill(ui, i, &name, self.workspace == i);
-            let cmd = Command::Workspace(i);
-            let hint = self.hint(cmd);
-            let tip = if hint.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}  {hint}")
-            };
-            let res = c::tooltip(res, tip);
-            if res.clicked() {
-                out.push(Action::Run(cmd));
-            }
-            let can_delete = tiles.len() > 1;
-            res.context_menu(|ui| {
-                self.workspace_menu(ui, i, &name, can_delete, out);
-            });
-        }
-        if icon_button(ui, Icon::Plus, s.new_workspace, false).clicked() {
-            out.push(Action::Workspace(WorkspaceOp::Add));
-        }
-    }
-
-    fn workspace_menu(
-        &self,
-        ui: &mut Ui,
-        i: usize,
-        name: &str,
-        can_delete: bool,
-        out: &mut Vec<Action>,
-    ) {
-        const MENU_W: f32 = 212.;
-        let s = self.s;
-        ui.set_width(MENU_W);
-        ui.set_max_width(MENU_W);
-        ui.spacing_mut().item_spacing.y = 2.;
-        let draft_id = ui.id().with(("ws-rename-draft", i));
-        let mut draft = ui
-            .data_mut(|d| d.get_temp::<(String, String)>(draft_id))
-            .filter(|(origin, _)| origin == name)
-            .map_or_else(|| name.to_owned(), |(_, value)| value);
-        let changed = !draft.trim().is_empty() && draft.trim() != name;
-        let apply_w = 20.
-            + ui_kit::text::measure_line(
-                ui.ctx(),
-                s.apply,
-                ui_kit::tokens::TextRole::Body,
-                changed,
-            )
-            .width_pt
-            .ceil();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
-            let input_w = (MENU_W - apply_w - 6.).max(96.);
-            let edit = c::text_input(
-                ui,
-                &mut draft,
-                c::TextInputSpec {
-                    width: input_w,
-                    placeholder: s.rename_workspace,
-                    ..c::TextInputSpec::new(("ws-rename-input", i))
-                },
-            );
-            let enter = edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
-            let ok = c::button(
-                ui,
-                s.apply,
-                c::ButtonSpec {
-                    enabled: !draft.trim().is_empty(),
-                    ..c::ButtonSpec::variant(if changed {
-                        c::Variant::Primary
-                    } else {
-                        c::Variant::Secondary
-                    })
-                },
-            );
-            if (ok.clicked() || enter) && !draft.trim().is_empty() {
-                out.push(Action::Workspace(WorkspaceOp::Rename(
-                    i,
-                    draft.trim().to_owned(),
-                )));
-                ui.data_mut(|d| d.remove::<(String, String)>(draft_id));
-                ui.close();
-            } else {
-                ui.data_mut(|d| d.insert_temp(draft_id, (name.to_owned(), draft)));
-            }
-        });
-        c::menu_divider(ui);
-        if c::menu_item(
-            ui,
-            s.duplicate_workspace,
-            c::MenuItemSpec {
-                icon: Some(Icon::Copy),
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            out.push(Action::Workspace(WorkspaceOp::Duplicate(i)));
-            ui.close();
-        }
-        if can_delete
-            && c::menu_item(
-                ui,
-                s.delete_workspace,
-                c::MenuItemSpec {
-                    icon: Some(Icon::Trash),
-                    danger: true,
-                    ..Default::default()
-                },
-            )
-            .clicked()
-        {
-            out.push(Action::Workspace(WorkspaceOp::Delete(i)));
-            ui.close();
-        }
-    }
-
     fn status(&self, ui: &mut Ui, tiles: &Tiles<Panel>, out: &mut Vec<Action>) {
         let s = self.s;
         ui.add_space(theme::PAD);

@@ -1,16 +1,19 @@
 use fs_index::{EntryFlags as F, Metadata, Volume, VolumeId};
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+#[derive(Clone)]
 pub(crate) struct Policy {
+    excluded_paths: Vec<PathBuf>,
     system: u64,
     data: u64,
     root: bool,
     full_disk_access: bool,
     aliases: Vec<(PathBuf, PathBuf)>,
+    firmlink_parents: Vec<PathBuf>,
 }
 
 /// Returns `true` for per-user macOS 14+ App Data / TCC-protected `~/Library/...` subtrees
@@ -84,7 +87,9 @@ impl Policy {
             system
         };
         let mut aliases = Vec::new();
+        let mut firmlink_parents = Vec::new();
         if boot {
+            firmlink_parents.push(PathBuf::from("/"));
             for line in fs::read_to_string("/usr/share/firmlinks")?
                 .lines()
                 .filter(|s| !s.is_empty() && !s.starts_with('#'))
@@ -92,21 +97,88 @@ impl Policy {
                 let (visible, real) = line
                     .split_once('\t')
                     .ok_or_else(|| io::Error::other("malformed firmlink"))?;
-                aliases.push((
-                    Path::new("/System/Volumes/Data").join(real),
-                    PathBuf::from(visible),
-                ));
+                let visible_path = PathBuf::from(visible);
+                if let Some(parent) = visible_path.parent()
+                    && !firmlink_parents.iter().any(|p| p == parent)
+                {
+                    firmlink_parents.push(parent.to_owned());
+                }
+                aliases.push((Path::new("/System/Volumes/Data").join(real), visible_path));
             }
             aliases.sort_by_key(|x| std::cmp::Reverse(x.0.as_os_str().len()));
         }
         let full_disk_access = !boot || crate::permissions::has_full_disk_access();
         Ok(Self {
+            excluded_paths: vec![],
             system,
             data,
             root: boot,
             full_disk_access,
             aliases,
+            firmlink_parents,
         })
+    }
+    pub fn with_exclusions(root: &Path, paths: &[PathBuf]) -> io::Result<Self> {
+        let mut policy = Self::new(root)?;
+        for path in paths {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "excluded paths must be absolute and contain no ..",
+                ));
+            }
+            let normalized = match path.canonicalize() {
+                Ok(p) => p,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    path.clone()
+                }
+                Err(e) => return Err(e),
+            };
+            let path = policy.visible(&normalized);
+            if root.starts_with(&path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "indexed root is excluded",
+                ));
+            }
+            if path.starts_with(root) {
+                policy.excluded_paths.push(path);
+            }
+        }
+        Ok(policy)
+    }
+    pub fn excludes_child(&self, parent: &Path, name: &OsStr) -> bool {
+        self.excluded_paths
+            .iter()
+            .any(|p| p.file_name() == Some(name) && p.parent() == Some(parent))
+    }
+    pub fn is_boot(&self) -> bool {
+        self.root
+    }
+    pub fn firmlinks(&self) -> impl Iterator<Item = &Path> {
+        self.aliases.iter().map(|(_, alias)| alias.as_path())
+    }
+    pub fn may_have_firmlink_children(&self, parent: &Path) -> bool {
+        self.root && self.firmlink_parents.iter().any(|p| p == parent)
+    }
+    /// `getattrlistbulk(2)` reports the read-only System-volume firmlink stub inode
+    /// for APFS firmlinks and synthetic root directories, whereas `lstat(2)` resolves
+    /// to the Data-volume target directory inode. Normalizing these ~20 directories
+    /// via `symlink_metadata` keeps scan, journal probe, and repair identities identical.
+    pub fn needs_lstat(&self, parent: &Path, child: &Path) -> bool {
+        self.root
+            && (parent == Path::new("/") || self.aliases.iter().any(|(_, alias)| alias == child))
     }
     pub fn visible(&self, path: &Path) -> PathBuf {
         for (real, alias) in &self.aliases {
@@ -120,6 +192,9 @@ impl Policy {
         dev == self.system || dev == self.data
     }
     pub fn excluded(&self, p: &Path) -> bool {
+        if self.excluded_paths.iter().any(|path| p.starts_with(path)) {
+            return true;
+        }
         if !self.root {
             return false;
         }
@@ -237,6 +312,12 @@ mod tests {
             Path::new("/Users/test")
         );
         assert!(!policy.excluded(Path::new("/Users/test")));
+        assert!(policy.needs_lstat(Path::new("/"), Path::new("/Users")));
+        assert!(policy.needs_lstat(
+            Path::new("/System/Library"),
+            Path::new("/System/Library/AssetsV2")
+        ));
+        assert!(!policy.needs_lstat(Path::new("/Users/test"), Path::new("/Users/test/Desktop")));
         assert!(flags(0x4000_0000, false, false, false).contains(F::IS_DATALESS));
         Ok(())
     }
@@ -263,5 +344,29 @@ mod tests {
             "/Users/alice/Library/Application Support/Folira"
         )));
         assert!(!is_tcc_app_data_path(Path::new("/Applications/Safari.app")));
+    }
+
+    #[test]
+    fn exclusions_tolerate_unreadable_and_non_directory_paths() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked)?;
+        let secret = locked.join("nested");
+        std::fs::create_dir(&secret)?;
+        let file = root.join("plain.txt");
+        std::fs::write(&file, b"ok")?;
+        let impossible = file.join("child");
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        let policy = Policy::with_exclusions(&root, &[secret.clone(), impossible.clone()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))?;
+
+        let policy = policy?;
+        assert!(policy.excluded(&secret));
+        assert!(policy.excluded(&impossible));
+        assert!(!policy.excluded(&file));
+        Ok(())
     }
 }

@@ -427,3 +427,25 @@ impl Highlights {
         ranges
     }
 }
+
+impl Query {
+    #[must_use]
+    pub fn affected(
+        &self,
+        before: fs_index::sort::Changes,
+        after: fs_index::sort::Changes,
+    ) -> bool {
+        fn depends(expr: &Expr, b: fs_index::sort::Changes, a: fs_index::sort::Changes) -> bool {
+            match expr {
+                Expr::All(terms) | Expr::Any(terms) => terms.iter().any(|t| depends(t, b, a)),
+                Expr::Not(t) => depends(t, b, a),
+                Expr::Number(Field::Size, ..) | Expr::Dup(false) => a.logical != b.logical,
+                Expr::Number(Field::Alloc, ..) => a.allocated != b.allocated,
+                Expr::Number(Field::Modified, ..) => a.modified != b.modified,
+                Expr::Dataless => a.dataless != b.dataless,
+                _ => false,
+            }
+        }
+        before.entries != after.entries || depends(&self.0, before, after)
+    }
+}
