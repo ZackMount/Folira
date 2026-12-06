@@ -1,0 +1,24 @@
+[package]
+name = "ui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egui.workspace = true
+egui-wgpu.workspace = true
+eframe.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+raw-window-handle = "0.6"
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSAppearance", "NSBitmapImageRep", "NSButton", "NSControl", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL"] }
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "fs-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+[dependencies]
+fs-index.workspace=true
+rayon.workspace=true
+rustc-hash.workspace=true
+memchr="2"
+regex="1"
+chrono="0.4"
+thiserror="2"
+[dev-dependencies]
+tempfile.workspace=true

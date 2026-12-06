@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Packaged macOS bundles and installers
+/dist/
+*.app/
+*.dmg
+*.pkg
+
+# macOS Finder & filesystem metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Python tooling cache
+**/__pycache__/
+*.py[cod]
+
+# Editors & local scratch files
+.vscode/
+.idea/
+*.swp
+*.swo
+*.log

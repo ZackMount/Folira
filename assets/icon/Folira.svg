@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1254" height="1254" viewBox="0 0 1254 1254" color-interpolation="sRGB" color-interpolation-filters="sRGB">
+  <title>Folira · Fan</title>
+  <desc>Three fanned sheets in cobalt, sky blue and porcelain white with a curled blue corner. Transparent background.</desc>
+  <defs>
+    <!-- The hidden edges continue beneath the next sheet. -->
+    <path id="back" d="M70.7 547 C72.6 457.4 135.7 410.4 199 364 C301.4 295.7 403.1 224.9 507 159 C528.5 146.4 551.6 137.3 577 137.3 C643.7 137.8 674.1 207.5 706.7 250.3 L1030 795 L522 1074 L403 1066 Q387 1060 376 1051 C339.3 1018.6 316.4 978.2 290 938 C227.2 840.5 165.6 742.2 104 644 C84.5 614.5 71.1 583.1 70.7 547 Z"/>
+    <path id="middle" d="M451 274 C538 265 620 258 706.7 250.3 C761 245.3 816 240 870 238.9 C964 238 988.9 299.1 996 377 L1044 895 L504 1080 L386 1056 C354 1028 335 970 325 915 C302 768 284 611 273 471 C269 410 281 358 323 319 C356 289 393 280 451 274 Z"/>
+    <path id="face" d="M449 439 C461 380 486 336 534 311 C571 291 602 289 646 296 C739 312 844 334 919 345 C952 350 975 356 996 377 C1052.7 435.1 1100.6 506.9 1149 572 C1168.5 598.7 1179.9 620.9 1181 655 C1177 694 1167 735 1158 775 C1142 849 1127 918 1108 990 C1097 1035 1078 1070 1050 1097 C1012 1134 972 1149 921 1148 C867 1147 777 1131 708 1122 C639 1111 569 1103 500 1091 C440 1081 396 1066 366 1023 C347 990 347 952 355 906 C373 805 420 578 449 439 Z"/>
+    <path id="stock" d="M449 439 C461 380 486 336 534 311 C571 291 602 289 646 296 C739 312 844 334 919 345 C952 350 975 356 996 377 C1052.7 435.1 1100.6 506.9 1149 572 C1168.5 598.7 1179.9 620.9 1181 655 C1178.5 695.2 1169.7 735.8 1161 775 C1145 850 1129 923 1111 995 C1099 1040 1081 1079 1053 1105 C1019 1143 971.2 1162.8 921 1161 C867 1160 777 1144 708 1136 C639 1125 569 1117 500 1105 C445 1098 405 1078 376 1051 Q367 1040 361 1021 C347 990 347 952 355 906 C373 805 420 578 449 439 Z"/>
+    <path id="fold" d="M925 346 C963 351 981 366 975 409 C971 443 952 483 955 518 C958 558 981 571 1028 572 C1082 573 1136 574 1161 610 C1179 635 1178 663 1175 699 Q1180 677 1181 655 C1179.9 620.9 1168.5 598.7 1149 572 C1100.6 506.9 1052.7 435.1 996 377 C975 356 952 350 925 346 Z"/>
+    <clipPath id="backClip"><use xlink:href="#back"/></clipPath>
+    <clipPath id="middleClip"><use xlink:href="#middle"/></clipPath>
+    <clipPath id="paperClip"><use xlink:href="#face"/></clipPath>
+    <clipPath id="stockClip"><use xlink:href="#stock"/></clipPath>
+    <clipPath id="foldClip"><use xlink:href="#fold"/></clipPath>
+    <filter id="soft1" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="1.5"/></filter>
+    <filter id="soft3" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3"/></filter>
+    <filter id="soft7" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="7"/></filter>
+    <filter id="soft16" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="16"/></filter>
+    <filter id="soft32" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="32"/></filter>
+    <filter id="soft62" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="62"/></filter>
+    <linearGradient id="cobalt" gradientUnits="userSpaceOnUse" x1="335" y1="213" x2="425" y2="1030">
+      <stop stop-color="#0847f8"/><stop offset=".35" stop-color="#003ef7"/><stop offset=".69" stop-color="#0035ed"/><stop offset="1" stop-color="#0025c9"/>
+    </linearGradient>
+    <linearGradient id="backEdge" x2=".3" y2="1">
+      <stop stop-color="#3182ff"/><stop offset=".36" stop-color="#1461ff"/><stop offset=".67" stop-color="#1028be"/><stop offset="1" stop-color="#001454"/>
+    </linearGradient>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="289" y1="312" x2="1000" y2="829">
+      <stop stop-color="#72d0fb"/><stop offset=".35" stop-color="#58c3fc"/><stop offset=".77" stop-color="#27a4fb"/><stop offset="1" stop-color="#0786ec"/>
+    </linearGradient>
+    <linearGradient id="skyEdge" x2=".22" y2="1">
+      <stop stop-color="#d4faff"/><stop offset=".25" stop-color="#9be5ff"/><stop offset=".63" stop-color="#77d6ff"/><stop offset="1" stop-color="#0054b1"/>
+    </linearGradient>
+    <linearGradient id="paper" gradientUnits="userSpaceOnUse" x1="483" y1="300" x2="1029" y2="1040">
+      <stop stop-color="#eff4fd"/><stop offset=".39" stop-color="#e3ebfc"/><stop offset=".73" stop-color="#dde7fb"/><stop offset="1" stop-color="#dae5fa"/>
+    </linearGradient>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="372" y1="1004" x2="1127" y2="898">
+      <stop stop-color="#9badd0"/><stop offset=".15" stop-color="#92a6c7"/><stop offset=".76" stop-color="#8ca0c1"/><stop offset=".9" stop-color="#b2c2dc"/><stop offset="1" stop-color="#e1edff"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".1" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".68" stop-color="#f4fbff"/><stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+    <linearGradient id="curlBlue" gradientUnits="userSpaceOnUse" x1="950" y1="550" x2="1100" y2="400">
+      <stop stop-color="#006bfa"/><stop offset=".13" stop-color="#158afb"/><stop offset=".27" stop-color="#43affc"/><stop offset=".34" stop-color="#49b6fd"/><stop offset=".45" stop-color="#299afc"/><stop offset=".57" stop-color="#0577fe"/><stop offset=".62" stop-color="#006cfa"/><stop offset=".69" stop-color="#1791ff"/><stop offset="1" stop-color="#0059ee"/>
+    </linearGradient>
+    <radialGradient id="curlLight" gradientUnits="userSpaceOnUse" cx="1064" cy="578" r="102" gradientTransform="translate(1064 578) rotate(28) scale(1 .57) translate(-1064 -578)">
+      <stop stop-color="#80e2ff" stop-opacity=".67"/><stop offset=".56" stop-color="#60caff" stop-opacity=".34"/><stop offset="1" stop-color="#40baff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="turnEdge" gradientUnits="userSpaceOnUse" x1="955" y1="365" x2="1032" y2="598">
+      <stop stop-color="#ffffff"/><stop offset=".39" stop-color="#91e1ff"/><stop offset=".66" stop-color="#078aff"/><stop offset=".88" stop-color="#004af8"/><stop offset="1" stop-color="#0635d5"/>
+    </linearGradient>
+    <linearGradient id="turnShine" gradientUnits="userSpaceOnUse" x1="947" y1="490" x2="1178" y2="578">
+      <stop stop-color="#ffffff" stop-opacity="0"/><stop offset=".36" stop-color="#50cbff" stop-opacity=".24"/><stop offset=".63" stop-color="#b8faff" stop-opacity=".85"/><stop offset="1" stop-color="#66cdff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="cast" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix(256 48 -29 186 1116 573)">
+      <stop stop-color="#1644a4" stop-opacity=".68"/><stop offset=".28" stop-color="#2559b8" stop-opacity=".49"/><stop offset=".55" stop-color="#4976c4" stop-opacity=".31"/><stop offset=".82" stop-color="#7492cb" stop-opacity=".09"/><stop offset="1" stop-color="#7492cb" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="turnShade" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix(135 0 -27 236 971 477)">
+      <stop stop-color="#557ab6" stop-opacity=".35"/><stop offset=".48" stop-color="#7293c7" stop-opacity=".2"/><stop offset="1" stop-color="#90a8d3" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="pearl" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix(76 61 -22 29 973 448)">
+      <stop stop-color="#6ccaff" stop-opacity=".37"/><stop offset="1" stop-color="#66c7ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g id="cobalt-sheet">
+    <use xlink:href="#back" fill="url(#cobalt)"/>
+    <g clip-path="url(#backClip)">
+      <use xlink:href="#back" fill="none" stroke="url(#backEdge)" stroke-width="6" filter="url(#soft1)" opacity=".65"/>
+      <use xlink:href="#back" fill="none" stroke="url(#backEdge)" stroke-width="3"/>
+      <use xlink:href="#middle" fill="#001165" opacity=".50" filter="url(#soft32)"/>
+      <use xlink:href="#middle" fill="#001257" opacity=".73" filter="url(#soft16)"/>
+    </g>
+  </g>
+  <g id="sky-sheet">
+    <use xlink:href="#middle" fill="url(#sky)"/>
+    <g clip-path="url(#middleClip)">
+      <use xlink:href="#middle" fill="none" stroke="url(#skyEdge)" stroke-width="11" filter="url(#soft3)" opacity=".55"/>
+      <use xlink:href="#middle" fill="none" stroke="url(#skyEdge)" stroke-width="3"/>
+      <use xlink:href="#stock" fill="#098af5" opacity=".57" filter="url(#soft62)"/>
+      <use xlink:href="#stock" fill="#0069be" opacity=".48" filter="url(#soft16)"/>
+      <use xlink:href="#stock" fill="#005596" opacity=".37" filter="url(#soft7)"/>
+    </g>
+  </g>
+  <g id="white-sheet">
+    <use xlink:href="#stock" fill="url(#edge)"/>
+    <g clip-path="url(#stockClip)">
+      <use xlink:href="#face" fill="none" stroke="#ecf5ff" stroke-width="10" opacity=".46" filter="url(#soft3)"/>
+      <use xlink:href="#face" fill="none" stroke="#f6fbff" stroke-width="3" filter="url(#soft1)"/>
+      <use xlink:href="#face" fill="url(#paper)"/>
+      <g clip-path="url(#paperClip)">
+        <path d="M 351,959 C 352,1040 392,1073 479,1087 C 594,1107 762,1133 894,1148 C 971,1156 1012,1145 1056,1101 C 1087,1071 1099,1040 1111,991" fill="none" stroke="#ffffff" stroke-width="58" opacity=".78" filter="url(#soft32)"/>
+        <use xlink:href="#face" fill="none" stroke="url(#rim)" stroke-width="9" filter="url(#soft3)" opacity=".51"/>
+        <use xlink:href="#face" fill="none" stroke="url(#rim)" stroke-width="3"/>
+      </g>
+      <g id="curl-shadow">
+        <rect x="790" y="224" width="410" height="594" fill="url(#turnShade)" opacity=".52"/>
+        <rect x="825" y="314" width="390" height="514" fill="url(#cast)" opacity=".85"/>
+        <use xlink:href="#fold" transform="translate(5 27)" fill="#658aca" opacity=".63" filter="url(#soft62)"/>
+        <use xlink:href="#fold" transform="translate(11 36)" fill="#1c55a5" opacity=".55" filter="url(#soft32)"/>
+        <use xlink:href="#fold" transform="translate(15 24)" fill="#1449a3" opacity=".77" filter="url(#soft16)"/>
+        <use xlink:href="#fold" transform="translate(7 8)" fill="#002375" opacity=".58" filter="url(#soft7)"/>
+      </g>
+      <g id="turned-corner">
+        <path d="M934 348 Q974 352 996 377 C1053 435 1101 507 1149 572 Q1187 622 1180 667 L1167 623 L1007 404 L955 355 Z" fill="#087afa"/>
+        <path d="M 925,346 C 963,352 980,368 973,409 C 966,448 947,483 952,523 C 957,568 989,576 1027,577 C 1083,579 1130,580 1156,609 C 1179,634 1178,665 1175,703 L 1196,663 L 1181,499 L 996,377 Q 973,354 925,346 Z" fill="url(#turnEdge)"/>
+        <use xlink:href="#fold" fill="url(#curlBlue)"/>
+        <use xlink:href="#fold" fill="url(#curlLight)"/>
+        <use xlink:href="#fold" fill="url(#pearl)"/>
+        <g clip-path="url(#foldClip)">
+          <path d="M 930,347 C 962,352 982,367 975,409 C 971,443 952,483 955,518 C 958,558 981,571 1028,572 C 1082,573 1136,574 1161,610" fill="none" stroke="url(#turnShine)" stroke-width="3"/>
+          <path d="M 965,357 C 988,359 1105,505 1151,575 C 1178,615 1188,639 1176,700" fill="none" stroke="#55d2ff" stroke-width="3" filter="url(#soft3)" opacity=".7"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

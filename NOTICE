@@ -1,0 +1,23 @@
+Folira
+Copyright (C) 2026 ZackMount
+Upstream Repository: https://github.com/ZackMount/Folira
+
+This software is licensed under the GNU General Public License v3.0 (GPL-3.0-only).
+See the LICENSE file in the root of this repository for the complete license text.
+
+Additional Attribution Terms under GPL-3.0 Section 7(b):
+In accordance with Section 7(b) of the GNU General Public License v3.0, any
+redistribution, fork, or derivative work based on Folira must preserve:
+
+  1. This NOTICE file and all original copyright notices intact;
+  2. Visible attribution crediting the original upstream project "Folira"
+     (https://github.com/ZackMount/Folira) and author "ZackMount" in both
+     the repository documentation (e.g., README) and any application About
+     screen or user-facing legal/credits notice;
+  3. Prominent notices stating that you modified the files and the date of
+     any relevant change, as required by GPL-3.0 Section 5(a).
+
+Brand & Misrepresentation Notice (GPL-3.0 Section 7(c) & 7(e)):
+Modified or third-party builds must clearly identify themselves as derivative
+works based on Folira and must not misrepresent themselves as official
+upstream releases from ZackMount without prior written permission.

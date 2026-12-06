@@ -1,0 +1,22 @@
+[package]
+name = "fs-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+[dependencies]
+fs-index.workspace=true
+fs-events.workspace=true
+libc="0.2"
+chrono="0.4"
+tempfile.workspace=true
+regex="1"
+crossbeam-channel="0.5"
+crossbeam-deque="0.8"
+core-foundation="0.10"
+objc2="0.6"
+objc2-foundation={version="0.3",default-features=false,features=["std","NSArray","NSURL","NSFileManager","NSError","NSString"]}
+objc2-app-kit={version="0.3",default-features=false,features=["std","NSWorkspace","NSPasteboard"]}

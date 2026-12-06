@@ -1,0 +1,372 @@
+#![forbid(unsafe_code)]
+use bytemuck::{Pod, Zeroable};
+use std::{collections::HashMap, path::PathBuf};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VolumeId(pub u16);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Pod, Zeroable)]
+#[repr(transparent)]
+pub struct EntryId(pub u32);
+impl EntryId {
+    pub const NONE: Self = Self(u32::MAX);
+    pub const ROOT: Self = Self(0);
+    fn i(self) -> usize {
+        self.0 as usize
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlobalEntryId {
+    pub volume: VolumeId,
+    pub entry: EntryId,
+}
+pub type IndexStore = HashMap<VolumeId, VolumeIndex>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub id: VolumeId,
+    pub mount: PathBuf,
+    pub uuid: String,
+    pub name: String,
+}
+mod names;
+mod rollup;
+pub mod snapshot;
+pub mod sort;
+use hashbrown::HashTable;
+pub use names::fold;
+use names::{Names, Span};
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use sort::SortedViews;
+use std::hash::BuildHasher;
+bitflags::bitflags! {
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct EntryFlags:u16{
+const IS_DIR=1;const IS_SYMLINK=2;const IS_HIDDEN=4;const IS_DATALESS=8;
+const IS_HARDLINK_DUP=16;const IS_PACKAGE=32;const TOMBSTONE=64;
+const DATA_DEVICE=128;const MULTILINK=256;
+}}
+use EntryFlags as F;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub inode: u64,
+    pub logical: u64,
+    pub allocated: u64,
+    pub modified: i64,
+    pub created: i64,
+    pub flags: F,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub logical: u64,
+    pub allocated: u64,
+    pub files: u32,
+    pub dirs: u32,
+}
+#[derive(Debug)]
+struct Sibling {
+    id: EntryId,
+    previous: EntryId,
+}
+const LOOKUP_THRESHOLD: u32 = 128;
+struct Dir {
+    revision: u64,
+    upper: [u64; 2],
+    direct: u32,
+    lookup: Option<Box<HashTable<Sibling>>>,
+    first: EntryId,
+    files: u32,
+    dirs: u32,
+}
+#[derive(Default)]
+struct Columns {
+    parent: Vec<EntryId>,
+    next: Vec<EntryId>,
+
+    span: Vec<Span>,
+    flags: Vec<u16>,
+    logical: Vec<u64>,
+    allocated: Packed<512>,
+    modified: Packed<1>,
+    created: Packed<1>,
+    inode: Vec<u64>,
+}
+pub struct VolumeIndex {
+    pub volume: Volume,
+    pub last_fsevent_id: u64,
+    generation: u64,
+    identity: u64,
+    c: Columns,
+    names: Names,
+    dirs: FxHashMap<EntryId, Dir>,
+    free: Vec<EntryId>,
+    inodes: HashTable<EntryId>,
+
+    views: SortedViews,
+}
+use std::sync::atomic::{AtomicU64, Ordering};
+static NEXT: AtomicU64 = AtomicU64::new(1);
+impl VolumeIndex {
+    fn blank(volume: Volume) -> Self {
+        Self {
+            volume,
+            last_fsevent_id: 0,
+            generation: 0,
+            identity: NEXT.fetch_add(1, Ordering::Relaxed),
+            c: Columns::default(),
+            names: Names::default(),
+            dirs: FxHashMap::default(),
+            free: Vec::new(),
+            inodes: HashTable::new(),
+
+            views: SortedViews::default(),
+        }
+    }
+    /// # Errors
+    /// Returns an error if the mount name cannot be encoded.
+    pub fn new(volume: Volume, mut root: Metadata) -> std::io::Result<Self> {
+        let mut v = Self::blank(volume);
+        v.init_names()?;
+        root.flags |= F::IS_DIR;
+        let name = v
+            .volume
+            .mount
+            .file_name()
+            .map_or(&b"/"[..], std::ffi::OsStr::as_encoded_bytes)
+            .to_vec();
+        v.insert_inner(EntryId::NONE, &name, root, false)?;
+        Ok(v)
+    }
+    #[must_use]
+    pub fn revision(&self) -> (u64, u64) {
+        (self.identity, self.generation)
+    }
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.c.flags.len()
+    }
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.slots() - self.free.len()
+    }
+    #[must_use]
+    pub fn parent(&self, id: EntryId) -> EntryId {
+        self.c.parent[id.i()]
+    }
+    #[must_use]
+    pub fn flags(&self, id: EntryId) -> F {
+        F::from_bits_retain(self.c.flags[id.i()])
+    }
+    #[must_use]
+    pub fn live(&self, id: EntryId) -> bool {
+        !self.flags(id).contains(F::TOMBSTONE)
+    }
+    #[must_use]
+    pub fn is_dir(&self, id: EntryId) -> bool {
+        self.flags(id).contains(F::IS_DIR)
+    }
+    #[must_use]
+    pub fn logical(&self, id: EntryId) -> u64 {
+        self.c.logical[id.i()]
+    }
+    #[must_use]
+    pub fn allocated(&self, id: EntryId) -> u64 {
+        self.c.allocated.get(id)
+    }
+    #[must_use]
+    pub fn modified(&self, id: EntryId) -> i64 {
+        self.c.modified.get(id).cast_signed()
+    }
+    #[must_use]
+    pub fn metadata(&self, id: EntryId) -> Metadata {
+        Metadata {
+            inode: self.c.inode[id.i()],
+            logical: self.logical(id),
+            allocated: self.allocated(id),
+            modified: self.modified(id),
+            created: self.c.created.get(id).cast_signed(),
+            flags: self.flags(id),
+        }
+    }
+    #[must_use]
+    pub fn totals(&self, id: EntryId) -> Totals {
+        let (files, dirs) = self.dirs.get(&id).map_or((0, 0), |d| (d.files, d.dirs));
+        Totals {
+            logical: self.logical(id),
+            allocated: self.allocated(id),
+            files,
+            dirs,
+        }
+    }
+    /// Monotone bounds may stay high after deletion, which only reduces pruning.
+    #[must_use]
+    pub fn child_bounds(&self, id: EntryId) -> [u64; 2] {
+        self.dirs[&id].upper
+    }
+    #[must_use]
+    pub fn directory_revision(&self, id: EntryId) -> u64 {
+        self.dirs[&id].revision
+    }
+    pub fn children(&self, id: EntryId) -> impl Iterator<Item = EntryId> + '_ {
+        std::iter::successors(self.dirs.get(&id).map(|d| d.first), |n| {
+            (*n != EntryId::NONE).then(|| self.c.next[n.i()])
+        })
+        .take_while(|n| *n != EntryId::NONE)
+    }
+    #[must_use]
+    pub fn child(&self, parent: EntryId, name: &[u8]) -> Option<EntryId> {
+        let dir = self.dirs.get(&parent)?;
+        if let Some(table) = &dir.lookup {
+            return table
+                .find(FxBuildHasher.hash_one(name), |s| self.name(s.id) == name)
+                .map(|s| s.id);
+        }
+        self.children(parent).find(|&n| self.name(n) == name)
+    }
+    fn name_hash(&self, n: EntryId) -> u64 {
+        FxBuildHasher.hash_one(self.name(n))
+    }
+    fn register_name(&mut self, n: EntryId) {
+        // A bounded sibling walk avoids a second full-volume hash table.
+        // Promote wide directories once and drop their table with the subtree.
+        let parent = self.parent(n);
+        let dir = self.dirs.get_mut(&parent).expect("parent directory");
+        dir.direct += 1;
+        let names = &self.names;
+        let spans = &self.c.span;
+        let hash = |id: EntryId| FxBuildHasher.hash_one(names.original(id, spans[id.i()]));
+        if let Some(table) = &mut dir.lookup {
+            let next = self.c.next[n.i()];
+            if next != EntryId::NONE {
+                table
+                    .find_mut(hash(next), |s| s.id == next)
+                    .expect("previous head")
+                    .previous = n;
+            }
+            table.insert_unique(
+                hash(n),
+                Sibling {
+                    id: n,
+                    previous: EntryId::NONE,
+                },
+                |s| hash(s.id),
+            );
+        } else if dir.direct == LOOKUP_THRESHOLD {
+            self.build_lookup(parent);
+        }
+    }
+    fn build_lookup(&mut self, parent: EntryId) {
+        let mut table = HashTable::with_capacity(self.dirs[&parent].direct as usize);
+        let mut previous = EntryId::NONE;
+        for id in self.children(parent) {
+            table.insert_unique(self.name_hash(id), Sibling { id, previous }, |s| {
+                self.name_hash(s.id)
+            });
+            previous = id;
+        }
+        self.dirs.get_mut(&parent).expect("parent directory").lookup = Some(Box::new(table));
+    }
+    fn detach(&mut self, n: EntryId, hash: u64) {
+        let parent = self.parent(n);
+        let next = self.c.next[n.i()];
+        let dir = self.dirs.get_mut(&parent).expect("parent directory");
+        dir.direct -= 1;
+        let previous = if let Some(table) = &mut dir.lookup {
+            let (link, _vacant) = table
+                .find_entry(hash, |s| s.id == n)
+                .expect("registered component")
+                .remove();
+            if next != EntryId::NONE {
+                let key = FxBuildHasher.hash_one(self.names.original(next, self.c.span[next.i()]));
+                table
+                    .find_mut(key, |s| s.id == next)
+                    .expect("next sibling")
+                    .previous = link.previous;
+            }
+            link.previous
+        } else if dir.first == n {
+            EntryId::NONE
+        } else {
+            let mut previous = dir.first;
+            while self.c.next[previous.i()] != n {
+                previous = self.c.next[previous.i()];
+            }
+            previous
+        };
+        if previous == EntryId::NONE {
+            dir.first = next;
+        } else {
+            self.c.next[previous.i()] = next;
+        }
+    }
+    pub fn ids(&self) -> impl Iterator<Item = EntryId> + '_ {
+        (0..self.slots() as u32)
+            .map(EntryId)
+            .filter(|&n| self.live(n))
+    }
+    fn inode_hash(&self, n: EntryId) -> u64 {
+        hash_inode(self.c.inode[n.i()], self.c.flags[n.i()])
+    }
+    pub fn links(&self, n: EntryId) -> impl Iterator<Item = EntryId> + '_ {
+        self.inodes
+            .iter_hash(self.inode_hash(n))
+            .copied()
+            .filter(move |&x| {
+                self.c.inode[x.i()] == self.c.inode[n.i()]
+                    && (self.flags(x) ^ self.flags(n)) & F::DATA_DEVICE == F::empty()
+            })
+    }
+    fn register(&mut self, n: EntryId) {
+        let hash = self.inode_hash(n);
+        let c = &self.c;
+        self.inodes
+            .insert_unique(hash, n, |x| hash_inode(c.inode[x.i()], c.flags[x.i()]));
+    }
+    pub fn write_path(&self, mut n: EntryId, fold: bool, out: &mut Vec<u8>) {
+        out.clear();
+        while n != EntryId::ROOT {
+            let part = if fold { self.lower(n) } else { self.name(n) };
+            out.extend(part.iter().rev());
+            n = self.parent(n);
+            if n != EntryId::ROOT || self.volume.mount.as_os_str() != "/" {
+                out.push(b'/');
+            }
+        }
+        let base = if fold {
+            &self.names.mount[..]
+        } else {
+            self.volume.mount.as_os_str().as_encoded_bytes()
+        };
+        out.extend(base.iter().rev());
+        out.reverse();
+    }
+}
+
+// Darwin reports allocation in 512-byte blocks. Reserve the last compact
+// value for unaligned sizes, large totals and signed dates outside u32.
+#[derive(Default)]
+struct Packed<const UNIT: u64> {
+    compact: Vec<u32>,
+    wide: FxHashMap<EntryId, u64>,
+}
+impl<const UNIT: u64> Packed<UNIT> {
+    fn get(&self, id: EntryId) -> u64 {
+        match self.compact[id.i()] {
+            u32::MAX => self.wide[&id],
+            value => u64::from(value) * UNIT,
+        }
+    }
+    fn set(&mut self, id: EntryId, value: u64) {
+        let slot = &mut self.compact[id.i()];
+        if *slot == u32::MAX {
+            self.wide.remove(&id);
+        }
+        if value.is_multiple_of(UNIT) && value / UNIT < u64::from(u32::MAX) {
+            *slot = (value / UNIT) as u32;
+        } else {
+            *slot = u32::MAX;
+            self.wide.insert(id, value);
+        }
+    }
+}
+
+fn hash_inode(inode: u64, flags: u16) -> u64 {
+    FxBuildHasher.hash_one((inode, flags & F::DATA_DEVICE.bits() != 0))
+}

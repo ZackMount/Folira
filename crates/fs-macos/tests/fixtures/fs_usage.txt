@@ -1,0 +1,3 @@
+20:25:53.369638  open              F=3        (_WC_T______X___)  private/tmp/aefs-m4.E1JkuM/watch/AetherM4Probe second sample.txt                                                                                             0.000116   Python.30942940
+20:25:53.369672  write             F=3    B=0x1000                                                                                                                                                                            0.000027   Python.30942940
+20:25:53.369822  read              F=3    B=0x1000                                                                                                                                                                            0.000003   Python.30942940

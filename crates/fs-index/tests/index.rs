@@ -1,0 +1,286 @@
+#![forbid(unsafe_code)]
+use fs_index::{
+    EntryFlags as F, EntryId as Id, Metadata, Totals, Volume, VolumeId, VolumeIndex,
+    snapshot::SnapshotError,
+    sort::{SortColumn as Col, SortOrder as Order},
+};
+use std::fs;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn volume() -> Volume {
+    Volume {
+        id: VolumeId(1),
+        mount: "/测试".into(),
+        name: "test".into(),
+        uuid: "test".into(),
+    }
+}
+fn item(inode: u64, flags: F) -> Metadata {
+    Metadata {
+        inode,
+        flags,
+        logical: inode,
+        allocated: 4096,
+        modified: inode.cast_signed() - 50,
+        created: -10,
+    }
+}
+fn check(v: &VolumeIndex) {
+    let mut expected = vec![Totals::default(); v.slots()];
+    let mut stats = vec![Totals::default(); v.extension_stats().len()];
+    for n in v.ids() {
+        let dir = v.is_dir(n);
+        let (logical, allocated) = if dir {
+            (0, 0)
+        } else {
+            (v.logical(n), v.allocated(n))
+        };
+        if !dir {
+            let s = &mut stats[v.ext(n) as usize];
+            s.logical += logical;
+            s.allocated += allocated;
+            s.files += 1;
+        }
+        let mut parent = v.parent(n);
+        while parent != Id::NONE {
+            let t = &mut expected[parent.0 as usize];
+            t.logical += logical;
+            t.allocated += allocated;
+            t.files += u32::from(!dir);
+            t.dirs += u32::from(dir);
+            parent = v.parent(parent);
+        }
+    }
+    for n in v.ids().filter(|&n| v.is_dir(n)) {
+        assert_eq!(v.totals(n), expected[n.0 as usize]);
+        for child in v.children(n) {
+            assert_eq!(v.parent(child), n);
+        }
+    }
+    assert_eq!(stats, v.extension_stats());
+}
+#[test]
+fn changes_match_independent_ancestor_walk() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let left = v.insert(Id::ROOT, b"a", item(2, F::IS_DIR))?;
+    let right = v.insert(Id::ROOT, b"b", item(3, F::IS_DIR))?;
+    let sub = v.insert(left, b"sub", item(4, F::IS_DIR))?;
+    let first = v.insert(sub, "İ.TXT".as_bytes(), item(5, F::MULTILINK))?;
+    assert_eq!(v.lower(first), "i\u{307}.txt".as_bytes());
+    let other = v.insert(right, b"alias.bin", item(5, F::MULTILINK))?;
+    assert_eq!(v.allocated(other), 0);
+    check(&v);
+    v.update(
+        first,
+        Metadata {
+            logical: 8000,
+            allocated: 8192,
+            ..item(5, F::MULTILINK)
+        },
+    );
+    assert_eq!(v.logical(other), 8000);
+    check(&v);
+    v.move_entry(other, left, b"alias.pdf")?;
+    check(&v);
+    v.move_entry(sub, right, b"moved")?;
+    check(&v);
+    assert!(v.move_entry(right, sub, b"cycle").is_err());
+    v.remove(right);
+    assert_eq!(v.allocated(other), 8192);
+    check(&v);
+    let cloud = v.insert(left, b"cloud", item(7, F::IS_DATALESS))?;
+    assert_eq!(v.allocated(cloud), 0);
+    check(&v);
+    v.rebuild_rollups();
+    check(&v);
+    Ok(())
+}
+#[test]
+fn snapshot_roundtrip_and_rejection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v.idx");
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let temp = v.insert(Id::ROOT, b"temp", item(2, F::empty()))?;
+    let file = v.insert(Id::ROOT, "中文İ.TXT".as_bytes(), item(3, F::empty()))?;
+    v.remove(temp);
+    v.last_fsevent_id = 6789;
+    v.save(&path)?;
+    v.save(&path)?;
+    let mut loaded = VolumeIndex::load(volume(), &path)?;
+    assert_eq!(loaded.last_fsevent_id, 6789);
+    assert_eq!(loaded.name(file), v.name(file));
+    assert_eq!(loaded.metadata(file), v.metadata(file));
+    check(&loaded);
+    assert_eq!(
+        loaded.insert(Id::ROOT, b"reuse", item(4, F::empty()))?,
+        temp
+    );
+    let original = fs::read(&path)?;
+    for pos in [0, 16, 32, original.len() - 1] {
+        let mut bad = original.clone();
+        bad[pos] ^= 1;
+        fs::write(&path, bad)?;
+        assert!(matches!(
+            VolumeIndex::load(volume(), &path),
+            Err(SnapshotError::Corrupted)
+        ));
+    }
+    fs::write(&path, &original[..50])?;
+    assert!(VolumeIndex::load(volume(), &path).is_err());
+    let mut bad = original;
+    bad[8] = 2;
+    fs::write(&path, bad)?;
+    assert!(matches!(
+        VolumeIndex::load(volume(), &path),
+        Err(SnapshotError::VersionMismatch(2))
+    ));
+    Ok(())
+}
+#[test]
+fn parallel_radix_matches_reference_and_invalidates() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    for i in 2..70_000u64 {
+        let key = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        v.insert(
+            Id::ROOT,
+            i.to_string().as_bytes(),
+            Metadata {
+                logical: key >> 20,
+                modified: key.cast_signed(),
+                ..item(i, F::empty())
+            },
+        )?;
+    }
+    for col in [Col::LogicalSize, Col::AllocSize, Col::Modified] {
+        let key = |v: &VolumeIndex, n| match col {
+            Col::LogicalSize => i128::from(v.logical(n)),
+            Col::AllocSize => i128::from(v.allocated(n)),
+            _ => i128::from(v.modified(n)),
+        };
+        let mut expected: Vec<_> = v.ids().map(|n| key(&v, n)).collect();
+        expected.sort_unstable();
+        let rows = v.sorted(col, Order::Asc);
+        let ids: Vec<_> = (0..rows.len()).map(|i| rows.at(i)).collect();
+        assert_eq!(
+            ids.iter().map(|&n| key(&v, n)).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(v.sorted(col, Order::Desc).at(0), ids[ids.len() - 1]);
+    }
+    v.remove(Id(10));
+    assert_eq!(v.sorted(Col::Modified, Order::Asc).len(), 69_998);
+    Ok(())
+}
+
+#[test]
+fn wide_directory_rename_reuse_and_new_hardlink() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    for i in 2..160 {
+        v.insert(
+            Id::ROOT,
+            format!("File-{i}").as_bytes(),
+            item(i, F::empty()),
+        )?;
+    }
+    let owner = v.child(Id::ROOT, b"File-2").unwrap();
+    v.move_entry(owner, Id::ROOT, "İ-new".as_bytes())?;
+    assert!(v.child(Id::ROOT, b"File-2").is_none());
+    assert_eq!(v.child(Id::ROOT, "İ-new".as_bytes()), Some(owner));
+    let link = v.insert(Id::ROOT, b"new-link", item(2, F::MULTILINK))?;
+    assert_eq!(v.allocated(link), 0);
+    v.remove(owner);
+    assert_eq!(v.allocated(link), 4096);
+    let separate = v.insert(
+        Id::ROOT,
+        b"data-device",
+        item(2, F::MULTILINK | F::DATA_DEVICE),
+    )?;
+    assert_eq!(v.allocated(separate), 4096);
+    check(&v);
+    Ok(())
+}
+
+#[test]
+fn path_and_extension_are_lexical() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let dir = v.insert(Id::ROOT, b"a", item(2, F::IS_DIR))?;
+    let z = v.insert(dir, b"b.zz", item(3, F::empty()))?;
+    let a = v.insert(Id::ROOT, b"a.aa", item(4, F::empty()))?;
+    let mut ids = [z, a, dir, Id::ROOT];
+    v.sort_ids(&mut ids, Col::Path);
+    assert_eq!(ids, [Id::ROOT, dir, a, z]);
+    v.sort_ids(&mut ids, Col::Extension);
+    assert_eq!(&ids[2..], &[a, z]);
+    Ok(())
+}
+
+#[test]
+fn shared_sort_survives_mutation_without_becoming_current() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let id = v.insert(Id::ROOT, b"a", item(2, F::empty()))?;
+    let first = v.sorted(Col::LogicalSize, Order::Desc).shared();
+    let second = v.sorted(Col::LogicalSize, Order::Asc).shared();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    let revision = v.directory_revision(Id::ROOT);
+    v.remove(id);
+    assert!(v.directory_revision(Id::ROOT) > revision);
+    assert!(v.cached(Col::LogicalSize, Order::Desc).is_none());
+    assert_eq!(first.len(), 2);
+    assert_eq!(v.sorted(Col::LogicalSize, Order::Desc).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn metadata_keeps_unaffected_sort_orders() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let id = v.insert(Id::ROOT, b"entry", item(2, F::empty()))?;
+    v.warm_numeric();
+    v.sorted(Col::Name, Order::Asc);
+    v.update(
+        id,
+        Metadata {
+            modified: 42,
+            ..item(2, F::empty())
+        },
+    );
+    assert!(v.cached(Col::Modified, Order::Asc).is_none());
+    assert!(v.cached(Col::LogicalSize, Order::Asc).is_some());
+    assert!(v.cached(Col::Name, Order::Asc).is_some());
+    v.update(
+        id,
+        Metadata {
+            logical: 100,
+            ..item(2, F::empty())
+        },
+    );
+    assert!(v.cached(Col::LogicalSize, Order::Asc).is_none());
+    check(&v);
+    Ok(())
+}
+#[test]
+fn allocation_escape_values_and_signed_dates_round_trip() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    for (i, allocated) in [513, 4096, u64::from(u32::MAX) * 512, 1 << 45]
+        .into_iter()
+        .enumerate()
+    {
+        v.insert(
+            Id::ROOT,
+            format!("item-{i}").as_bytes(),
+            Metadata {
+                allocated,
+                created: -42,
+                modified: 1 << 40,
+                ..item(i as u64 + 2, F::empty())
+            },
+        )?;
+    }
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("packed.idx");
+    v.save(&path)?;
+    let loaded = VolumeIndex::load(volume(), &path)?;
+    for id in v.ids() {
+        assert_eq!(v.metadata(id), loaded.metadata(id));
+    }
+    check(&loaded);
+    Ok(())
+}

@@ -1,0 +1,940 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Folira · Share</title>
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --surface: #f7f8fa;
+        --hover: #f0f2f5;
+        --fg: #111318;
+        --muted: #646a73;
+        --line: #dcdfe5;
+        --line-strong: #bfc4ce;
+        --accent: #0057ff;
+        --accent-hover: #0046cc;
+        --on-accent: #ffffff;
+        --danger: #d92d20;
+        --ctrl-h: 34px;
+        --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0e1014;
+          --surface: #15181f;
+          --hover: #1c202a;
+          --fg: #eef0f4;
+          --muted: #8b92a0;
+          --line: #272c38;
+          --line-strong: #3b4254;
+          --accent: #3b82f6;
+          --accent-hover: #60a5fa;
+          --on-accent: #0b0d11;
+          --danger: #f87171;
+        }
+      }
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        border-radius: 0;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 14px/1.45 var(--sans);
+        -webkit-font-smoothing: antialiased;
+      }
+      .shell {
+        max-width: 1080px;
+        margin: 0 auto;
+        padding: 0 clamp(14px, 3vw, 28px) 32px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 56px;
+        border-bottom: 1px solid var(--line);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+      .logo {
+        width: 24px;
+        height: 24px;
+        display: block;
+        flex-shrink: 0;
+      }
+      .brand strong {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .brand span {
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--muted);
+        border-left: 1px solid var(--line);
+        padding-left: 10px;
+      }
+      button,
+      select,
+      input[type="search"],
+      input[type="password"],
+      .btn {
+        appearance: none;
+        -webkit-appearance: none;
+        height: var(--ctrl-h);
+        padding: 0 12px;
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        font: 13px/1 var(--sans);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        white-space: nowrap;
+        text-decoration: none;
+        cursor: pointer;
+        outline: none;
+      }
+      select {
+        padding-right: 26px;
+        background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+          linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+        background-position:
+          calc(100% - 13px) 50%,
+          calc(100% - 9px) 50%;
+        background-size: 4px 4px;
+        background-repeat: no-repeat;
+      }
+      input[type="search"],
+      input[type="password"] {
+        cursor: text;
+        justify-content: flex-start;
+        font-size: 13px;
+      }
+      button:hover:not(:disabled),
+      select:hover:not(:disabled),
+      .btn:hover {
+        background: var(--hover);
+        border-color: var(--line-strong);
+      }
+      input:focus,
+      select:focus,
+      button:focus-visible,
+      .btn:focus-visible {
+        border-color: var(--accent);
+      }
+      .primary {
+        background: var(--accent);
+        color: var(--on-accent);
+        border-color: var(--accent);
+        font-weight: 500;
+      }
+      .primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
+      button:disabled {
+        opacity: 0.38;
+        cursor: default;
+      }
+      .ghost {
+        border-color: transparent;
+        background: transparent;
+        color: var(--muted);
+      }
+      .ghost:hover:not(:disabled) {
+        color: var(--fg);
+        background: var(--hover);
+        border-color: transparent;
+      }
+
+      /* Auth box */
+      #login {
+        max-width: 400px;
+        margin: 14vh auto 0;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        padding: 24px;
+      }
+      #login h2 {
+        margin: 0 0 14px;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      #auth {
+        display: flex;
+        gap: 0;
+      }
+      #pin {
+        flex: 1;
+        min-width: 0;
+        border-right: 0;
+        font-family: var(--mono);
+        letter-spacing: 0.16em;
+      }
+      .hint {
+        margin: 12px 0 0;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      /* Status bar */
+      #status {
+        display: block;
+        margin: 12px 0 0;
+        padding: 8px 12px;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 12px;
+        font-family: var(--mono);
+        overflow-wrap: anywhere;
+      }
+      #status:empty {
+        display: none;
+      }
+      #status.err {
+        color: var(--danger);
+        border-color: var(--danger);
+      }
+
+      /* Main workspace */
+      main {
+        margin-top: 16px;
+      }
+      .bar {
+        display: flex;
+        align-items: stretch;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .bar + .bar {
+        margin-top: 8px;
+      }
+      .group {
+        display: flex;
+        align-items: stretch;
+      }
+      .group > * + * {
+        margin-left: -1px;
+      }
+      .group > *:focus,
+      .group > *:hover {
+        position: relative;
+        z-index: 1;
+      }
+      .crumbs {
+        flex: 1;
+        min-width: 180px;
+        min-height: var(--ctrl-h);
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 2px;
+        padding: 0 10px;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        font-family: var(--mono);
+        font-size: 12px;
+      }
+      .crumb {
+        height: 24px;
+        padding: 0 4px;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+      }
+      .crumb:hover:not(:disabled) {
+        color: var(--fg);
+        background: var(--hover);
+        border: 0;
+      }
+      .crumb.current {
+        color: var(--fg);
+        font-weight: 600;
+        cursor: default;
+      }
+      .crumb.current:hover {
+        background: transparent;
+      }
+      .sep {
+        color: var(--line-strong);
+        user-select: none;
+      }
+      #search {
+        flex: 1;
+        min-width: 240px;
+        display: flex;
+      }
+      #query {
+        flex: 1;
+        min-width: 120px;
+        border-right: 0;
+      }
+
+      /* Flat upload progress rail */
+      .progress-track {
+        height: 2px;
+        margin-top: 8px;
+        background: var(--line);
+        overflow: hidden;
+      }
+      .progress-fill {
+        height: 100%;
+        width: 0;
+        background: var(--accent);
+        transition: width 80ms linear;
+      }
+
+      /* Unified tabular file list */
+      .table {
+        margin-top: 12px;
+        border: 1px solid var(--line);
+      }
+      .thead,
+      .row {
+        display: grid;
+        grid-template-columns: 38px minmax(0, 1fr) 96px 148px;
+        align-items: center;
+      }
+      .thead {
+        height: 32px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--line);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted);
+        user-select: none;
+      }
+      .thead > div {
+        padding: 0 12px;
+      }
+      .thead .col-chk {
+        padding: 0;
+        display: flex;
+        justify-content: center;
+      }
+      .thead .col-num {
+        text-align: right;
+      }
+      .row {
+        min-height: 40px;
+        border-bottom: 1px solid var(--line);
+        background: var(--bg);
+      }
+      .row:last-child {
+        border-bottom: 0;
+      }
+      .row:hover {
+        background: var(--hover);
+      }
+      .row.checked {
+        background: var(--surface);
+      }
+      .cell-chk {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+      }
+      input[type="checkbox"] {
+        appearance: none;
+        -webkit-appearance: none;
+        width: 14px;
+        height: 14px;
+        margin: 0;
+        padding: 0;
+        border: 1px solid var(--line-strong);
+        background: var(--bg);
+        cursor: pointer;
+        display: grid;
+        place-items: center;
+      }
+      input[type="checkbox"]:hover {
+        border-color: var(--accent);
+      }
+      input[type="checkbox"]:checked,
+      input[type="checkbox"]:indeterminate {
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+      input[type="checkbox"]:checked::after {
+        content: "";
+        width: 8px;
+        height: 4px;
+        border-left: 1.5px solid var(--on-accent);
+        border-bottom: 1.5px solid var(--on-accent);
+        transform: rotate(-45deg) translateY(-1px);
+      }
+      input[type="checkbox"]:indeterminate::after {
+        content: "";
+        width: 8px;
+        height: 1.5px;
+        background: var(--on-accent);
+      }
+      .entry {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        width: 100%;
+        height: 100%;
+        padding: 8px 12px;
+        border: 0;
+        background: transparent;
+        color: var(--fg);
+        font: 14px/1.35 var(--sans);
+        text-align: left;
+        text-decoration: none;
+        cursor: pointer;
+      }
+      .entry:hover {
+        background: transparent;
+        border: 0;
+        color: var(--accent);
+      }
+      .entry-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1;
+        min-width: 0;
+      }
+      .entry-dir .entry-name {
+        font-weight: 500;
+      }
+      .ico {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+        color: var(--muted);
+      }
+      .entry-dir .ico {
+        color: var(--accent);
+      }
+      .dl-tag {
+        flex-shrink: 0;
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--muted);
+        opacity: 0;
+      }
+      .row:hover .dl-tag {
+        opacity: 1;
+        color: var(--accent);
+      }
+      .cell-num {
+        padding: 0 12px;
+        text-align: right;
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .empty-row {
+        padding: 40px 16px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      /* Footer pagination */
+      footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 12px;
+        gap: 12px;
+      }
+      .meta {
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--muted);
+      }
+      [hidden] {
+        display: none !important;
+      }
+
+      @media (max-width: 640px) {
+        .thead,
+        .row {
+          grid-template-columns: 36px minmax(0, 1fr) 82px;
+        }
+        .col-date {
+          display: none;
+        }
+        .brand span {
+          display: none;
+        }
+        .dl-tag {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <header>
+        <div class="brand">
+          <img class="logo" src="/icon.svg" width="24" height="24" alt="" />
+          <strong>Folira</strong>
+          <span data-t="subtitle"></span>
+        </div>
+        <button id="lang" type="button" class="ghost">简体中文</button>
+      </header>
+
+      <section id="login" hidden>
+        <h2 data-t="access"></h2>
+        <form id="auth">
+          <input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="PIN" required />
+          <button class="primary" type="submit" data-t="enter"></button>
+        </form>
+        <p class="hint" data-t="plain"></p>
+      </section>
+
+      <output id="status" role="status"></output>
+
+      <main id="main" hidden>
+        <div class="bar">
+          <div class="group">
+            <select id="roots" aria-label="Share"></select>
+            <button id="up" type="button" aria-label="Up">↑</button>
+          </div>
+          <nav class="crumbs" id="crumbs" aria-label="Path"></nav>
+          <div class="group">
+            <button id="zip" type="button"></button>
+            <label class="btn" id="inbox">
+              <span data-t="upload"></span>
+              <input hidden multiple type="file" id="files" />
+            </label>
+          </div>
+        </div>
+
+        <div class="bar">
+          <form id="search">
+            <input id="query" type="search" aria-label="Search" />
+            <button class="primary" type="submit" data-t="find"></button>
+          </form>
+          <select id="sort" aria-label="Sort">
+            <option value="name" data-t="sort_name"></option>
+            <option value="size_desc" data-t="sort_size"></option>
+            <option value="modified_desc" data-t="sort_date"></option>
+          </select>
+        </div>
+
+        <div class="progress-track" id="progress-wrap" hidden>
+          <div class="progress-fill" id="progress-bar"></div>
+        </div>
+
+        <section class="table" aria-label="Files">
+          <div class="thead">
+            <div class="col-chk"><input id="all" type="checkbox" aria-label="Select all" /></div>
+            <div data-t="col_name"></div>
+            <div class="col-num" data-t="col_size"></div>
+            <div class="col-num col-date" data-t="col_date"></div>
+          </div>
+          <div id="list"></div>
+        </section>
+
+        <footer>
+          <span class="meta" id="count"></span>
+          <div class="group">
+            <button id="prev" type="button"></button>
+            <button id="next" type="button"></button>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const el = (tag) => document.createElement(tag);
+      const SVG_NS = "http://www.w3.org/2000/svg";
+
+      const words = {
+        subtitle: ["LAN Share", "局域网共享"],
+        access: ["Enter Share PIN", "访问共享"],
+        enter: ["Connect", "连接"],
+        plain: ["Unencrypted local HTTP. Use only on a trusted network.", "当前为局域网 HTTP 连接，请仅在可信网络中使用。"],
+        find: ["Search", "搜索"],
+        sort_name: ["Name", "名称"],
+        sort_size: ["Size ↓", "大小 ↓"],
+        sort_date: ["Modified ↓", "时间 ↓"],
+        col_name: ["Name", "名称"],
+        col_size: ["Size", "大小"],
+        col_date: ["Modified", "修改时间"],
+        upload: ["Upload", "上传"],
+        folder: ["Download ZIP", "打包下载"],
+        chosen: ["ZIP", "打包"],
+        empty: ["Empty directory", "暂无文件"],
+        no_match: ["No matching files", "未找到匹配项"],
+        loading: ["Loading…", "加载中…"],
+        busy: ["Index unavailable or server busy", "索引未就绪或服务繁忙"],
+        bad: ["Invalid query or request", "请检查查询语法或请求参数"],
+        large: ["File exceeds upload size limit", "文件超过上传大小限制"],
+        deny: ["Access denied", "拒绝访问"],
+        pin: ["Enter the PIN shown in Folira", "请输入 Folira 上显示的 PIN"],
+        slow: ["Too many attempts — wait a minute", "尝试次数过多，请等待一分钟后重试"],
+        saved: ["Uploaded", "已上传"],
+        failed: ["Transfer failed", "传输失败"],
+        download: ["Download", "下载"],
+        prev: ["← Prev", "← 上一页"],
+        next: ["Next →", "下一页 →"],
+        page: ["Page", "第"],
+        page_suffix: ["", " 页"],
+        items: ["items", "项"],
+      };
+
+      let zh = navigator.language.startsWith("zh");
+      let roots = [];
+      let path = "";
+      let page = 0;
+      let query = "";
+      let rows = [];
+      let selected = new Set();
+      let controller;
+      let loading = false;
+
+      const t = (k) => words[k][+zh];
+      const setStatus = (msg, isErr = false) => {
+        const node = $("status");
+        node.textContent = msg || "";
+        node.classList.toggle("err", !!isErr);
+      };
+
+      function fmtBytes(n) {
+        if (n < 1024) return n + " B";
+        const units = ["KB", "MB", "GB", "TB"];
+        let v = n / 1024;
+        let i = 0;
+        while (v >= 1024 && i < units.length - 1) {
+          v /= 1024;
+          i++;
+        }
+        return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + " " + units[i];
+      }
+
+      function fmtTime(sec) {
+        const d = new Date(sec * 1000);
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+      }
+
+      function svgIcon(isDir) {
+        const s = document.createElementNS(SVG_NS, "svg");
+        s.setAttribute("viewBox", "0 0 16 16");
+        s.setAttribute("fill", "none");
+        s.setAttribute("stroke", "currentColor");
+        s.setAttribute("stroke-width", "1.3");
+        s.setAttribute("aria-hidden", "true");
+        s.classList.add("ico");
+        const p = document.createElementNS(SVG_NS, "path");
+        p.setAttribute(
+          "d",
+          isDir
+            ? "M1.5 3h4.5l1.5 1.8h7v8.7h-13z"
+            : "M3 1.5h6.5L13 5v9.5H3zM9.5 1.5V5H13",
+        );
+        s.append(p);
+        return s;
+      }
+
+      function applyLanguage() {
+        document.documentElement.lang = zh ? "zh-CN" : "en";
+        $("lang").textContent = zh ? "English" : "简体中文";
+        document.querySelectorAll("[data-t]").forEach((n) => (n.textContent = t(n.dataset.t)));
+        $("prev").textContent = t("prev");
+        $("next").textContent = t("next");
+        render();
+      }
+
+      $("lang").onclick = () => {
+        zh = !zh;
+        applyLanguage();
+      };
+
+      function httpError(code) {
+        if (code === 401) {
+          $("login").hidden = false;
+          $("main").hidden = true;
+          $("pin").focus();
+        }
+        const key = { 400: "bad", 401: "pin", 403: "deny", 413: "large", 429: "slow", 503: "busy" }[code] || "failed";
+        return new Error(`${code} · ${t(key)}`);
+      }
+
+      async function fetchJson(endpoint, opts) {
+        const r = await fetch(endpoint, opts);
+        if (!r.ok) throw httpError(r.status);
+        return r.json();
+      }
+
+      function report(e) {
+        if (e.name !== "AbortError") setStatus(e.message, true);
+      }
+
+      async function connect(pin) {
+        roots = await fetchJson("/api/roots", { headers: pin ? { "X-Folira-Pin": pin } : {} });
+        $("roots").replaceChildren(...roots.map((r) => new Option(r.alias, r.id)));
+        $("login").hidden = true;
+        $("main").hidden = false;
+        $("pin").value = "";
+        setStatus("");
+        go("");
+      }
+
+      $("auth").onsubmit = (e) => {
+        e.preventDefault();
+        connect($("pin").value).catch(report);
+      };
+
+      const apiUrl = (route, params) =>
+        "/api/" + route + "?" + new URLSearchParams({ root: $("roots").value, ...params });
+
+      function go(dir) {
+        path = dir;
+        query = $("query").value = "";
+        load(0);
+      }
+
+      function renderCrumbs() {
+        const box = $("crumbs");
+        const parts = path ? path.split("/") : [];
+        const nodes = [];
+        const rootBtn = el("button");
+        rootBtn.type = "button";
+        rootBtn.className = "crumb" + (!parts.length && !query ? " current" : "");
+        rootBtn.textContent = "/";
+        rootBtn.onclick = () => go("");
+        nodes.push(rootBtn);
+        parts.forEach((seg, idx) => {
+          const sep = el("span");
+          sep.className = "sep";
+          sep.textContent = "/";
+          if (idx > 0) nodes.push(sep);
+          const target = parts.slice(0, idx + 1).join("/");
+          const btn = el("button");
+          btn.type = "button";
+          btn.className = "crumb" + (idx === parts.length - 1 && !query ? " current" : "");
+          btn.textContent = seg;
+          btn.onclick = () => go(target);
+          nodes.push(btn);
+        });
+        box.replaceChildren(...nodes);
+      }
+
+      function load(n, notice = "") {
+        controller?.abort();
+        controller = new AbortController();
+        page = n;
+        selected.clear();
+        rows = [];
+        loading = true;
+        renderCrumbs();
+        render();
+        setStatus(t("loading"));
+        $("up").disabled = !path && !query;
+        const currentRoot = roots[$("roots").selectedIndex];
+        $("inbox").hidden = !!query || !currentRoot || !currentRoot.allow_upload;
+        fetchJson(
+          apiUrl(query ? "search" : "browse", {
+            path,
+            q: query,
+            sort: $("sort").value,
+            offset: n * 100,
+            limit: 100,
+          }),
+          { signal: controller.signal },
+        )
+          .then((items) => {
+            loading = false;
+            rows = items;
+            render();
+            setStatus(notice);
+          })
+          .catch((err) => {
+            loading = false;
+            render();
+            report(err);
+          });
+      }
+
+      $("roots").onchange = () => go("");
+      $("up").onclick = () => go(query ? path : path.split("/").slice(0, -1).join("/"));
+      $("search").onsubmit = (e) => {
+        e.preventDefault();
+        query = $("query").value.trim();
+        load(0);
+      };
+      $("query").onsearch = () => {
+        if (!$("query").value) go(path);
+      };
+      $("sort").onchange = () => load(0);
+      $("prev").onclick = () => load(page - 1);
+      $("next").onclick = () => load(page + 1);
+
+      function syncActions() {
+        $("zip").textContent = selected.size ? `${t("chosen")} (${selected.size})` : t("folder");
+        $("zip").disabled = (!!query && !selected.size) || (!rows.length && !selected.size);
+        const all = $("all");
+        all.disabled = !rows.length;
+        all.checked = rows.length > 0 && selected.size === rows.length;
+        all.indeterminate = selected.size > 0 && selected.size < rows.length;
+      }
+
+      $("all").onchange = () => {
+        selected.clear();
+        if ($("all").checked) rows.forEach((item) => selected.add(item.path));
+        render();
+      };
+
+      function render() {
+        syncActions();
+        $("prev").disabled = !page;
+        $("next").disabled = rows.length < 100;
+        const pLabel = zh
+          ? `${t("page")} ${page + 1}${t("page_suffix")} · ${rows.length} ${t("items")}`
+          : `${t("page")} ${page + 1} · ${rows.length} ${t("items")}`;
+        $("count").textContent = pLabel;
+
+        if (!rows.length) {
+          const empty = el("div");
+          empty.className = "empty-row";
+          empty.textContent = loading ? t("loading") : query ? t("no_match") : t("empty");
+          $("list").replaceChildren(empty);
+          return;
+        }
+
+        $("list").replaceChildren(
+          ...rows.map((item) => {
+            const row = el("div");
+            row.className = "row" + (selected.has(item.path) ? " checked" : "");
+
+            const chkCell = el("div");
+            chkCell.className = "cell-chk";
+            const box = el("input");
+            box.type = "checkbox";
+            box.setAttribute("aria-label", item.path);
+            box.checked = selected.has(item.path);
+            box.onchange = () => {
+              if (box.checked) selected.add(item.path);
+              else selected.delete(item.path);
+              row.classList.toggle("checked", box.checked);
+              syncActions();
+            };
+            chkCell.append(box);
+
+            const entry = el(item.is_dir ? "button" : "a");
+            entry.className = "entry" + (item.is_dir ? " entry-dir" : "");
+            const label = el("span");
+            label.className = "entry-name";
+            const displayName = query ? item.path : item.path.split("/").pop();
+            label.textContent = displayName;
+            entry.append(svgIcon(item.is_dir), label);
+
+            if (item.is_dir) {
+              entry.type = "button";
+              entry.onclick = () => go(item.path);
+            } else {
+              entry.href = apiUrl("download", { path: item.path });
+              entry.download = item.path.split("/").pop();
+              entry.title = t("download");
+              const dl = el("span");
+              dl.className = "dl-tag";
+              dl.textContent = "↓";
+              entry.append(dl);
+            }
+
+            const size = el("div");
+            size.className = "cell-num";
+            size.textContent = item.is_dir ? "—" : fmtBytes(item.size);
+
+            const date = el("div");
+            date.className = "cell-num col-date";
+            date.textContent = fmtTime(item.modified);
+
+            row.append(chkCell, entry, size, date);
+            return row;
+          }),
+        );
+      }
+
+      $("zip").onclick = () => {
+        const form = el("form");
+        form.method = "POST";
+        form.action = "/api/zip";
+        for (const [name, value] of Object.entries({
+          root: $("roots").value,
+          paths: JSON.stringify(selected.size ? [...selected] : [path]),
+        })) {
+          const input = el("input");
+          Object.assign(input, { type: "hidden", name, value });
+          form.append(input);
+        }
+        document.body.append(form);
+        form.submit();
+        form.remove();
+      };
+
+      function uploadFile(file, dest) {
+        return new Promise((resolve, reject) => {
+          const req = new XMLHttpRequest();
+          const data = new FormData();
+          data.append("file", file);
+          req.open("POST", dest);
+          req.upload.onprogress = (e) => {
+            if (e.lengthComputable) $("progress-bar").style.width = ((e.loaded / e.total) * 100).toFixed(1) + "%";
+          };
+          req.onerror = () => reject(httpError(0));
+          req.onload = () =>
+            req.status === 200 ? resolve(JSON.parse(req.responseText)) : reject(httpError(req.status));
+          req.send(data);
+        });
+      }
+
+      $("files").onchange = async (e) => {
+        const dest = apiUrl("upload", { path });
+        const names = [];
+        $("progress-wrap").hidden = false;
+        $("progress-bar").style.width = "0%";
+        e.target.disabled = true;
+        try {
+          for (const file of e.target.files) names.push(await uploadFile(file, dest));
+          load(0, `${t("saved")} · ${names.join(", ")}`);
+        } catch (err) {
+          report(err);
+        } finally {
+          e.target.disabled = false;
+          e.target.value = "";
+          $("progress-wrap").hidden = true;
+          $("progress-bar").style.width = "0%";
+        }
+      };
+
+      applyLanguage();
+      connect().catch(report);
+    </script>
+  </body>
+</html>

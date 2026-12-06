@@ -1,0 +1,82 @@
+[package]
+name = "folira"
+description = "Fast native macOS file search, disk space analyzer, live file monitor, and LAN HTTP sharing tool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+crossbeam-channel = "0.5"
+eframe.workspace = true
+egui.workspace = true
+fs-events.workspace = true
+fs-http = { path = "crates/fs-http" }
+fs-index.workspace = true
+fs-macos = { path = "crates/fs-macos" }
+fs-query = { path = "crates/fs-query" }
+global-hotkey = "0.7"
+muda = { version = "0.17.1", default-features = false }
+rfd = { version = "0.17.2", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tray-icon = { version = "0.21", default-features = false }
+ui-kit = { path = "crates/ui-kit" }
+wgpu = { version = "27.0.1", default-features = false, features = ["metal", "wgsl"] }
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+pollster = "0.4"
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/ui-kit",
+    "crates/fs-index",
+    "crates/fs-query",
+    "crates/fs-events",
+    "crates/fs-macos",
+    "crates/fs-http",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-only"
+authors = ["ZackMount"]
+repository = "https://github.com/ZackMount/Folira"
+homepage = "https://github.com/ZackMount/Folira"
+
+[workspace.dependencies]
+egui = { version = "=0.33.3", features = ["serde"] }
+egui-wgpu = { version = "=0.33.3", default-features = false, features = ["macos-window-resize-jitter-fix"] }
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "wgpu"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fs-index = { path = "crates/fs-index" }
+fs-events = { path = "crates/fs-events" }
+rayon = "1"
+rustc-hash = "2"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+too_many_lines = "warn"

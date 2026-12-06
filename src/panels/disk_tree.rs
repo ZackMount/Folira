@@ -1,0 +1,424 @@
+use super::{View, cell, percentage, row_bg};
+use crate::{
+    browser::{Op, bytes, chain, compact_count, date, fraction, grouped, name},
+    disk::{Metric, Object, Request, TreeSort},
+};
+use egui::{Rect, ScrollArea, Sense, Ui, vec2};
+use fs_index::{EntryId as Id, GlobalEntryId as Key, sort::SortOrder};
+use ui_kit::{
+    components as c,
+    motion::{Presence, ScalarTrack, Spring},
+    theme::{self, palette},
+};
+
+fn columns(rect: Rect) -> [Rect; 8] {
+    let mut left = rect.left();
+    let width = rect.width();
+    // Admit optional columns only when their entire header and value fit.
+    let items = if width >= 570. { 78. } else { 0. };
+    let counts = if width >= 730. { 78. } else { 0. };
+    let modified = if width >= 910. { 154. } else { 0. };
+    let share = (width * 0.18).clamp(100., 152.);
+    let name = width - share - 184. - items - 2. * counts - modified;
+    [name, share, 92., 92., items, counts, counts, modified].map(|w| {
+        let cell = Rect::from_min_size(egui::pos2(left, rect.top()), vec2(w, rect.height()));
+        left += w;
+        cell
+    })
+}
+fn draw_header(
+    ui: &mut Ui,
+    width: f32,
+    disk: &Request,
+    strings: &crate::i18n::Strings,
+    out: &mut Vec<Op>,
+) {
+    let p = palette(ui.ctx());
+    let (header, _response) = ui.allocate_exact_size(vec2(width, theme::HEADER), Sense::hover());
+    c::table_header(ui, header);
+    let share_col = if disk.metric == Metric::Allocated {
+        TreeSort::Allocated
+    } else {
+        TreeSort::Logical
+    };
+    let cols = [
+        (strings.name, TreeSort::Name),
+        (strings.parent_share, share_col),
+        (strings.logical, TreeSort::Logical),
+        (strings.allocated, TreeSort::Allocated),
+        (strings.items, TreeSort::Items),
+        (strings.files, TreeSort::Files),
+        (strings.folders, TreeSort::Folders),
+        (strings.modified, TreeSort::Modified),
+    ];
+    for (i, (rect, (label, sort_col))) in columns(header).into_iter().zip(cols).enumerate() {
+        if !rect.is_positive() {
+            continue;
+        }
+        let active = disk.tree_sort == sort_col && i != 1;
+        let mut label_rect = rect;
+        if active {
+            label_rect.max.x -= 16.;
+            let arrow =
+                Rect::from_center_size(rect.right_center() - vec2(10., 0.), egui::Vec2::splat(13.));
+            c::rotated_icon_at(
+                ui,
+                arrow,
+                ("tree-sort-arrow", i),
+                disk.tree_order == SortOrder::Asc,
+                c::Icon::ChevronDown,
+                p.accent[0],
+                std::f32::consts::PI,
+            );
+        }
+        c::heading_cell(ui, label_rect, label, i != 0);
+        if ui
+            .interact(rect, ui.id().with(("tree-sort", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            out.push(Op::TreeSort(sort_col));
+        }
+    }
+}
+pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+    let strings = view.strings;
+    let model = view.model;
+    let catalog = view.catalog.expect("published disk view");
+    let disk = model.disk.as_ref().expect("published request");
+    let index = catalog.volumes[&disk.volume].index();
+    c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
+        toolbar(ui, view, catalog, disk, index, out);
+    });
+    let avail_w = ui.available_width();
+    let avail_h = ui.available_height();
+    let width = avail_w.max(424.);
+    let h_scroll = width > avail_w + 1.;
+    let v_height = (avail_h - theme::HEADER - if h_scroll { 12. } else { 0. }).max(theme::ROW);
+    ScrollArea::horizontal()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(width);
+            ui.spacing_mut().item_spacing.y = 0.;
+            draw_header(ui, width, disk, strings, out);
+            let scroll_id = ui.id().with("disk-tree-scroll");
+            let spring_id = scroll_id.with("scroll-spring");
+            let metrics_id = scroll_id.with("metrics");
+            let (last_offset, last_viewport) = ui
+                .ctx()
+                .data(|d| d.get_temp::<(f32, f32)>(metrics_id))
+                .unwrap_or((0., v_height.max(theme::ROW * 6.)));
+            if ui
+                .ctx()
+                .input(|i| i.smooth_scroll_delta.y.abs() > 0.5 || i.raw_scroll_delta.y.abs() > 0.5)
+            {
+                ScalarTrack::cancel_scroll_spring(ui.ctx(), spring_id);
+            }
+            let total_rows = catalog.disk.tree.len();
+            let pad_rows = usize::from((total_rows as f32 * theme::ROW) > v_height - theme::ROW);
+            if model.selected.scroll_tree {
+                if let Some(k) = model.selected.primary
+                    && let Some(row_idx) = catalog.disk.tree.iter().position(|x| x.0.id == k.entry)
+                {
+                    let content_h = (total_rows + pad_rows) as f32 * theme::ROW;
+                    let max_scroll = (content_h - last_viewport).max(0.);
+                    // Place revealed item at 1/3 down the viewport (1/3 above, 2/3 below).
+                    let target_y =
+                        (row_idx as f32 * theme::ROW - last_viewport / 3.).clamp(0., max_scroll);
+                    ScalarTrack::start_scroll_spring(ui.ctx(), spring_id, last_offset, target_y);
+                }
+                out.push(Op::TreeScrolled);
+            }
+            let mut scroll = ScrollArea::vertical()
+                .id_salt("disk-tree-rows")
+                .max_height(v_height)
+                .auto_shrink([false, false]);
+            if let Some(offset) = ScalarTrack::step_scroll_spring(ui.ctx(), spring_id) {
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+            let selected_idx = model
+                .selected
+                .primary
+                .and_then(|k| catalog.disk.tree.iter().position(|x| x.0.id == k.entry));
+            let jump_serial = model.selected.jump_serial;
+            let output = scroll.show_rows(ui, theme::ROW, total_rows + pad_rows, |ui, range| {
+                let list_top = ui.cursor().top() - range.start as f32 * theme::ROW;
+                for i in range {
+                    if i >= total_rows {
+                        ui.allocate_exact_size(vec2(width, theme::ROW), Sense::hover());
+                        continue;
+                    }
+                    row(
+                        view,
+                        ui,
+                        out,
+                        i,
+                        width,
+                        selected_idx == Some(i),
+                        jump_serial,
+                    );
+                }
+                // 0% -> 100% A->B spring selection indicator gliding smoothly across selected rows.
+                if let Some(idx) = selected_idx {
+                    let target_y = idx as f32 * theme::ROW;
+                    let animated_y = ScalarTrack::spring(
+                        ui.ctx(),
+                        scroll_id.with("sel-indicator"),
+                        target_y,
+                        Spring::Snappy,
+                    );
+                    let bar = Rect::from_min_size(
+                        egui::pos2(ui.min_rect().left(), list_top + animated_y),
+                        vec2(3., theme::ROW),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, 0., palette(ui.ctx()).accent[0]);
+                }
+            });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    metrics_id,
+                    (output.state.offset.y, output.inner_rect.height()),
+                );
+            });
+        });
+}
+fn paint_disclosure(
+    ui: &mut Ui,
+    toggle: Rect,
+    dir: bool,
+    root: bool,
+    expanded: bool,
+    id: Id,
+    out: &mut Vec<Op>,
+) {
+    let pal = palette(ui.ctx());
+    if dir {
+        c::rotated_icon_at(
+            ui,
+            toggle,
+            ("tree-chevron", id),
+            expanded,
+            c::Icon::ChevronRight,
+            pal.subtext,
+            std::f32::consts::FRAC_PI_2,
+        );
+        if !root
+            && ui
+                .interact(toggle, ui.id().with(("expand", id)), Sense::click())
+                .clicked()
+        {
+            out.push(Op::Expand(id));
+        }
+    }
+    let glyph_rect = Rect::from_center_size(
+        egui::pos2(toggle.right() + 9., toggle.center().y),
+        egui::Vec2::splat(theme::ICON),
+    );
+    c::icon_at(
+        ui,
+        glyph_rect,
+        if dir { c::Icon::Folder } else { c::Icon::File },
+        if dir { pal.blue } else { pal.overlay },
+    );
+}
+fn row(
+    view: &View,
+    ui: &mut Ui,
+    out: &mut Vec<Op>,
+    i: usize,
+    width: f32,
+    is_primary: bool,
+    jump_serial: u64,
+) {
+    let model = view.model;
+    let catalog = view.catalog.expect("ready");
+    let disk = model.disk.as_ref().expect("ready");
+    let index = catalog.volumes[&disk.volume].index();
+    let palette_values = palette(ui.ctx());
+    let (object, depth) = catalog.disk.tree[i];
+    let id = object.id;
+    let key = Key {
+        volume: disk.volume,
+        entry: id,
+    };
+    let (rect, _response) = ui.allocate_exact_size(vec2(width, theme::ROW), Sense::hover());
+    if !object.current(index) {
+        return;
+    }
+    let mut cols = columns(rect);
+    let root = id == disk.root.id;
+    let x = rect.left() + 4. + (depth as f32 * theme::INDENT).min(cols[0].width() * 0.55);
+    let toggle = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(20., theme::ROW));
+    let mut hit = rect;
+    hit.min.x = toggle.right();
+    let res = ui.interact(hit, ui.id().with(("entry", id)), Sense::click());
+    row_bg(
+        ui,
+        rect,
+        i,
+        model.selected.items.contains_key(&key),
+        res.hovered() || model.hover == Some(key),
+    );
+    if is_primary && jump_serial > 0 {
+        let pulse = Presence::item_enter(
+            ui.ctx(),
+            ui.id().with(("tree-jump-pulse", jump_serial, id)),
+            true,
+            0.,
+        );
+        if pulse.flash() > 0.01 {
+            ui.painter().rect_filled(
+                rect,
+                0.,
+                palette_values.accent[0].gamma_multiply(0.22 * pulse.flash()),
+            );
+        }
+    }
+    let dir = index.is_dir(id);
+    let expanded = root || disk.expanded.contains(&Object::new(index, id));
+    paint_disclosure(ui, toggle, dir, root, expanded, id, out);
+    cols[0].min.x = toggle.right() + 9. + theme::ICON / 2. + 2.;
+    cell(ui, cols[0], name(index, id), palette_values.text, false);
+    let totals = index.totals(id);
+    let parent = if root { id } else { index.parent(id) };
+    let ratio = fraction(
+        disk.metric.bytes(index, id),
+        disk.metric.bytes(index, parent),
+    );
+    percentage(ui, ui.id().with(("tree-pct", id)), cols[1], ratio);
+    numbers(ui, &cols[2..], totals, index.modified(id));
+    view.select(ui, &res, key, None, false, out);
+    if res.double_clicked() && dir {
+        out.push(Op::Drill(id));
+    }
+    if res.hovered() {
+        c::tooltip(
+            res,
+            format!(
+                "{} · {} {} · {} {} · {}",
+                name(index, id),
+                grouped(totals.files as usize),
+                view.strings.files,
+                grouped(totals.dirs as usize),
+                view.strings.folders,
+                date(index.modified(id))
+            ),
+        );
+        out.push(Op::Hover(Some(key)));
+    }
+}
+fn toolbar(
+    ui: &mut Ui,
+    view: &View,
+    catalog: &crate::engine::Catalog,
+    disk: &crate::disk::Request,
+    index: &fs_index::VolumeIndex,
+    out: &mut Vec<Op>,
+) {
+    let strings = view.strings;
+    // Pin metric toggle on the left and volume picker on the right so changing volume names
+    // never shifts the Logical / Allocated switch position.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::Space::SM;
+        let mut mode = disk.metric;
+        if c::segmented(
+            ui,
+            &mut mode,
+            &[
+                (Metric::Logical, strings.logical),
+                (Metric::Allocated, strings.allocated),
+            ],
+        ) {
+            out.push(Op::Metric(mode));
+        }
+
+        let path = index.volume.mount.display().to_string();
+        let volume_name = index
+            .volume
+            .mount
+            .file_name()
+            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        let vol_reserve =
+            ui_kit::text::measure_line(ui.ctx(), &volume_name, theme::TextRole::Body, false)
+                .width_pt
+                .ceil()
+                + 52.;
+        let crumb_max = (ui.available_width() - vol_reserve).max(48.);
+        let ancestors = chain(index, disk.root.id);
+        if ancestors.len() > 1 {
+            let labels: Vec<(String, bool)> = ancestors
+                .iter()
+                .enumerate()
+                .map(|(idx, &id)| {
+                    let label = if idx == 0 {
+                        path.clone()
+                    } else {
+                        name(index, id).into_owned()
+                    };
+                    (label, true)
+                })
+                .collect();
+            let refs: Vec<(&str, bool)> = labels
+                .iter()
+                .map(|(label, is_dir)| (label.as_str(), *is_dir))
+                .collect();
+            if let Some(clicked) = c::path_breadcrumbs(ui, &refs, crumb_max, "") {
+                out.push(Op::Drill(ancestors[clicked]));
+            }
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = c::tooltip(
+                c::button(
+                    ui,
+                    volume_name,
+                    c::ButtonSpec {
+                        icon: Some(c::Icon::HardDrive),
+                        size: c::Size::Sm,
+                        ..c::ButtonSpec::default()
+                    },
+                ),
+                path,
+            );
+            egui::Popup::menu(&button).show(|ui| {
+                ui.spacing_mut().item_spacing.y = theme::Space::XS;
+                for (&id, volume) in &catalog.volumes {
+                    if c::pill(
+                        ui,
+                        volume.index().volume.mount.display().to_string(),
+                        id == disk.volume,
+                    )
+                    .clicked()
+                    {
+                        out.push(Op::Choose(id));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+}
+
+fn numbers(ui: &Ui, columns: &[Rect], totals: fs_index::Totals, modified: i64) {
+    let palette_values = palette(ui.ctx());
+    for (rect, text) in columns.iter().zip([
+        bytes(totals.logical),
+        bytes(totals.allocated),
+        compact_count(u64::from(totals.files) + u64::from(totals.dirs)),
+        compact_count(u64::from(totals.files)),
+        compact_count(u64::from(totals.dirs)),
+        date(modified),
+    ]) {
+        if rect.is_positive() {
+            c::cell_role(
+                ui,
+                *rect,
+                text,
+                palette_values.subtext,
+                true,
+                theme::TextRole::MonoSmall,
+            );
+        }
+    }
+}
