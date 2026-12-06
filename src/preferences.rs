@@ -1,10 +1,11 @@
 mod about;
 mod colors;
+mod general;
 mod layouts;
 
 use crate::{
     commands::{self, Command, Panel, Spec},
-    i18n::{Locale, Strings},
+    i18n::{Language, Strings},
     updater::UpdateStatus,
 };
 use anyhow::{Result, ensure};
@@ -21,10 +22,29 @@ const fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneralSettings {
+    #[serde(default = "default_true")]
+    pub show_in_dock: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            show_in_dock: true,
+            auto_check_updates: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    pub locale: Locale,
+    #[serde(default)]
+    pub locale: Language,
     pub look: Look,
     pub hotkey: String,
     pub tiles: Tiles<Panel>,
@@ -38,6 +58,8 @@ pub struct Settings {
     pub shortcuts: commands::ShortcutMap,
     #[serde(default)]
     pub colors: theme::ColorScheme,
+    #[serde(default)]
+    pub general: GeneralSettings,
 }
 fn default_widths() -> [f32; 6] {
     theme::COLUMNS
@@ -45,7 +67,7 @@ fn default_widths() -> [f32; 6] {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            locale: Locale::EN,
+            locale: Language::System,
             look: Look::default(),
             hotkey: commands::DEFAULT_HOTKEY.into(),
             tiles: commands::defaults(),
@@ -54,6 +76,7 @@ impl Default for Settings {
             split_path_bar: true,
             shortcuts: commands::ShortcutMap::new(),
             colors: theme::ColorScheme::default(),
+            general: GeneralSettings::default(),
         }
     }
 }
@@ -100,6 +123,7 @@ impl Settings {
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
     #[default]
+    General,
     Appearance,
     Layouts,
     Motion,
@@ -130,6 +154,7 @@ pub struct Preferences {
     shortcut_error: Option<String>,
     layouts: layouts::LayoutManager,
     colors: colors::ColorEditor,
+    about_content_height: f32,
 }
 
 impl Preferences {
@@ -143,6 +168,21 @@ impl Preferences {
     pub fn stop_recording(&mut self) {
         self.recording = None;
         self.shortcut_error = None;
+    }
+    #[must_use]
+    pub fn desired_window_height(&self, look: Look) -> Option<f32> {
+        if self.page != Page::About || self.about_content_height <= 0. {
+            return None;
+        }
+        let chrome = 2. * look.margin
+            + theme::BAR
+            + look.gap
+            + theme::HEADER
+            + 4.
+            + 2. * theme::Space::MD
+            + 2.;
+        let needed = (chrome + self.about_content_height).ceil();
+        (needed > 542.).then(|| needed.clamp(540., 680.))
     }
 }
 
@@ -173,6 +213,9 @@ pub enum Edit {
     Layout(LayoutEdit),
     Color(ColorAction),
     CheckUpdates,
+    InstallUpdate,
+    CancelUpdate,
+    LaunchAtLogin(bool),
     OpenUrl(String),
 }
 
@@ -208,34 +251,7 @@ fn reset_general_appearance(state: &mut Settings) {
 }
 
 fn appearance(ui: &mut Ui, state: &mut Settings, s: &Strings) {
-    c::small(ui, s.theme_language);
-    c::key_value_row(ui, s.language, |ui| {
-        if Locale::ALL.len() <= 3 {
-            let options: Vec<_> = Locale::ALL
-                .iter()
-                .map(|&lang| (lang, lang.native_name()))
-                .collect();
-            c::segmented(ui, &mut state.locale, &options);
-        } else {
-            let button = c::button(
-                ui,
-                state.locale.native_name(),
-                c::ButtonSpec {
-                    icon: Some(c::Icon::Globe),
-                    ..c::ButtonSpec::default()
-                },
-            );
-            egui::Popup::menu(&button).show(|ui| {
-                ui.spacing_mut().item_spacing.y = theme::Space::XS;
-                for &lang in Locale::ALL {
-                    if c::pill(ui, lang.native_name(), state.locale == lang).clicked() {
-                        state.locale = lang;
-                        ui.close();
-                    }
-                }
-            });
-        }
-    });
+    c::small(ui, s.appearance_theme);
     let l = &mut state.look;
     c::key_value_row(ui, s.mode, |ui| {
         c::segmented(
@@ -293,6 +309,7 @@ pub struct PrefsContext<'a> {
     pub status: &'a str,
     pub update: &'a UpdateStatus,
     pub registered: bool,
+    pub launch_at_login: bool,
 }
 
 impl Preferences {
@@ -305,6 +322,7 @@ impl Preferences {
     ) {
         let s = state.locale.strings();
         match self.page {
+            Page::General => general::show(ui, state, info.launch_at_login, edits),
             Page::Appearance => {
                 ui.horizontal(|ui| {
                     c::segmented(
@@ -357,7 +375,9 @@ impl Preferences {
             Page::Shortcuts => {
                 self.shortcuts_page(ui, state, info.table, info.registered, edits);
             }
-            Page::About => about::show(ui, s, info.update, edits),
+            Page::About => {
+                self.about_content_height = about::show(ui, s, info.update, edits);
+            }
         }
     }
 
@@ -586,6 +606,7 @@ impl Preferences {
         let nav_w = 176_f32.min((room.width() * 0.28).max(132.));
         let content_w = (room.width() - nav_w - l.gap).max(200.);
         let (page_icon, page_title) = match self.page {
+            Page::General => (c::Icon::Settings, s.general),
             Page::Appearance => (c::Icon::Sun, s.appearance),
             Page::Layouts => (c::Icon::Stack, s.layouts),
             Page::Motion => (c::Icon::Pulse, s.motion),
@@ -617,6 +638,7 @@ impl Preferences {
                 "prefs-nav",
                 &mut self.page,
                 &[
+                    (Page::General, c::Icon::Settings, s.general),
                     (Page::Appearance, c::Icon::Sun, s.appearance),
                     (Page::Layouts, c::Icon::Stack, s.layouts),
                     (Page::Motion, c::Icon::Pulse, s.motion),
@@ -672,16 +694,17 @@ impl Preferences {
 
 #[cfg(test)]
 mod tests {
-    use super::{Locale, Panel, Settings};
+    use super::{Language, Panel, Settings};
+    use crate::i18n::Locale;
     #[test]
     fn defaults_and_atomic_round_trip() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("settings.json");
         let mut state = Settings::load(&path)?;
-        assert_eq!(state.locale, Locale::EN);
+        assert_eq!(state.locale, Language::System);
         assert!(state.split_path_bar);
         assert!(state.tiles.valid());
-        state.locale = Locale::by_code("zh-CN").expect("zh-CN locale");
+        state.locale = Language::Fixed(Locale::by_code("zh-CN").expect("zh-CN locale"));
         state.look.reduce_motion = true;
         state.split_path_bar = false;
         state.tiles.detach(Panel::Inspector);
@@ -702,7 +725,7 @@ mod tests {
     fn reset_general_appearance_restores_defaults_and_preserves_other_settings() {
         let mut state = Settings::default();
         assert!(super::general_appearance_is_default(&state));
-        state.locale = Locale::by_code("zh-CN").expect("zh-CN");
+        state.locale = Language::Fixed(Locale::by_code("zh-CN").expect("zh-CN"));
         state.look.mode = super::ThemeMode::Dark;
         state.look.accent = super::theme::Accent::Ocean;
         state.look.motion_speed = 2.0;
@@ -718,7 +741,10 @@ mod tests {
 
         super::reset_general_appearance(&mut state);
         assert!(super::general_appearance_is_default(&state));
-        assert_eq!(state.locale, Locale::by_code("zh-CN").expect("zh-CN"));
+        assert_eq!(
+            state.locale,
+            Language::Fixed(Locale::by_code("zh-CN").expect("zh-CN"))
+        );
         assert_eq!(state.look.accent, super::theme::Accent::Ocean);
         assert!((state.look.motion_speed - 2.0).abs() < 1e-4);
     }

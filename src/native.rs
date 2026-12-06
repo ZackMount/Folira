@@ -9,6 +9,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
 };
@@ -27,6 +28,7 @@ pub struct Native {
     manager: GlobalHotKeyManager,
     registered: Option<HotKey>,
     suspended: bool,
+    summoned_open: Arc<AtomicBool>,
     pub incoming: Receiver<Command>,
 }
 
@@ -142,8 +144,10 @@ impl Native {
             .build()?;
         let manager = GlobalHotKeyManager::new()?;
         let (tx, incoming) = mpsc::channel();
+        let summoned_open = Arc::new(AtomicBool::new(false));
         let repaint = ctx.clone();
         let handler_ids = Arc::clone(&ids);
+        let menu_summoned = Arc::clone(&summoned_open);
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let command = handler_ids
                 .lock()
@@ -152,9 +156,13 @@ impl Native {
                 .copied();
             if let Some(command) = command {
                 if command == Command::Summon {
-                    macos::summon(crate::NAME);
+                    if macos::summon(crate::NAME) {
+                        menu_summoned.store(true, Ordering::Release);
+                    }
                 } else {
-                    if command != Command::Quit {
+                    if command == Command::Deep {
+                        macos::summon_open(crate::NAME);
+                    } else if command != Command::Quit {
                         macos::reveal_if_hidden();
                     }
                     if tx.send(command).is_err() {
@@ -164,12 +172,15 @@ impl Native {
                 repaint.request_repaint_of(egui::ViewportId::ROOT);
             }
         }));
-        // Carbon delivers the hot key on the application event loop. A hidden
-        // window may receive no redraws until AppKit has made it visible again.
+        // Carbon delivers the hot key on the application event loop. Toggle the window
+        // synchronously on the main thread for instant summon/dismiss with zero frame lag.
         let repaint = ctx.clone();
+        let hotkey_summoned = Arc::clone(&summoned_open);
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             if event.state == HotKeyState::Pressed {
-                macos::summon(crate::NAME);
+                if macos::summon(crate::NAME) {
+                    hotkey_summoned.store(true, Ordering::Release);
+                }
                 repaint.request_repaint_of(egui::ViewportId::ROOT);
             }
         }));
@@ -186,8 +197,13 @@ impl Native {
             manager,
             registered: None,
             suspended: false,
+            summoned_open,
             incoming,
         })
+    }
+
+    pub fn take_summoned(&self) -> bool {
+        self.summoned_open.swap(false, Ordering::AcqRel)
     }
 
     pub fn sync(&mut self, s: &Strings, table: &[Spec]) -> Result<()> {

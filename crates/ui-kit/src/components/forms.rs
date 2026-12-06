@@ -44,6 +44,26 @@ pub fn key_value_row<T>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) 
     })
     .inner
 }
+fn banner_controls_width(
+    ctx: &egui::Context,
+    action: Option<&str>,
+    dismissible: bool,
+    gap: f32,
+) -> f32 {
+    let action_w = action.map(|a| {
+        text::measure_line(ctx, a, TextRole::Body, false)
+            .width_pt
+            .ceil()
+            + 20.
+    });
+    match (action_w, dismissible) {
+        (Some(aw), true) => aw + gap + tokens::BUTTON,
+        (Some(aw), false) => aw,
+        (None, true) => tokens::BUTTON,
+        (None, false) => 0.,
+    }
+}
+
 pub fn banner(
     ui: &mut Ui,
     tone: Tone,
@@ -52,90 +72,97 @@ pub fn banner(
     dismissible: bool,
 ) -> (bool, bool) {
     let t = palette(ui.ctx()).tone(tone);
-    surface(ui, SurfaceKind::Tinted(tone), Space::SM, |ui| {
-        let gap = ui.spacing().item_spacing.x;
-        let action_width = action.map_or(0., |a| {
-            text::measure_line(ui.ctx(), a, TextRole::Body, false)
-                .width_pt
-                .ceil()
-                + 20.
-                + gap
-        });
-        let buttons = action_width
-            + if dismissible {
-                tokens::BUTTON + gap
-            } else {
-                0.
-            };
-        let room = (ui.available_width() - tokens::ICON - gap).max(40.);
-        let stacked = room - buttons < 100.;
-        let controls = |ui: &mut Ui| {
-            let clicked = action.is_some_and(|a| ghost(ui, a).clicked());
-            let dismissed = dismissible && icon_button(ui, Icon::Close, "×", false).clicked();
-            (clicked, dismissed)
-        };
-        let text_w = if stacked {
-            room
-        } else {
-            (room - buttons).max(40.)
-        };
-        let measured = text::measure_wrap(ui.ctx(), message, TextRole::Body, false, text_w);
-        let text_h = measured.height_pt.ceil().max(tokens::ICON);
-        let row_h = if stacked {
-            text_h
-        } else {
-            text_h.max(tokens::BUTTON)
-        };
-        let result = ui
-            .horizontal_top(|ui| {
-                let (icon_slot, _) =
-                    ui.allocate_exact_size(vec2(tokens::ICON, row_h), Sense::hover());
-                let icon_y = if measured.lines <= 1 {
-                    icon_slot.center().y
-                } else {
-                    icon_slot.top() + tokens::ICON * 0.65
+    let outer_w = ui.available_width().max(60.);
+    ui.allocate_ui_with_layout(
+        vec2(outer_w, 0.),
+        egui::Layout::top_down(Align::Min),
+        |ui| {
+            surface(ui, SurfaceKind::Tinted(tone), Space::SM, |ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let inner_w = ui.available_width().max(40.);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                let controls_w = banner_controls_width(ui.ctx(), action, dismissible, gap);
+                let has_controls = controls_w > 0.;
+                let reserved = if has_controls { controls_w + gap } else { 0. };
+                let room = (inner_w - tokens::ICON - gap).max(40.);
+                let stacked = has_controls && room - reserved < 100.;
+                let controls = |ui: &mut Ui| {
+                    let clicked = action.is_some_and(|a| ghost(ui, a).clicked());
+                    let dismissed =
+                        dismissible && icon_button(ui, Icon::Close, "×", false).clicked();
+                    (clicked, dismissed)
                 };
-                icon(
-                    ui.painter(),
-                    Rect::from_center_size(
-                        pos2(icon_slot.center().x, icon_y),
-                        Vec2::splat(tokens::ICON),
-                    ),
-                    Icon::Info,
-                    t.fg,
-                );
-                let (text_slot, _) = ui.allocate_exact_size(vec2(text_w, row_h), Sense::hover());
-                let text_rect = Rect::from_center_size(text_slot.center(), vec2(text_w, text_h));
-                text::paint_wrapped(
-                    &ui.painter_at(text_rect.expand(1.)),
-                    text_rect,
-                    Align::Min,
-                    message,
-                    TextRole::Body,
-                    false,
-                    t.fg,
-                );
-                if stacked {
-                    None
+                let text_w = if stacked {
+                    room
                 } else {
-                    Some(
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width().max(buttons), row_h),
-                            egui::Layout::right_to_left(Align::Center),
-                            |ui| {
-                                let dismissed = dismissible
-                                    && icon_button(ui, Icon::Close, "×", false).clicked();
-                                let clicked = action.is_some_and(|a| ghost(ui, a).clicked());
-                                (clicked, dismissed)
-                            },
-                        )
-                        .inner,
-                    )
-                }
+                    (room - reserved).max(40.)
+                };
+                let measured = text::measure_wrap(ui.ctx(), message, TextRole::Body, false, text_w);
+                let text_h = measured.height_pt.ceil().max(tokens::ICON);
+                let row_h = if stacked {
+                    text_h
+                } else {
+                    text_h.max(tokens::BUTTON)
+                };
+                let result = ui
+                    .horizontal_top(|ui| {
+                        let (icon_slot, _) =
+                            ui.allocate_exact_size(vec2(tokens::ICON, row_h), Sense::hover());
+                        let icon_y = if measured.lines <= 1 {
+                            icon_slot.center().y
+                        } else {
+                            icon_slot.top() + tokens::ICON * 0.65
+                        };
+                        icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                pos2(icon_slot.center().x, icon_y),
+                                Vec2::splat(tokens::ICON),
+                            ),
+                            Icon::Info,
+                            t.fg,
+                        );
+                        let (text_slot, _) =
+                            ui.allocate_exact_size(vec2(text_w, row_h), Sense::hover());
+                        let text_rect =
+                            Rect::from_center_size(text_slot.center(), vec2(text_w, text_h));
+                        text::paint_wrapped(
+                            &ui.painter_at(text_rect.expand(1.)),
+                            text_rect,
+                            Align::Min,
+                            message,
+                            TextRole::Body,
+                            false,
+                            t.fg,
+                        );
+                        if !has_controls {
+                            Some((false, false))
+                        } else if stacked {
+                            None
+                        } else {
+                            Some(
+                                ui.allocate_ui_with_layout(
+                                    vec2(controls_w, row_h),
+                                    egui::Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        let dismissed = dismissible
+                                            && icon_button(ui, Icon::Close, "×", false).clicked();
+                                        let clicked =
+                                            action.is_some_and(|a| ghost(ui, a).clicked());
+                                        (clicked, dismissed)
+                                    },
+                                )
+                                .inner,
+                            )
+                        }
+                    })
+                    .inner;
+                result.unwrap_or_else(|| ui.horizontal_wrapped(controls).inner)
             })
-            .inner;
-        result.unwrap_or_else(|| ui.horizontal_wrapped(controls).inner)
-    })
+            .inner
+        },
+    )
     .inner
 }
 pub fn empty_state(ui: &mut Ui, g: Icon, title: &str, hint: &str, action: Option<&str>) -> bool {
@@ -207,39 +234,45 @@ pub fn empty_state(ui: &mut Ui, g: Icon, title: &str, hint: &str, action: Option
 }
 pub fn overlay_header(ui: &mut Ui, glyph_icon: Icon, title: &str, dismiss_tip: &str) -> Response {
     let p = palette(ui.ctx());
+    let gap = ui.spacing().item_spacing.x;
+    let total_w = ui.available_width().max(1.);
+    let title_w = (total_w - tokens::ICON - tokens::BUTTON - gap * 2.).max(40.);
+    let m = text::measure_wrap(ui.ctx(), title, TextRole::Title, true, title_w);
+    let row_h = m.height_pt.max(tokens::BUTTON);
     let response = ui
-        .horizontal(|ui| {
-            glyph(ui, glyph_icon, p.accent[0]);
-            let width = (ui.available_width() - tokens::BUTTON - Space::SM).max(40.);
-            let m = text::measure_wrap(ui.ctx(), title, TextRole::Title, true, width);
-            let (rect, _) = ui
-                .allocate_exact_size(vec2(width, m.height_pt.max(tokens::BUTTON)), Sense::hover());
-            if m.lines <= 1 {
-                text::paint_line(
-                    &ui.painter_at(rect),
-                    rect,
-                    Align::Min,
-                    title,
-                    TextRole::Title,
-                    true,
-                    p.text,
-                );
-            } else {
-                text::paint_wrapped(
-                    &ui.painter_at(rect.expand(1.)),
-                    rect,
-                    Align::Min,
-                    title,
-                    TextRole::Title,
-                    true,
-                    p.text,
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                icon_button_danger(ui, Icon::Close, dismiss_tip)
-            })
-            .inner
-        })
+        .allocate_ui_with_layout(
+            vec2(total_w, row_h),
+            egui::Layout::left_to_right(Align::Center),
+            |ui| {
+                glyph(ui, glyph_icon, p.accent[0]);
+                let (rect, _) = ui.allocate_exact_size(vec2(title_w, row_h), Sense::hover());
+                if m.lines <= 1 {
+                    text::paint_line(
+                        &ui.painter_at(rect),
+                        rect,
+                        Align::Min,
+                        title,
+                        TextRole::Title,
+                        true,
+                        p.text,
+                    );
+                } else {
+                    text::paint_wrapped(
+                        &ui.painter_at(rect.expand(1.)),
+                        rect,
+                        Align::Min,
+                        title,
+                        TextRole::Title,
+                        true,
+                        p.text,
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    icon_button_danger(ui, Icon::Close, dismiss_tip)
+                })
+                .inner
+            },
+        )
         .inner;
     let (line, _response) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
     ui.painter().rect_filled(line, 0., p.surface0);

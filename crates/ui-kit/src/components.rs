@@ -10,6 +10,7 @@ mod color_picker;
 mod forms;
 mod icons;
 mod keycaps;
+mod reveal;
 pub use chrome::{
     NoticeCardSpec, NoticeOutcome, action_button_fill, drag_app_card, filter_chip,
     morph_icon_button, notice_card, path_breadcrumbs, rotated_icon_at, status_chip,
@@ -17,6 +18,7 @@ pub use chrome::{
 };
 pub use color_picker::{ColorEdit, color_picker_inline, color_swatch_button, palette_strip};
 pub use forms::*;
+pub use reveal::{animated_height, animated_height_measured};
 mod table;
 pub use icons::{Icon, file_icon_texture, icon, icon_transformed, image_bytes_texture};
 pub use keycaps::{measure_shortcut_keys, shortcut_keys, shortcut_keys_at, shortcut_recorder};
@@ -257,6 +259,8 @@ pub fn ghost(ui: &mut Ui, label: impl AsRef<str>) -> Response {
 #[derive(Clone, Copy)]
 pub struct MenuItemSpec<'a> {
     pub icon: Option<Icon>,
+    /// When `Some(selected)`, reserves a consistent leading checkmark gutter for option menus.
+    pub checked: Option<bool>,
     pub shortcut: Option<&'a str>,
     pub danger: bool,
     pub enabled: bool,
@@ -265,6 +269,7 @@ impl Default for MenuItemSpec<'_> {
     fn default() -> Self {
         Self {
             icon: None,
+            checked: None,
             shortcut: None,
             danger: false,
             enabled: true,
@@ -316,7 +321,17 @@ pub fn menu_item(ui: &mut Ui, label: impl AsRef<str>, spec: MenuItemSpec<'_>) ->
         mix(p.subtext, p.text, hover)
     };
     let mut left_x = r.left() + 8.;
-    if let Some(glyph) = spec.icon {
+    if let Some(selected) = spec.checked {
+        if selected {
+            icon(
+                ui.painter(),
+                Rect::from_center_size(pos2(left_x + 7., r.center().y), Vec2::splat(14.)),
+                Icon::Check,
+                if spec.enabled { p.accent[0] } else { p.overlay },
+            );
+        }
+        left_x += 22.;
+    } else if let Some(glyph) = spec.icon {
         icon(
             ui.painter(),
             Rect::from_center_size(pos2(left_x + 7., r.center().y), Vec2::splat(14.)),
@@ -353,7 +368,7 @@ pub fn menu_item(ui: &mut Ui, label: impl AsRef<str>, spec: MenuItemSpec<'_>) ->
         Align::Min,
         text,
         TextRole::Body,
-        false,
+        spec.checked == Some(true),
         fg,
     );
     res
@@ -630,29 +645,36 @@ fn toggle(ui: &mut Ui, on: &mut bool, label: &str, slider: bool) -> Response {
     let track = Rect::from_center_size(r.left_center() + vec2(w / 2., 0.), vec2(w, 18.));
     let paint = ui.painter_at(r);
     let active_fill = p.accent[0];
-    let idle_fill = mix(p.surface1, p.surface2, hover * 0.5);
-    paint.rect_filled(
-        track,
-        if slider { 9. } else { 5. },
-        mix(idle_fill, active_fill, t),
-    );
+    let idle_fill = if p.dark {
+        mix(p.surface0, p.surface1, hover * 0.55)
+    } else {
+        mix(p.surface1, p.surface2, hover * 0.5)
+    };
+    let track_radius = if slider { 9. } else { 5. };
+    paint.rect_filled(track, track_radius, mix(idle_fill, active_fill, t));
+    if p.dark && t < 0.999 {
+        paint.rect_stroke(
+            track,
+            track_radius,
+            (1., p.surface1.gamma_multiply(1. - t)),
+            StrokeKind::Inside,
+        );
+    }
     if slider {
         let stretch = (1. - (2. * t - 1.).abs()) * 3.0;
         let knob_w = 14. + stretch;
         let cx = track.left() + 9. + 16. * t;
         let knob = Rect::from_center_size(egui::pos2(cx, track.center().y), vec2(knob_w, 14.));
-        if !p.dark {
-            paint.add(
-                egui::epaint::Shadow {
-                    offset: [0, 1],
-                    blur: 3,
-                    spread: 0,
-                    color: p.shadow,
-                }
-                .as_shape(knob, 7.),
-            );
-        }
-        paint.rect_filled(knob, 7., p.elevated_control);
+        paint.add(
+            egui::epaint::Shadow {
+                offset: [0, 1],
+                blur: 3,
+                spread: 0,
+                color: p.shadow,
+            }
+            .as_shape(knob, 7.),
+        );
+        paint.rect_filled(knob, 7., p.switch_knob);
     } else {
         icon(
             &paint,

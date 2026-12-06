@@ -9,8 +9,71 @@ pub(crate) struct Policy {
     system: u64,
     data: u64,
     root: bool,
+    full_disk_access: bool,
     aliases: Vec<(PathBuf, PathBuf)>,
 }
+
+/// Returns `true` for per-user macOS 14+ App Data / TCC-protected `~/Library/...` subtrees
+/// whose traversal without Full Disk Access triggers repeated "data access blocked" alerts.
+fn is_tcc_app_data_path(p: &Path) -> bool {
+    use std::path::Component;
+    let mut comps = p.components();
+    if comps.next() != Some(Component::RootDir) {
+        return false;
+    }
+    if comps.next().and_then(|c| c.as_os_str().to_str()) != Some("Users") {
+        return false;
+    }
+    if comps.next().is_none() {
+        return false;
+    }
+    if comps.next().and_then(|c| c.as_os_str().to_str()) != Some("Library") {
+        return false;
+    }
+    let Some(dir) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if matches!(
+        dir,
+        "Containers"
+            | "Group Containers"
+            | "Daemon Containers"
+            | "Application Scripts"
+            | "Safari"
+            | "Mail"
+            | "Messages"
+            | "Calendars"
+            | "Contacts"
+            | "HomeKit"
+            | "Cookies"
+            | "Suggestions"
+            | "Biome"
+            | "PersonalizationPortrait"
+            | "Weather"
+            | "IdentityServices"
+            | "Accounts"
+            | "Reminders"
+            | "Trial"
+    ) {
+        return true;
+    }
+    if dir == "Application Support"
+        && let Some(sub) = comps.next().and_then(|c| c.as_os_str().to_str())
+    {
+        return matches!(
+            sub,
+            "com.apple.TCC"
+                | "AddressBook"
+                | "CallHistoryDB"
+                | "CloudDocs"
+                | "FaceTime"
+                | "FileProvider"
+                | "MobileSync"
+        );
+    }
+    false
+}
+
 impl Policy {
     pub fn new(root: &Path) -> io::Result<Self> {
         let system = fs::metadata(root)?.dev();
@@ -36,10 +99,12 @@ impl Policy {
             }
             aliases.sort_by_key(|x| std::cmp::Reverse(x.0.as_os_str().len()));
         }
+        let full_disk_access = !boot || crate::permissions::has_full_disk_access();
         Ok(Self {
             system,
             data,
             root: boot,
+            full_disk_access,
             aliases,
         })
     }
@@ -55,22 +120,25 @@ impl Policy {
         dev == self.system || dev == self.data
     }
     pub fn excluded(&self, p: &Path) -> bool {
-        self.root
-            && [
-                "/dev",
-                "/Volumes/.timemachine",
-                "/System/Volumes/Data",
-                "/System/Volumes/VM",
-                "/System/Volumes/Preboot",
-                "/System/Volumes/Update",
-                "/System/Volumes/Recovery",
-                "/System/Volumes/FieldService",
-                "/System/Volumes/Hardware",
-                "/System/Volumes/xarts",
-                "/System/Volumes/iSCPreboot",
-            ]
-            .iter()
-            .any(|x| p.starts_with(x))
+        if !self.root {
+            return false;
+        }
+        let system_excluded = [
+            "/dev",
+            "/Volumes/.timemachine",
+            "/System/Volumes/Data",
+            "/System/Volumes/VM",
+            "/System/Volumes/Preboot",
+            "/System/Volumes/Update",
+            "/System/Volumes/Recovery",
+            "/System/Volumes/FieldService",
+            "/System/Volumes/Hardware",
+            "/System/Volumes/xarts",
+            "/System/Volumes/iSCPreboot",
+        ]
+        .iter()
+        .any(|x| p.starts_with(x));
+        system_excluded || (!self.full_disk_access && is_tcc_app_data_path(p))
     }
     pub fn device(&self, dev: u64) -> F {
         if dev == self.system {
@@ -158,7 +226,7 @@ pub fn volume(id: VolumeId, root: &Path) -> io::Result<Volume> {
 
 #[cfg(test)]
 mod tests {
-    use super::{F, Path, Policy, flags};
+    use super::{F, Path, Policy, flags, is_tcc_app_data_path};
     #[test]
     fn boot_policy_uses_both_devices_and_visible_aliases() -> std::io::Result<()> {
         let policy = Policy::new(Path::new("/"))?;
@@ -171,5 +239,29 @@ mod tests {
         assert!(!policy.excluded(Path::new("/Users/test")));
         assert!(flags(0x4000_0000, false, false, false).contains(F::IS_DATALESS));
         Ok(())
+    }
+
+    #[test]
+    fn tcc_app_data_filter_protects_app_containers_without_blocking_normal_folders() {
+        assert!(is_tcc_app_data_path(Path::new(
+            "/Users/alice/Library/Containers/com.apple.Safari/Data"
+        )));
+        assert!(is_tcc_app_data_path(Path::new(
+            "/Users/alice/Library/Group Containers/group.com.apple.notes"
+        )));
+        assert!(is_tcc_app_data_path(Path::new(
+            "/Users/alice/Library/Safari"
+        )));
+        assert!(is_tcc_app_data_path(Path::new(
+            "/Users/alice/Library/Application Support/MobileSync/Backup"
+        )));
+        assert!(!is_tcc_app_data_path(Path::new("/Users/alice/Desktop")));
+        assert!(!is_tcc_app_data_path(Path::new(
+            "/Users/alice/Library/Caches/Folira"
+        )));
+        assert!(!is_tcc_app_data_path(Path::new(
+            "/Users/alice/Library/Application Support/Folira"
+        )));
+        assert!(!is_tcc_app_data_path(Path::new("/Applications/Safari.app")));
     }
 }

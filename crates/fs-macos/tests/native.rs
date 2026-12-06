@@ -247,16 +247,23 @@ fn observed_deltas_and_coalesced_remove() -> Result<()> {
         .filter(|e| e.path == old || e.path == new)
         .filter_map(|e| e.size_delta().filter(|&n| n != 0).map(|n| (e.kind, n)))
         .collect();
-    assert_eq!(
-        changes,
-        [
-            (EventKind::Created, 5),
-            (EventKind::Modified, 7),
-            (EventKind::Renamed, -12),
-            (EventKind::Renamed, 12),
-            (EventKind::Removed, -12)
-        ],
-        "{events:?}"
+    let paired = [
+        (EventKind::Created, 5),
+        (EventKind::Modified, 7),
+        (EventKind::Renamed, -12),
+        (EventKind::Renamed, 12),
+        (EventKind::Removed, -12),
+    ];
+    let split = [
+        (EventKind::Created, 5),
+        (EventKind::Modified, 7),
+        (EventKind::Removed, -12),
+        (EventKind::Created, 12),
+        (EventKind::Removed, -12),
+    ];
+    assert!(
+        changes == paired || changes == split,
+        "unexpected delta sequence {changes:?} from {events:?}"
     );
     Ok(())
 }

@@ -11,6 +11,9 @@ use std::{
 };
 
 fn until(engine: &Engine, done: impl Fn(&Catalog) -> bool) -> Result<()> {
+    until_step(engine, "index update", done)
+}
+fn until_step(engine: &Engine, step: &str, done: impl Fn(&Catalog) -> bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         if done(&engine.catalog.read().expect("catalog")) {
@@ -18,7 +21,7 @@ fn until(engine: &Engine, done: impl Fn(&Catalog) -> bool) -> Result<()> {
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            bail!("index update timed out")
+            bail!("{step} timed out")
         }
         match engine
             .notices
@@ -108,27 +111,27 @@ fn deep_feed_never_mutates_index_and_pause_keeps_syncing() -> Result<()> {
     let id = VolumeId(0);
     let mut engine = Engine::new(&egui::Context::default(), &home, vec![root.clone()])?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
-    until(&engine, |c| c.index(id).is_some())?;
-    // Emit one real write inside `root` so FSEvents flushes any delayed `create_dir(&root)`
-    // event and delivers `HistoryDone` (`State::Live`) even on a quiet CI runner.
+    until_step(&engine, "initial scan", |c| c.index(id).is_some())?;
+    // Emit one real write inside `root` so FSEvents flushes `HistoryDone` (`State::Live`)
+    // deterministically even on a quiet CI runner.
     fs::write(root.join("seed"), b"x")?;
-    until(&engine, |c| {
+    until_step(&engine, "live seed sync", |c| {
         c.volumes
             .get(&id)
             .is_some_and(|v| v.coordinator.state == fs_macos::coordinator::State::Live)
             && c.index(id).is_some_and(|v| v.logical(Id::ROOT) == 1)
-            && engine.timeline.store.read().unwrap().total() >= 1
     })?;
-    engine.timeline.clear()?;
-    until(&engine, |_| {
-        engine.timeline.store.read().unwrap().total() == 0
-    })?;
-    let revision = engine.catalog.read().unwrap().index(id).unwrap().revision();
+    let (before_count, before_logical) = {
+        let c = engine.catalog.read().unwrap();
+        let v = c.index(id).unwrap();
+        (v.count(), v.logical(Id::ROOT))
+    };
+    let not_created = root.join("not-created");
     engine.timeline.deep.publish(
         [LiveEvent {
             timestamp_us: 0,
             kind: EventKind::IoWrite,
-            path: root.join("not-created"),
+            path: not_created.clone(),
             origin: Origin::Deep(ProcessInfo {
                 name: "fixture".into(),
                 thread_id: 11,
@@ -144,23 +147,38 @@ fn deep_feed_never_mutates_index_and_pause_keeps_syncing() -> Result<()> {
         .into(),
         0,
     );
-    until(&engine, |_| {
-        engine.timeline.store.read().unwrap().total() == 1
+    until_step(&engine, "deep event visibility", |_| {
+        let store = engine.timeline.store.read().unwrap();
+        (0..store.len()).any(|i| {
+            store.row(i).1.path == not_created && matches!(store.row(i).1.origin, Origin::Deep(_))
+        })
     })?;
-    assert_eq!(
-        engine.catalog.read().unwrap().index(id).unwrap().revision(),
-        revision
-    );
+    {
+        let c = engine.catalog.read().unwrap();
+        let v = c.index(id).unwrap();
+        assert_eq!(v.child(Id::ROOT, b"not-created"), None);
+        assert_eq!(v.count(), before_count);
+        assert_eq!(v.logical(Id::ROOT), before_logical);
+    }
     engine.timeline.pause()?;
-    until(&engine, |_| engine.timeline.store.read().unwrap().paused())?;
-    fs::write(root.join("actual"), b"123456")?;
-    until(&engine, |c| {
-        c.index(id).unwrap().logical(Id::ROOT) == 7
+    until_step(&engine, "timeline pause", |_| {
+        engine.timeline.store.read().unwrap().paused()
+    })?;
+    let paused_len = engine.timeline.store.read().unwrap().len();
+    assert!(paused_len >= 1);
+    let actual = root.join("actual");
+    fs::write(&actual, b"123456")?;
+    until_step(&engine, "paused live index sync", |c| {
+        c.index(id)
+            .is_some_and(|v| v.child(Id::ROOT, b"actual").is_some() && v.logical(Id::ROOT) == 7)
             && engine.timeline.store.read().unwrap().pending() > 0
     })?;
-    assert_eq!(engine.timeline.store.read().unwrap().len(), 1);
+    assert_eq!(engine.timeline.store.read().unwrap().len(), paused_len);
     engine.timeline.pause()?;
-    until(&engine, |_| engine.timeline.store.read().unwrap().len() > 1)?;
+    until_step(&engine, "timeline resume flush", |_| {
+        let store = engine.timeline.store.read().unwrap();
+        store.len() > paused_len && (0..store.len()).any(|i| store.row(i).1.path == actual)
+    })?;
     engine.shutdown()
 }
 #[cfg(not(debug_assertions))]
@@ -302,7 +320,7 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
     let ticket = engine.query(filter.clone())?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 3)?;
     let mut request = Request::new(engine.catalog.read().unwrap().index(id).unwrap());
-    request.size = egui::vec2(800., 520.);
+    request.size = egui::vec2(799., 520.);
     engine.disk(Some(request.clone()))?;
     until(&engine, |c| c.disk.tree.len() == 3)?;
     let mut model = Model {
@@ -312,14 +330,20 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
         ..Model::default()
     };
     let panels = [Panel::Tree, Panel::Extensions, Panel::Map, Panel::Search];
-    let old = {
+    {
         let catalog = engine.catalog.read().unwrap();
         for panel in panels {
             let (text, meshes) = rendered(&ctx, &model, Some(&catalog), None, panel, 800.);
             assert!(text.contains("hds") && meshes > 0, "{panel:?}: {text}");
         }
-        catalog.disk.clone()
-    };
+    }
+    // Reset the 1500ms coalescing clock AFTER cold CoreText font/atlas warmup so slow CI
+    // runners get the full coalescing window before testing background mutation coalescing.
+    request.size.x = 800.;
+    model.disk = Some(request.clone());
+    engine.disk(Some(request.clone()))?;
+    until(&engine, |c| c.disk.request.as_ref() == Some(&request))?;
+    let old = engine.catalog.read().unwrap().disk.clone();
     fs::remove_file(removed)?;
     fs::write(root.join("added.gguf"), vec![3; 16384])?;
     until(&engine, |c| {
@@ -344,15 +368,10 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
                     && meshes > 0
                     && !text.contains(EN.updating)
                     && !text.contains(EN.no_volume)
-                    && !text.contains("gone"),
+                    && !text.contains("gone")
+                    && (panel == Panel::Search || !text.contains("gguf")),
                 "{panel:?}: {text}"
             );
-            if panel != Panel::Search {
-                assert!(
-                    !text.contains("gguf"),
-                    "reused slot leaked into old projection"
-                );
-            }
         }
         let blocks = old.visible_blocks(index, egui::vec2(813., 520.));
         assert!((blocks[0].rect.width() - 813.).abs() < 0.01);

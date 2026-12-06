@@ -221,7 +221,7 @@ impl View<'_> {
                     icon: glyph,
                     shortcut: (!hint.is_empty()).then_some(hint.as_str()),
                     danger: cmd == Command::Trash,
-                    enabled: true,
+                    ..c::MenuItemSpec::default()
                 },
             )
             .clicked()

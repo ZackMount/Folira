@@ -1,19 +1,48 @@
+pub mod install;
+pub mod ui;
+
 use anyhow::{Result, bail, ensure};
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use serde::Deserialize;
-use std::{cmp::Ordering, process::Command, thread};
+use std::{
+    cmp::Ordering,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as Atomic},
+    },
+    thread,
+};
 
 pub const AUTHOR: &str = "ZackMount";
 pub const REPO_DISPLAY: &str = "github.com/ZackMount/Folira";
 pub const REPO_URL: &str = "https://github.com/ZackMount/Folira";
+pub const DOWNLOAD_PREFIX: &str = "https://github.com/ZackMount/Folira/releases/download/";
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/ZackMount/Folira/releases/latest";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_DATE: &str = env!("FOLIRA_BUILD_DATE");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub version: String,
     pub html_url: String,
+    pub notes: Vec<String>,
+    pub dmg: Option<ReleaseAsset>,
+    pub checksums_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStage {
+    Downloading,
+    Verifying,
+    Installing,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,8 +52,28 @@ pub enum UpdateStatus {
     Checking,
     UpToDate(String),
     Available(ReleaseInfo),
+    Updating {
+        info: ReleaseInfo,
+        stage: InstallStage,
+        downloaded: u64,
+        total: u64,
+    },
     NotPublished,
-    Failed(String),
+    Failed {
+        reason: String,
+        available: Option<ReleaseInfo>,
+    },
+}
+
+impl UpdateStatus {
+    #[must_use]
+    pub fn release(&self) -> Option<&ReleaseInfo> {
+        match self {
+            Self::Available(info) | Self::Updating { info, .. } => Some(info),
+            Self::Failed { available, .. } => available.as_ref(),
+            Self::Idle | Self::Checking | Self::UpToDate(_) | Self::NotPublished => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,12 +82,21 @@ pub enum UpdateEvent {
     Available(ReleaseInfo),
     NotPublished,
     Failed(String),
+    Progress {
+        stage: InstallStage,
+        downloaded: u64,
+        total: u64,
+    },
+    ReadyToRelaunch,
+    InstallCancelled,
+    InstallFailed(String),
 }
 
 #[derive(Default)]
 pub struct Updater {
     status: UpdateStatus,
     rx: Option<Receiver<UpdateEvent>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Updater {
@@ -50,13 +108,18 @@ impl Updater {
         matches!(self.status, UpdateStatus::Checking)
     }
 
+    pub fn is_updating(&self) -> bool {
+        matches!(self.status, UpdateStatus::Updating { .. })
+    }
+
     pub fn check(&mut self, ctx: &egui::Context) {
-        if self.is_checking() {
+        if self.is_checking() || self.is_updating() {
             return;
         }
         self.status = UpdateStatus::Checking;
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.rx = Some(rx);
+        self.cancel = None;
         let repaint = ctx.clone();
         thread::spawn(move || {
             let event = fetch_latest_release(RELEASES_API_URL, CURRENT_VERSION);
@@ -65,28 +128,196 @@ impl Updater {
         });
     }
 
+    pub fn start_install(
+        &mut self,
+        ctx: &egui::Context,
+        no_asset_msg: &str,
+        move_to_apps_msg: &str,
+    ) {
+        if self.is_updating() {
+            return;
+        }
+        let Some(info) = self.status.release().cloned() else {
+            return;
+        };
+        let Some(dmg) = info.dmg.clone() else {
+            self.status = UpdateStatus::Failed {
+                reason: no_asset_msg.to_owned(),
+                available: Some(info),
+            };
+            ctx.request_repaint();
+            return;
+        };
+        let Some(checksums_url) = info.checksums_url.clone() else {
+            self.status = UpdateStatus::Failed {
+                reason: no_asset_msg.to_owned(),
+                available: Some(info),
+            };
+            ctx.request_repaint();
+            return;
+        };
+        let Ok(target_app) = install::current_writable_bundle() else {
+            self.status = UpdateStatus::Failed {
+                reason: move_to_apps_msg.to_owned(),
+                available: Some(info),
+            };
+            ctx.request_repaint();
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::bounded(32);
+        self.status = UpdateStatus::Updating {
+            info,
+            stage: InstallStage::Downloading,
+            downloaded: 0,
+            total: dmg.size,
+        };
+        self.rx = Some(rx);
+        self.cancel = Some(Arc::clone(&cancel));
+
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            run_install_worker(&tx, &repaint, &dmg, &checksums_url, &target_app, &cancel);
+        });
+        ctx.request_repaint();
+    }
+
+    pub fn cancel_install(&self) {
+        if let Some(flag) = &self.cancel {
+            flag.store(true, Atomic::Release);
+        }
+    }
+
     pub fn poll(&mut self) -> Option<UpdateEvent> {
-        let rx = self.rx.as_ref()?;
-        match rx.try_recv() {
-            Ok(event) => {
-                self.rx = None;
-                self.status = match &event {
-                    UpdateEvent::UpToDate(v) => UpdateStatus::UpToDate(v.clone()),
-                    UpdateEvent::Available(info) => UpdateStatus::Available(info.clone()),
-                    UpdateEvent::NotPublished => UpdateStatus::NotPublished,
-                    UpdateEvent::Failed(reason) => UpdateStatus::Failed(reason.clone()),
-                };
-                Some(event)
+        let rx = self.rx.take()?;
+        let mut latest = None;
+        let mut keep_rx = true;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    let terminal = self.apply_event(&event);
+                    latest = Some(event);
+                    if terminal {
+                        self.cancel = None;
+                        keep_rx = false;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.cancel = None;
+                    keep_rx = false;
+                    if self.is_checking() || self.is_updating() {
+                        let available = self.status.release().cloned();
+                        let reason = "worker disconnected".to_owned();
+                        self.status = UpdateStatus::Failed {
+                            reason: reason.clone(),
+                            available,
+                        };
+                        latest = Some(UpdateEvent::Failed(reason));
+                    }
+                    break;
+                }
             }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                self.rx = None;
-                let event = UpdateEvent::Failed("worker disconnected".into());
-                self.status = UpdateStatus::Failed("worker disconnected".into());
-                Some(event)
+        }
+        if keep_rx {
+            self.rx = Some(rx);
+        }
+        latest
+    }
+
+    fn apply_event(&mut self, event: &UpdateEvent) -> bool {
+        match event {
+            UpdateEvent::UpToDate(v) => {
+                self.status = UpdateStatus::UpToDate(v.clone());
+                true
+            }
+            UpdateEvent::Available(info) => {
+                self.status = UpdateStatus::Available(info.clone());
+                true
+            }
+            UpdateEvent::NotPublished => {
+                self.status = UpdateStatus::NotPublished;
+                true
+            }
+            UpdateEvent::Failed(reason) => {
+                self.status = UpdateStatus::Failed {
+                    reason: reason.clone(),
+                    available: None,
+                };
+                true
+            }
+            UpdateEvent::Progress {
+                stage,
+                downloaded,
+                total,
+            } => {
+                if let UpdateStatus::Updating {
+                    stage: cur_stage,
+                    downloaded: cur_dl,
+                    total: cur_total,
+                    ..
+                } = &mut self.status
+                {
+                    *cur_stage = *stage;
+                    *cur_dl = *downloaded;
+                    if *total > 0 {
+                        *cur_total = *total;
+                    }
+                }
+                false
+            }
+            UpdateEvent::ReadyToRelaunch => true,
+            UpdateEvent::InstallCancelled => {
+                if let Some(info) = self.status.release().cloned() {
+                    self.status = UpdateStatus::Available(info);
+                } else {
+                    self.status = UpdateStatus::Idle;
+                }
+                true
+            }
+            UpdateEvent::InstallFailed(reason) => {
+                let available = self.status.release().cloned();
+                self.status = UpdateStatus::Failed {
+                    reason: reason.clone(),
+                    available,
+                };
+                true
             }
         }
     }
+}
+
+fn run_install_worker(
+    tx: &Sender<UpdateEvent>,
+    ctx: &egui::Context,
+    dmg: &ReleaseAsset,
+    checksums_url: &str,
+    target_app: &std::path::Path,
+    cancel: &AtomicBool,
+) {
+    let outcome = install::download_verify_and_stage(
+        dmg,
+        checksums_url,
+        target_app,
+        cancel,
+        |stage, downloaded, total| {
+            let _ = tx.try_send(UpdateEvent::Progress {
+                stage,
+                downloaded,
+                total,
+            });
+            ctx.request_repaint();
+        },
+    );
+    let final_event = match outcome {
+        Ok(()) => UpdateEvent::ReadyToRelaunch,
+        Err(install::InstallError::Cancelled) => UpdateEvent::InstallCancelled,
+        Err(install::InstallError::Failed(msg)) => UpdateEvent::InstallFailed(msg),
+    };
+    let _ = tx.send(final_event);
+    ctx.request_repaint();
 }
 
 pub fn open_url(url: &str) -> Result<()> {
@@ -155,10 +386,78 @@ impl PartialOrd for SemVer<'_> {
 }
 
 #[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[must_use]
+pub fn current_arch_suffix() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "-arm64.dmg"
+    } else {
+        "-x86_64.dmg"
+    }
+}
+
+#[must_use]
+pub fn parse_release_notes(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("**Full Changelog**")
+                || trimmed.starts_with("Full Changelog:")
+                || trimmed.starts_with("<!--")
+            {
+                return None;
+            }
+            let stripped = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "))
+                .or_else(|| trimmed.strip_prefix("### "))
+                .or_else(|| trimmed.strip_prefix("## "))
+                .or_else(|| trimmed.strip_prefix("# "))
+                .unwrap_or(trimmed)
+                .trim();
+            (!stripped.is_empty()).then(|| stripped.to_owned())
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn parse_sha256sums(raw: &str, filename: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let clean_name = name.strip_prefix('*').unwrap_or(name);
+        if clean_name == filename && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 fn fetch_latest_release(api_url: &str, current: &str) -> UpdateEvent {
@@ -206,6 +505,15 @@ fn fetch_latest_release(api_url: &str, current: &str) -> UpdateEvent {
 }
 
 pub fn parse_release_response(status_code: u16, body: &str, current: &str) -> UpdateEvent {
+    parse_release_response_for_arch(status_code, body, current, current_arch_suffix())
+}
+
+fn parse_release_response_for_arch(
+    status_code: u16,
+    body: &str,
+    current: &str,
+    arch_suffix: &str,
+) -> UpdateEvent {
     if status_code == 404 {
         return UpdateEvent::NotPublished;
     }
@@ -234,9 +542,33 @@ pub fn parse_release_response(status_code: u16, body: &str, current: &str) -> Up
         } else {
             format!("{REPO_URL}/releases")
         };
+        let notes = release.body.as_deref().map_or_default(parse_release_notes);
+        let dmg = release
+            .assets
+            .iter()
+            .find(|a| {
+                a.name.ends_with(arch_suffix)
+                    && !a.name.contains(['/', '\\'])
+                    && a.browser_download_url.starts_with(DOWNLOAD_PREFIX)
+            })
+            .map(|a| ReleaseAsset {
+                name: a.name.clone(),
+                download_url: a.browser_download_url.clone(),
+                size: a.size,
+            });
+        let checksums_url = release
+            .assets
+            .iter()
+            .find(|a| {
+                a.name == "SHA256SUMS.txt" && a.browser_download_url.starts_with(DOWNLOAD_PREFIX)
+            })
+            .map(|a| a.browser_download_url.clone());
         UpdateEvent::Available(ReleaseInfo {
             version: normalized,
             html_url,
+            notes,
+            dmg,
+            checksums_url,
         })
     } else {
         UpdateEvent::UpToDate(normalized)
@@ -245,14 +577,17 @@ pub fn parse_release_response(status_code: u16, body: &str, current: &str) -> Up
 
 #[cfg(test)]
 mod tests {
-    use super::{REPO_URL, ReleaseInfo, SemVer, UpdateEvent, parse_release_response};
+    use super::{
+        REPO_URL, ReleaseAsset, ReleaseInfo, SemVer, UpdateEvent, parse_release_notes,
+        parse_release_response, parse_release_response_for_arch, parse_sha256sums,
+    };
 
     #[test]
     fn semver_ordering_handles_v_prefix_and_prerelease() {
         let v010 = SemVer::parse("0.1.0").expect("v0.1.0");
         let v020_rc = SemVer::parse("v0.2.0-rc.1").expect("v0.2.0-rc.1");
         let v020 = SemVer::parse("v0.2.0").expect("v0.2.0");
-        let v100 = SemVer::parse("V1.0.0").expect("v1.0.0");
+        let v100 = SemVer::parse("V1.0.0").expect("V1.0.0");
         assert!(v010 < v020_rc);
         assert!(v020_rc < v020);
         assert!(v020 < v100);
@@ -260,23 +595,82 @@ mod tests {
     }
 
     #[test]
-    fn parse_release_handles_available_current_404_and_errors() {
+    fn parse_release_notes_cleans_bullets_and_strips_changelog_link() {
+        let notes = parse_release_notes(
+            "\n- Fix context menu overlap\n* Reduce idle CPU\n• Improve layout\n\nFull Changelog: https://github.com/ZackMount/Folira/commits/v0.1.1\n",
+        );
+        assert_eq!(
+            notes,
+            vec![
+                "Fix context menu overlap",
+                "Reduce idle CPU",
+                "Improve layout"
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_sha256sums_validates_hex_and_matches_exact_asset() {
+        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums =
+            format!("{valid_hash}  Folira-0.2.0-arm64.dmg\nnot-a-hash  Folira-0.2.0-x86_64.dmg\n");
+        assert_eq!(
+            parse_sha256sums(&sums, "Folira-0.2.0-arm64.dmg").as_deref(),
+            Some(valid_hash)
+        );
+        assert_eq!(parse_sha256sums(&sums, "Folira-0.2.0-x86_64.dmg"), None);
+        assert_eq!(parse_sha256sums(&sums, "missing.dmg"), None);
+    }
+
+    #[test]
+    fn parse_release_handles_notes_assets_untrusted_urls_and_errors() {
         assert_eq!(
             parse_release_response(404, r#"{"message":"Not Found"}"#, "0.1.0"),
             UpdateEvent::NotPublished
         );
+        let payload = r#"{
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/ZackMount/Folira/releases/tag/v0.2.0",
+            "body": "- One-click update\n- Show release notes",
+            "assets": [
+                {
+                    "name": "Folira-0.2.0-arm64.dmg",
+                    "browser_download_url": "https://github.com/ZackMount/Folira/releases/download/v0.2.0/Folira-0.2.0-arm64.dmg",
+                    "size": 10048576
+                },
+                {
+                    "name": "Folira-0.2.0-x86_64.dmg",
+                    "browser_download_url": "https://evil.example/Folira-0.2.0-x86_64.dmg",
+                    "size": 10048576
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/ZackMount/Folira/releases/download/v0.2.0/SHA256SUMS.txt",
+                    "size": 180
+                }
+            ]
+        }"#;
         assert_eq!(
-            parse_release_response(
-                200,
-                r#"{"tag_name":"v0.2.0","html_url":"https://github.com/ZackMount/Folira/releases/tag/v0.2.0"}"#,
-                "0.1.0"
-            ),
+            parse_release_response_for_arch(200, payload, "0.1.1", "-arm64.dmg"),
             UpdateEvent::Available(ReleaseInfo {
                 version: "0.2.0".into(),
                 html_url: "https://github.com/ZackMount/Folira/releases/tag/v0.2.0".into(),
+                notes: vec!["One-click update".into(), "Show release notes".into()],
+                dmg: Some(ReleaseAsset {
+                    name: "Folira-0.2.0-arm64.dmg".into(),
+                    download_url: "https://github.com/ZackMount/Folira/releases/download/v0.2.0/Folira-0.2.0-arm64.dmg".into(),
+                    size: 10_048_576,
+                }),
+                checksums_url: Some("https://github.com/ZackMount/Folira/releases/download/v0.2.0/SHA256SUMS.txt".into()),
             })
         );
-        // Non-GitHub URLs fall back cleanly to the canonical repository releases page.
+        // Untrusted asset URLs are rejected cleanly.
+        let untrusted_arch = parse_release_response_for_arch(200, payload, "0.1.1", "-x86_64.dmg");
+        assert!(matches!(
+            untrusted_arch,
+            UpdateEvent::Available(ReleaseInfo { dmg: None, .. })
+        ));
+        // Non-GitHub release URLs fall back cleanly to the canonical repository releases page.
         assert_eq!(
             parse_release_response(
                 200,
@@ -286,14 +680,17 @@ mod tests {
             UpdateEvent::Available(ReleaseInfo {
                 version: "0.3.0".into(),
                 html_url: format!("{REPO_URL}/releases"),
+                notes: vec![],
+                dmg: None,
+                checksums_url: None,
             })
         );
         assert_eq!(
-            parse_release_response(200, r#"{"tag_name":"v0.1.0"}"#, "0.1.0"),
-            UpdateEvent::UpToDate("0.1.0".into())
+            parse_release_response(200, r#"{"tag_name":"v0.1.1"}"#, "0.1.1"),
+            UpdateEvent::UpToDate("0.1.1".into())
         );
         assert!(matches!(
-            parse_release_response(503, "", "0.1.0"),
+            parse_release_response(503, "", "0.1.1"),
             UpdateEvent::Failed(_)
         ));
     }

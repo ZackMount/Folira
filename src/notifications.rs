@@ -25,7 +25,7 @@ pub enum Message {
     LayoutsImported(usize),
     ColorsExported,
     ColorsImported,
-    UpdateAvailable { version: String, url: String },
+    UpdateAvailable { version: String },
     Saved,
     Reset,
     Error(String),
@@ -62,13 +62,13 @@ impl Message {
         match self {
             Self::Error(_) | Self::AccessDenied | Self::Cancelled => c::Icon::Info,
             Self::AccessGranted => c::Icon::Shield,
-            Self::UpdateAvailable { .. } => c::Icon::ExternalLink,
+            Self::UpdateAvailable { .. } => c::Icon::Refresh,
             _ => c::Icon::Check,
         }
     }
-    fn action<'a>(&self, s: &'a Strings) -> Option<(&'a str, String)> {
+    fn action<'a>(&self, s: &'a Strings) -> Option<&'a str> {
         match self {
-            Self::UpdateAvailable { url, .. } => Some((s.update_open_release, url.clone())),
+            Self::UpdateAvailable { .. } => Some(s.update_view_details),
             _ => None,
         }
     }
@@ -103,19 +103,24 @@ fn scan_card(ui: &mut egui::Ui, s: &Strings, activity: &ScanActivity, dismiss: b
         Space::MD,
         |ui| {
             ui.set_width(ui.available_width());
+            let row_h = ui_kit::tokens::BUTTON;
             let closed = ui
-                .horizontal(|ui| {
-                    c::glyph(ui, c::Icon::HardDrive, p.accent[0]);
-                    c::strong(ui, format!("{} · {}", s.indexing_title, activity.volume));
-                    if dismiss {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            c::icon_button(ui, c::Icon::Close, s.dismiss, false).clicked()
-                        })
-                        .inner
-                    } else {
-                        false
-                    }
-                })
+                .allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        c::glyph(ui, c::Icon::HardDrive, p.accent[0]);
+                        c::strong(ui, format!("{} · {}", s.indexing_title, activity.volume));
+                        if dismiss {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                c::icon_button(ui, c::Icon::Close, s.dismiss, false).clicked()
+                            })
+                            .inner
+                        } else {
+                            false
+                        }
+                    },
+                )
                 .inner;
             c::caption(
                 ui,
@@ -128,7 +133,7 @@ fn scan_card(ui: &mut egui::Ui, s: &Strings, activity: &ScanActivity, dismiss: b
     )
     .inner
 }
-fn toast_card(ui: &mut egui::Ui, s: &Strings, n: &Notice) -> (bool, Option<String>) {
+fn toast_card(ui: &mut egui::Ui, s: &Strings, n: &Notice) -> (bool, bool) {
     let text = n.message.text(s);
     let action = n.message.action(s);
     let out = c::notice_card(
@@ -139,23 +144,15 @@ fn toast_card(ui: &mut egui::Ui, s: &Strings, n: &Notice) -> (bool, Option<Strin
             tone: n.message.tone(),
             message: &text,
             time: None,
-            action: action.as_ref().map(|(label, _)| *label),
+            action,
             dismiss_tip: s.dismiss,
             elevated: true,
             divider: false,
         },
     );
-    (
-        out.dismissed || out.action_clicked,
-        out.action_clicked.then(|| action.expect("action URL").1),
-    )
+    (out.dismissed || out.action_clicked, out.action_clicked)
 }
-fn drawer_card(
-    ui: &mut egui::Ui,
-    s: &Strings,
-    n: &Notice,
-    divider: bool,
-) -> (bool, Option<String>) {
+fn drawer_card(ui: &mut egui::Ui, s: &Strings, n: &Notice, divider: bool) -> (bool, bool) {
     let text = n.message.text(s);
     let action = n.message.action(s);
     let out = c::notice_card(
@@ -166,16 +163,13 @@ fn drawer_card(
             tone: n.message.tone(),
             message: &text,
             time: Some(&n.time),
-            action: action.as_ref().map(|(label, _)| *label),
+            action,
             dismiss_tip: s.dismiss,
             elevated: false,
             divider,
         },
     );
-    (
-        out.dismissed,
-        out.action_clicked.then(|| action.expect("action URL").1),
-    )
+    (out.dismissed, out.action_clicked)
 }
 impl Notices {
     pub fn push(&mut self, ctx: &Context, message: Message) {
@@ -209,16 +203,11 @@ impl Notices {
         self.was_scanning = scan.is_some();
         finished
     }
-    pub fn toasts(
-        &mut self,
-        ctx: &Context,
-        s: &Strings,
-        scan: Option<&ScanActivity>,
-    ) -> Option<String> {
+    pub fn toasts(&mut self, ctx: &Context, s: &Strings, scan: Option<&ScanActivity>) -> bool {
         let _ = self.track_scan(scan);
         let live_visible = scan.is_some() && !self.scan_dismissed;
         let snapshot = scan.or(self.last_scan.as_ref()).cloned();
-        let mut open_url = None;
+        let mut open_update = false;
         let dismissed = self.stack.show_live(
             ctx,
             live_visible,
@@ -230,7 +219,7 @@ impl Notices {
             },
             |ui, id| {
                 ui.set_width(316.);
-                let (close, url) = toast_card(
+                let (close, triggered) = toast_card(
                     ui,
                     s,
                     self.history
@@ -238,23 +227,21 @@ impl Notices {
                         .find(|n| n.id == id)
                         .expect("recent toast"),
                 );
-                if url.is_some() {
-                    open_url = url;
-                }
+                open_update |= triggered;
                 close
             },
         );
         if dismissed {
             self.scan_dismissed = true;
         }
-        open_url
+        open_update
     }
     pub fn drawer(
         &mut self,
         ui: &mut egui::Ui,
         s: &Strings,
         scan: Option<&ScanActivity>,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, bool) {
         self.unread = 0;
         self.stack.dismiss(ui.ctx());
         let width = 360.;
@@ -262,7 +249,7 @@ impl Notices {
         let height = (ui.ctx().content_rect().height() - 104.).max(240.);
         ui.set_min_height(height);
         let mut clear = false;
-        let mut open_url = None;
+        let mut open_update = false;
         if let Some(activity) = scan {
             c::small(ui, s.active_tasks);
             scan_card(ui, s, activity, false);
@@ -298,13 +285,11 @@ impl Notices {
                         ui.scope(|ui| {
                             ui.set_width(ui.available_width());
                             ui.multiply_opacity(enter.opacity);
-                            let (dismissed, url) = drawer_card(ui, s, n, idx + 1 < len);
+                            let (dismissed, triggered) = drawer_card(ui, s, n, idx + 1 < len);
                             if dismissed {
                                 remove_id = Some(n.id);
                             }
-                            if url.is_some() {
-                                open_url = url;
-                            }
+                            open_update |= triggered;
                         });
                     }
                 });
@@ -312,7 +297,7 @@ impl Notices {
                 self.history.retain(|n| n.id != id);
             }
         }
-        (clear, open_url)
+        (clear, open_update)
     }
 }
 #[cfg(test)]
@@ -351,7 +336,6 @@ mod tests {
         let mut notices = super::Notices::default();
         let available = super::Message::UpdateAvailable {
             version: "0.2.0".into(),
-            url: "https://github.com/ZackMount/Folira/releases/tag/v0.2.0".into(),
         };
         assert!(available.sticky());
         notices.push(&ctx, available);

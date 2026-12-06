@@ -256,6 +256,18 @@ impl ScalarTrack {
     /// Velocity-preserving spring initialized at `initial` on its first frame.
     #[must_use]
     pub fn spring_from(ctx: &Context, id: Id, initial: f32, target: f32, spring: Spring) -> f32 {
+        Self::spring_tracked(ctx, id, initial, target, spring).0
+    }
+    /// Velocity-preserving spring initialized at `initial` on its first frame,
+    /// returning `(value, settled)`.
+    #[must_use]
+    pub fn spring_tracked(
+        ctx: &Context,
+        id: Id,
+        initial: f32,
+        target: f32,
+        spring: Spring,
+    ) -> (f32, bool) {
         let l = look(ctx);
         let time = now(ctx);
         if l.reduce_motion {
@@ -270,7 +282,7 @@ impl ScalarTrack {
                     },
                 );
             });
-            return target;
+            return (target, true);
         }
         let eps = if target.abs().max(initial.abs()) > 10. {
             0.05
@@ -294,7 +306,7 @@ impl ScalarTrack {
         if !settled {
             ctx.request_repaint();
         }
-        value
+        (value, settled)
     }
     /// Arm a critically-damped 0% -> 100% A->B scroll spring from `current` to `target`.
     pub fn start_scroll_spring(ctx: &Context, id: Id, current: f32, target: f32) {

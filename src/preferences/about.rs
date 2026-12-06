@@ -1,7 +1,10 @@
 use super::Edit;
 use crate::{
+    browser::bytes,
     i18n::Strings,
-    updater::{AUTHOR, BUILD_DATE, CURRENT_VERSION, REPO_DISPLAY, REPO_URL, UpdateStatus},
+    updater::{
+        AUTHOR, BUILD_DATE, CURRENT_VERSION, InstallStage, REPO_DISPLAY, REPO_URL, UpdateStatus, ui,
+    },
 };
 use egui::{Align, Layout, Ui, vec2};
 use ui_kit::{
@@ -18,25 +21,117 @@ fn meta_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn update_section(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut Vec<Edit>) {
+fn release_card(
+    ui: &mut Ui,
+    s: &Strings,
+    update: &UpdateStatus,
+    info: &crate::updater::ReleaseInfo,
+    card_w: f32,
+    edits: &mut Vec<Edit>,
+) {
+    let p = palette(ui.ctx());
+    let updating = matches!(update, UpdateStatus::Updating { .. });
+    let failed = matches!(update, UpdateStatus::Failed { .. });
+    let can_install = info.dmg.is_some() && info.checksums_url.is_some();
+
+    ui.allocate_ui_with_layout(vec2(card_w, 0.), Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = Space::SM;
+        ui.horizontal(|ui| {
+            c::status_indicator(
+                ui,
+                Tone::Info,
+                &format!("{} · v{}", s.update_available, info.version),
+            );
+            if let Some(dmg) = &info.dmg
+                && dmg.size > 0
+            {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    c::caption(ui, bytes(dmg.size), true);
+                });
+            }
+        });
+
+        ui::notes_card(ui, s, info, None);
+        ui::progress_block(ui, s, update);
+
+        if !updating && !failed && !can_install {
+            c::wrap_caption(ui, s.update_no_asset, p.subtext);
+        }
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = Space::SM;
+            if updating {
+                let cancellable = matches!(
+                    update,
+                    UpdateStatus::Updating {
+                        stage: InstallStage::Downloading,
+                        ..
+                    }
+                );
+                if c::button(
+                    ui,
+                    s.cancel,
+                    c::ButtonSpec {
+                        variant: c::Variant::Secondary,
+                        enabled: cancellable,
+                        ..c::ButtonSpec::default()
+                    },
+                )
+                .clicked()
+                {
+                    edits.push(Edit::CancelUpdate);
+                }
+            } else {
+                let label = if failed {
+                    s.update_retry
+                } else {
+                    s.update_install_now
+                };
+                if c::button(
+                    ui,
+                    label,
+                    c::ButtonSpec {
+                        variant: c::Variant::Primary,
+                        icon: Some(c::Icon::Refresh),
+                        enabled: can_install,
+                        ..c::ButtonSpec::default()
+                    },
+                )
+                .clicked()
+                {
+                    edits.push(Edit::InstallUpdate);
+                }
+                if c::button(
+                    ui,
+                    s.update_open_release,
+                    c::ButtonSpec {
+                        variant: c::Variant::Ghost,
+                        icon: Some(c::Icon::ExternalLink),
+                        ..c::ButtonSpec::default()
+                    },
+                )
+                .clicked()
+                {
+                    edits.push(Edit::OpenUrl(info.html_url.clone()));
+                }
+            }
+        });
+    });
+}
+
+fn update_section(
+    ui: &mut Ui,
+    s: &Strings,
+    update: &UpdateStatus,
+    card_w: f32,
+    edits: &mut Vec<Edit>,
+) {
     let p = palette(ui.ctx());
     let checking = matches!(update, UpdateStatus::Checking);
-    if let UpdateStatus::Available(info) = update {
-        let open_label = format!("{} · v{}", s.update_open_release, info.version);
-        if c::button(
-            ui,
-            open_label,
-            c::ButtonSpec {
-                variant: c::Variant::Primary,
-                icon: Some(c::Icon::ExternalLink),
-                ..c::ButtonSpec::default()
-            },
-        )
-        .clicked()
-        {
-            edits.push(Edit::OpenUrl(info.html_url.clone()));
-        }
-        ui.add_space(Space::XS);
+
+    if let Some(info) = update.release() {
+        release_card(ui, s, update, info, card_w, edits);
+        return;
     }
 
     if c::button(
@@ -59,7 +154,6 @@ fn update_section(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut V
 
     ui.add_space(Space::SM);
     match update {
-        UpdateStatus::Idle | UpdateStatus::Checking => {}
         UpdateStatus::UpToDate(v) => {
             c::status_indicator(
                 ui,
@@ -67,30 +161,29 @@ fn update_section(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut V
                 &format!("{} · v{v}", s.update_up_to_date),
             );
         }
-        UpdateStatus::Available(info) => {
-            c::status_indicator(
-                ui,
-                Tone::Info,
-                &format!("{} · v{}", s.update_available, info.version),
-            );
-        }
         UpdateStatus::NotPublished => {
             c::colored_label(ui, p.subtext, s.update_not_published);
         }
-        UpdateStatus::Failed(reason) => {
+        UpdateStatus::Failed { reason, .. } => {
             c::status_indicator(
                 ui,
                 Tone::Warning,
                 &format!("{} · {reason}", s.update_failed),
             );
         }
+        UpdateStatus::Idle
+        | UpdateStatus::Checking
+        | UpdateStatus::Available(_)
+        | UpdateStatus::Updating { .. } => {}
     }
 }
 
-pub fn show(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut Vec<Edit>) {
+pub fn show(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut Vec<Edit>) -> f32 {
     let version = format!("v{CURRENT_VERSION}");
     let icon_tex = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 76.);
     let card_w = ui.available_width().min(392.);
+    let start_y = ui.cursor().min.y;
+    let mut natural_height = 0_f32;
 
     ui.vertical_centered(|ui| {
         ui.add_space(Space::LG);
@@ -141,6 +234,176 @@ pub fn show(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut Vec<Edi
         });
 
         ui.add_space(Space::LG);
-        update_section(ui, s, update, edits);
+        let before_update_y = ui.cursor().min.y;
+        let ((), update_h) = c::animated_height_measured(ui, "about-update-section", |ui| {
+            update_section(ui, s, update, card_w, edits);
+        });
+        ui.add_space(Space::LG);
+        natural_height = (before_update_y - start_y) + update_h + Space::LG;
     });
+    natural_height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show;
+    use crate::{
+        i18n::Locale,
+        updater::{InstallStage, ReleaseAsset, ReleaseInfo, UpdateStatus},
+    };
+
+    #[test]
+    fn about_release_card_renders_all_locales_without_overflow() {
+        let ctx = egui::Context::default();
+        ui_kit::tokens::apply(
+            &ctx,
+            ui_kit::tokens::Look::default(),
+            ui_kit::tokens::Palette::new(true, ui_kit::tokens::Accent::Aurora),
+        );
+        let info = ReleaseInfo {
+            version: "0.1.2".into(),
+            html_url: "https://github.com/ZackMount/Folira/releases/tag/v0.1.2".into(),
+            notes: vec!["In-app release notes and one-click updater".into()],
+            dmg: Some(ReleaseAsset {
+                name: "Folira-0.1.2-arm64.dmg".into(),
+                download_url:
+                    "https://github.com/ZackMount/Folira/releases/download/v0.1.2/Folira-0.1.2-arm64.dmg"
+                        .into(),
+                size: 10_048_576,
+            }),
+            checksums_url: Some(
+                "https://github.com/ZackMount/Folira/releases/download/v0.1.2/SHA256SUMS.txt"
+                    .into(),
+            ),
+        };
+        let states = [
+            UpdateStatus::Available(info.clone()),
+            UpdateStatus::Updating {
+                info: info.clone(),
+                stage: InstallStage::Downloading,
+                downloaded: 3_000_000,
+                total: 10_048_576,
+            },
+            UpdateStatus::Failed {
+                reason: "network timeout".into(),
+                available: Some(info),
+            },
+        ];
+        for locale in Locale::ALL {
+            let s = locale.strings();
+            for status in &states {
+                let mut edits = Vec::new();
+                let mut used_w = 0.0_f32;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(520., 560.),
+                        )),
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let r = ui.scope(|ui| show(ui, s, status, &mut edits));
+                            used_w = r.response.rect.width();
+                        });
+                    },
+                );
+                assert_ne!(out.shapes.len(), 0);
+                assert!(
+                    used_w <= 520.0,
+                    "about overflowed for {}: {used_w}",
+                    locale.code()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn about_height_glides_smoothly_and_reports_adaptive_window_target() {
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look::default();
+        ui_kit::tokens::apply(&ctx, look, ui_kit::tokens::Palette::new(true, look.accent));
+        let zh = Locale::by_code("zh-CN").expect("zh-CN");
+        let s = zh.strings();
+        let info = ReleaseInfo {
+            version: "0.1.2".into(),
+            html_url: "https://github.com/ZackMount/Folira/releases/tag/v0.1.2".into(),
+            notes: vec![
+                "更新内容第一条，展示版本核心变化".into(),
+                "更新内容第二条，支持后台校验与自动重启".into(),
+                "更新内容第三条，平滑高度过渡动画".into(),
+                "更新内容第四条，加固跨平台集成测试".into(),
+            ],
+            dmg: Some(ReleaseAsset {
+                name: "Folira-0.1.2-arm64.dmg".into(),
+                download_url:
+                    "https://github.com/ZackMount/Folira/releases/download/v0.1.2/Folira-0.1.2-arm64.dmg"
+                        .into(),
+                size: 10_048_576,
+            }),
+            checksums_url: Some(
+                "https://github.com/ZackMount/Folira/releases/download/v0.1.2/SHA256SUMS.txt"
+                    .into(),
+            ),
+        };
+
+        let mut prefs = crate::preferences::Preferences::default();
+        prefs.open_about();
+        let mut settings = crate::preferences::Settings {
+            locale: crate::i18n::Language::Fixed(zh),
+            ..Default::default()
+        };
+
+        let mut step =
+            |t: f64, status: &UpdateStatus, prefs: &mut crate::preferences::Preferences| {
+                let mut rendered_h = 0.0_f32;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        time: Some(t),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(760., 680.),
+                        )),
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let pctx = crate::preferences::PrefsContext {
+                                table: &[],
+                                status: "",
+                                update: status,
+                                registered: true,
+                                launch_at_login: false,
+                            };
+                            let _ = prefs.show(ui, &mut settings, &pctx);
+                            let mut edits = Vec::new();
+                            let r = ui.scope(|ui| show(ui, s, status, &mut edits));
+                            rendered_h = r.response.rect.height();
+                        });
+                    },
+                );
+                (rendered_h, prefs.desired_window_height(look))
+            };
+
+        let (idle_h, idle_win) = step(0.0, &UpdateStatus::Idle, &mut prefs);
+        assert_eq!(idle_win, None, "idle About fits in default 540pt window");
+
+        let avail = UpdateStatus::Available(info);
+        let (mid_h, avail_win) = step(0.06, &avail, &mut prefs);
+        let win_h = avail_win.expect("release notes should request expanded window height");
+        assert!(
+            (542.0..=680.0).contains(&win_h),
+            "expected clamped adaptive window height in 542..=680, got {win_h}"
+        );
+
+        let mut settled_h = mid_h;
+        for i in 4..=40 {
+            settled_h = step(f64::from(i) * 0.02, &avail, &mut prefs).0;
+        }
+        assert!(
+            mid_h > idle_h && mid_h < settled_h - 10.,
+            "expected smooth intermediate glide: idle={idle_h}, mid={mid_h}, settled={settled_h}"
+        );
+    }
 }

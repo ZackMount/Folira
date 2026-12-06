@@ -12,11 +12,13 @@ pub(super) enum Kind {
     Trash,
     Deep,
     Share,
+    Update,
 }
 #[derive(Default)]
 pub(super) struct Overlays {
     pub host: OverlayHost<Kind>,
     pub fda_guide_open: bool,
+    open_after: Option<Kind>,
     after: Option<Action>,
 }
 impl App {
@@ -37,10 +39,7 @@ impl App {
             && current != kind
         {
             if !matches!(current, Kind::Trash | Kind::Deep | Kind::Share) {
-                self.overlays.after = Some(Action::Run(match kind {
-                    Kind::Drawer => Command::Notifications,
-                    _ => unreachable!("confirmation follows a panel action"),
-                }));
+                self.overlays.open_after = Some(kind);
                 self.overlays.host.close(ctx);
             }
             return;
@@ -52,7 +51,7 @@ impl App {
         }
     }
     pub(super) fn show_preferences_window(&mut self, ctx: &Context, table: &[Spec]) {
-        if !self.prefs.open {
+        if !self.prefs.open || ui_kit::macos::is_hidden() {
             return;
         }
         let s = self.state.locale.strings();
@@ -61,6 +60,7 @@ impl App {
         let window_title = format!("{} — {}", s.prefs, crate::NAME);
         let mut open = self.prefs.open;
         let mut edits = vec![];
+        let target_height = self.prefs.desired_window_height(self.state.look);
         auxiliary_window(
             ctx,
             AuxiliarySpec {
@@ -70,6 +70,7 @@ impl App {
                 icon: c::Icon::Settings,
                 default_size: [760., 540.],
                 min_size: [620., 440.],
+                target_height,
                 resizable: true,
                 floating: false,
                 capture_keys: self.prefs.is_recording(),
@@ -81,10 +82,14 @@ impl App {
                     status,
                     update: self.updater.status(),
                     registered,
+                    launch_at_login: self.launch_at_login,
                 };
                 edits = self.prefs.show(ui, &mut self.state, &info);
             },
         );
+        if open && self.prefs.desired_window_height(self.state.look) != target_height {
+            ctx.request_repaint();
+        }
         self.prefs.open = open;
         if !open {
             self.prefs.stop_recording();
@@ -94,7 +99,7 @@ impl App {
         }
     }
     pub(super) fn show_fda_guide_window(&mut self, ctx: &Context) {
-        if !self.overlays.fda_guide_open {
+        if !self.overlays.fda_guide_open || ui_kit::macos::is_hidden() {
             return;
         }
         let s = self.state.locale.strings();
@@ -117,6 +122,7 @@ impl App {
                 icon: c::Icon::Shield,
                 default_size: fda_size,
                 min_size: fda_size,
+                target_height: None,
                 resizable: false,
                 floating: true,
                 capture_keys: false,
@@ -139,10 +145,8 @@ impl App {
     }
     pub(super) fn show_overlays(&mut self, ctx: &Context, scan: Option<&ScanActivity>) {
         let s = self.state.locale.strings();
-        if let Some(url) = self.notices.toasts(ctx, s, scan)
-            && let Err(e) = crate::updater::open_url(&url)
-        {
-            self.error(ctx, &e);
+        if self.notices.toasts(ctx, s, scan) {
+            self.open_overlay(ctx, Kind::Update);
         }
         if let Some(confirm) = self.confirmation() {
             self.overlays.host.open(confirm);
@@ -151,17 +155,18 @@ impl App {
             return;
         };
         let mut action = None;
-        let mut open_url = None;
+        let mut open_update_after = false;
+        let mut update_action = None;
         let mut close = false;
         let released = self.overlays.host.show(ctx, kind == Kind::Drawer, |ui| {
             close = header(ui, kind, s);
             action = match kind {
                 Kind::Drawer => {
-                    let (cleared, url) = self.notices.drawer(ui, s, scan);
+                    let (cleared, open_update) = self.notices.drawer(ui, s, scan);
                     if cleared {
                         self.notices.clear();
                     }
-                    open_url = url;
+                    open_update_after = open_update;
                     None
                 }
                 Kind::Trash => self.files.confirm(ui, s).map(Action::Browse),
@@ -191,12 +196,30 @@ impl App {
                         }))
                     })
                 }
+                Kind::Update => {
+                    update_action = crate::updater::ui::dialog_body(ui, s, self.updater.status());
+                    None
+                }
             };
         });
-        if let Some(url) = open_url
-            && let Err(e) = crate::updater::open_url(&url)
-        {
-            self.error(ctx, &e);
+        if open_update_after {
+            self.overlays.open_after = Some(Kind::Update);
+            close = true;
+        }
+        if let Some(ua) = update_action {
+            match ua {
+                crate::updater::ui::UpdateAction::Install => {
+                    self.updater
+                        .start_install(ctx, s.update_no_asset, s.update_move_to_apps);
+                }
+                crate::updater::ui::UpdateAction::Cancel => self.updater.cancel_install(),
+                crate::updater::ui::UpdateAction::OpenUrl(url) => {
+                    if let Err(e) = crate::updater::open_url(&url) {
+                        self.error(ctx, &e);
+                    }
+                }
+                crate::updater::ui::UpdateAction::Dismiss => close = true,
+            }
         }
         if action.is_some() {
             self.overlays.after = action;
@@ -206,11 +229,14 @@ impl App {
             self.overlays.host.close(ctx);
         }
         if let Some(old) = released {
+            if let Some(next_overlay) = self.overlays.open_after.take() {
+                self.overlays.host.open(next_overlay);
+            }
             let action = self.overlays.after.take().or(match old {
                 Kind::Trash => Some(Action::Browse(Op::Cancel)),
                 Kind::Deep => Some(Action::Browse(Op::Event(events::Action::Cancel))),
                 Kind::Share => Some(Action::Browse(Op::Share(sharing::Action::Cancel))),
-                Kind::Drawer => None,
+                Kind::Drawer | Kind::Update => None,
             });
             if let Some(a) = action {
                 self.dispatch(ctx, a);
@@ -330,6 +356,7 @@ fn header(ui: &mut egui::Ui, kind: Kind, s: &crate::i18n::Strings) -> bool {
         Kind::Trash => (420., c::Icon::Trash, s.confirm_trash),
         Kind::Deep => (430., c::Icon::Pulse, s.consent),
         Kind::Share => (440., c::Icon::Share, s.confirm_share),
+        Kind::Update => (452., c::Icon::Refresh, s.update_dialog_title),
     };
     ui.set_width(ui.available_width().min(width));
     c::overlay_header(ui, icon, title, s.dismiss).clicked()
@@ -347,7 +374,13 @@ mod tests {
             ui_kit::tokens::Palette::new(true, ui_kit::tokens::Accent::Aurora),
         );
         for locale in crate::i18n::Locale::ALL {
-            for kind in [Kind::Trash, Kind::Deep, Kind::Share, Kind::Drawer] {
+            for kind in [
+                Kind::Trash,
+                Kind::Deep,
+                Kind::Share,
+                Kind::Drawer,
+                Kind::Update,
+            ] {
                 let result = ctx.run(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(

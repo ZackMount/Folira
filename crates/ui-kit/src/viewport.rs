@@ -1,6 +1,7 @@
 use crate::{
     components::{Icon, icon, icon_button},
     layers, macos,
+    motion::{ScalarTrack, Spring},
     tiles::{Intent, Labels, Tiles},
     tokens::{self as theme, look, palette},
 };
@@ -15,6 +16,9 @@ pub struct AuxiliarySpec<'a> {
     pub icon: Icon,
     pub default_size: [f32; 2],
     pub min_size: [f32; 2],
+    /// Optional adaptive target height for resizable auxiliary windows (e.g. expanding About update notes).
+    /// Smoothly springs downward when taller than the user's height and glides back when cleared.
+    pub target_height: Option<f32>,
     pub resizable: bool,
     pub floating: bool,
     pub capture_keys: bool,
@@ -30,6 +34,12 @@ struct AuxGeometry {
     last_size: [f32; 2],
     /// Latest observed position saved for the next open session.
     last_pos: Option<[f32; 2]>,
+    /// User's preferred baseline height restored when an adaptive `target_height` clears.
+    user_height: f32,
+    /// Last height applied programmatically by the adaptive height spring.
+    last_applied_height: Option<f32>,
+    /// Whether an adaptive height override is currently active.
+    auto_height_active: bool,
     was_open: bool,
 }
 
@@ -78,6 +88,104 @@ fn build_aux_viewport(spec: AuxiliarySpec<'_>, geo: AuxGeometry) -> egui::Viewpo
     builder
 }
 
+fn reset_adaptive_height(ctx: &Context, id_salt: &str, geo: &mut AuxGeometry) {
+    if geo.auto_height_active {
+        geo.last_size[1] = geo.user_height;
+        geo.auto_height_active = false;
+        geo.last_applied_height = None;
+        ScalarTrack::forget(ctx, Id::new(("aux-height-spring", id_salt)));
+    }
+}
+
+fn step_adaptive_height(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeometry) {
+    if !spec.resizable {
+        return;
+    }
+    let spring_id = Id::new(("aux-height-spring", spec.id_salt));
+    let current_h = geo.last_size[1].max(spec.min_size[1]);
+    let desired = match spec.target_height {
+        Some(req) => Some(req.max(geo.user_height).max(spec.min_size[1])),
+        None if geo.auto_height_active => Some(geo.user_height.max(spec.min_size[1])),
+        None => {
+            geo.user_height = current_h;
+            geo.last_applied_height = None;
+            None
+        }
+    };
+    let Some(target_h) = desired else {
+        return;
+    };
+    if !geo.auto_height_active && (target_h - current_h).abs() <= 2.0 {
+        geo.user_height = current_h;
+        return;
+    }
+    let (anim_h, settled) =
+        ScalarTrack::spring_tracked(ctx, spring_id, current_h, target_h, Spring::Scroll);
+    let returning = spec.target_height.is_none();
+    match macos::set_window_height_named(spec.window_title, anim_h, geo.last_applied_height) {
+        macos::WindowHeightUpdate::Applied(actual) => {
+            geo.last_size[1] = actual;
+            let screen_capped = (actual - anim_h).abs() > 2.0 && anim_h > actual;
+            if returning && (settled || screen_capped) {
+                ScalarTrack::forget(ctx, spring_id);
+                geo.auto_height_active = false;
+                geo.last_applied_height = None;
+            } else {
+                geo.auto_height_active = true;
+                geo.last_applied_height = Some(actual);
+                if !settled && !screen_capped {
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            }
+        }
+        macos::WindowHeightUpdate::UserControlled(live_h) => {
+            ScalarTrack::forget(ctx, spring_id);
+            geo.auto_height_active = false;
+            geo.last_applied_height = None;
+            geo.user_height = live_h.max(spec.min_size[1]);
+            geo.last_size[1] = geo.user_height;
+        }
+        macos::WindowHeightUpdate::NotFound => {
+            geo.auto_height_active = true;
+            if !settled {
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+        }
+    }
+}
+
+fn prepare_aux_geometry(ctx: &Context, geo_key: Id, spec: AuxiliarySpec<'_>) -> AuxGeometry {
+    let mut geo = ctx
+        .data(|d| d.get_temp::<Option<AuxGeometry>>(geo_key).flatten())
+        .unwrap_or(AuxGeometry {
+            builder_size: spec.default_size,
+            builder_pos: None,
+            last_size: spec.default_size,
+            last_pos: None,
+            user_height: spec.default_size[1],
+            last_applied_height: None,
+            auto_height_active: false,
+            was_open: false,
+        });
+    if !geo.was_open {
+        geo.builder_size = if spec.resizable {
+            geo.last_size
+        } else {
+            spec.default_size
+        };
+        geo.builder_pos = geo.last_pos;
+        geo.user_height = geo.builder_size[1];
+        geo.last_applied_height = None;
+        geo.auto_height_active = false;
+        geo.was_open = true;
+    } else if !spec.resizable && size_changed(geo.builder_size, spec.default_size) {
+        // Non-resizable adaptive sheets (e.g. FDA Guide switching Denied -> Granted)
+        // intentionally resize to match their updated content size.
+        geo.builder_size = spec.default_size;
+    }
+    geo
+}
+
 /// Host an auxiliary native macOS window (such as Preferences) using real `AppKit`
 /// traffic-light buttons, native resizing, and the same Hyprland floating chrome
 /// as the main workspace window.
@@ -91,33 +199,13 @@ pub fn auxiliary_window(
     if !*open {
         ctx.data_mut(|d| {
             if let Some(geo) = d.get_temp_mut_or_default::<Option<AuxGeometry>>(geo_key) {
+                reset_adaptive_height(ctx, spec.id_salt, geo);
                 geo.was_open = false;
             }
         });
         return;
     }
-    let mut geo = ctx
-        .data(|d| d.get_temp::<Option<AuxGeometry>>(geo_key).flatten())
-        .unwrap_or(AuxGeometry {
-            builder_size: spec.default_size,
-            builder_pos: None,
-            last_size: spec.default_size,
-            last_pos: None,
-            was_open: false,
-        });
-    if !geo.was_open {
-        geo.builder_size = if spec.resizable {
-            geo.last_size
-        } else {
-            spec.default_size
-        };
-        geo.builder_pos = geo.last_pos;
-        geo.was_open = true;
-    } else if !spec.resizable && size_changed(geo.builder_size, spec.default_size) {
-        // Non-resizable adaptive sheets (e.g. FDA Guide switching Denied -> Granted)
-        // intentionally resize to match their updated content size.
-        geo.builder_size = spec.default_size;
-    }
+    let mut geo = prepare_aux_geometry(ctx, geo_key, spec);
     let builder = build_aux_viewport(spec, geo);
     let mut closed = false;
     ctx.show_viewport_immediate(
@@ -135,6 +223,7 @@ pub fn auxiliary_window(
                 return;
             }
             track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
+            step_adaptive_height(ctx, spec, &mut geo);
             let l = look(ctx);
             let inset = macos::align_named(
                 spec.window_title,
@@ -185,6 +274,7 @@ pub fn auxiliary_window(
         },
     );
     if closed {
+        reset_adaptive_height(ctx, spec.id_salt, &mut geo);
         geo.was_open = false;
         *open = false;
     }

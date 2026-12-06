@@ -49,25 +49,32 @@ fn volume_card(
                     out.push(Op::Rescan(id));
                 }
             };
-            ui.horizontal(|ui| {
-                ui.set_max_width(inner_w);
-                c::glyph(ui, c::Icon::HardDrive, p.subtext);
-                // Reserve exact space for switch (34) + rescan icon button + two item gaps so
-                // the row never stretches the Inset card past the ScrollArea clip rect.
-                let controls_w = 34. + theme::BUTTON + ui.spacing().item_spacing.x * 2.;
-                let width = if narrow {
-                    ui.available_width().max(24.)
-                } else {
-                    (ui.available_width() - controls_w).max(24.)
-                };
-                ui.allocate_ui(egui::vec2(width, theme::BUTTON), |ui| {
-                    ui.set_width(width);
-                    c::tooltip(c::truncate_label(ui, &name, p.text), &path);
-                });
-                if !narrow {
-                    controls(ui);
-                }
-            });
+            let row_h = theme::BUTTON;
+            ui.allocate_ui_with_layout(
+                egui::vec2(inner_w, row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    c::glyph(ui, c::Icon::HardDrive, p.subtext);
+                    // Reserve exact space for switch (34) + rescan icon button + two item gaps so
+                    // the row never stretches the Inset card past the ScrollArea clip rect.
+                    let controls_w = 34. + theme::BUTTON + ui.spacing().item_spacing.x * 2.;
+                    let width = if narrow {
+                        ui.available_width().max(24.)
+                    } else {
+                        (ui.available_width() - controls_w).max(24.)
+                    };
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            c::tooltip(c::truncate_label(ui, &name, p.text), &path);
+                        },
+                    );
+                    if !narrow {
+                        controls(ui);
+                    }
+                },
+            );
             if narrow {
                 ui.horizontal(controls);
             }

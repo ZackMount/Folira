@@ -138,6 +138,57 @@ fn banner_wraps_without_vertical_clipping() {
                 && quad.right() <= width + 2.,
             "{clip:?} {quad:?} {bottom}"
         );
+        let mut visible_rects = 0usize;
+        for item in &output.shapes {
+            if let egui::Shape::Rect(r) = &item.shape
+                && (r.fill != Color32::TRANSPARENT || r.stroke.width > 0.)
+            {
+                visible_rects += 1;
+                assert!(
+                    r.rect.right() <= width + 0.01,
+                    "banner rect overflowed right edge at width={width}: {:?}",
+                    r.rect
+                );
+            }
+        }
+        assert!(visible_rects > 0, "expected painted banner frame rects");
+    }
+    for (action, dismissible) in [
+        (None, false),
+        (None, true),
+        (Some("指南"), false),
+        (Some("打开设置"), true),
+    ] {
+        let output = ctx.run(screen(440., 2., 0.), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    surface(ui, SurfaceKind::Canvas, Space::SM, |ui| {
+                        banner(ui, Tone::Warning, &message, action, dismissible);
+                    });
+                });
+        });
+        let mut banner_frame = None;
+        for item in &output.shapes {
+            if let egui::Shape::Rect(r) = &item.shape
+                && (r.fill != Color32::TRANSPARENT || r.stroke.width > 0.)
+            {
+                assert!(
+                    r.rect.left() >= Space::SM - 0.01 && r.rect.right() <= 440. - Space::SM + 0.01,
+                    "banner overflowed canvas margin for action={action:?} dismissible={dismissible}: {:?}",
+                    r.rect
+                );
+                if r.stroke.width > 0. {
+                    banner_frame = Some(r.rect);
+                }
+            }
+        }
+        let frame = banner_frame.expect("banner tinted border rect");
+        assert!(
+            (frame.left() - Space::SM).abs() <= 0.5
+                && (frame.right() - (440. - Space::SM)).abs() <= 0.5,
+            "banner must sit symmetrically inside canvas margins for action={action:?} dismissible={dismissible}: {frame:?}"
+        );
     }
 }
 
@@ -288,4 +339,159 @@ fn status_bar_breadcrumbs_center_vertically_and_filter_chips_wrap_within_bounds(
             "breadcrumb glyph clipped against status bar edge: bar={bar:?} quad={q:?}"
         );
     }
+}
+
+#[test]
+fn animated_height_glides_monotonically_on_expand_collapse_and_snaps_reduced_motion() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(true, look.accent));
+
+    let run = |t: f64, target_h: f32| -> (f32, f32) {
+        let mut allocated_h = 0.0_f32;
+        let mut natural_h = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 600.))),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.scope(|ui| {
+                        let ((), nat) = animated_height_measured(ui, "test-height", |ui| {
+                            if target_h > 0. {
+                                let _ =
+                                    ui.allocate_exact_size(vec2(200., target_h), Sense::hover());
+                            }
+                        });
+                        natural_h = nat;
+                    });
+                    allocated_h = r.response.rect.height();
+                });
+            },
+        );
+        (allocated_h, natural_h)
+    };
+
+    // Initial render settles immediately at 40pt without popping from 0.
+    let (h0, nat0) = run(0.0, 40.);
+    assert!((h0 - 40.).abs() < 0.5 && (nat0 - 40.).abs() < 0.5);
+
+    // Expanding 40 -> 240 reports natural=240 immediately while allocated height glides monotonically.
+    let mut prev = 40.0_f32;
+    let mut saw_mid = false;
+    for step in 1..=35 {
+        let (h, nat) = run(f64::from(step) * 0.02, 240.);
+        assert!((nat - 240.).abs() < 0.5);
+        assert!(
+            h >= prev - 0.1 && h <= 240.5,
+            "step={step} prev={prev} h={h}"
+        );
+        if h > 60. && h < 220. {
+            saw_mid = true;
+        }
+        prev = h;
+    }
+    assert!(saw_mid, "expected smooth intermediate expansion frames");
+    assert!(
+        (prev - 240.).abs() < 1.0,
+        "expected settled height 240, got {prev}"
+    );
+
+    // Collapsing 240 -> 0 glides smoothly back down to 0.
+    for step in 36..=85 {
+        let (h, nat) = run(f64::from(step) * 0.02, 0.);
+        assert!(nat < 0.5);
+        assert!(h <= prev + 0.1, "step={step} prev={prev} h={h}");
+        prev = h;
+    }
+    assert!(prev < 1.0, "expected collapsed height ~0, got {prev}");
+
+    // Reduce motion snaps instantaneously.
+    let reduced = tokens::Look {
+        reduce_motion: true,
+        ..look
+    };
+    tokens::apply(&ctx, reduced, tokens::Palette::new(true, look.accent));
+    let (snapped, nat) = run(2.0, 180.);
+    assert!((snapped - 180.).abs() < 0.5 && (nat - 180.).abs() < 0.5);
+}
+
+#[test]
+fn switch_knob_contrasts_with_off_and_on_tracks_in_both_themes() {
+    let luma = |c: Color32| {
+        0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
+    };
+    for dark in [true, false] {
+        let ctx = egui::Context::default();
+        let look = tokens::Look::default();
+        let p = tokens::Palette::new(dark, look.accent);
+        tokens::apply(&ctx, look, p);
+        let idle_track = if dark { p.surface0 } else { p.surface1 };
+        assert!(
+            (luma(p.switch_knob) - luma(idle_track)).abs() > 45.0,
+            "dark={dark} knob {:?} blends into off track {:?}",
+            p.switch_knob,
+            idle_track
+        );
+
+        for state in [false, true] {
+            let mut on = state;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(200., 80.))),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = switch(ui, &mut on, "");
+                    });
+                },
+            );
+            let knob_drawn = out.shapes.iter().any(|item| match &item.shape {
+                egui::Shape::Rect(r) => {
+                    r.fill == p.switch_knob
+                        && (r.rect.height() - 14.0).abs() < 0.5
+                        && r.rect.width() >= 13.5
+                }
+                _ => false,
+            });
+            assert!(
+                knob_drawn,
+                "expected visible switch knob rect for dark={dark} on={state}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overlay_header_centers_icon_vertically_with_title() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(true, look.accent));
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(452., 120.))),
+            ..egui::RawInput::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = overlay_header(ui, Icon::Refresh, "软件更新", "关闭");
+            });
+        },
+    );
+    let mut quads = textured_quads(&out.shapes);
+    quads.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+    assert!(
+        quads.len() >= 2,
+        "expected icon and title quads in overlay_header, got {}",
+        quads.len()
+    );
+    let icon_q = quads[0].1;
+    let title_q = quads[1].1;
+    assert!(
+        (icon_q.center().y - title_q.center().y).abs() <= 2.0,
+        "overlay_header icon not centered with title: icon={icon_q:?} title={title_q:?}"
+    );
 }

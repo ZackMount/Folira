@@ -503,41 +503,111 @@ mod tests {
         }
     }
 
+    fn build_synthetic_ttc(faces: &[(&str, u16, i16, i16, usize)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        let offsets_pos = out.len();
+        out.resize(offsets_pos + faces.len() * 4, 0);
+
+        let mut records_meta = Vec::new();
+        for (idx, &(ps, upem, ascent, descent, glyf_len)) in faces.iter().enumerate() {
+            let face_off = out.len() as u32;
+            out[offsets_pos + idx * 4..offsets_pos + (idx + 1) * 4]
+                .copy_from_slice(&face_off.to_be_bytes());
+            out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&[0u8; 6]);
+            let dir_pos = out.len();
+            out.resize(dir_pos + 4 * 16, 0);
+
+            let mut head = vec![0u8; 54];
+            head[18..20].copy_from_slice(&upem.to_be_bytes());
+            let mut hhea = vec![0u8; 36];
+            hhea[4..6].copy_from_slice(&ascent.to_be_bytes());
+            hhea[6..8].copy_from_slice(&descent.to_be_bytes());
+
+            let utf16: Vec<u8> = ps.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let mut name = Vec::with_capacity(18 + utf16.len());
+            name.extend_from_slice(&0u16.to_be_bytes());
+            name.extend_from_slice(&1u16.to_be_bytes());
+            name.extend_from_slice(&18u16.to_be_bytes());
+            name.extend_from_slice(&3u16.to_be_bytes());
+            name.extend_from_slice(&1u16.to_be_bytes());
+            name.extend_from_slice(&0x0409u16.to_be_bytes());
+            name.extend_from_slice(&6u16.to_be_bytes());
+            name.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+            name.extend_from_slice(&0u16.to_be_bytes());
+            name.extend_from_slice(&utf16);
+
+            let glyf = vec![0x5Au8; glyf_len];
+            records_meta.push((
+                dir_pos,
+                [
+                    (*b"head", head),
+                    (*b"hhea", hhea),
+                    (*b"name", name),
+                    (*b"glyf", glyf),
+                ],
+            ));
+        }
+
+        for (dir_pos, tables) in records_meta {
+            for (t_idx, (tag, data)) in tables.into_iter().enumerate() {
+                while !out.len().is_multiple_of(4) {
+                    out.push(0);
+                }
+                let off = out.len() as u32;
+                let len = data.len() as u32;
+                out.extend_from_slice(&data);
+                let rec = dir_pos + t_idx * 16;
+                out[rec..rec + 4].copy_from_slice(&tag);
+                out[rec + 8..rec + 12].copy_from_slice(&off.to_be_bytes());
+                out[rec + 12..rec + 16].copy_from_slice(&len.to_be_bytes());
+            }
+        }
+        out
+    }
+
     #[test]
     fn ttc_extraction_isolates_single_face_as_borrowed_static_data() {
-        // Pick the first rasterizable (glyf/CFF) multi-face system `.ttc`: on macOS 15+,
-        // PingFang may ship as CFF2 while Menlo / HelveticaNeue / Hiragino remain TTCs.
-        let extracted = [
-            "PingFangSC-Regular",
-            "HiraginoSansGB-W3",
-            "HelveticaNeue",
-            "Menlo-Regular",
-        ]
-        .into_iter()
-        .find_map(|name| {
-            let (path, ps) = native::resolve_font_file(name)?;
-            if !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("ttc"))
-            {
-                return None;
-            }
-            let file_len = fs::metadata(&path).ok()?.len() as usize;
-            let (data, metrics) = load_coretext_face(&path, &ps).ok()??;
-            Some((name, file_len, data, metrics))
-        })
-        .expect("at least one rasterizable system .ttc installed");
-        let (name, file_len, data, metrics) = extracted;
-        assert!(matches!(data.font, std::borrow::Cow::Borrowed(_)), "{name}");
-        assert_eq!(data.index, 0, "{name}");
-        assert!(!data.font.starts_with(b"ttcf"), "{name}: still TTC header");
-        assert!(metrics.upem > 0.0 && metrics.ascent > 0.0, "{name}");
-        // Single extracted face must be strictly smaller than the multi-face TTC container
-        // (a 2-face TTC like HiraginoSansGB.ttc is ~51% of the container; larger TTCs are smaller).
+        let ttc = build_synthetic_ttc(&[
+            ("SynthFace-Light", 1000, 860, -140, 4096),
+            ("SynthFace-Regular", 1000, 880, -120, 6144),
+            ("SynthFace-Bold", 1000, 900, -100, 8192),
+        ]);
+        let mut tmp = tempfile::Builder::new()
+            .suffix(".ttc")
+            .tempfile()
+            .expect("create synthetic ttc");
+        io::Write::write_all(&mut tmp, &ttc).expect("write synthetic ttc");
+
+        let (data, metrics) = load_coretext_face(tmp.path(), "SynthFace-Regular")
+            .expect("load synthetic face")
+            .expect("target face found");
+        assert!(matches!(data.font, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(data.index, 0);
+        assert!(!data.font.starts_with(b"ttcf"));
+        assert!((metrics.upem - 1000.0).abs() < f32::EPSILON);
+        assert!((metrics.ascent - 880.0).abs() < f32::EPSILON);
+        assert!((metrics.descent + 120.0).abs() < f32::EPSILON);
         assert!(
-            data.font.len() < file_len,
-            "{name}: extracted={} total={file_len}",
-            data.font.len()
+            data.font.len() * 2 < ttc.len(),
+            "extracted={} total={}",
+            data.font.len(),
+            ttc.len()
         );
+        let (parsed_ps, parsed_metrics, rasterizable) =
+            parse_face(data.font.as_ref(), 0).expect("valid standalone sfnt");
+        assert_eq!(parsed_ps.as_deref(), Some("SynthFace-Regular"));
+        assert!(rasterizable);
+        assert!((parsed_metrics.ascent - 880.0).abs() < f32::EPSILON);
+
+        // Second lookup reuses the identical cached `'static` slice with zero reallocation.
+        let (cached, _) = load_coretext_face(tmp.path(), "SynthFace-Regular")
+            .expect("load cached face")
+            .expect("cached face found");
+        assert!(std::ptr::eq(data.font.as_ref(), cached.font.as_ref()));
     }
 }

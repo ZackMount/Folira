@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod app;
+mod autostart;
 mod browser;
 mod commands;
 mod disk;
@@ -17,8 +18,9 @@ mod updater;
 pub(crate) const NAME: &str = "Folira";
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/Folira.png");
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--deep-io-pipe")) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().and_then(|v| v.to_str()) == Some("--deep-io-pipe") {
+        let _ = args.next();
         let path = args.next().ok_or("missing socket")?;
         let pid = args
             .next()
@@ -31,10 +33,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs_macos::deep_io::run_helper(std::path::Path::new(&path), pid)?;
         return Ok(());
     }
+    let start_hidden = args.any(|arg| arg == "--background");
 
     let mut viewport = ui_kit::macos::window()
         .with_inner_size([1680., 860.])
-        .with_min_inner_size([680., 460.]);
+        .with_min_inner_size([680., 460.])
+        .with_visible(!start_hidden);
     if let Some(icon) = ui_kit::macos::symbols::icon_data_from_bytes(APP_ICON_PNG, 256) {
         viewport = viewport.with_icon(icon);
     }
@@ -59,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         NAME,
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)?))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, start_hidden)?))),
     )?;
     Ok(())
 }

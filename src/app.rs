@@ -36,6 +36,18 @@ pub(crate) fn frame_read<'a, T>(
         Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Foreground,
+    Background,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Running,
+    Quitting,
+}
+
 pub struct App {
     state: Settings,
     path: PathBuf,
@@ -52,7 +64,9 @@ pub struct App {
     last_probe: Instant,
     probe_on_focus: bool,
     save_at: Option<Instant>,
-    quitting: bool,
+    launch_at_login: bool,
+    launch_mode: LaunchMode,
+    lifecycle: Lifecycle,
     alignment_error: bool,
 }
 fn resolve(mode: ThemeMode) -> Result<bool> {
@@ -63,11 +77,18 @@ fn resolve(mode: ThemeMode) -> Result<bool> {
     })
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self> {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Result<Self> {
         let ctx = &cc.egui_ctx;
         let home = std::env::home_dir().context("macOS home directory")?;
         let path = home.join("Library/Application Support/Folira/preferences.json");
         let mut state = Settings::load(&path).with_context(|| path.display().to_string())?;
+        macos::set_dock_visible(state.general.show_in_dock, crate::APP_ICON_PNG);
+        let launch_mode = if start_hidden {
+            macos::mark_hidden(true);
+            LaunchMode::Background
+        } else {
+            LaunchMode::Foreground
+        };
         let info = cc
             .wgpu_render_state
             .as_ref()
@@ -82,7 +103,12 @@ impl App {
             state.look,
             Palette::from_scheme(resolve(state.look.mode)?, state.look.accent, &state.colors),
         );
-        let table = commands::table(state.locale, &state.tiles, &state.shortcuts, false);
+        let table = commands::table(
+            state.locale.resolve(),
+            &state.tiles,
+            &state.shortcuts,
+            false,
+        );
         let mut native = Native::new(ctx, state.locale.strings(), &table)?;
         let mut notices = Notices::default();
         if let Err(e) = native.bind(&state.hotkey, &table, state.locale.strings()) {
@@ -104,13 +130,16 @@ impl App {
         };
         let mut overlays = overlays::Overlays::default();
         let mut save_at = None;
-        if access != Access::LikelyGranted && !state.fda_guide_shown {
+        if !start_hidden && access != Access::LikelyGranted && !state.fda_guide_shown {
             overlays.fda_guide_open = true;
             state.fda_guide_shown = true;
             save_at = Some(Instant::now());
         }
         let mut updater = crate::updater::Updater::default();
-        updater.check(ctx);
+        if state.general.auto_check_updates {
+            updater.check(ctx);
+        }
+        let launch_at_login = crate::autostart::is_enabled(&home);
         Ok(Self {
             state,
             path,
@@ -127,7 +156,9 @@ impl App {
             last_probe: Instant::now(),
             probe_on_focus: false,
             save_at,
-            quitting: false,
+            launch_at_login,
+            launch_mode,
+            lifecycle: Lifecycle::Running,
             alignment_error: false,
         })
     }
@@ -140,6 +171,7 @@ impl App {
         self.state.tiles.open(panel);
     }
     fn open_preferences(&mut self, about: bool) {
+        self.launch_at_login = crate::autostart::is_enabled(&self.home);
         let already_open = self.prefs.open;
         if about {
             self.prefs.open_about();
@@ -191,6 +223,16 @@ impl App {
         eprintln!("{e:#}");
         self.notices.push(ctx, Message::Error(format!("{e:#}")));
     }
+    fn focus_search_if_open(&mut self) {
+        if self.state.tiles.is_open(Panel::Search) && self.overlays.host.active().is_none() {
+            self.files.model.focus_input = true;
+        }
+    }
+    fn toggle_summon(&mut self) {
+        if macos::summon(crate::NAME) {
+            self.focus_search_if_open();
+        }
+    }
     fn run(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
         match cmd {
             Command::ToggleHttpServer | Command::ShareFolder => self.share_command(cmd)?,
@@ -227,12 +269,12 @@ impl App {
                     self.focus_panel(Panel::Tree);
                 }
             }
-            Command::Summon => macos::summon(crate::NAME),
+            Command::Summon => self.toggle_summon(),
             Command::Hide => macos::hide(),
             Command::Quit => {
                 self.state.save(&self.path)?;
                 self.save_at = None;
-                self.quitting = true;
+                self.lifecycle = Lifecycle::Quitting;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             Command::About => self.open_preferences(true),
@@ -455,6 +497,21 @@ impl App {
             Edit::Layout(op) => self.layout_edit(ctx, op),
             Edit::Color(op) => self.color_edit(ctx, op),
             Edit::CheckUpdates => self.updater.check(ctx),
+            Edit::InstallUpdate => {
+                let s = self.state.locale.strings();
+                self.updater
+                    .start_install(ctx, s.update_no_asset, s.update_move_to_apps);
+            }
+            Edit::CancelUpdate => self.updater.cancel_install(),
+            Edit::LaunchAtLogin(enabled) => {
+                match crate::autostart::set_enabled(&self.home, enabled) {
+                    Ok(()) => {
+                        self.launch_at_login = enabled;
+                        self.notices.push(ctx, Message::Saved);
+                    }
+                    Err(e) => self.error(ctx, &e),
+                }
+            }
             Edit::OpenUrl(url) => {
                 if let Err(e) = crate::updater::open_url(&url) {
                     self.error(ctx, &e);
@@ -612,14 +669,24 @@ impl App {
             .engine
             .timeline
             .set_ui_listening(!hidden && self.state.tiles.is_open(Panel::Events));
-        if let Some(crate::updater::UpdateEvent::Available(info)) = self.updater.poll() {
-            self.notices.push(
-                ctx,
-                Message::UpdateAvailable {
-                    version: info.version,
-                    url: info.html_url,
-                },
-            );
+        match self.updater.poll() {
+            Some(crate::updater::UpdateEvent::Available(info)) => {
+                self.notices.push(
+                    ctx,
+                    Message::UpdateAvailable {
+                        version: info.version,
+                    },
+                );
+            }
+            Some(crate::updater::UpdateEvent::ReadyToRelaunch) => {
+                if let Err(e) = self.state.save(&self.path) {
+                    eprintln!("{e:#}");
+                }
+                self.save_at = None;
+                self.lifecycle = Lifecycle::Quitting;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            _ => {}
         }
         let share_visible = !hidden
             && (self.state.tiles.is_open(Panel::Server)
@@ -761,6 +828,9 @@ impl App {
         selected: bool,
         was_recording: bool,
     ) {
+        if before.general.show_in_dock != self.state.general.show_in_dock {
+            macos::set_dock_visible(self.state.general.show_in_dock, crate::APP_ICON_PNG);
+        }
         let workspaces_changed = before.tiles.len() != self.state.tiles.len()
             || (0..self.state.tiles.len())
                 .any(|i| before.tiles.space_name(i) != self.state.tiles.space_name(i));
@@ -777,7 +847,7 @@ impl App {
             return;
         }
         let mut updated = commands::table(
-            self.state.locale,
+            self.state.locale.resolve(),
             &self.state.tiles,
             &self.state.shortcuts,
             self.files.model.selected.primary.is_some(),
@@ -804,21 +874,27 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        static DOCK_ICON: std::sync::Once = std::sync::Once::new();
-        DOCK_ICON.call_once(|| {
-            ui_kit::macos::symbols::set_dock_icon_bytes(crate::APP_ICON_PNG);
+        static INIT_WINDOW: std::sync::Once = std::sync::Once::new();
+        INIT_WINDOW.call_once(|| {
+            macos::set_dock_visible(self.state.general.show_in_dock, crate::APP_ICON_PNG);
+            if self.launch_mode == LaunchMode::Foreground {
+                macos::summon_open(crate::NAME);
+            }
         });
         let before = self.state.clone();
         let was_recording = self.prefs.is_recording();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+        if ctx.input(|i| i.viewport().close_requested()) && self.lifecycle != Lifecycle::Quitting {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            macos::hide();
+            macos::hide_main(crate::NAME);
+        }
+        if self.native.take_summoned() {
+            self.focus_search_if_open();
         }
         let active = self.monitor.active();
         let selected = self.files.model.selected.primary.is_some();
         self.background(ctx);
         let mut table = commands::table(
-            self.state.locale,
+            self.state.locale.resolve(),
             &self.state.tiles,
             &self.state.shortcuts,
             self.files.model.selected.primary.is_some(),
