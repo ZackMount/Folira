@@ -72,7 +72,7 @@ impl Frame {
                         ui,
                         index,
                         blocks,
-                        egui::Vec2::ZERO,
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 600.)),
                         model,
                         None,
                     );

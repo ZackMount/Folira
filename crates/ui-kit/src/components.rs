@@ -497,6 +497,12 @@ fn chip(
     if let Some(pair) = colors {
         let dot = Rect::from_center_size(r.left_center() + vec2(14., 0.), Vec2::splat(10.));
         tokens::rounded_gradient(&paint, dot, 5., pair);
+        paint.rect_stroke(
+            dot,
+            5.,
+            (0.75, p.overlay.gamma_multiply(0.45)),
+            StrokeKind::Inside,
+        );
         tokens::gradient_border(
             &paint,
             r,
@@ -674,7 +680,14 @@ fn toggle(ui: &mut Ui, on: &mut bool, label: &str, slider: bool) -> Response {
             }
             .as_shape(knob, 7.),
         );
-        paint.rect_filled(knob, 7., p.switch_knob);
+        // On very bright active tracks (e.g. pure-white high-contrast monochrome or pastel pink
+        // in dark mode), glide the knob toward `on_accent` so it stays high-contrast in both states.
+        let knob_fill = if egui::Rgba::from(active_fill).intensity() > 0.60 {
+            mix(p.switch_knob, p.on_accent, t)
+        } else {
+            p.switch_knob
+        };
+        paint.rect_filled(knob, 7., knob_fill);
     } else {
         icon(
             &paint,

@@ -291,10 +291,14 @@ fn fda_guide_body(
                 c::surface(ui, c::SurfaceKind::Tinted(Tone::Success), Space::LG, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = Space::SM;
-                    ui.horizontal(|ui| {
-                        c::glyph(ui, c::Icon::Check, p.tone(Tone::Success).fg);
-                        c::strong(ui, s.fda_granted_notice);
-                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 20.),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            c::glyph(ui, c::Icon::Check, p.tone(Tone::Success).fg);
+                            c::strong(ui, s.fda_granted_notice);
+                        },
+                    );
                     c::wrap_label(ui, s.fda_granted_body, p.text);
                 });
             } else {

@@ -64,6 +64,39 @@ fn banner_controls_width(
     }
 }
 
+fn paint_banner_message(
+    ui: &Ui,
+    text_slot: Rect,
+    text_w: f32,
+    text_h: f32,
+    lines: usize,
+    message: &str,
+    fg: egui::Color32,
+) {
+    if lines <= 1 {
+        text::paint_line(
+            &ui.painter_at(text_slot.expand(1.)),
+            text_slot,
+            Align::Min,
+            message,
+            TextRole::Body,
+            false,
+            fg,
+        );
+    } else {
+        let text_rect = Rect::from_center_size(text_slot.center(), vec2(text_w, text_h));
+        text::paint_wrapped(
+            &ui.painter_at(text_rect.expand(1.)),
+            text_rect,
+            Align::Min,
+            message,
+            TextRole::Body,
+            false,
+            fg,
+        );
+    }
+}
+
 pub fn banner(
     ui: &mut Ui,
     tone: Tone,
@@ -125,15 +158,13 @@ pub fn banner(
                         );
                         let (text_slot, _) =
                             ui.allocate_exact_size(vec2(text_w, row_h), Sense::hover());
-                        let text_rect =
-                            Rect::from_center_size(text_slot.center(), vec2(text_w, text_h));
-                        text::paint_wrapped(
-                            &ui.painter_at(text_rect.expand(1.)),
-                            text_rect,
-                            Align::Min,
+                        paint_banner_message(
+                            ui,
+                            text_slot,
+                            text_w,
+                            text_h,
+                            measured.lines,
                             message,
-                            TextRole::Body,
-                            false,
                             t.fg,
                         );
                         if !has_controls {

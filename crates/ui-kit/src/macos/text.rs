@@ -142,6 +142,7 @@ unsafe extern "C" {
     fn CTFontGetDescent(font: CTFontRef) -> f64;
     fn CTFontGetLeading(font: CTFontRef) -> f64;
     fn CTFontGetCapHeight(font: CTFontRef) -> f64;
+    fn CTFontGetXHeight(font: CTFontRef) -> f64;
     fn CTParagraphStyleCreate(
         settings: *const CTParagraphStyleSetting,
         count: usize,
@@ -290,6 +291,13 @@ pub struct FontMetrics {
     pub descent: f32,
     pub leading: f32,
     pub cap_height: f32,
+    pub x_height: f32,
+    /// Measured optical midpoint above baseline for CJK ideographs in this font cascade.
+    pub cjk_mid: f32,
+    /// Measured optical midpoint above baseline for Japanese Kana in this font cascade.
+    pub kana_mid: f32,
+    /// Measured optical midpoint above baseline for Korean Hangul in this font cascade.
+    pub hangul_mid: f32,
     pub line_height: f32,
 }
 
@@ -316,6 +324,8 @@ pub struct Rasterized {
     pub ascent_pt: f32,
     pub cap_height_pt: f32,
     pub baseline_from_top_pt: f32,
+    /// Distance downward from bitmap top to the line's optical vertical center, in points.
+    pub optical_mid_from_top_pt: f32,
     pub pad_pt: f32,
     pub truncated: bool,
     pub lines: usize,
@@ -453,13 +463,15 @@ impl Cache {
         let tenths = (size.clamp(4.0, 200.0) * 10.0).round() as u16;
         let pt = f64::from(tenths) / 10.0;
         let lang = self.lang_zh.as_ptr();
+        let gray = self.gray;
+        let rgb = self.rgb;
         let entry = self
             .fonts
             .entry((style, tenths, system))
             .or_insert_with(|| {
                 let ct = create_ct_font(style, pt, system);
                 let attrs = make_attrs(ct.as_ptr(), lang, None);
-                let metrics = read_metrics(ct.as_ptr());
+                let metrics = read_metrics(ct.as_ptr(), attrs.as_ptr(), gray, rgb);
                 CachedFont { ct, attrs, metrics }
             });
         (entry.ct.as_ptr(), entry.attrs.as_ptr(), entry.metrics)
@@ -498,21 +510,119 @@ fn create_ct_font(style: FontStyle, size: f64, system: bool) -> CfRef {
     CfRef::own(ct).expect("CTFontCreateWithName returned null")
 }
 
-fn read_metrics(font: CTFontRef) -> FontMetrics {
+fn measure_ink_mid_above_baseline(
+    sample: &str,
+    attrs: CFDictionaryRef,
+    ascent: f32,
+    descent: f32,
+    gray: CGColorSpaceRef,
+    rgb: CGColorSpaceRef,
+) -> Option<f32> {
+    let scale = 2.0_f64;
+    let line = create_line(sample, attrs);
+    let (width, line_asc, line_desc, _) = line_bounds(line.as_ptr());
+    let asc = line_asc.max(f64::from(ascent));
+    let desc = line_desc.max(f64::from(descent));
+    let pad_pt = 1.0_f64;
+    let cols = ((width.max(1.0) + 2.0 * pad_pt) * scale).ceil().max(1.0) as usize;
+    let base_from_bot_px = ((desc + pad_pt) * scale).ceil().max(1.0);
+    let rows = (base_from_bot_px + ((asc + pad_pt) * scale).ceil()).max(1.0) as usize;
+    let cg_baseline_y = base_from_bot_px / scale;
+    let baseline_from_top_pt = (rows as f64 - base_from_bot_px) / scale;
+    let pixels = render_bitmap(cols, rows, scale, gray, rgb, None, |ctx| {
+        // SAFETY: `ctx` and `line` are valid CoreGraphics/CoreText handles.
+        unsafe {
+            CGContextSetTextPosition(ctx, pad_pt, cg_baseline_y);
+            CTLineDraw(line.as_ptr(), ctx);
+        }
+    });
+    let mid_from_top = ink_vertical_mid_pt(&pixels, cols, rows, scale)?;
+    Some((baseline_from_top_pt as f32) - mid_from_top)
+}
+
+fn ink_vertical_mid_pt(pixels: &Pixels, cols: usize, rows: usize, scale: f64) -> Option<f32> {
+    let (mut min_y, mut max_y) = (rows, 0usize);
+    let (mut wsum, mut ywsum) = (0.0_f64, 0.0_f64);
+    match pixels {
+        Pixels::Gray(cov) => {
+            for y in 0..rows {
+                let row = &cov[y * cols..(y + 1) * cols];
+                let mut row_ink = 0.0_f64;
+                for &a in row {
+                    if a >= 24 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                    if a > 0 {
+                        row_ink += f64::from(a);
+                    }
+                }
+                if row_ink > 0.0 {
+                    wsum += row_ink;
+                    ywsum += (y as f64 + 0.5) * row_ink;
+                }
+            }
+        }
+        Pixels::Rgba(rgba) => {
+            for y in 0..rows {
+                let row = &rgba[y * cols * 4..(y + 1) * cols * 4];
+                let mut row_ink = 0.0_f64;
+                for px in row.as_chunks::<4>().0 {
+                    let a = px[3];
+                    if a >= 24 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                    if a > 0 {
+                        row_ink += f64::from(a);
+                    }
+                }
+                if row_ink > 0.0 {
+                    wsum += row_ink;
+                    ywsum += (y as f64 + 0.5) * row_ink;
+                }
+            }
+        }
+    }
+    (min_y <= max_y && wsum > 0.0).then(|| {
+        let bbox_mid = f64::midpoint(min_y as f64, (max_y + 1) as f64);
+        let centroid = ywsum / wsum;
+        (f64::midpoint(bbox_mid, centroid) / scale) as f32
+    })
+}
+
+fn read_metrics(
+    font: CTFontRef,
+    attrs: CFDictionaryRef,
+    gray: CGColorSpaceRef,
+    rgb: CGColorSpaceRef,
+) -> FontMetrics {
     // SAFETY: `font` is a valid `CTFontRef`.
-    let (ascent, descent, leading, cap_height) = unsafe {
+    let (ascent, descent, leading, cap_height, x_height) = unsafe {
         (
             CTFontGetAscent(font) as f32,
             CTFontGetDescent(font) as f32,
             CTFontGetLeading(font) as f32,
             CTFontGetCapHeight(font) as f32,
+            CTFontGetXHeight(font) as f32,
         )
     };
+    let cjk_mid = measure_ink_mid_above_baseline("检查国", attrs, ascent, descent, gray, rgb)
+        .unwrap_or(cap_height * 0.5);
+    let kana_mid =
+        measure_ink_mid_above_baseline("ボリュームと", attrs, ascent, descent, gray, rgb)
+            .unwrap_or(cjk_mid);
+    let hangul_mid = measure_ink_mid_above_baseline("한국볼륨", attrs, ascent, descent, gray, rgb)
+        .unwrap_or(cjk_mid);
     FontMetrics {
         ascent,
         descent,
         leading,
         cap_height,
+        x_height,
+        cjk_mid,
+        kana_mid,
+        hangul_mid,
         line_height: (ascent + descent + leading).ceil().max(1.0),
     }
 }
@@ -609,6 +719,7 @@ fn empty_rasterized(metrics: FontMetrics) -> Rasterized {
         ascent_pt: metrics.ascent,
         cap_height_pt: metrics.cap_height,
         baseline_from_top_pt: metrics.ascent,
+        optical_mid_from_top_pt: metrics.ascent - metrics.cap_height * 0.5,
         pad_pt: 0.0,
         truncated: false,
         lines: 0,
@@ -889,11 +1000,15 @@ pub fn rasterize_line(
         let pad_pt = 1.0_f64;
         let content_w = width.max(0.0);
         let cols = ((content_w + 2.0 * pad_pt) * scale).ceil().max(1.0) as usize;
-        let rows = ((asc + desc + 2.0 * pad_pt) * scale).ceil().max(1.0) as usize;
+        // CoreText floors vertical text baselines to integer device pixels inside CGBitmapContext.
+        // Snap `cg_baseline_y` explicitly onto the pixel grid and report the identical top offset
+        // so rasterized text never drifts downward by up to 1 physical pixel relative to icons.
+        let base_from_bot_px = ((desc + pad_pt) * scale).ceil().max(1.0);
+        let rows = (base_from_bot_px + ((asc + pad_pt) * scale).ceil()).max(1.0) as usize;
         let width_pt = cols as f64 / scale;
         let height_pt = rows as f64 / scale;
-        let baseline_from_top_pt = pad_pt + asc;
-        let cg_baseline_y = height_pt - baseline_from_top_pt;
+        let cg_baseline_y = base_from_bot_px / scale;
+        let baseline_from_top_pt = (rows as f64 - base_from_bot_px) / scale;
         let pixels = render_bitmap(cols, rows, scale, cache.gray, cache.rgb, color_rgb, |ctx| {
             // SAFETY: `ctx` and `line` are valid CoreGraphics/CoreText handles.
             unsafe {
@@ -901,6 +1016,15 @@ pub fn rasterize_line(
                 CTLineDraw(line.as_ptr(), ctx);
             }
         });
+        let optical_mid_from_top_pt = line_optical_mid_from_top(
+            text,
+            &pixels,
+            cols,
+            rows,
+            scale,
+            baseline_from_top_pt as f32,
+            metrics,
+        );
 
         Rasterized {
             width_px: cols,
@@ -911,12 +1035,62 @@ pub fn rasterize_line(
             ascent_pt: asc as f32,
             cap_height_pt: metrics.cap_height,
             baseline_from_top_pt: baseline_from_top_pt as f32,
+            optical_mid_from_top_pt,
             pad_pt: pad_pt as f32,
             truncated,
             lines: 1,
             pixels,
         }
     })
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF)
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF)
+}
+
+/// Compute a script-aware optical vertical center (downward from bitmap top in points) so
+/// icons align pixel-accurately across Latin, CJK, Kana, Hangul, and standalone symbols (`/`)
+/// while keeping sibling text labels within the same script on one steady baseline.
+fn line_optical_mid_from_top(
+    text: &str,
+    pixels: &Pixels,
+    cols: usize,
+    rows: usize,
+    scale: f64,
+    baseline_from_top_pt: f32,
+    metrics: FontMetrics,
+) -> f32 {
+    if !text.chars().any(char::is_alphanumeric)
+        && let Some(ink_mid) = ink_vertical_mid_pt(pixels, cols, rows, scale)
+    {
+        return ink_mid;
+    }
+    let has_han = text.chars().any(is_han);
+    let has_kana = text.chars().any(is_kana);
+    let has_hangul = text.chars().any(is_hangul);
+    let mid_above_baseline = if has_han {
+        metrics.cjk_mid
+    } else if has_kana {
+        metrics.kana_mid
+    } else if has_hangul {
+        metrics.hangul_mid
+    } else if text.chars().any(char::is_lowercase) {
+        // Mixed-case Latin (en/de/es/fr) visual mass lies between cap-height and x-height;
+        // using `(cap + x) / 4` centers words like "Inspector", "Deutsch", and "Français"
+        // optically against SF Symbols while keeping all mixed-case labels on one steady baseline.
+        f32::midpoint(metrics.cap_height, metrics.x_height) * 0.5
+    } else {
+        metrics.cap_height * 0.5
+    };
+    baseline_from_top_pt - mid_above_baseline
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1029,6 +1203,8 @@ pub fn rasterize_wrap(text: &str, spec: WrapSpec) -> Rasterized {
                 ascent_pt: metrics.ascent,
                 cap_height_pt: metrics.cap_height,
                 baseline_from_top_pt: (pad_pt as f32) + metrics.ascent,
+                optical_mid_from_top_pt: (pad_pt as f32) + metrics.ascent
+                    - metrics.cap_height * 0.5,
                 pad_pt: pad_pt as f32,
                 truncated: false,
                 lines,

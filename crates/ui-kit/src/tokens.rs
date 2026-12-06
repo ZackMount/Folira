@@ -1,8 +1,8 @@
 mod colors;
 
 pub use colors::{
-    ColorPresetFile, ColorScheme, HexColor, ThemeColorSlot, ThemeColors, TreemapCategory,
-    TreemapColors, TreemapPalette,
+    ColorPresetFile, ColorScheme, HexColor, SavedColorPreset, ThemeColorSlot, ThemeColors,
+    TreemapCategory, TreemapColors, TreemapPalette,
 };
 
 pub const QR_PAPER: Color32 = Color32::WHITE;
@@ -38,6 +38,7 @@ pub enum ThemeMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
+    Monochrome,
     Aurora,
     Mauve,
     Sunset,
@@ -45,7 +46,8 @@ pub enum Accent {
     Ember,
 }
 impl Accent {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Monochrome,
         Self::Aurora,
         Self::Mauve,
         Self::Sunset,
@@ -103,6 +105,44 @@ impl Palette {
 
     #[must_use]
     pub fn from_scheme(dark: bool, accent: Accent, scheme: &ColorScheme) -> Self {
+        let mut p = if accent == Accent::Monochrome {
+            Self::monochrome(dark)
+        } else {
+            Self::catppuccin(dark, accent)
+        };
+        p.apply_theme_overrides(dark, scheme.theme(dark));
+        p.apply_treemap_overrides(&scheme.treemap);
+        p
+    }
+
+    fn monochrome(dark: bool) -> Self {
+        let pair = |a, b| rgb(if dark { a } else { b });
+        let mut p = Self::catppuccin(dark, Accent::Aurora);
+        p.accent = [
+            pair(0x00ff_ffff, 0x0000_0000),
+            pair(0x00b8_b8c2, 0x0040_4048),
+        ];
+        p.crust = pair(0x0000_0000, 0x00e6_e6eb);
+        p.mantle = pair(0x000a_0a0c, 0x00f4_f4f7);
+        p.base = pair(0x0000_0000, 0x00ff_ffff);
+        p.surface0 = pair(0x001c_1c20, 0x00e2_e2e8);
+        p.surface1 = pair(0x002f_2f36, 0x00c6_c6ce);
+        p.surface2 = pair(0x004c_4c56, 0x0090_909a);
+        p.dim = pair(0x007c_7c86, 0x006c_6c76);
+        p.overlay = pair(0x00a4_a4b0, 0x004a_4a54);
+        p.subtext = pair(0x00dc_dce4, 0x0024_242a);
+        p.text = pair(0x00ff_ffff, 0x0000_0000);
+        p.on_accent = pair(0x0000_0000, 0x00ff_ffff);
+        p.highlight = pair(0x00ff_ffff, 0x0000_0000);
+        p.elevated_control = pair(0x0024_242a, 0x00ff_ffff);
+        p.switch_knob = pair(0x00ff_ffff, 0x00ff_ffff);
+        p.backdrop_top = pair(0x0000_0000, 0x00f2_f2f6);
+        p.backdrop_bottom = pair(0x0000_0000, 0x00e4_e4ea);
+        p.backdrop_glow = pair(0x0014_1418, 0x00ff_ffff);
+        p
+    }
+
+    fn catppuccin(dark: bool, accent: Accent) -> Self {
         let pair = |a, b| rgb(if dark { a } else { b });
         let default_accent = match accent {
             Accent::Aurora => [
@@ -125,8 +165,12 @@ impl Palette {
                 pair(0x00fa_b387, 0x00fe_640b),
                 pair(0x00f3_8ba8, 0x00d2_0f39),
             ],
+            Accent::Monochrome => [
+                pair(0x00ff_ffff, 0x0000_0000),
+                pair(0x00b8_b8c2, 0x0040_4048),
+            ],
         };
-        let mut p = Self {
+        Self {
             dark,
             scrim: if dark {
                 Color32::from_rgba_unmultiplied(8, 8, 14, 130)
@@ -188,10 +232,7 @@ impl Palette {
             backdrop_top: pair(0x0014_131f, 0x00df_e4ee),
             backdrop_bottom: pair(0x000d_0e16, 0x00cf_d6e4),
             backdrop_glow: pair(0x001b_1a33, 0x00e8_eefc),
-        };
-        p.apply_theme_overrides(dark, scheme.theme(dark));
-        p.apply_treemap_overrides(&scheme.treemap);
-        p
+        }
     }
 
     fn apply_theme_overrides(&mut self, dark: bool, overrides: &ThemeColors) {
@@ -304,7 +345,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             mode: ThemeMode::System,
-            accent: Accent::Aurora,
+            accent: Accent::Monochrome,
             gap: 8.,
             margin: 6.,
             rounding: 10.,
@@ -709,6 +750,7 @@ mod tests {
     #[test]
     fn both_palettes_define_five_distinct_gradients() {
         assert_eq!(Look::default().mode, ThemeMode::System);
+        assert_eq!(Look::default().accent, Accent::Monochrome);
         for dark in [true, false] {
             let mut seen = std::collections::HashSet::new();
             for accent in Accent::ALL {

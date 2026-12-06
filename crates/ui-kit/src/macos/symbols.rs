@@ -12,6 +12,8 @@ pub struct AlphaBitmap {
     pub height_px: usize,
     pub width_pt: f32,
     pub height_pt: f32,
+    /// Vertical midpoint of actual non-transparent symbol ink, measured downward from bitmap top in points.
+    pub ink_center_y_pt: f32,
     pub alpha: Vec<u8>,
 }
 
@@ -90,19 +92,34 @@ pub fn rasterize_sf_symbol(name: &str, point_size: f32, scale: f32) -> Option<Al
     let size = configured.size();
     let width_pt = (size.width as f32).max(1.);
     let height_pt = (size.height as f32).max(1.);
-    let rgba = draw_image_rgba(&configured, width_pt, height_pt, scale.max(1.))?;
-    let alpha = rgba
+    let actual_scale = scale.max(1.);
+    let rgba = draw_image_rgba(&configured, width_pt, height_pt, actual_scale)?;
+    let alpha: Vec<u8> = rgba
         .rgba
         .as_chunks::<4>()
         .0
         .iter()
         .map(|px| px[3])
         .collect();
+    let (mut min_y, mut max_y) = (rgba.height_px, 0usize);
+    for y in 0..rgba.height_px {
+        let row = &alpha[y * rgba.width_px..(y + 1) * rgba.width_px];
+        if row.iter().any(|&a| a >= 24) {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    let ink_center_y_pt = if min_y <= max_y {
+        f32::midpoint(min_y as f32, (max_y + 1) as f32) / actual_scale
+    } else {
+        height_pt * 0.5
+    };
     Some(AlphaBitmap {
         width_px: rgba.width_px,
         height_px: rgba.height_px,
         width_pt,
         height_pt,
+        ink_center_y_pt,
         alpha,
     })
 }
@@ -143,15 +160,44 @@ pub fn icon_data_from_bytes(bytes: &[u8], size_px: u32) -> Option<egui::IconData
     })
 }
 
-/// Set the macOS Dock and App Switcher icon directly from embedded PNG/ICNS bytes,
-/// ensuring eframe's default placeholder icon never overrides the brand artwork.
+/// Returns `true` when the running executable resides inside a packaged macOS `.app` bundle
+/// (`.../Name.app/Contents/MacOS/<binary>`).
+#[must_use]
+pub fn is_app_bundle() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return false;
+    };
+    macos_dir.file_name().is_some_and(|n| n == "MacOS")
+        && contents_dir.file_name().is_some_and(|n| n == "Contents")
+        && bundle_dir.extension().is_some_and(|ext| ext == "app")
+}
+
+/// Set or restore the macOS Dock and App Switcher icon.
+///
+/// Inside a packaged `.app` bundle, passes `None` to `setApplicationIconImage` so macOS renders
+/// the bundle's native `CFBundleIconFile` (`.icns`) with full squircle and Liquid Glass fidelity
+/// matching Finder. Outside a bundle (`cargo run`), applies `bytes` directly.
 pub fn set_dock_icon_bytes(bytes: &[u8]) {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
     };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    if is_app_bundle() {
+        // SAFETY: Passing `None` resets `applicationIconImage` to the bundle's `CFBundleIconFile`.
+        unsafe { app.setApplicationIconImage(None) };
+        return;
+    }
     let data = NSData::with_bytes(bytes);
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
-        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
         // SAFETY: `image` is a valid retained `NSImage` passed on the AppKit main thread.
         unsafe { app.setApplicationIconImage(Some(&image)) };
     }

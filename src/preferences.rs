@@ -59,6 +59,10 @@ pub struct Settings {
     #[serde(default)]
     pub colors: theme::ColorScheme,
     #[serde(default)]
+    pub custom_colors: Vec<theme::SavedColorPreset>,
+    #[serde(default)]
+    pub active_color_preset: Option<usize>,
+    #[serde(default)]
     pub general: GeneralSettings,
 }
 fn default_widths() -> [f32; 6] {
@@ -76,6 +80,8 @@ impl Default for Settings {
             split_path_bar: true,
             shortcuts: commands::ShortcutMap::new(),
             colors: theme::ColorScheme::default(),
+            custom_colors: Vec::new(),
+            active_color_preset: None,
             general: GeneralSettings::default(),
         }
     }
@@ -87,7 +93,7 @@ impl Settings {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.into()),
         };
-        let state: Self = serde_json::from_slice(&bytes)?;
+        let mut state: Self = serde_json::from_slice(&bytes)?;
         ensure!(
             state
                 .widths
@@ -107,6 +113,7 @@ impl Settings {
                 && SPEED.contains(&l.motion_speed),
             "Invalid appearance settings"
         );
+        state.normalize_color_presets();
         Ok(state)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -201,7 +208,6 @@ pub enum LayoutEdit {
 pub enum ColorAction {
     Export,
     Import,
-    Reset,
 }
 
 pub enum Edit {

@@ -191,6 +191,36 @@ fn child(ui: &mut Ui, id: Id, r: Rect, layout: Layout) -> Ui {
     sub.set_clip_rect(r.intersect(ui.clip_rect()));
     sub
 }
+
+/// Mask the tiny exterior corner spandrels outside a flush tile's bottom rounded arcs so
+/// full-bleed panels reach the bottom border cleanly without poking past the outer corners.
+fn mask_bottom_outer_corners(painter: &egui::Painter, rect: Rect, radius: f32, bg: egui::Color32) {
+    const STEPS: usize = 8;
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r <= 0.5 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for (corner, center, start) in [
+        (
+            rect.left_bottom(),
+            rect.left_bottom() + vec2(r, -r),
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (rect.right_bottom(), rect.right_bottom() - vec2(r, r), 0.0),
+    ] {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, bg);
+        for step in 0..=STEPS {
+            let a = start + step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
+            mesh.colored_vertex(center + vec2(a.cos(), a.sin()) * r, bg);
+        }
+        for step in 0..STEPS as u32 {
+            mesh.add_triangle(base, base + 1 + step, base + 2 + step);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
 impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
     pub fn show(
         &mut self,
@@ -332,22 +362,12 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         };
         let idle_edge = theme::mix(p.surface1, p.surface2, tile_hover * 0.65);
         let inner = rect.shrink(l.border + 1.);
-        let (header, mut content) = inner.split_top_bottom_at_y(inner.top() + theme::HEADER);
+        let (header, content) = inner.split_top_bottom_at_y(inner.top() + theme::HEADER);
         self.header(ui, id, header, tile, interaction);
         ui.painter().line_segment(
             [header.left_bottom(), header.right_bottom()],
             (theme::LINE, p.surface0),
         );
-        // Reserve exact outer-corner clearance on flush tiles so rectangular rows never
-        // chip the bottom-left / bottom-right rounded border arcs.
-        let corner_clear = if padding == TilePadding::Flush && l.rounding > l.border {
-            let radius = l.rounding;
-            let delta = radius - l.border;
-            (radius - (radius * radius - delta * delta).max(0.).sqrt()).ceil()
-        } else {
-            0.
-        };
-        content.max.y = (content.max.y - corner_clear).max(content.min.y);
         let mut sub = child(
             ui,
             id.with("body"),
@@ -359,6 +379,9 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         );
 
         body(tile.active, &mut sub);
+        if padding == TilePadding::Flush && l.rounding > l.border + 1. {
+            mask_bottom_outer_corners(ui.painter(), rect, l.rounding, p.crust);
+        }
         if l.dim > 0. {
             ui.painter().rect_filled(
                 inner,

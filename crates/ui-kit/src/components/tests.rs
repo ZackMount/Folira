@@ -424,43 +424,57 @@ fn switch_knob_contrasts_with_off_and_on_tracks_in_both_themes() {
         0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
     };
     for dark in [true, false] {
-        let ctx = egui::Context::default();
-        let look = tokens::Look::default();
-        let p = tokens::Palette::new(dark, look.accent);
-        tokens::apply(&ctx, look, p);
-        let idle_track = if dark { p.surface0 } else { p.surface1 };
-        assert!(
-            (luma(p.switch_knob) - luma(idle_track)).abs() > 45.0,
-            "dark={dark} knob {:?} blends into off track {:?}",
-            p.switch_knob,
-            idle_track
-        );
-
-        for state in [false, true] {
-            let mut on = state;
-            let out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(200., 80.))),
-                    ..egui::RawInput::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = switch(ui, &mut on, "");
-                    });
-                },
-            );
-            let knob_drawn = out.shapes.iter().any(|item| match &item.shape {
-                egui::Shape::Rect(r) => {
-                    r.fill == p.switch_knob
-                        && (r.rect.height() - 14.0).abs() < 0.5
-                        && r.rect.width() >= 13.5
-                }
-                _ => false,
-            });
+        for accent in tokens::Accent::ALL {
+            let ctx = egui::Context::default();
+            let look = tokens::Look {
+                accent,
+                reduce_motion: true,
+                ..tokens::Look::default()
+            };
+            let p = tokens::Palette::new(dark, accent);
+            tokens::apply(&ctx, look, p);
+            let idle_track = if dark { p.surface0 } else { p.surface1 };
             assert!(
-                knob_drawn,
-                "expected visible switch knob rect for dark={dark} on={state}"
+                (luma(p.switch_knob) - luma(idle_track)).abs() > 45.0,
+                "dark={dark} accent={accent:?} knob {:?} blends into off track {:?}",
+                p.switch_knob,
+                idle_track
             );
+
+            for state in [false, true] {
+                let mut on = state;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(200., 80.))),
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = switch(ui, &mut on, "");
+                        });
+                    },
+                );
+                let expected_track = if state { p.accent[0] } else { idle_track };
+                let knob_fill = out.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill.a() == 255
+                            && (r.rect.height() - 14.0).abs() < 0.5
+                            && r.rect.width() >= 13.5 =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                });
+                let knob_fill = knob_fill.unwrap_or_else(|| {
+                    panic!(
+                        "expected visible switch knob rect for dark={dark} accent={accent:?} on={state}"
+                    )
+                });
+                assert!(
+                    (luma(knob_fill) - luma(expected_track)).abs() > 45.0,
+                    "dark={dark} accent={accent:?} on={state} knob {knob_fill:?} blends into track {expected_track:?}"
+                );
+            }
         }
     }
 }

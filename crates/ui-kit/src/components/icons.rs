@@ -140,6 +140,7 @@ struct Entry {
     uv: Rect,
     width_pt: f32,
     height_pt: f32,
+    ink_center_y_pt: f32,
 }
 
 struct SymbolAtlas {
@@ -231,6 +232,7 @@ impl SymbolAtlas {
             ),
             width_pt: bitmap.width_pt,
             height_pt: bitmap.height_pt,
+            ink_center_y_pt: bitmap.ink_center_y_pt,
         };
         self.entries.insert(key, Some(entry));
         Some(entry)
@@ -287,7 +289,11 @@ pub fn icon_transformed(
         let fit = (box_side / max_dim).min(1.08) * draw_scale;
         let draw_w = entry.width_pt * fit;
         let draw_h = entry.height_pt * fit;
-        let quad = Rect::from_center_size(r.center(), vec2(draw_w, draw_h));
+        // Anchor actual symbol ink midpoint to `r.center().y` so baseline-padded SF Symbols
+        // never float vertically relative to adjacent CoreText labels.
+        let left = r.center().x - draw_w * 0.5;
+        let top = r.center().y - entry.ink_center_y_pt * fit;
+        let quad = Rect::from_min_size(pos2(left, top), vec2(draw_w, draw_h));
         let rect = if angle_rad.abs() < 0.001 && (draw_scale - 1.).abs() < 0.001 {
             Rect::from_min_size(
                 pos2(
@@ -374,6 +380,95 @@ mod tests {
                 bmp.alpha.iter().any(|&a| a > 32),
                 "blank SF Symbol for {glyph:?} ({})",
                 glyph.sf_symbol()
+            );
+        }
+    }
+
+    #[test]
+    fn sf_symbols_center_ink_vertically() {
+        let scale = 2.0_f32;
+        let target_center_y = 20.0_f32;
+        for glyph in Icon::ALL {
+            let bmp = symbols::rasterize_sf_symbol(glyph.sf_symbol(), 16.0 * 0.78, scale).unwrap();
+            let (mut min_y, mut max_y) = (bmp.height_px, 0usize);
+            for y in 0..bmp.height_px {
+                if bmp.alpha[y * bmp.width_px..(y + 1) * bmp.width_px]
+                    .iter()
+                    .any(|&a| a >= 24)
+                {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+            let max_dim = bmp.width_pt.max(bmp.height_pt).max(1.);
+            let fit = (16.0 / max_dim).min(1.08);
+            let draw_top = ((target_center_y - bmp.ink_center_y_pt * fit) * scale).round() / scale;
+            let ink_mid_pt = f32::midpoint(min_y as f32, (max_y + 1) as f32) / scale;
+            let rendered_ink_mid = draw_top + ink_mid_pt * fit;
+            let err_px = (rendered_ink_mid - target_center_y) * scale;
+            assert!(
+                err_px.abs() <= 0.55,
+                "SF Symbol {glyph:?} ({}) drifted {err_px:+.2}px from target center",
+                glyph.sf_symbol()
+            );
+        }
+    }
+
+    #[test]
+    fn multilingual_text_aligns_on_optical_center() {
+        use crate::macos::text::{FontStyle, Pixels, rasterize_line};
+        let scale = 2.0_f32;
+        let target_center_y = 20.0_f32;
+        for (label, style, size, max_err_px) in [
+            ("检查器", FontStyle::Semibold, 13.0, 0.75),
+            ("简体中文", FontStyle::Regular, 13.0, 0.75),
+            ("繁體中文", FontStyle::Regular, 13.0, 0.75),
+            ("日本語", FontStyle::Regular, 13.0, 0.75),
+            ("ボリュームとフィルタ", FontStyle::Semibold, 13.0, 0.75),
+            ("한국어", FontStyle::Regular, 13.0, 0.75),
+            ("볼륨 및 필터", FontStyle::Semibold, 13.0, 0.75),
+            ("软件更新", FontStyle::Semibold, 15.0, 0.75),
+            ("/", FontStyle::Semibold, 13.0, 0.55),
+            ("/", FontStyle::Regular, 13.0, 0.55),
+            (".*", FontStyle::Mono, 12.5, 0.55),
+            ("HMNO", FontStyle::Semibold, 13.0, 0.75),
+            ("Search", FontStyle::Semibold, 13.0, 0.75),
+            ("Inspector", FontStyle::Semibold, 13.0, 1.0),
+            ("AmatsukaM", FontStyle::Semibold, 13.0, 0.75),
+            ("Deutsch", FontStyle::Regular, 13.0, 0.75),
+            ("Español", FontStyle::Regular, 13.0, 1.0),
+            ("Français", FontStyle::Regular, 13.0, 1.25),
+        ] {
+            let r = rasterize_line(label, style, size, true, None, None, scale);
+            let Pixels::Gray(cov) = &r.pixels else {
+                panic!("expected gray bitmap for {label}");
+            };
+            let (mut min_y, mut max_y) = (r.height_px, 0usize);
+            let (mut wsum, mut ywsum) = (0.0_f64, 0.0_f64);
+            for y in 0..r.height_px {
+                let mut row_ink = 0.0_f64;
+                for &a in &cov[y * r.width_px..(y + 1) * r.width_px] {
+                    if a >= 24 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                    if a > 0 {
+                        row_ink += f64::from(a);
+                    }
+                }
+                if row_ink > 0.0 {
+                    wsum += row_ink;
+                    ywsum += (y as f64 + 0.5) * row_ink;
+                }
+            }
+            let draw_top = ((target_center_y - r.optical_mid_from_top_pt) * scale).round() / scale;
+            let bbox_mid = draw_top + f32::midpoint(min_y as f32, (max_y + 1) as f32) / scale;
+            let centroid = draw_top + (ywsum / wsum) as f32 / scale;
+            let optical_mid = f32::midpoint(bbox_mid, centroid);
+            let err_px = (optical_mid - target_center_y) * scale;
+            assert!(
+                err_px.abs() <= max_err_px,
+                "text '{label}' ({size}pt) optical center drifted {err_px:+.2}px (limit ±{max_err_px}px)"
             );
         }
     }

@@ -87,8 +87,7 @@ struct Entry {
     width_pt: f32,
     height_pt: f32,
     content_width_pt: f32,
-    cap_height_pt: f32,
-    baseline_from_top_pt: f32,
+    optical_mid_from_top_pt: f32,
     pad_pt: f32,
     color_bitmap: bool,
 }
@@ -274,8 +273,7 @@ impl Atlas {
                 width_pt: 0.0,
                 height_pt: raster.height_pt,
                 content_width_pt: 0.0,
-                cap_height_pt: raster.cap_height_pt,
-                baseline_from_top_pt: raster.baseline_from_top_pt,
+                optical_mid_from_top_pt: raster.optical_mid_from_top_pt,
                 pad_pt: 0.0,
                 color_bitmap: false,
             };
@@ -313,8 +311,7 @@ impl Atlas {
             width_pt: raster.width_pt,
             height_pt: raster.height_pt,
             content_width_pt: raster.content_width_pt,
-            cap_height_pt: raster.cap_height_pt,
-            baseline_from_top_pt: raster.baseline_from_top_pt,
+            optical_mid_from_top_pt: raster.optical_mid_from_top_pt,
             pad_pt: raster.pad_pt,
             color_bitmap,
         };
@@ -630,9 +627,8 @@ fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
                 Align::Center => req.rect.center().x - entry.content_width_pt * 0.5 - entry.pad_pt,
                 Align::Max => req.rect.right() - entry.content_width_pt - entry.pad_pt,
             };
-            // Align optical cap/ideograph midpoint straight from CoreText's CTFontGetCapHeight.
-            let baseline = req.rect.center().y + entry.cap_height_pt * 0.5;
-            (x, baseline - entry.baseline_from_top_pt)
+            // Align the line's script-aware optical vertical midpoint directly to `req.rect.center().y`.
+            (x, req.rect.center().y - entry.optical_mid_from_top_pt)
         }
     };
     let quad = Rect::from_min_size(

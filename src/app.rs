@@ -523,10 +523,6 @@ impl App {
     fn color_edit(&mut self, ctx: &Context, op: crate::preferences::ColorAction) {
         use crate::preferences::ColorAction;
         match op {
-            ColorAction::Reset => {
-                self.state.colors = theme::ColorScheme::default();
-                self.notices.push(ctx, Message::Saved);
-            }
             ColorAction::Export => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name("Folira-Colors.json")
@@ -552,6 +548,10 @@ impl App {
                     .add_filter("JSON", &["json"])
                     .pick_file()
                 {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned);
                     let res = std::fs::read(&path)
                         .map_err(anyhow::Error::from)
                         .and_then(|bytes| {
@@ -561,8 +561,15 @@ impl App {
                         .and_then(|preset| {
                             anyhow::ensure!(preset.valid(), "Unsupported color preset version");
                             self.state.look.mode = preset.mode;
-                            self.state.look.accent = preset.accent;
-                            self.state.colors = preset.colors;
+                            if preset.colors.is_empty() {
+                                self.state.select_builtin_accent(preset.accent);
+                            } else {
+                                self.state.add_imported_color_preset(
+                                    stem,
+                                    preset.accent,
+                                    preset.colors,
+                                );
+                            }
                             Ok(())
                         });
                     match res {

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.3 - 2026-12-06
+
+- Add High-Contrast Black & White color preset and set it as the default theme
+- Save color edits automatically as new custom presets without modifying built-in presets
+- Clip Treemap bottom corners smoothly to match the rounded frame and remove the bottom gap
+- Refine vertical alignment between icons and text across all supported languages
+- Update the Dock and app icon to match macOS's rounded-square icon style
+
 ## v0.1.2 - 2026-12-06
 
 - Add in-app release notes viewer and one-click self-update with automatic restart

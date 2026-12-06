@@ -7,6 +7,110 @@ use ui_kit::{
     tokens::Space,
 };
 
+impl Settings {
+    pub fn select_builtin_accent(&mut self, accent: theme::Accent) {
+        self.active_color_preset = None;
+        self.look.accent = accent;
+        self.colors = theme::ColorScheme::default();
+    }
+
+    pub fn select_custom_color(&mut self, index: usize) {
+        if let Some(preset) = self.custom_colors.get(index) {
+            self.active_color_preset = Some(index);
+            self.look.accent = preset.accent;
+            self.colors = preset.colors.clone();
+        }
+    }
+
+    pub fn next_custom_color_name(&self) -> String {
+        let prefix = self.locale.strings().custom_color_prefix;
+        let mut n = self.custom_colors.len() + 1;
+        loop {
+            let candidate = format!("{prefix} {n}");
+            if self.custom_colors.iter().all(|p| p.name != candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Apply a color edit cleanly without mutating any built-in preset: if a built-in preset
+    /// is currently active, automatically forks and activates a new custom color profile.
+    pub fn edit_active_colors(&mut self, edit: impl FnOnce(&mut theme::ColorScheme)) {
+        if let Some(idx) = self
+            .active_color_preset
+            .filter(|&i| i < self.custom_colors.len())
+        {
+            edit(&mut self.custom_colors[idx].colors);
+            self.colors = self.custom_colors[idx].colors.clone();
+            return;
+        }
+        let mut scheme = theme::ColorScheme::default();
+        edit(&mut scheme);
+        if !scheme.is_empty() {
+            let preset = theme::SavedColorPreset {
+                name: self.next_custom_color_name(),
+                accent: self.look.accent,
+                colors: scheme.clone(),
+            };
+            self.custom_colors.push(preset);
+            self.active_color_preset = Some(self.custom_colors.len() - 1);
+            self.colors = scheme;
+        }
+    }
+
+    pub fn add_imported_color_preset(
+        &mut self,
+        name: Option<String>,
+        accent: theme::Accent,
+        colors: theme::ColorScheme,
+    ) {
+        let label = name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.next_custom_color_name());
+        self.custom_colors.push(theme::SavedColorPreset {
+            name: label,
+            accent,
+            colors: colors.clone(),
+        });
+        self.active_color_preset = Some(self.custom_colors.len() - 1);
+        self.look.accent = accent;
+        self.colors = colors;
+    }
+
+    pub fn delete_active_custom_color(&mut self) {
+        if let Some(idx) = self
+            .active_color_preset
+            .filter(|&i| i < self.custom_colors.len())
+        {
+            let base_accent = self.custom_colors.remove(idx).accent;
+            self.select_builtin_accent(base_accent);
+        }
+    }
+
+    pub(super) fn normalize_color_presets(&mut self) {
+        if let Some(idx) = self.active_color_preset {
+            if let Some(preset) = self.custom_colors.get(idx) {
+                self.look.accent = preset.accent;
+                self.colors = preset.colors.clone();
+            } else {
+                self.active_color_preset = None;
+                self.colors = theme::ColorScheme::default();
+            }
+        } else if !self.colors.is_empty() {
+            // Migrate legacy pre-profile overrides into a named custom preset so built-in
+            // presets remain strictly pristine.
+            let name = self.next_custom_color_name();
+            self.custom_colors.push(theme::SavedColorPreset {
+                name,
+                accent: self.look.accent,
+                colors: self.colors.clone(),
+            });
+            self.active_color_preset = Some(self.custom_colors.len() - 1);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveSlot {
     Theme(ThemeColorSlot),
@@ -27,13 +131,17 @@ impl ColorEditor {
         self.toolbar(ui, state, s, edits);
         ui.add_space(Space::MD);
         accent_presets_section(ui, state, dark, s);
+        if !state.custom_colors.is_empty() {
+            ui.add_space(Space::SM);
+            custom_presets_section(ui, state, dark, s);
+        }
         ui.add_space(Space::MD);
         self.theme_section(ui, state, dark, resolved, s);
         ui.add_space(Space::MD);
         self.treemap_section(ui, state, resolved, s);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, state: &Settings, s: &Strings, edits: &mut Vec<Edit>) {
+    fn toolbar(&mut self, ui: &mut Ui, state: &mut Settings, s: &Strings, edits: &mut Vec<Edit>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(Space::SM, Space::SM);
             if c::button(
@@ -61,12 +169,12 @@ impl ColorEditor {
             {
                 edits.push(Edit::Color(ColorAction::Import));
             }
-            if !state.colors.is_empty()
+            if state.active_color_preset.is_some()
                 && c::button(
                     ui,
-                    s.reset_colors,
+                    s.delete_color_preset,
                     c::ButtonSpec {
-                        icon: Some(c::Icon::Refresh),
+                        icon: Some(c::Icon::Trash),
                         size: c::Size::Sm,
                         ..c::ButtonSpec::variant(c::Variant::Danger)
                     },
@@ -74,7 +182,7 @@ impl ColorEditor {
                 .clicked()
             {
                 self.active = None;
-                edits.push(Edit::Color(ColorAction::Reset));
+                state.delete_active_custom_color();
             }
         });
     }
@@ -106,7 +214,9 @@ impl ColorEditor {
                             && c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false)
                                 .clicked()
                         {
-                            slot.set(state.colors.theme_mut(dark), None);
+                            state.edit_active_colors(|colors| {
+                                slot.set(colors.theme_mut(dark), None);
+                            });
                         }
                         if c::color_swatch_button(ui, ("theme-sw", slot), current, is_open)
                             .clicked()
@@ -124,10 +234,14 @@ impl ColorEditor {
                         is_custom,
                     ) {
                         c::ColorEdit::Changed(hex) => {
-                            slot.set(state.colors.theme_mut(dark), Some(hex));
+                            state.edit_active_colors(|colors| {
+                                slot.set(colors.theme_mut(dark), Some(hex));
+                            });
                         }
                         c::ColorEdit::Reset => {
-                            slot.set(state.colors.theme_mut(dark), None);
+                            state.edit_active_colors(|colors| {
+                                slot.set(colors.theme_mut(dark), None);
+                            });
                         }
                         c::ColorEdit::None => {}
                     }
@@ -165,7 +279,7 @@ impl ColorEditor {
                             && c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false)
                                 .clicked()
                         {
-                            state.colors.treemap.set(cat, None);
+                            state.edit_active_colors(|colors| colors.treemap.set(cat, None));
                         }
                         if c::color_swatch_button(ui, ("tm-sw", cat), current, is_open).clicked() {
                             self.active = (!is_open).then_some(target);
@@ -181,10 +295,10 @@ impl ColorEditor {
                         is_custom,
                     ) {
                         c::ColorEdit::Changed(hex) => {
-                            state.colors.treemap.set(cat, Some(hex));
+                            state.edit_active_colors(|colors| colors.treemap.set(cat, Some(hex)));
                         }
                         c::ColorEdit::Reset => {
-                            state.colors.treemap.set(cat, None);
+                            state.edit_active_colors(|colors| colors.treemap.set(cat, None));
                         }
                         c::ColorEdit::None => {}
                     }
@@ -198,24 +312,42 @@ impl ColorEditor {
 fn accent_presets_section(ui: &mut Ui, state: &mut Settings, dark: bool, s: &Strings) {
     c::strong(ui, s.accent);
     ui.add_space(Space::XS);
-    let custom_accent = state.colors.theme(dark).accent_primary.is_some()
-        || state.colors.theme(dark).accent_secondary.is_some();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(Space::SM, Space::SM);
-        for (accent, label) in theme::Accent::ALL
-            .into_iter()
-            .zip([s.aurora, s.mauve, s.sunset, s.ocean, s.ember])
-        {
+        for (accent, label) in theme::Accent::ALL.into_iter().zip([
+            s.monochrome,
+            s.aurora,
+            s.mauve,
+            s.sunset,
+            s.ocean,
+            s.ember,
+        ]) {
             let colors = Palette::new(dark, accent).accent;
-            let selected = !custom_accent && state.look.accent == accent;
+            let selected = state.active_color_preset.is_none() && state.look.accent == accent;
             if c::accent_pill(ui, label, colors, selected).clicked() {
-                state.look.accent = accent;
-                let overrides = state.colors.theme_mut(dark);
-                overrides.accent_primary = None;
-                overrides.accent_secondary = None;
+                state.select_builtin_accent(accent);
             }
         }
     });
+}
+
+fn custom_presets_section(ui: &mut Ui, state: &mut Settings, dark: bool, s: &Strings) {
+    c::small(ui, s.custom_color_presets);
+    ui.add_space(Space::XS);
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(Space::SM, Space::SM);
+        for (idx, preset) in state.custom_colors.iter().enumerate() {
+            let colors = Palette::from_scheme(dark, preset.accent, &preset.colors).accent;
+            let selected = state.active_color_preset == Some(idx);
+            if c::accent_pill(ui, &preset.name, colors, selected).clicked() {
+                picked = Some(idx);
+            }
+        }
+    });
+    if let Some(idx) = picked {
+        state.select_custom_color(idx);
+    }
 }
 
 fn theme_slot_label(slot: ThemeColorSlot, s: &Strings) -> &'static str {
@@ -243,5 +375,99 @@ fn treemap_cat_label(cat: TreemapCategory, s: &Strings) -> &'static str {
         TreemapCategory::AppBinary => s.tm_cat_app_binary,
         TreemapCategory::GamePack => s.tm_cat_game_pack,
         TreemapCategory::Other => s.tm_cat_other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+    use ui_kit::theme::{Accent, HexColor, Palette, ThemeColorSlot, TreemapCategory};
+
+    #[test]
+    fn editing_builtin_color_auto_forks_custom_preset_without_mutating_builtin() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.look.accent, Accent::Monochrome);
+        assert_eq!(settings.custom_colors.len(), 0);
+        assert_eq!(settings.active_color_preset, None);
+        assert_eq!(
+            Palette::from_scheme(true, settings.look.accent, &settings.colors).base,
+            egui::Color32::BLACK
+        );
+
+        // First edit while on built-in Monochrome spawns a new custom preset and activates it.
+        settings.edit_active_colors(|c| {
+            ThemeColorSlot::AccentPrimary.set(c.theme_mut(true), Some(HexColor(0xFF, 0x55, 0x22)));
+        });
+        assert_eq!(settings.custom_colors.len(), 1);
+        assert_eq!(settings.active_color_preset, Some(0));
+        assert_eq!(settings.custom_colors[0].accent, Accent::Monochrome);
+        assert_eq!(
+            settings.colors.dark.accent_primary,
+            Some(HexColor(0xFF, 0x55, 0x22))
+        );
+
+        // Subsequent edits while the custom preset is active update it in place (no spam copies).
+        settings.edit_active_colors(|c| {
+            c.treemap
+                .set(TreemapCategory::Video, Some(HexColor(0x11, 0x22, 0x33)));
+        });
+        assert_eq!(settings.custom_colors.len(), 1);
+        assert_eq!(
+            settings.custom_colors[0].colors.treemap.video,
+            Some(HexColor(0x11, 0x22, 0x33))
+        );
+
+        // Switching back to built-in Monochrome keeps it 100% pristine.
+        settings.select_builtin_accent(Accent::Monochrome);
+        assert_eq!(settings.active_color_preset, None);
+        assert!(settings.colors.is_empty());
+
+        // Switching to Aurora and editing forks a second custom preset.
+        settings.select_builtin_accent(Accent::Aurora);
+        settings.edit_active_colors(|c| {
+            ThemeColorSlot::Highlight.set(c.theme_mut(true), Some(HexColor(0xAA, 0xBB, 0xCC)));
+        });
+        assert_eq!(settings.custom_colors.len(), 2);
+        assert_eq!(settings.active_color_preset, Some(1));
+        assert_eq!(settings.custom_colors[1].accent, Accent::Aurora);
+        assert_ne!(
+            settings.custom_colors[0].name,
+            settings.custom_colors[1].name
+        );
+
+        // Deleting the active custom preset removes it and returns cleanly to its base built-in.
+        settings.delete_active_custom_color();
+        assert_eq!(settings.custom_colors.len(), 1);
+        assert_eq!(settings.active_color_preset, None);
+        assert_eq!(settings.look.accent, Accent::Aurora);
+        assert!(settings.colors.is_empty());
+
+        // Original custom preset remains selectable with its edits intact.
+        settings.select_custom_color(0);
+        assert_eq!(settings.active_color_preset, Some(0));
+        assert_eq!(settings.look.accent, Accent::Monochrome);
+        assert_eq!(
+            settings.colors.dark.accent_primary,
+            Some(HexColor(0xFF, 0x55, 0x22))
+        );
+    }
+
+    #[test]
+    fn loading_legacy_color_overrides_migrates_into_custom_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut legacy = Settings::default();
+        legacy.look.accent = Accent::Ocean;
+        legacy.colors.dark.text = Some(HexColor(0xEE, 0xEE, 0xEE));
+        legacy.save(&path).unwrap();
+
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.custom_colors.len(), 1);
+        assert_eq!(loaded.active_color_preset, Some(0));
+        assert_eq!(loaded.custom_colors[0].accent, Accent::Ocean);
+        assert_eq!(
+            loaded.custom_colors[0].colors.dark.text,
+            Some(HexColor(0xEE, 0xEE, 0xEE))
+        );
     }
 }

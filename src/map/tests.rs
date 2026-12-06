@@ -127,7 +127,7 @@ fn release_three_million() {
         let start = Instant::now();
         let blocks = layout(&v, Id::ROOT, Metric::Allocated, rect, &mut order);
         warm.push(start.elapsed());
-        let mesh = crate::panels::treemap::mesh(&v, &blocks, palette, None, egui::Vec2::ZERO);
+        let mesh = crate::panels::treemap::mesh(&v, &blocks, palette, None, rect, 8.);
         black_box(&mesh);
         draw.push(start.elapsed());
         let start = Instant::now();

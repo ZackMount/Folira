@@ -315,6 +315,16 @@ impl ColorScheme {
     }
 }
 
+/// A named user color profile automatically forked whenever the user customizes colors
+/// starting from a built-in preset, keeping built-in presets strictly immutable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedColorPreset {
+    pub name: String,
+    pub accent: Accent,
+    #[serde(default)]
+    pub colors: ColorScheme,
+}
+
 /// Versioned shareable `.json` color preset bundle for export & import.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColorPresetFile {

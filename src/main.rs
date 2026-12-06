@@ -39,7 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size([1680., 860.])
         .with_min_inner_size([680., 460.])
         .with_visible(!start_hidden);
-    if let Some(icon) = ui_kit::macos::symbols::icon_data_from_bytes(APP_ICON_PNG, 256) {
+    // Only set a runtime window icon when running as a bare dev binary (`cargo run`).
+    // Packaged `.app` bundles must keep their native `CFBundleIconFile` (`Folira.icns`) so
+    // macOS Dock renders the exact squircle plate matching Finder.
+    if !ui_kit::macos::symbols::is_app_bundle()
+        && let Some(icon) = ui_kit::macos::symbols::icon_data_from_bytes(APP_ICON_PNG, 256)
+    {
         viewport = viewport.with_icon(icon);
     }
     let mut options = eframe::NativeOptions {
