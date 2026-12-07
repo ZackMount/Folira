@@ -134,7 +134,7 @@ impl Inbox {
             .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected)
     }
     pub(crate) fn select(&self, stop: &Receiver<()>) -> io::Result<Option<Batch>> {
-        crossbeam_channel::select! {recv(stop)->_stop=>Ok(None),recv(self.batches)->msg=>self.decode(msg.map_err(io::Error::other)?).map(Some).map_err(io::Error::other)}
+        crossbeam_channel::select! {recv(stop)->_=>Ok(None),recv(self.batches)->msg=>self.decode(msg.map_err(io::Error::other)?).map(Some).map_err(io::Error::other)}
     }
 }
 fn channel(root: PathBuf, wake: Option<WakeCallback>) -> (Sink, Inbox) {

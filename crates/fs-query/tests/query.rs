@@ -542,3 +542,136 @@ fn narrowing_reconsiders_journal_edits_and_reused_slots() -> Result<()> {
     assert!(!found.contains(&stale.0));
     Ok(())
 }
+
+fn build_large_path_index(mount: &str) -> Result<VolumeIndex> {
+    let vol = Volume {
+        id: VolumeId(1),
+        mount: mount.into(),
+        uuid: "u".into(),
+        name: "n".into(),
+    };
+    let dir_meta = |inode| Metadata {
+        inode,
+        flags: F::IS_DIR,
+        ..Metadata::default()
+    };
+    let file_meta = |inode| Metadata {
+        inode,
+        ..Metadata::default()
+    };
+    let mut idx = VolumeIndex::new(vol, dir_meta(1))?;
+    let src = idx.append_scanned(Id::ROOT, b"Src", dir_meta(2))?;
+    let deep = idx.append_scanned(src, b"Sub", dir_meta(3))?;
+    idx.append_scanned(Id::ROOT, b"main.rs", file_meta(4))?;
+    idx.append_scanned(src, b"main.rs", file_meta(5))?;
+    for i in 0..17_000u64 {
+        let parent = if i % 3 == 0 { deep } else { src };
+        let name = if i % 500 == 0 {
+            format!("Main_{i}.rs")
+        } else {
+            format!("file_{i}.txt")
+        };
+        idx.append_scanned(parent, name.as_bytes(), file_meta(100 + i))?;
+    }
+    idx.finish_build();
+    Ok(idx)
+}
+
+fn reference_path_match(idx: &VolumeIndex, id: Id, text: &str, buf: &mut Vec<u8>) -> bool {
+    match text {
+        "path:src/main" => {
+            idx.write_path(id, true, buf);
+            memchr::memmem::find(buf, b"src/main").is_some()
+        }
+        "path:src/" => {
+            idx.write_path(id, true, buf);
+            memchr::memmem::find(buf, b"src/").is_some()
+        }
+        "path:/main" => {
+            idx.write_path(id, true, buf);
+            memchr::memmem::find(buf, b"/main").is_some()
+        }
+        "path:sub" => {
+            idx.write_path(id, true, buf);
+            memchr::memmem::find(buf, b"sub").is_some()
+        }
+        "Src/Main*" => {
+            idx.write_path(id, false, buf);
+            let s = std::str::from_utf8(buf).unwrap();
+            s.contains("/Src/Main") && !s[s.find("/Src/Main").unwrap() + 9..].contains('/')
+        }
+        "parent:src" => {
+            id != Id::ROOT && {
+                idx.write_path(idx.parent(id), true, buf);
+                memchr::memmem::find(buf, b"src").is_some()
+            }
+        }
+        "parent:sub" => {
+            id != Id::ROOT && {
+                idx.write_path(idx.parent(id), true, buf);
+                memchr::memmem::find(buf, b"sub").is_some()
+            }
+        }
+        "path:src/sub/*main*" => {
+            idx.write_path(id, true, buf);
+            let s = std::str::from_utf8(buf).unwrap();
+            s.find("/src/sub/")
+                .is_some_and(|p| !s[p + 9..].contains('/') && s[p + 9..].contains("main"))
+        }
+        "path:src ext:rs" => {
+            idx.extension(idx.ext(id)) == b"rs" && {
+                idx.write_path(id, true, buf);
+                memchr::memmem::find(buf, b"src").is_some()
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn parallel_dir_path_plans_match_exhaustive_path_evaluation() -> Result<()> {
+    use fs_query::parser::{Options, parse_with};
+    let queries = [
+        ("path:src/main", false),
+        ("path:src/", false),
+        ("path:/main", false),
+        ("path:sub", false),
+        ("Src/Main*", true),
+        ("parent:src", false),
+        ("parent:sub", false),
+        ("path:src/sub/*main*", false),
+        ("path:src ext:rs", false),
+    ];
+    let g = Generation::default();
+    for mount in ["/", "/Volumes/Data"] {
+        let idx = build_large_path_index(mount)?;
+        for (text, case) in queries {
+            let q = parse_with(
+                text,
+                Options {
+                    case,
+                    ..Options::default()
+                },
+            )?;
+            let mut search = Search::default();
+            let Matches::Filtered(got) =
+                search.run(&idx, &q, SortColumn::Name, SortOrder::Asc, &g, g.next())?
+            else {
+                panic!("expected filtered for {text}");
+            };
+            let mut buf = Vec::new();
+            let mut expected: Vec<_> = idx
+                .ids()
+                .filter(|&id| reference_path_match(&idx, id, text, &mut buf))
+                .collect();
+            let mut got_sorted: Vec<_> = got.iter().copied().collect();
+            got_sorted.sort_by_key(|id| id.0);
+            expected.sort_by_key(|id| id.0);
+            assert_eq!(
+                got_sorted, expected,
+                "mismatch for mount={mount} query={text}"
+            );
+        }
+    }
+    Ok(())
+}

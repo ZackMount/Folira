@@ -1,6 +1,7 @@
 use crate::{
     glob::Glob,
     parser::{Expr, Field, Query, Target},
+    path_filter::{ParentDirPlan, PathDirPlan, PathScratch},
 };
 use fs_index::{
     EntryFlags, EntryId as Id, VolumeIndex as Index,
@@ -73,6 +74,8 @@ fn has_duplicate(expr: &Expr) -> bool {
         _ => false,
     }
 }
+const DIR_PLAN_THRESHOLD: usize = 16_384;
+
 enum Plan<'a> {
     All(Vec<Self>),
     Any(Vec<Self>),
@@ -82,38 +85,107 @@ enum Plan<'a> {
     Number(Field, i128, i128),
     Text(Target, Finder<'a>),
     Glob(Target, &'a Glob),
+    PathDir(PathDirPlan),
+    ParentDir(ParentDirPlan),
+    PathGlob {
+        target: Target,
+        glob: &'a Glob,
+        prefilter: PathDirPlan,
+    },
     Regex(&'a regex::bytes::Regex),
     Dup(FxHashSet<Id>),
 }
+#[derive(Clone, Copy)]
+struct CompileCtx<'a> {
+    index: &'a Index,
+    generation: &'a Generation,
+    ticket: u64,
+    scope: Option<&'a [Id]>,
+    candidates: usize,
+    allow_dir_table: bool,
+}
+
+impl CompileCtx<'_> {
+    fn use_dir_table(self) -> bool {
+        self.allow_dir_table && self.scope.is_none() && self.candidates >= DIR_PLAN_THRESHOLD
+    }
+    fn with_dir_table(self, allow_dir_table: bool) -> Self {
+        Self {
+            allow_dir_table,
+            ..self
+        }
+    }
+}
+
+fn compile_dup(ctx: CompileCtx<'_>, name: bool) -> Result<FxHashSet<Id>, Cancelled> {
+    let mut seen = rustc_hash::FxHashMap::default();
+    let mut dup = FxHashSet::default();
+    let count = ctx.scope.map_or_else(|| ctx.index.slots(), <[Id]>::len);
+    for i in 0..count {
+        let id = ctx.scope.map_or_else(|| Id(i as u32), |ids| ids[i]);
+        if !ctx.index.live(id) {
+            continue;
+        }
+        if i % 8192 == 0 {
+            ctx.generation.check(ctx.ticket)?;
+        }
+        if ctx.index.is_dir(id) {
+            continue;
+        }
+        let key = if name {
+            (ctx.index.lower(id), 0)
+        } else {
+            (&[][..], ctx.index.logical(id))
+        };
+        if let Some(other) = seen.insert(key, id) {
+            dup.extend([other, id]);
+        }
+    }
+    Ok(dup)
+}
+
 impl<'a> Plan<'a> {
     fn cost(&self) -> u8 {
         match self {
             Self::Flag(..) => 0,
             Self::Ext(_)
             | Self::Number(Field::Size | Field::Alloc | Field::Modified, ..)
-            | Self::Dup(_) => 1,
+            | Self::Dup(_)
+            | Self::ParentDir(_) => 1,
             Self::Text(Target::Name | Target::Case, _)
-            | Self::Glob(Target::Name | Target::Case, _) => 2,
+            | Self::Glob(Target::Name | Target::Case, _)
+            | Self::PathDir(_)
+            | Self::PathGlob { .. } => 2,
             Self::Not(x) => x.cost(),
             _ => 3,
         }
     }
-    fn compile(
-        e: &'a Expr,
-        known: Option<&Expr>,
-        index: &Index,
-        generation: &Generation,
-        ticket: u64,
-        scope: Option<&[Id]>,
-    ) -> Result<Self, Cancelled> {
-        let sub = |x| Self::compile(x, None, index, generation, ticket, scope);
+    fn compile(e: &'a Expr, known: Option<&Expr>, ctx: CompileCtx<'_>) -> Result<Self, Cancelled> {
+        let use_dir_table = ctx.use_dir_table();
         Ok(match e {
             Expr::All(xs) => {
                 // Only top-level conjuncts are guaranteed for every previous hit.
-                let mut plans = xs
+                let terms: Vec<_> = xs
                     .iter()
                     .filter(|term| !known.is_some_and(|old| implies(old, term)))
-                    .map(sub)
+                    .collect();
+                // Skip full-volume directory precomputation when a cheaper selective
+                // conjunct already narrows candidates before path checks run.
+                let has_selective = terms.iter().any(|term| {
+                    matches!(
+                        term,
+                        Expr::Ext(_)
+                            | Expr::Number(..)
+                            | Expr::Dup(_)
+                            | Expr::Text(Target::Name | Target::Case, _)
+                            | Expr::Glob(Target::Name | Target::Case, _)
+                            | Expr::Regex(_)
+                    )
+                });
+                let child_ctx = ctx.with_dir_table(ctx.allow_dir_table && !has_selective);
+                let mut plans = terms
+                    .into_iter()
+                    .map(|term| Self::compile(term, None, child_ctx))
                     .collect::<Result<Vec<_>, _>>()?;
                 if plans.len() == 1 {
                     return Ok(plans.remove(0));
@@ -121,51 +193,85 @@ impl<'a> Plan<'a> {
                 plans.sort_by_key(Self::cost);
                 Self::All(plans)
             }
-            Expr::Any(xs) => Self::Any(xs.iter().map(sub).collect::<Result<_, _>>()?),
-            Expr::Not(x) => Self::Not(Box::new(sub(x)?)),
+            Expr::Any(xs) => Self::Any(
+                xs.iter()
+                    .map(|x| Self::compile(x, None, ctx))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Expr::Not(x) => Self::Not(Box::new(Self::compile(x, None, ctx)?)),
             Expr::Dir(b) => Self::Flag(EntryFlags::IS_DIR, *b),
             Expr::Dataless => Self::Flag(EntryFlags::IS_DATALESS, true),
-            Expr::Ext(xs) => Self::Ext(xs.iter().filter_map(|s| index.extension_id(s)).collect()),
+            Expr::Ext(xs) => Self::Ext(
+                xs.iter()
+                    .filter_map(|s| ctx.index.extension_id(s))
+                    .collect(),
+            ),
             Expr::Number(f, low, high) => Self::Number(*f, *low, *high),
-            Expr::Text(k, b) => Self::Text(*k, Finder::new(b)),
-            Expr::Glob(k, g) => Self::Glob(*k, g),
-            Expr::Regex(s) => Self::Regex(&s.0),
-            Expr::Dup(name) => {
-                let mut seen = rustc_hash::FxHashMap::default();
-                let mut dup = FxHashSet::default();
-                let count = scope.map_or_else(|| index.slots(), <[Id]>::len);
-                for i in 0..count {
-                    let id = scope.map_or_else(|| Id(i as u32), |ids| ids[i]);
-                    if !index.live(id) {
-                        continue;
-                    }
-                    if i % 8192 == 0 {
-                        generation.check(ticket)?;
-                    }
-                    if index.is_dir(id) {
-                        continue;
-                    }
-                    let key = if *name {
-                        (index.lower(id), 0)
+            Expr::Text(k, b) => match k {
+                Target::Path | Target::CasePath if use_dir_table && !b.is_empty() => {
+                    Self::PathDir(PathDirPlan::build(
+                        ctx.index,
+                        *k != Target::CasePath,
+                        b,
+                        ctx.generation,
+                        ctx.ticket,
+                    )?)
+                }
+                Target::Parent if use_dir_table && !b.is_empty() => Self::ParentDir(
+                    ParentDirPlan::build_text(ctx.index, b, ctx.generation, ctx.ticket)?,
+                ),
+                _ => Self::Text(*k, Finder::new(b)),
+            },
+            Expr::Glob(k, g) => match k {
+                Target::Parent if use_dir_table => Self::ParentDir(ParentDirPlan::build_glob(
+                    ctx.index,
+                    g,
+                    ctx.generation,
+                    ctx.ticket,
+                )?),
+                Target::Path | Target::CasePath if use_dir_table => {
+                    if let Some(lit) = g.required_literal() {
+                        Self::PathGlob {
+                            target: *k,
+                            glob: g,
+                            prefilter: PathDirPlan::build(
+                                ctx.index,
+                                *k != Target::CasePath,
+                                &lit,
+                                ctx.generation,
+                                ctx.ticket,
+                            )?,
+                        }
                     } else {
-                        (&[][..], index.logical(id))
-                    };
-                    if let Some(other) = seen.insert(key, id) {
-                        dup.extend([other, id]);
+                        Self::Glob(*k, g)
                     }
                 }
-                Self::Dup(dup)
-            }
+                _ => Self::Glob(*k, g),
+            },
+            Expr::Regex(s) => Self::Regex(&s.0),
+            Expr::Dup(name) => Self::Dup(compile_dup(ctx, *name)?),
         })
     }
-    fn test(&self, index: &Index, id: Id, buf: &mut Vec<u8>, root: Option<Id>) -> bool {
+    fn test(&self, index: &Index, id: Id, scratch: &mut PathScratch, root: Option<Id>) -> bool {
         match self {
-            Self::All(xs) => xs.iter().all(|x| x.test(index, id, buf, root)),
-            Self::Any(xs) => xs.iter().any(|x| x.test(index, id, buf, root)),
-            Self::Not(x) => !x.test(index, id, buf, root),
+            Self::All(xs) => xs.iter().all(|x| x.test(index, id, scratch, root)),
+            Self::Any(xs) => xs.iter().any(|x| x.test(index, id, scratch, root)),
+            Self::Not(x) => !x.test(index, id, scratch, root),
             Self::Flag(f, b) => index.flags(id).contains(*f) == *b,
             Self::Ext(xs) => xs.contains(&index.ext(id)),
             Self::Dup(ids) => ids.contains(&id),
+            Self::PathDir(plan) => plan.matches(index, id),
+            Self::ParentDir(plan) => plan.matches(index, id),
+            Self::PathGlob {
+                target,
+                glob,
+                prefilter,
+            } => {
+                prefilter.matches(index, id)
+                    && scratch
+                        .target_bytes(index, id, *target, root)
+                        .is_some_and(|b| glob.matches_bytes(b))
+            }
             Self::Number(f, low, high) => {
                 let value = match f {
                     Field::Size => i128::from(index.logical(id)),
@@ -184,46 +290,14 @@ impl<'a> Plan<'a> {
                 (*low..=*high).contains(&value)
             }
             Self::Regex(r) => r.is_match(index.name(id)),
-            Self::Glob(k, g) => {
-                let bytes = target_bytes(index, id, *k, buf, root);
-                bytes.is_some_and(|b| g.matches_bytes(b))
-            }
-            Self::Text(k, f) => {
-                let bytes = target_bytes(index, id, *k, buf, root);
-                bytes.is_some_and(|b| f.find(b).is_some())
-            }
+            Self::Glob(k, g) => scratch
+                .target_bytes(index, id, *k, root)
+                .is_some_and(|b| g.matches_bytes(b)),
+            Self::Text(k, f) => scratch
+                .target_bytes(index, id, *k, root)
+                .is_some_and(|b| f.find(b).is_some()),
         }
     }
-}
-
-fn target_bytes<'a>(
-    index: &'a Index,
-    id: Id,
-    target: Target,
-    buf: &'a mut Vec<u8>,
-    root: Option<Id>,
-) -> Option<&'a [u8]> {
-    Some(match target {
-        Target::Name => index.lower(id),
-        Target::Case => index.name(id),
-        Target::Path | Target::CasePath | Target::Parent => {
-            let fold = target != Target::CasePath;
-            let p = if target == Target::Parent {
-                if id == Id::ROOT {
-                    return None;
-                }
-                index.parent(id)
-            } else {
-                id
-            };
-            if let Some(root) = root {
-                relative_path(index, root, p, fold, buf);
-            } else {
-                index.write_path(p, fold, buf);
-            }
-            buf.as_slice()
-        }
-    })
 }
 impl Search {
     /// # Errors
@@ -260,28 +334,32 @@ impl Search {
             });
         let prior = self.previous.as_ref().filter(|_| dirty.is_some());
         let changed: FxHashSet<_> = dirty.iter().flatten().copied().collect();
+        let ordered =
+            changed.is_empty() && prior.is_some_and(|old| old.column == col && old.order == order);
+        let prior_ids = prior.map(|old| &old.ids);
+        let len = prior_ids.map_or_else(|| index.slots(), |xs| xs.len());
         let plan = Plan::compile(
             &query.0,
             prior.map(|old| &old.query.0),
-            index,
-            generation,
-            ticket,
-            None,
+            CompileCtx {
+                index,
+                generation,
+                ticket,
+                scope: None,
+                candidates: len,
+                allow_dir_table: true,
+            },
         )?;
-        let ordered =
-            changed.is_empty() && prior.is_some_and(|old| old.column == col && old.order == order);
-        let prior = prior.map(|old| &old.ids);
-        let len = prior.map_or_else(|| index.slots(), |xs| xs.len());
         let chunks: Vec<Vec<Id>> = (0..len.div_ceil(8192))
             .into_par_iter()
-            .map_init(Vec::new, |buf, block| {
+            .map_init(PathScratch::default, |scratch, block| {
                 generation.check(ticket)?;
                 let mut out = Vec::new();
                 for i in block * 8192..len.min((block + 1) * 8192) {
-                    let id = prior.map_or_else(|| Id(i as u32), |xs| xs[i]);
+                    let id = prior_ids.map_or_else(|| Id(i as u32), |xs| xs[i]);
                     if !changed.contains(&id)
-                        && (prior.is_some() || index.live(id))
-                        && plan.test(index, id, buf, None)
+                        && (prior_ids.is_some() || index.live(id))
+                        && plan.test(index, id, scratch, None)
                     {
                         out.push(id);
                     }
@@ -294,13 +372,24 @@ impl Search {
             ids.extend_from_slice(&chunk);
         }
         if !changed.is_empty() {
-            let updated = Plan::compile(&query.0, None, index, generation, ticket, None)?;
-            let mut path = Vec::new();
+            let updated = Plan::compile(
+                &query.0,
+                None,
+                CompileCtx {
+                    index,
+                    generation,
+                    ticket,
+                    scope: None,
+                    candidates: changed.len(),
+                    allow_dir_table: false,
+                },
+            )?;
+            let mut scratch = PathScratch::default();
             ids.extend(
                 changed
                     .iter()
                     .copied()
-                    .filter(|&id| index.live(id) && updated.test(index, id, &mut path, None)),
+                    .filter(|&id| index.live(id) && updated.test(index, id, &mut scratch, None)),
             );
         }
         generation.check(ticket)?;
@@ -370,15 +459,26 @@ pub fn subtree(
             }
         }
     }
-    let plan = Plan::compile(&query.0, None, index, generation, 0, Some(&ids))?;
+    let plan = Plan::compile(
+        &query.0,
+        None,
+        CompileCtx {
+            index,
+            generation,
+            ticket: 0,
+            scope: Some(&ids),
+            candidates: ids.len(),
+            allow_dir_table: false,
+        },
+    )?;
     let chunks: Vec<Vec<Id>> = ids
         .par_chunks(8192)
-        .map_init(Vec::new, |buf, chunk| {
+        .map_init(PathScratch::default, |scratch, chunk| {
             generation.check(0)?;
             Ok(chunk
                 .iter()
                 .copied()
-                .filter(|&id| plan.test(index, id, buf, Some(root)))
+                .filter(|&id| plan.test(index, id, scratch, Some(root)))
                 .collect())
         })
         .collect::<Result<_, Cancelled>>()?;

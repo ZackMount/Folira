@@ -450,6 +450,59 @@ fn random_edits_match_cold_order_for_every_column() -> Result<()> {
 }
 
 #[test]
+fn multi_block_v2_snapshot_roundtrip() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let dir = v.insert(Id::ROOT, b"MixedRoot", item(2, F::IS_DIR))?;
+    for i in 3..70_000u64 {
+        let name = if i % 2 == 0 {
+            format!("File-{i:06}.TXT")
+        } else {
+            format!("item-{i:06}.bin")
+        };
+        let meta = Metadata {
+            logical: if i % 10_000 == 0 { 1 << 40 } else { i * 17 },
+            allocated: if i % 15_000 == 0 {
+                u64::from(u32::MAX) * 512
+            } else {
+                4096
+            },
+            modified: i.cast_signed() * 3 - 100,
+            created: if i == 5 { -500 } else { i.cast_signed() },
+            ..item(i * 13, F::empty())
+        };
+        v.append_scanned(dir, name.as_bytes(), meta)?;
+    }
+    v.finish_build();
+    v.remove(Id(100));
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("multi.idx");
+    v.save(&path)?;
+    let loaded = VolumeIndex::load(volume(), &path)?;
+    assert_eq!(loaded.slots(), v.slots());
+    assert_eq!(loaded.count(), v.count());
+    assert_eq!(loaded.totals(Id::ROOT), v.totals(Id::ROOT));
+    assert_eq!(loaded.extension_stats(), v.extension_stats());
+    for i in (0..v.slots()).step_by(97) {
+        let id = Id(i as u32);
+        assert_eq!(loaded.live(id), v.live(id));
+        if v.live(id) {
+            assert_eq!(loaded.parent(id), v.parent(id));
+            assert_eq!(loaded.name(id), v.name(id));
+            assert_eq!(loaded.metadata(id), v.metadata(id));
+        }
+    }
+    let wrong = Volume {
+        uuid: "other".into(),
+        ..volume()
+    };
+    assert!(matches!(
+        VolumeIndex::load(wrong, &path),
+        Err(SnapshotError::WrongVolume)
+    ));
+    Ok(())
+}
+
+#[test]
 fn cancellation_leaves_cold_cache_unpublished() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
@@ -473,6 +526,30 @@ fn cancellation_leaves_cold_cache_unpublished() -> Result<()> {
         );
         assert!(v.cached(col, Order::Asc).is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn single_link_promoted_to_multilink_via_update_and_insert() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    // Case A: single file updated to MULTILINK first, then second link inserted.
+    let first = v.insert(Id::ROOT, b"first.bin", item(10, F::empty()))?;
+    v.update(first, item(10, F::MULTILINK));
+    let second = v.insert(Id::ROOT, b"second.bin", item(10, F::MULTILINK))?;
+    assert_eq!(v.allocated(first), 4096);
+    assert_eq!(v.allocated(second), 0);
+    v.remove(first);
+    assert_eq!(v.allocated(second), 4096);
+
+    // Case B: single file NOT updated first; second link inserted directly finds original.
+    let orig = v.insert(Id::ROOT, b"orig.bin", item(20, F::empty()))?;
+    let alias = v.insert(Id::ROOT, b"alias.bin", item(20, F::MULTILINK))?;
+    assert!(v.flags(orig).contains(F::MULTILINK));
+    assert_eq!(v.allocated(orig), 4096);
+    assert_eq!(v.allocated(alias), 0);
+    v.remove(orig);
+    assert_eq!(v.allocated(alias), 4096);
+    check(&v);
     Ok(())
 }
 
@@ -537,5 +614,93 @@ fn full_path_walk_merges_folded_sibling_subtrees() -> Result<()> {
         v.sorted(Col::Path, Order::Asc).shared().as_slice(),
         expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+#[test]
+fn legacy_v1_snapshot_loads_and_upgrades_to_v2() -> Result<()> {
+    let vol = volume();
+    let mut raw = Vec::new();
+    let push_word = |dst: &mut Vec<u8>, n: usize| dst.extend_from_slice(&(n as u64).to_le_bytes());
+    let push_col = |dst: &mut Vec<u8>, len: usize, bytes: &[u8]| {
+        push_word(dst, len);
+        dst.extend_from_slice(bytes);
+        dst.resize(dst.len() + bytes.len().wrapping_neg() % 8, 0);
+    };
+    // 64-byte AEFS0001 v1 header (digest filled after payload).
+    raw.extend_from_slice(b"AEFS0001");
+    raw.extend_from_slice(&1u64.to_le_bytes()); // version = 1
+    raw.extend_from_slice(&42u64.to_le_bytes()); // last_fsevent_id
+    raw.extend_from_slice(&2u64.to_le_bytes()); // slots = 2 (ROOT + 1 file)
+    raw.extend_from_slice(&[0u8; 32]); // digest placeholder
+    push_word(&mut raw, 2); // ext count: "", "txt"
+    push_col(&mut raw, vol.uuid.len(), vol.uuid.as_bytes());
+    let mount_b = vol.mount.as_os_str().as_encoded_bytes();
+    push_col(&mut raw, mount_b.len(), mount_b);
+    push_col(&mut raw, 0, b"");
+    push_col(&mut raw, 3, b"txt");
+    // lower: "测试" (6 bytes) + "a.txt" (5 bytes)
+    let lower = "测试a.txt".as_bytes();
+    push_col(&mut raw, lower.len(), lower);
+    // originals: "A.TXT" (5 bytes)
+    push_col(&mut raw, 5, b"A.TXT");
+    // 1 exception: id=1 -> offset=0, len=5, ext=1
+    push_word(&mut raw, 1);
+    push_word(&mut raw, 1);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&5u16.to_le_bytes());
+    raw.extend_from_slice(&1u16.to_le_bytes());
+    // parent: [NONE, ROOT]
+    let parents = [u32::MAX, 0u32];
+    push_col(&mut raw, 2, bytemuck::cast_slice(&parents));
+    // spans: (0, 6, 0), (6, 5, 1)
+    let mut spans = Vec::new();
+    for (off, len, ext) in [(0u32, 6u16, 0u16), (6, 5, 1)] {
+        spans.extend_from_slice(&off.to_le_bytes());
+        spans.extend_from_slice(&len.to_le_bytes());
+        spans.extend_from_slice(&ext.to_le_bytes());
+    }
+    push_col(&mut raw, 2, &spans);
+    // flags: [IS_DIR, empty]
+    let flags = [F::IS_DIR.bits(), 0u16];
+    push_col(&mut raw, 2, bytemuck::cast_slice(&flags));
+    // logical & allocated (u64 each in v1)
+    let logical = [123u64, 123u64];
+    push_col(&mut raw, 2, bytemuck::cast_slice(&logical));
+    let alloc = [4096u64, 4096u64];
+    push_col(&mut raw, 2, bytemuck::cast_slice(&alloc));
+    // modified & created (compact u32 + 0 wide)
+    let ts = [100u32, 200u32];
+    push_col(&mut raw, 2, bytemuck::cast_slice(&ts));
+    push_word(&mut raw, 0);
+    push_col(&mut raw, 2, bytemuck::cast_slice(&ts));
+    push_word(&mut raw, 0);
+    // inodes
+    let inodes = [1u64, 2u64];
+    push_col(&mut raw, 2, bytemuck::cast_slice(&inodes));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&raw[..32]);
+    hasher.update(&raw[64..]);
+    raw[32..64].copy_from_slice(hasher.finalize().as_bytes());
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.idx");
+    fs::write(&path, &raw)?;
+    let loaded = VolumeIndex::load(vol.clone(), &path)?;
+    assert_eq!(loaded.last_fsevent_id, 42);
+    assert_eq!(loaded.count(), 2);
+    assert_eq!(loaded.name(Id(1)), b"A.TXT");
+    assert_eq!(loaded.logical(Id(1)), 123);
+    assert_eq!(loaded.allocated(Id(1)), 4096);
+    check(&loaded);
+
+    // Saving upgrades in-place to v2 and round-trips identically.
+    loaded.save(&path)?;
+    let v2_bytes = fs::read(&path)?;
+    assert_eq!(u32::from_le_bytes(v2_bytes[8..12].try_into().unwrap()), 2);
+    let upgraded = VolumeIndex::load(vol, &path)?;
+    assert_eq!(upgraded.name(Id(1)), b"A.TXT");
+    assert_eq!(upgraded.metadata(Id(1)), loaded.metadata(Id(1)));
+    check(&upgraded);
     Ok(())
 }
