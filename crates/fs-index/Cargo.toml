@@ -16,5 +16,6 @@ blake3={version="1",features=["rayon"]}
 bytemuck={version="1",features=["derive"]}
 radsort="0.1"
 thiserror="2"
+zstd = { version = "0.13", default-features = false }
 [dev-dependencies]
 tempfile.workspace=true

@@ -1,4 +1,5 @@
 use super::{Dir, EntryId as Id, F, Metadata, Totals, VolumeIndex};
+use rayon::prelude::*;
 use std::io;
 fn adjust<T: std::ops::AddAssign + std::ops::SubAssign>(dst: &mut T, x: T, add: bool) {
     if add { *dst += x } else { *dst -= x }
@@ -201,12 +202,22 @@ impl VolumeIndex {
                 },
             );
         }
-        let owner = if meta.flags.contains(F::MULTILINK) {
+        let mut owner = if !dir && meta.flags.contains(F::MULTILINK) {
             self.links(n)
                 .find(|&x| !self.flags(x).intersects(F::IS_DIR | F::IS_HARDLINK_DUP))
         } else {
             None
         };
+        if owner.is_none()
+            && incremental
+            && !dir
+            && meta.flags.contains(F::MULTILINK)
+            && let Some(first) = self.find_single_link(n)
+        {
+            self.c.flags[first.i()] |= F::MULTILINK.bits();
+            self.register(first);
+            owner = Some(first);
+        }
         let dup = owner.is_some();
         if let Some(first) = owner {
             self.c.flags[first.i()] |= F::MULTILINK.bits();
@@ -220,7 +231,7 @@ impl VolumeIndex {
         };
         self.c.allocated.set(n, allocated);
         self.attach(n, p);
-        if !dir {
+        if !dir && meta.flags.contains(F::MULTILINK) {
             self.register(n);
         }
 
@@ -250,9 +261,20 @@ impl VolumeIndex {
         c.created.compact.reserve_exact(entries);
         c.inode.reserve_exact(entries);
         self.names.lower.reserve_exact(name_bytes);
-        self.inodes.reserve(entries, |id| {
-            super::hash_inode(c.inode[id.i()], c.flags[id.i()])
-        });
+    }
+    fn find_single_link(&self, target: Id) -> Option<Id> {
+        let inode = self.c.inode[target.i()];
+        let dev = self.flags(target) & F::DATA_DEVICE;
+        let excluded = (F::TOMBSTONE | F::IS_DIR | F::MULTILINK).bits();
+        (0..self.slots())
+            .into_par_iter()
+            .find_any(|&i| {
+                i != target.i()
+                    && self.c.inode[i] == inode
+                    && self.c.flags[i] & excluded == 0
+                    && (F::from_bits_retain(self.c.flags[i]) & F::DATA_DEVICE) == dev
+            })
+            .map(|i| Id(i as u32))
     }
     /// Parent IDs refer to preceding rows, with the root at zero.
     /// # Errors
@@ -371,19 +393,22 @@ impl VolumeIndex {
     }
     /// Refresh an existing inode. Replacement and type changes use remove/insert.
     pub fn update(&mut self, n: Id, m: Metadata) {
+        let was_multilink = !self.is_dir(n) && self.flags(n).contains(F::MULTILINK);
         let linked = (self.flags(n) | m.flags).contains(F::MULTILINK) && !self.is_dir(n);
         let links = if linked {
             self.links(n).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        let multi = links.len() > 1 || m.flags.contains(F::MULTILINK);
+        let multi = links.len() > 1
+            || m.flags.contains(F::MULTILINK)
+            || (!was_multilink && !links.is_empty());
         let mut logical = false;
         let mut allocated = false;
         let mut modified = false;
         let mut dataless = false;
         let mut changed = false;
-        for x in links.into_iter().chain((!linked).then_some(n)) {
+        for x in links.into_iter().chain((!was_multilink).then_some(n)) {
             let before = self.metadata(x);
             let i = x.i();
             let dup = self.flags(x) & F::IS_HARDLINK_DUP;
@@ -412,6 +437,9 @@ impl VolumeIndex {
             self.set_name_flags(x, m.flags.contains(F::IS_HIDDEN));
             dataless |= (before.flags ^ self.flags(x)).contains(F::IS_DATALESS);
             changed |= before != self.metadata(x);
+        }
+        if !self.is_dir(n) && !was_multilink && self.flags(n).contains(F::MULTILINK) {
+            self.register(n);
         }
         if changed {
             let next = self.generation + 1;
@@ -455,7 +483,7 @@ impl VolumeIndex {
         }
         let nodes = self.subtree(n);
         for &x in &nodes {
-            if self.is_dir(x) {
+            if self.is_dir(x) || !self.flags(x).contains(F::MULTILINK) {
                 continue;
             }
             let hash = self.inode_hash(x);
@@ -463,7 +491,7 @@ impl VolumeIndex {
                 .find_entry(hash, |&y| x == y)
                 .expect("registered inode")
                 .remove();
-            if self.flags(x).contains(F::MULTILINK) && !self.flags(x).contains(F::IS_HARDLINK_DUP) {
+            if !self.flags(x).contains(F::IS_HARDLINK_DUP) {
                 let next = self.links(x).next();
                 if let Some(y) = next {
                     self.propagate(y, false);

@@ -50,6 +50,17 @@ impl Originals {
         self.count += 1;
         None
     }
+    pub fn insert_sorted(&mut self, id: EntryId, span: Span) {
+        let page = id.i() / PAGE;
+        if self.pages.len() <= page {
+            self.pages.resize_with(page + 1, || None);
+        }
+        let page = self.pages[page].get_or_insert_with(Box::default);
+        let bit = 1u64 << (id.i() % PAGE);
+        page.slots.push(span);
+        page.used |= bit;
+        self.count += 1;
+    }
     fn remove(&mut self, id: EntryId) -> Option<Span> {
         let slot = self.pages.get_mut(id.i() / PAGE)?;
         let page = slot.as_mut()?;
