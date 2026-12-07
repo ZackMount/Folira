@@ -95,6 +95,7 @@
   "dim": "弱化非焦點面板",
   "loop_border": "旋轉焦點漸層",
   "speed": "動畫速度",
+  "enter_scale": "淡入淡出縮放",
   "reduce": "減少動態效果",
   "aurora": "極光",
   "mauve": "淡紫",
@@ -354,6 +355,7 @@
   "general_startup": "啟動與常駐",
   "launch_at_login": "登入時自動啟動",
   "show_in_dock": "在 Dock 中顯示圖示",
+  "hide_dock_on_close": "關閉視窗後隱藏 Dock 圖示",
   "general_language_updates": "語言與更新",
   "auto_check_updates": "自動檢查更新",
   "general_navigation": "鍵盤與滑鼠",
@@ -361,6 +363,9 @@
   "search_enter_focus": "進入列表",
   "search_enter_open": "開啟首項",
   "middle_click_file": "滑鼠中鍵點擊檔案",
+  "drag_behavior": "左鍵拖動",
+  "drag_marquee_select": "框選 (Ctrl 拖曳)",
+  "drag_files": "拖曳 (Ctrl 框選)",
   "auto_select_first": "自動選取首筆結果",
   "disk_back": "返回",
   "disk_forward": "前進",
@@ -388,5 +393,9 @@
   "jump_top": "跳到列表頂部",
   "jump_bottom": "跳到列表底部",
   "expand_subtree": "展開 / 收合整個子樹",
-  "focus_event_filter": "聚焦事件篩選框"
+  "focus_event_filter": "聚焦事件篩選框",
+  "exclusions": "排除目錄",
+  "exclusions_pending": "排除目錄已變更，套用後將重新掃描更新索引。",
+  "exclusions_apply": "套用並重掃",
+  "exclusions_choose_folder": "選擇資料夾…"
 }

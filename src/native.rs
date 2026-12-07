@@ -162,7 +162,7 @@ impl Native {
                 } else {
                     if command == Command::Deep {
                         macos::summon_open(crate::NAME);
-                    } else if command != Command::Quit {
+                    } else if !matches!(command, Command::Quit | Command::Hide) {
                         macos::reveal_if_hidden();
                     }
                     if tx.send(command).is_err() {

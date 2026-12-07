@@ -31,7 +31,9 @@ struct Encoder<'a> {
 }
 impl Encoder<'_> {
     fn bytes(&mut self, b: &[u8]) -> io::Result<()> {
-        self.hash.update_rayon(b);
+        // Checkpoints run even when every viewport is occluded.
+        // Keep hashing on the writer so idle query threads stay parked.
+        self.hash.update(b);
         self.file.write_all(b)
     }
     fn word(&mut self, n: usize) -> io::Result<()> {
@@ -43,28 +45,7 @@ impl Encoder<'_> {
         self.bytes(bytes)?;
         self.bytes(&[0; 7][..bytes.len().wrapping_neg() % 8])
     }
-    // AEFS0001 stores both sizes as u64. Use large contiguous hash/write
-    // batches while keeping expansion independent of the volume size.
-    fn sizes<const UNIT: u64>(
-        &mut self,
-        values: &super::Packed<UNIT>,
-        buf: &mut [u64],
-    ) -> io::Result<()> {
-        self.word(values.compact.len())?;
-        for (page, words) in values.compact.chunks(buf.len()).enumerate() {
-            let start = page * buf.len();
-            for (i, &value) in words.iter().enumerate() {
-                buf[i] = if value == u32::MAX {
-                    values.wide[&Id((start + i) as u32)]
-                } else {
-                    u64::from(value) * UNIT
-                };
-            }
-            self.bytes(bytemuck::cast_slice(&buf[..words.len()]))?;
-        }
-        Ok(())
-    }
-    fn seconds(&mut self, t: &super::Packed<1>) -> io::Result<()> {
+    fn packed<const UNIT: u64>(&mut self, t: &super::Packed<UNIT>) -> io::Result<()> {
         self.column(&t.compact)?;
         self.word(t.wide.len())?;
         for (id, value) in &t.wide {
@@ -135,7 +116,7 @@ impl Decoder {
         }
         Ok(result)
     }
-    fn seconds(&mut self, n: usize) -> Result<super::Packed<1>> {
+    fn packed<const UNIT: u64>(&mut self, n: usize) -> Result<super::Packed<UNIT>> {
         let compact = self.fixed(n)?;
         let count = self.word()?;
         if compact.iter().filter(|&&x| x == u32::MAX).count() != count {
@@ -153,35 +134,67 @@ impl Decoder {
         Ok(super::Packed { compact, wide })
     }
 }
-impl VolumeIndex {
+pub struct SnapshotFile {
+    file: fs::File,
+    temporary: PathBuf,
+    target: PathBuf,
+}
+impl SnapshotFile {
     /// # Errors
-    /// Propagates write, sync and atomic replacement failures.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Reports failure to create a private temporary snapshot beside the target.
+    pub fn create(path: &Path) -> Result<Self> {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_added_extension(format!("{}.{}.tmp", std::process::id(), serial));
+        let temporary = path.with_added_extension(format!("{}.{}.tmp", std::process::id(), serial));
         let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&tmp)?;
-        if let Err(error) = self
-            .encode(&file)
-            .and_then(|()| file.sync_data())
-            .and_then(|()| fs::rename(&tmp, path))
+            .open(&temporary)?;
+        Ok(Self {
+            file,
+            temporary,
+            target: path.to_owned(),
+        })
+    }
+    /// # Errors
+    /// Reports durability or atomic replacement failure.
+    pub fn commit(self) -> Result<()> {
+        self.file.sync_data()?;
+        fs::rename(&self.temporary, &self.target)?;
+        Ok(())
+    }
+}
+impl Drop for SnapshotFile {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_file(&self.temporary)
+            && e.kind() != io::ErrorKind::NotFound
         {
-            fs::remove_file(tmp)?;
-            return Err(error.into());
+            eprintln!("snapshot temporary file {}: {e}", self.temporary.display());
         }
+    }
+}
+impl VolumeIndex {
+    /// # Errors
+    /// Propagates write, sync and atomic replacement failures.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let snapshot = SnapshotFile::create(path)?;
+        self.encode_snapshot(&snapshot)?;
+        snapshot.commit()
+    }
+    /// # Errors
+    /// Propagates encoding and write failures. Durability is a separate phase.
+    pub fn encode_snapshot(&self, snapshot: &SnapshotFile) -> Result<()> {
+        self.encode(&snapshot.file)?;
         Ok(())
     }
     fn encode(&self, file: &fs::File) -> io::Result<()> {
         let mut out = Encoder {
-            file: BufWriter::new(file),
+            file: BufWriter::with_capacity(512 * 1024, file),
             hash: blake3::Hasher::new(),
         };
-        out.bytes(b"AEFS0001")?;
-        out.word(1)?;
+        out.bytes(b"AEFS0002")?;
+        out.word(2)?;
         out.bytes(&self.last_fsevent_id.to_le_bytes())?;
         out.word(self.slots())?;
         out.file.write_all(&[0; 32])?;
@@ -196,20 +209,25 @@ impl VolumeIndex {
         out.column(&self.names.lower)?;
         out.column(&self.names.originals)?;
         out.word(self.names.exceptions.len())?;
+        let mut block = Vec::with_capacity(64 * 1024);
         for (id, span) in self.names.exceptions.iter() {
-            out.word(id.i())?;
-            out.bytes(bytemuck::bytes_of(span))?;
+            block.extend_from_slice(&u64::from(id.0).to_le_bytes());
+            block.extend_from_slice(bytemuck::bytes_of(span));
+            if block.len() == block.capacity() {
+                out.bytes(&block)?;
+                block.clear();
+            }
         }
+        out.bytes(&block)?;
         let c = &self.c;
         out.column(&c.parent)?;
         out.column(&c.span)?;
         out.column(&c.flags)?;
 
-        let mut chunk = vec![0u64; SIZE_CHUNK.min(self.slots())];
-        out.sizes(&c.logical, &mut chunk)?;
-        out.sizes(&c.allocated, &mut chunk)?;
-        out.seconds(&c.modified)?;
-        out.seconds(&c.created)?;
+        out.packed(&c.logical)?;
+        out.packed(&c.allocated)?;
+        out.packed(&c.modified)?;
+        out.packed(&c.created)?;
         out.column(&c.inode)?;
         out.file.seek(SeekFrom::Start(32))?;
         out.file.write_all(out.hash.finalize().as_bytes())?;
@@ -222,18 +240,17 @@ impl VolumeIndex {
         let remaining = file.metadata()?.len().checked_sub(64).ok_or(Corrupted)?;
         let mut header = [0; 64];
         file.read_exact(&mut header)?;
-        if &header[..8] != b"AEFS0001" {
-            return Err(Corrupted);
-        }
         let version = bytemuck::pod_read_unaligned(&header[8..12]);
-        if version != 1 {
-            return Err(SnapshotError::VersionMismatch(version));
+        match (&header[..8], version) {
+            (b"AEFS0001", 1) | (b"AEFS0002", 2) => (),
+            (b"AEFS0001" | b"AEFS0002", _) => return Err(SnapshotError::VersionMismatch(version)),
+            _ => return Err(Corrupted),
         }
         if header[12..16] != [0; 4] || header[28..32] != [0; 4] {
             return Err(Corrupted);
         }
         let mut input = Decoder {
-            file: BufReader::new(file),
+            file: BufReader::with_capacity(512 * 1024, file),
             remaining,
             hash: blake3::Hasher::new(),
         };
@@ -259,26 +276,41 @@ impl VolumeIndex {
         }
         index.names.lower = input.column()?;
         index.names.originals = input.column()?;
-        for _ in 0..input.word()? {
-            let id = input.id(n)?;
-            let mut bytes = [0; 8];
-            input.bytes(&mut bytes)?;
-            let span: Span = bytemuck::pod_read_unaligned(&bytes);
-            if span.len == 0
-                || span.range().end > index.names.originals.len()
-                || index.names.exceptions.insert(id, span).is_some()
-            {
-                return Err(Corrupted);
+        let exceptions = input.word()?;
+        if exceptions > n || exceptions as u64 > input.remaining / 16 {
+            return Err(Corrupted);
+        }
+        let mut block = vec![0; (exceptions.min(4096)) * 16];
+        let mut left = exceptions;
+        while left != 0 {
+            let size = left.min(4096) * 16;
+            input.bytes(&mut block[..size])?;
+            for pair in block[..size].as_chunks::<16>().0 {
+                let id = bytemuck::pod_read_unaligned::<u64>(&pair[..8]);
+                let span: Span = bytemuck::pod_read_unaligned(&pair[8..]);
+                if id >= n as u64
+                    || span.len == 0
+                    || span.range().end > index.names.originals.len()
+                    || index.names.exceptions.insert(Id(id as u32), span).is_some()
+                {
+                    return Err(Corrupted);
+                }
             }
+            left -= size / 16;
         }
         let c = &mut index.c;
         c.parent = input.fixed(n)?;
         c.span = input.fixed(n)?;
         c.flags = input.fixed(n)?;
-        c.logical = input.sizes(n)?;
-        c.allocated = input.sizes(n)?;
-        c.modified = input.seconds(n)?;
-        c.created = input.seconds(n)?;
+        if version == 1 {
+            c.logical = input.sizes(n)?;
+            c.allocated = input.sizes(n)?;
+        } else {
+            c.logical = input.packed(n)?;
+            c.allocated = input.packed(n)?;
+        }
+        c.modified = input.packed(n)?;
+        c.created = input.packed(n)?;
         c.inode = input.fixed(n)?;
         if input.remaining != 0
             || input.hash.finalize().as_bytes() != &header[32..]
@@ -303,16 +335,25 @@ impl VolumeIndex {
         let parents = &self.c.parent;
         let next = &mut self.c.next;
         let dirs = &mut self.dirs;
+        dirs.reserve(
+            n,
+            flags.iter().filter(|&&f| f & F::IS_DIR.bits() != 0).count(),
+        );
         let (inodes, tree) = rayon::join(
             || {
                 let files = flags
                     .iter()
-                    .filter(|&&bits| bits & (F::TOMBSTONE | F::IS_DIR).bits() == 0)
+                    .filter(|&&bits| {
+                        bits & (F::TOMBSTONE | F::IS_DIR | F::MULTILINK).bits()
+                            == F::MULTILINK.bits()
+                    })
                     .count();
                 let mut table = hashbrown::HashTable::with_capacity(files);
                 let hash = |id: Id| super::hash_inode(inode[id.i()], flags[id.i()]);
                 for (i, &bits) in flags.iter().enumerate() {
-                    if bits & (F::TOMBSTONE | F::IS_DIR).bits() == 0 {
+                    if bits & (F::TOMBSTONE | F::IS_DIR | F::MULTILINK).bits()
+                        == F::MULTILINK.bits()
+                    {
                         let id = Id(i as u32);
                         table.insert_unique(hash(id), id, |x| hash(*x));
                     }
@@ -342,7 +383,6 @@ impl VolumeIndex {
                                 upper: [0; 2],
                                 first: Id::NONE,
                                 direct: 0,
-                                lookup: None,
                                 files: 0,
                                 dirs: 0,
                             },
@@ -353,7 +393,7 @@ impl VolumeIndex {
                     if flags[i] & F::TOMBSTONE.bits() != 0 {
                         continue;
                     }
-                    let dir = dirs.get_mut(&parents[i]).ok_or(Corrupted)?;
+                    let dir = dirs.get_mut(parents[i]).ok_or(Corrupted)?;
                     next[i] = std::mem::replace(&mut dir.first, Id(i as u32));
                     dir.direct += 1;
                 }
@@ -365,7 +405,7 @@ impl VolumeIndex {
         let wide: Vec<_> = self
             .dirs
             .iter()
-            .filter_map(|(&id, d)| (d.direct >= super::LOOKUP_THRESHOLD).then_some(id))
+            .filter_map(|(id, d)| (d.direct >= super::LOOKUP_THRESHOLD).then_some(id))
             .collect();
         for id in wide {
             self.build_lookup(id);

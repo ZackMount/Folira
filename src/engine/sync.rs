@@ -122,6 +122,7 @@ fn joined(job: JoinHandle<io::Result<()>>) -> Result<()> {
 struct Delta {
     search: bool,
     disk: bool,
+    volumes: bool,
     changed: u64,
 }
 impl Worker {
@@ -130,6 +131,11 @@ impl Worker {
     pub(super) fn stop(mut self) -> Result<()> {
         let mut failures = vec![];
         for (id, mut volume) in std::mem::take(&mut self.activity.volumes) {
+            self.log.debug(|| {
+                let stats = volume.inbox.stats();
+                json!({"event":"journal_summary","volume":id.0,"overflows":stats.overflows,
+                       "callbacks":stats.callbacks,"max_callback_us":stats.longest_us})
+            });
             if volume.settled() {
                 if let Err(e) = self.checkpoint(id, "shutdown") {
                     failures.push(e.to_string());
@@ -138,9 +144,17 @@ impl Worker {
                 self.activity.cancel(id, &mut volume);
             }
         }
-        for (_, job) in self.activity.retiring {
-            if let Err(e) = joined(job) {
-                failures.push(e.to_string());
+        // Cancellation closes the scan pipe. A syscall already in the kernel
+        // can outlive it (for example, a macOS data-access prompt on open).
+        // Detached repair threads only read the filesystem and cannot publish.
+        for (id, job) in self.activity.retiring {
+            if job.is_finished() {
+                if let Err(e) = joined(job) {
+                    failures.push(e.to_string());
+                }
+            } else {
+                self.log
+                    .info(|| json!({"event":"repair_cancelled_on_exit","volume":id.0}));
             }
         }
         anyhow::ensure!(failures.is_empty(), "{}", failures.join(", "));
@@ -148,15 +162,24 @@ impl Worker {
     }
     pub(super) fn checkpoint(&self, id: VolumeId, reason: &str) -> Result<()> {
         let start = Instant::now();
-        let catalog = self.catalog.read().expect("catalog");
-        let loaded = &catalog.volumes[&id];
-        let c = &loaded.coordinator;
-        if c.state == State::NeedsRescan || c.index.last_fsevent_id == 0 {
-            return Ok(());
-        }
-        let cursor = c.index.last_fsevent_id;
-        let result = c.checkpoint_available(&loaded.cache);
-        drop(catalog);
+        let cache = {
+            let catalog = self.catalog.read().expect("catalog");
+            let loaded = &catalog.volumes[&id];
+            if loaded.coordinator.state == State::NeedsRescan || loaded.index().last_fsevent_id == 0
+            {
+                return Ok(());
+            }
+            loaded.cache.clone()
+        };
+        std::fs::create_dir_all(cache.parent().expect("snapshot directory"))?;
+        let snapshot = fs_index::snapshot::SnapshotFile::create(&cache)?;
+        let cursor = {
+            let catalog = self.catalog.read().expect("catalog");
+            let index = catalog.volumes[&id].index();
+            index.encode_snapshot(&snapshot)?;
+            index.last_fsevent_id
+        };
+        let result = snapshot.commit();
         self.log.info(||json!({"event":"checkpoint","reason":reason,"volume":id.0,"cursor":cursor,"elapsed_ms":start.elapsed().as_millis(),"error":result.as_ref().err().map(ToString::to_string)}));
         result?;
         self.metrics.checkpoints.fetch_add(1, Relaxed);
@@ -185,7 +208,11 @@ impl Worker {
         let before_edits = c.index.edits();
         let state = c.state;
         let errors = c.local_errors;
+        let previous_totals =
+            (self.panels & 4 != 0).then(|| c.index.totals(fs_index::EntryId::ROOT));
         let result = edit(c);
+        delta.volumes |=
+            previous_totals.is_some_and(|before| before != c.index.totals(fs_index::EntryId::ROOT));
         let columns = c.index.changes();
         let edits = c.index.edits() - before_edits;
         let changed = edits != 0;
@@ -253,6 +280,7 @@ impl Worker {
             let mut delta = Delta {
                 search: false,
                 disk: false,
+                volumes: false,
                 changed: 0,
             };
             match self.service(id, &mut volume, &mut delta) {
@@ -312,11 +340,8 @@ impl Worker {
                         .install_compaction(replacement);
                     drop(old);
                 }
-                if self.ui_visible.load(std::sync::atomic::Ordering::Acquire) {
-                    self.ctx
-                        .request_repaint_after(crate::engine::BACKGROUND_REPAINT);
-                }
             }
+            self.volumes_refresh.dirty |= delta.volumes;
             search.dirty |= delta.search;
             disk.dirty |= delta.disk;
             volume.changes += delta.changed;
@@ -371,7 +396,12 @@ impl Worker {
                         break;
                     }
                     Ready::Slice => {
-                        if self.write(id, delta, true, |c| active.stream.commit(c))? {
+                        let owners = active.stream.resolve_links(
+                            &self.catalog.read().expect("catalog").volumes[&id].coordinator,
+                        );
+                        if self.write(id, delta, true, |c| {
+                            active.stream.commit_prepared(c, owners)
+                        })? {
                             active.stream.advance();
                         }
                         if budget.elapsed() >= Duration::from_millis(5) {
@@ -513,7 +543,12 @@ impl Worker {
             .into_iter()
             .map(fs_macos::coordinator::Probe::inspect)
             .collect::<io::Result<Vec<_>>>()?;
-        let requests = self.write(id, delta, false, |c| c.commit(observations))?;
+        let owners = self.catalog.read().expect("catalog").volumes[&id]
+            .coordinator
+            .resolve_hardlinks(&observations);
+        let requests = self.write(id, delta, false, |c| {
+            c.commit_prepared(observations, owners)
+        })?;
         for repair in requests {
             self.enqueue(id, v, repair);
         }

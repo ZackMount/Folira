@@ -12,15 +12,21 @@ mod icons;
 mod keycaps;
 mod reveal;
 pub use chrome::{
-    NoticeCardSpec, NoticeOutcome, action_button_fill, drag_app_card, filter_chip,
-    morph_icon_button, notice_card, path_breadcrumbs, rotated_icon_at, status_chip,
-    status_indicator, status_path_button,
+    BreadcrumbFocus, NoticeCardSpec, NoticeOutcome, action_button_fill, drag_app_card, filter_chip,
+    morph_icon_button, notice_card, path_breadcrumbs, path_breadcrumbs_focused, rotated_icon_at,
+    status_chip, status_indicator, status_path_button, status_trailing_mono,
 };
-pub use color_picker::{ColorEdit, color_picker_inline, color_swatch_button, palette_strip};
+pub use color_picker::{
+    ColorEdit, color_picker_inline, color_picker_inline_with_nav, color_swatch_button,
+    palette_strip,
+};
 pub use forms::*;
 pub use reveal::{animated_height, animated_height_measured};
 mod table;
-pub use icons::{Icon, file_icon_texture, icon, icon_transformed, image_bytes_texture};
+pub use icons::{
+    Icon, file_icon_texture, icon, icon_fitted_ink, icon_fitted_width, icon_on_baseline,
+    icon_transformed, image_bytes_texture,
+};
 pub use keycaps::{measure_shortcut_keys, shortcut_keys, shortcut_keys_at, shortcut_recorder};
 pub use table::*;
 
@@ -384,10 +390,13 @@ pub fn menu_divider(ui: &mut Ui) {
     );
 }
 pub fn icon_button(ui: &mut Ui, which: Icon, label: &str, dot: bool) -> Response {
-    icon_button_styled(ui, which, label, dot, false)
+    icon_button_styled(ui, which, label, dot, false, true)
+}
+pub fn icon_button_enabled(ui: &mut Ui, which: Icon, label: &str, enabled: bool) -> Response {
+    icon_button_styled(ui, which, label, false, false, enabled)
 }
 pub fn icon_button_danger(ui: &mut Ui, which: Icon, label: &str) -> Response {
-    icon_button_styled(ui, which, label, false, true)
+    icon_button_styled(ui, which, label, false, true, true)
 }
 fn icon_button_styled(
     ui: &mut Ui,
@@ -395,18 +404,24 @@ fn icon_button_styled(
     label: &str,
     dot: bool,
     danger_hover: bool,
+    enabled: bool,
 ) -> Response {
     let p = palette(ui.ctx());
-    let (r, res) = ui.allocate_exact_size(Vec2::splat(tokens::BUTTON), Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (r, res) = ui.allocate_exact_size(Vec2::splat(tokens::BUTTON), sense);
     let hover = ScalarTrack::hover(
         ui.ctx(),
         res.id.with("icon"),
-        res.hovered() || res.has_focus(),
+        enabled && (res.hovered() || res.has_focus()),
     );
     let press = ScalarTrack::hover(
         ui.ctx(),
         res.id.with("press"),
-        res.is_pointer_button_down_on(),
+        enabled && res.is_pointer_button_down_on(),
     );
     let (bg_hot, fg_hot) = if danger_hover {
         let d = p.tone(Tone::Danger);
@@ -414,20 +429,23 @@ fn icon_button_styled(
     } else {
         (p.surface0, p.text)
     };
-    ui.painter().rect_filled(
+    let mut paint = ui.painter_at(r.expand(0.5));
+    if !enabled {
+        paint.multiply_opacity(0.45);
+    }
+    paint.rect_filled(
         r,
         Radius::CONTROL,
         mix(bg_hot, p.surface1, press * 0.35).gamma_multiply(hover),
     );
     icon(
-        ui.painter(),
+        &paint,
         Rect::from_center_size(r.center(), Vec2::splat(tokens::ICON)),
         which,
         mix(p.subtext, fg_hot, hover),
     );
     if dot {
-        ui.painter()
-            .circle_filled(r.right_top() + vec2(-4., 4.), 3., p.red);
+        paint.circle_filled(r.right_top() + vec2(-4., 4.), 3., p.red);
     }
     tooltip(res, label)
 }
@@ -555,6 +573,8 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(
             let mut rects = Vec::with_capacity(options.len());
             let mut hovers = Vec::with_capacity(options.len());
             let mut active_idx = 0usize;
+            let opt_h = (tokens::BUTTON - 4.)
+                .max(text::line_height(ui.ctx(), TextRole::Body, true).ceil() + 4.);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.;
                 for (i, &(value, label)) in options.iter().enumerate() {
@@ -562,7 +582,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(
                         .width_pt
                         .ceil()
                         + 22.;
-                    let (r, res) = ui.allocate_exact_size(vec2(w, tokens::BUTTON), Sense::click());
+                    let (r, res) = ui.allocate_exact_size(vec2(w, opt_h), Sense::click());
                     if res.clicked() && *current != value {
                         *current = value;
                         changed = true;
@@ -785,6 +805,68 @@ pub fn text_input(ui: &mut Ui, text_value: &mut String, spec: TextInputSpec<'_>)
                 edit
             })
             .inner
+        });
+    ui.painter().rect_stroke(
+        frame.response.rect,
+        Radius::CONTROL,
+        (1. + 0.5 * t, mix(p.surface1, p.accent[0], t)),
+        StrokeKind::Inside,
+    );
+    record_text_input(ui.ctx(), id, frame.response.rect);
+    frame.inner
+}
+
+#[derive(Clone, Copy)]
+pub struct TextAreaSpec {
+    pub id: Id,
+    pub monospace: bool,
+    pub min_rows: usize,
+    pub max_height: f32,
+}
+
+impl TextAreaSpec {
+    pub fn new(id_salt: impl std::hash::Hash) -> Self {
+        Self {
+            id: Id::new(id_salt),
+            monospace: true,
+            min_rows: 10,
+            max_height: 300.,
+        }
+    }
+}
+
+pub fn text_area(ui: &mut Ui, text_value: &mut String, spec: TextAreaSpec) -> Response {
+    let p = palette(ui.ctx());
+    let id = ui.make_persistent_id(spec.id);
+    let t = ScalarTrack::hover(ui.ctx(), id.with("focus"), ui.memory(|m| m.has_focus(id)));
+    let width = ui.available_width().max(80.);
+    let role = if spec.monospace {
+        TextRole::Mono
+    } else {
+        TextRole::Body
+    };
+    let frame = egui::Frame::new()
+        .fill(p.crust)
+        .corner_radius(Radius::CONTROL)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((width - 20.).max(40.));
+            egui::ScrollArea::vertical()
+                .id_salt(id.with("scroll"))
+                .max_height(spec.max_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(text_value)
+                            .id(id)
+                            .frame(false)
+                            .font(role.id(ui.ctx()))
+                            .desired_rows(spec.min_rows)
+                            .desired_width(f32::INFINITY)
+                            .lock_focus(false),
+                    )
+                })
+                .inner
         });
     ui.painter().rect_stroke(
         frame.response.rect,

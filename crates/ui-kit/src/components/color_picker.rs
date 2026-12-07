@@ -98,6 +98,14 @@ pub fn color_swatch_button(
     res
 }
 
+#[derive(Clone, Copy)]
+struct SidebarSpec<'a> {
+    id: egui::Id,
+    current: Color32,
+    reset_label: &'a str,
+    can_reset: bool,
+}
+
 /// Pure GPU-rendered inline macOS HSV color editor (no `egui::Window` / raw color picker).
 pub fn color_picker_inline(
     ui: &mut Ui,
@@ -105,6 +113,26 @@ pub fn color_picker_inline(
     current: Color32,
     reset_label: &str,
     can_reset: bool,
+) -> ColorEdit {
+    color_picker_inline_with_nav(
+        ui,
+        id_salt,
+        current,
+        reset_label,
+        can_reset,
+        &mut |_, _, _| false,
+    )
+}
+
+/// Same as [`color_picker_inline`], notifying `on_slot(ui, res, is_text)` for each keyboard-focusable
+/// control (hex input, reset button, and quick swatches); return `true` when keyboard-activated.
+pub fn color_picker_inline_with_nav(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    current: Color32,
+    reset_label: &str,
+    can_reset: bool,
+    on_slot: &mut dyn FnMut(&Ui, &Response, bool) -> bool,
 ) -> ColorEdit {
     let ctx = ui.ctx().clone();
     let id = ui.id().with(id_salt);
@@ -135,12 +163,15 @@ pub fn color_picker_inline(
             // 3. Hex input, live preview swatch, quick swatches, and reset button
             picker_sidebar(
                 ui,
-                id,
-                current,
+                SidebarSpec {
+                    id,
+                    current,
+                    reset_label,
+                    can_reset,
+                },
                 &mut hsv,
-                reset_label,
-                can_reset,
                 &mut result,
+                on_slot,
             );
         });
     });
@@ -151,13 +182,17 @@ pub fn color_picker_inline(
 
 fn picker_sidebar(
     ui: &mut Ui,
-    id: egui::Id,
-    current: Color32,
+    spec: SidebarSpec<'_>,
     hsv: &mut [f32; 3],
-    reset_label: &str,
-    can_reset: bool,
     result: &mut ColorEdit,
+    on_slot: &mut dyn FnMut(&Ui, &Response, bool) -> bool,
 ) {
+    let SidebarSpec {
+        id,
+        current,
+        reset_label,
+        can_reset,
+    } = spec;
     let ctx = ui.ctx().clone();
     let p = palette(&ctx);
     let hex_id = id.with("hex");
@@ -195,6 +230,7 @@ fn picker_sidebar(
                     ..TextInputSpec::new(id.with("hex-input"))
                 },
             );
+            let _ = on_slot(ui, &edit, true);
             if edit.changed()
                 && let Some(parsed) = HexColor::parse_hex(&draft)
             {
@@ -204,7 +240,7 @@ fn picker_sidebar(
             ctx.data_mut(|d| d.insert_temp(hex_id, (draft, target_hex)));
             // Always reserve the reset control in the top row so card geometry stays identical
             // whether a slot is customized or at its default value.
-            if button(
+            let reset_btn = button(
                 ui,
                 reset_label,
                 ButtonSpec {
@@ -213,9 +249,8 @@ fn picker_sidebar(
                     enabled: can_reset,
                     ..ButtonSpec::variant(Variant::Secondary)
                 },
-            )
-            .clicked()
-            {
+            );
+            if reset_btn.clicked() || (can_reset && on_slot(ui, &reset_btn, false)) {
                 *result = ColorEdit::Reset;
             }
         });
@@ -245,7 +280,7 @@ fn picker_sidebar(
                         ),
                         StrokeKind::Inside,
                     );
-                    if res.clicked() {
+                    if res.clicked() || on_slot(ui, &res, false) {
                         *hsv = color32_to_hsv(swatch);
                         *result = ColorEdit::Changed(HexColor::from_color32(swatch));
                     }

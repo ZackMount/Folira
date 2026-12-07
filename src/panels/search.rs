@@ -1,4 +1,8 @@
-use super::{View, cell, keep_row_visible, row_bg, shift_horiz_delta};
+use super::{
+    ScrollMetrics, View, cancel_scroll_on_manual_input, cell, chase_row_scroll,
+    marquee::{self, ListMarqueeSpec},
+    row_overlay, shift_horiz_delta,
+};
 use crate::{
     app::navigation::{SEARCH_INPUT_ID_KEY, SEARCH_PAGE_ROWS_KEY, SearchFocus},
     browser::{Op, bytes, date, ext, name, path},
@@ -9,6 +13,7 @@ use egui::{Rect, ScrollArea, Sense, Ui, vec2};
 use fs_index::sort::{SortColumn as Col, SortOrder};
 use ui_kit::{
     components::{self as c, Icon, icon_button},
+    motion::ScalarTrack,
     theme::{self, palette},
     tokens::Tone,
 };
@@ -296,19 +301,27 @@ fn highlighted(ui: &Ui, catalog: &Catalog, rect: Rect, text: &str, is_path: bool
     }
     c::highlighted_cell(ui, rect, text, &ranges);
 }
+#[derive(Clone, Copy)]
+struct RowPlace {
+    index: usize,
+    is_primary: bool,
+    width: f32,
+    scroll_id: egui::Id,
+}
+
 fn row(
     view: &View<'_>,
     ui: &mut Ui,
     catalog: &Catalog,
-    i: usize,
+    place: RowPlace,
     key: fs_index::GlobalEntryId,
-    width: f32,
     out: &mut Vec<Op>,
 ) {
     let model = view.model;
     let palette_values = palette(ui.ctx());
 
-    let (rect, res) = ui.allocate_exact_size(vec2(width, theme::ROW), Sense::click_and_drag());
+    let (rect, res) =
+        ui.allocate_exact_size(vec2(place.width, theme::ROW), Sense::click_and_drag());
     if !catalog.live(key) {
         return;
     }
@@ -318,12 +331,12 @@ fn row(
     let path_text = full.to_string_lossy();
     let list_active =
         view.focus.active_panel == Some(Panel::Search) && view.focus.search == SearchFocus::Results;
-    row_bg(
+    let selected = model.selected.contains(key);
+    row_overlay(
         ui,
         rect,
-        i,
-        model.selected.items.contains_key(&key),
-        res.hovered(),
+        selected && !place.is_primary,
+        res.hovered() && !selected,
         list_active,
     );
     let mut cols = cells(rect, &view.widths);
@@ -372,15 +385,33 @@ fn row(
             false,
         );
     }
-    view.select(
-        crate::commands::Panel::Search,
-        &res,
-        key,
-        Some(i),
-        true,
-        out,
-    );
-    if res.drag_started() {
+    handle_search_row_interactions(view, &res, place, key, dir, path_text.as_ref(), out);
+}
+
+fn handle_search_row_interactions(
+    view: &View<'_>,
+    res: &egui::Response,
+    place: RowPlace,
+    key: fs_index::GlobalEntryId,
+    dir: bool,
+    path_text: &str,
+    out: &mut Vec<Op>,
+) {
+    if !marquee::is_list_marquee_active(&res.ctx, place.scroll_id) {
+        view.select(
+            crate::commands::Panel::Search,
+            res,
+            key,
+            Some(place.index),
+            true,
+            out,
+        );
+    }
+    if res.drag_started_by(egui::PointerButton::Primary)
+        && view
+            .drag_behavior
+            .wants_file_drag(res.ctx.input(|inp| inp.modifiers.ctrl))
+    {
         out.push(Op::DragFiles(key));
     }
     if res.middle_clicked() {
@@ -398,7 +429,7 @@ fn row(
         };
         out.push(Op::Context(key, cmd));
     }
-    c::tooltip(res, path_text.as_ref());
+    c::tooltip(res.clone(), path_text);
 }
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
@@ -410,6 +441,58 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     });
     view.keep_open_menu(ui.ctx(), crate::commands::Panel::Search, out);
 }
+fn prepare_h_scroll(
+    ui: &Ui,
+    h_id: egui::Id,
+    prev_h_rect: Option<Rect>,
+    avail_w: f32,
+    width: f32,
+    key_dx: f32,
+) -> ScrollArea {
+    let h_spring_id = h_id.with("h-spring");
+    let shift_dx = shift_horiz_delta(ui.ctx(), prev_h_rect);
+    if shift_dx.abs() > 0.1
+        || ui
+            .ctx()
+            .input(|i| i.smooth_scroll_delta.x.abs() > 0.5 || i.raw_scroll_delta.x.abs() > 0.5)
+    {
+        ScalarTrack::cancel_scroll_spring(ui.ctx(), h_spring_id);
+    }
+    let h_scroll = width > avail_w + 1.;
+    let mut h_area = ScrollArea::horizontal()
+        .id_salt(h_id)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(if h_scroll {
+            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        } else {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        });
+    let max_h_scroll = (width - avail_w).max(0.);
+    if let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id)) {
+        if shift_dx.abs() > 0.1 {
+            h_area =
+                h_area.horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., max_h_scroll));
+        } else if key_dx.abs() > 0.1 {
+            let anchor =
+                ScalarTrack::scroll_spring_target(ui.ctx(), h_spring_id).unwrap_or(st.offset.x);
+            let next = (anchor + key_dx).clamp(0., max_h_scroll);
+            ScalarTrack::chase_scroll(
+                ui.ctx(),
+                h_spring_id,
+                st.offset.x,
+                next,
+                (avail_w * 2.).max(320.),
+            );
+        }
+    }
+    if shift_dx.abs() <= 0.1
+        && let Some(off) = ScalarTrack::step_scroll_spring(ui.ctx(), h_spring_id)
+    {
+        h_area = h_area.horizontal_scroll_offset(off.clamp(0., max_h_scroll));
+    }
+    h_area
+}
+
 fn results(view: &View, ui: &mut Ui, out: &mut Vec<Op>, current: Option<&Catalog>) {
     let strings = view.strings;
     let Some(catalog) = current else {
@@ -470,27 +553,9 @@ fn results(view: &View, ui: &mut Ui, out: &mut Vec<Op>, current: Option<&Catalog
         .ctx()
         .data(|d| d.get_temp::<std::ops::Range<usize>>(range_key))
         .unwrap_or(0..total.min(40));
-    let (last_v_off, last_v_view) = ui
-        .ctx()
-        .data(|d| d.get_temp::<(f32, f32)>(v_metrics_key))
-        .unwrap_or((0., v_height));
-
-    let shift_dx = shift_horiz_delta(ui.ctx(), prev_h_rect);
+    let v_metrics = ScrollMetrics::load(ui.ctx(), v_metrics_key, v_height);
     let key_dx = view.model.selected.search_horiz_delta;
-    let total_dx = shift_dx + key_dx;
-    let mut h_area = ScrollArea::horizontal()
-        .id_salt(h_id)
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(if h_scroll {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        });
-    if total_dx.abs() > 0.1
-        && let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id))
-    {
-        h_area = h_area.horizontal_scroll_offset((st.offset.x + total_dx).max(0.));
-    }
+    let h_area = prepare_h_scroll(ui, h_id, prev_h_rect, avail_w, width, key_dx);
     let h_out = h_area.show(ui, |ui| {
         ui.set_min_width(width);
         ui.spacing_mut().item_spacing.y = 0.;
@@ -506,8 +571,7 @@ fn results(view: &View, ui: &mut Ui, out: &mut Vec<Op>, current: Option<&Catalog
                 width,
                 v_height,
                 pad_rows,
-                last_v_off,
-                last_v_view,
+                v_metrics,
                 key_dx,
             },
             out,
@@ -525,9 +589,61 @@ struct SearchRowsLayout {
     width: f32,
     v_height: f32,
     pad_rows: usize,
-    last_v_off: f32,
-    last_v_view: f32,
+    v_metrics: ScrollMetrics,
     key_dx: f32,
+}
+
+fn prepare_v_scroll(
+    view: &View,
+    catalog: &Catalog,
+    ui: &Ui,
+    l: SearchRowsLayout,
+    out: &mut Vec<Op>,
+) -> ScrollArea {
+    let v_spring_id = l.v_id.with("v-spring");
+    let reset = view.model.reset_scroll && catalog.ticket == view.model.ticket;
+    cancel_scroll_on_manual_input(
+        ui.ctx(),
+        v_spring_id,
+        l.v_metrics.rect,
+        reset || view.model.selected.scroll_search.is_some(),
+    );
+    let mut scroll = ScrollArea::vertical()
+        .id_salt(l.v_id)
+        .max_height(l.v_height)
+        .scroll_source(egui::scroll_area::ScrollSource {
+            drag: false,
+            ..egui::scroll_area::ScrollSource::ALL
+        })
+        .auto_shrink([false, false]);
+    let max_scroll =
+        ((catalog.rows.len() + l.pad_rows) as f32 * theme::ROW - l.v_metrics.viewport).max(0.);
+    if reset {
+        ScalarTrack::cancel_scroll_spring(ui.ctx(), v_spring_id);
+        c::forget_list_selection(ui.ctx(), l.v_id);
+        scroll = scroll.vertical_scroll_offset(0.);
+        out.push(Op::Scrolled);
+    } else if let Some(off) = marquee::list_auto_scroll_offset(
+        ui.ctx(),
+        l.v_id,
+        v_spring_id,
+        l.v_metrics.offset,
+        max_scroll,
+        l.v_metrics.rect,
+    ) {
+        scroll = scroll.vertical_scroll_offset(off);
+    } else {
+        if let Some(target_row) = view.model.selected.scroll_search {
+            chase_row_scroll(ui.ctx(), v_spring_id, l.v_metrics, target_row, theme::ROW);
+            out.push(Op::SearchScrolled);
+        } else if l.key_dx.abs() > 0.1 {
+            out.push(Op::SearchScrolled);
+        }
+        if let Some(off) = ScalarTrack::step_scroll_spring(ui.ctx(), v_spring_id) {
+            scroll = scroll.vertical_scroll_offset(off);
+        }
+    }
+    scroll
 }
 
 fn search_rows(
@@ -538,37 +654,55 @@ fn search_rows(
     out: &mut Vec<Op>,
 ) {
     let total = catalog.rows.len();
-    let mut scroll = ScrollArea::vertical()
-        .id_salt(l.v_id)
-        .max_height(l.v_height)
-        .auto_shrink([false, false]);
-    if view.model.reset_scroll && catalog.ticket == view.model.ticket {
-        scroll = scroll.vertical_scroll_offset(0.);
-        out.push(Op::Scrolled);
-    } else if let Some(target_row) = view.model.selected.scroll_search {
-        let next_off = keep_row_visible(l.last_v_off, l.last_v_view, target_row, theme::ROW);
-        if (next_off - l.last_v_off).abs() > 0.5 {
-            scroll = scroll.vertical_scroll_offset(next_off);
-        }
-        out.push(Op::SearchScrolled);
-    } else if l.key_dx.abs() > 0.1 {
-        out.push(Op::SearchScrolled);
-    }
+    let scroll = prepare_v_scroll(view, catalog, ui, l, out);
+    let list_active =
+        view.focus.active_panel == Some(Panel::Search) && view.focus.search == SearchFocus::Results;
+    let cursor_primary = view
+        .model
+        .selected
+        .search_cursor
+        .filter(|&row| row < total && view.model.selected.primary == Some(catalog.at(row)));
     let mut shown_range = 0..0;
     let v_out = scroll.show_rows(ui, theme::ROW, total + l.pad_rows, |ui, range| {
         let real_end = range.end.min(total);
         shown_range = range.start..real_end;
+        let primary_row = cursor_primary.or_else(|| {
+            let primary = view.model.selected.primary?;
+            (range.start..real_end).find(|&i| catalog.at(i) == primary)
+        });
+        let list_top = ui.cursor().top() - range.start as f32 * theme::ROW;
+        c::list_backdrop(
+            ui,
+            l.v_id,
+            &c::ListBackdrop {
+                left: ui.cursor().left(),
+                top: list_top,
+                width: l.width,
+                row_h: theme::ROW,
+                visible: range.start..real_end,
+                primary: primary_row,
+                active_focus: list_active,
+            },
+        );
         if range.start < real_end {
             let real = range.start..real_end;
             for (i, key) in real.clone().zip(catalog.page(real)) {
-                row(view, ui, catalog, i, key, l.width, out);
+                let place = RowPlace {
+                    index: i,
+                    is_primary: primary_row == Some(i),
+                    width: l.width,
+                    scroll_id: l.v_id,
+                };
+                row(view, ui, catalog, place, key, out);
             }
         }
+        let marquee_active = marquee::is_list_marquee_active(ui.ctx(), l.v_id);
         for _ in real_end..range.end {
             if ui
                 .allocate_exact_size(vec2(l.width, theme::ROW), Sense::click())
                 .1
                 .clicked()
+                && !marquee_active
             {
                 out.push(Op::ClearSelection);
             }
@@ -579,16 +713,32 @@ fn search_rows(
                 .allocate_exact_size(vec2(l.width, spare), Sense::click())
                 .1
                 .clicked()
+            && !marquee_active
         {
             out.push(Op::ClearSelection);
         }
     });
+    marquee::handle_list_marquee(
+        ui,
+        ListMarqueeSpec {
+            id: l.v_id,
+            viewport: v_out.inner_rect,
+            scroll_offset: v_out.state.offset.y,
+            row_h: theme::ROW,
+            total_rows: total,
+            drag_behavior: view.drag_behavior,
+        },
+        false,
+        out,
+    );
     let page_rows = ((v_out.inner_rect.height() / theme::ROW).floor() as usize).max(1);
+    ScrollMetrics {
+        offset: v_out.state.offset.y,
+        viewport: v_out.inner_rect.height(),
+        rect: v_out.inner_rect,
+    }
+    .store(ui.ctx(), l.v_metrics_key);
     ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            l.v_metrics_key,
-            (v_out.state.offset.y, v_out.inner_rect.height()),
-        );
         d.insert_temp(l.range_key, shown_range);
         d.insert_temp(egui::Id::new(SEARCH_PAGE_ROWS_KEY), page_rows);
     });

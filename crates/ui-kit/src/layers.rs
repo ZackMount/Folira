@@ -75,7 +75,7 @@ pub fn drag(ctx: &Context, id: Id, stage: Rect, preview: Option<Rect>, body: imp
     let last_key = id.with("preview-last");
     let last_rect = ctx.data(|d| d.get_temp::<Rect>(last_key));
     let target = preview.or(last_rect);
-    let presence = Presence::appear_80(
+    let presence = Presence::appear(
         ctx,
         id.with("preview-presence"),
         preview.is_some(),
@@ -184,7 +184,7 @@ impl<K: Copy + Hash> OverlayHost<K> {
         let frame = if drawer {
             Presence::sample(ctx, id, !self.closing, D::Normal, D::Normal, 1., 0.)
         } else {
-            Presence::appear_80(ctx, id, !self.closing, Spring::Smooth, -10.)
+            Presence::appear(ctx, id, !self.closing, Spring::Smooth, -10.)
         };
         if !frame.alive {
             self.active = None;
@@ -313,7 +313,7 @@ impl ToastStack {
         let mut live_dismissed = false;
 
         let live_id = Id::new("toast-live-slot");
-        let live_frame = Presence::appear_80(ctx, live_id, live_visible, Spring::Smooth, -8.);
+        let live_frame = Presence::appear(ctx, live_id, live_visible, Spring::Smooth, -8.);
         if live_frame.alive {
             let point = ctx.content_rect().right_top()
                 + vec2(-l.margin + live_frame.offset(44.), top + live_frame.slide_y);
@@ -343,7 +343,7 @@ impl ToastStack {
         self.entries.retain_mut(|e| {
             e.closing = e.closing || Presence::expired(ctx, e.until);
             let id = Id::new(("toast", e.key));
-            let frame = Presence::appear_80(ctx, id, !e.closing, Spring::Smooth, -8.);
+            let frame = Presence::appear(ctx, id, !e.closing, Spring::Smooth, -8.);
             if !frame.alive {
                 ScalarTrack::forget(ctx, id.with("slot"));
                 return false;
@@ -524,14 +524,14 @@ mod interaction {
                 .collect()
         };
 
-        // Frame 0 initializes the spring at 80% / opacity 0; frame 1 paints scaled up from 80%.
+        // Frame 0 initializes the spring at 95% / opacity 0; frame 1 paints scaled up from 95%.
         let _ = step(0.0, Some(left));
         assert!(drag_preview_alive(&ctx, id));
         let enter1 = step(0.012, Some(left));
         let first = *enter1.first().expect("enter preview rect");
         assert!(
-            first.width() >= left.width() * 0.79 && first.width() < left.width() * 0.92,
-            "expected enter scale between 80% and 92%, got width={}",
+            first.width() >= left.width() * 0.94 && first.width() < left.width() * 0.985,
+            "expected enter scale between 94% and 98.5%, got width={}",
             first.width()
         );
 

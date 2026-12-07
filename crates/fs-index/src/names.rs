@@ -7,22 +7,43 @@ pub(super) struct Span {
     pub len: u16,
     pub ext: u16,
 }
-// Uppercase-heavy volumes would otherwise pay for both a hash bucket and
-// a span per original spelling. Allocate a page only for slots that need it.
+// Each page uses rank within a bitmap to find its packed span, with storage
+// coming from size-class slabs. Promotion frees a slot for another page.
 const PAGE: usize = 64;
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct OriginalPage {
     used: u64,
-    slots: Vec<Span>,
+    slot: u32,
+    class: u8,
 }
 impl OriginalPage {
-    fn rank(&self, bit: u64) -> usize {
+    fn rank(self, bit: u64) -> usize {
         (self.used & (bit - 1)).count_ones() as usize
+    }
+    fn start(self) -> usize {
+        (self.slot as usize) << self.class
+    }
+}
+#[derive(Clone, Default)]
+struct Slab {
+    spans: Vec<Span>,
+    free: Vec<u32>,
+}
+impl Slab {
+    fn take(&mut self, class: usize) -> u32 {
+        if let Some(slot) = self.free.pop() {
+            return slot;
+        }
+        let slot = self.spans.len() >> class;
+        self.spans
+            .resize(self.spans.len() + (1 << class), Span::default());
+        slot as u32
     }
 }
 #[derive(Clone, Default)]
 pub(super) struct Originals {
-    pages: Vec<Option<Box<OriginalPage>>>,
+    pages: Vec<OriginalPage>,
+    slabs: [Slab; 7],
     count: usize,
 }
 impl Originals {
@@ -30,38 +51,67 @@ impl Originals {
         self.count
     }
     fn get(&self, id: EntryId) -> Option<&Span> {
-        let page = self.pages.get(id.i() / PAGE)?.as_ref()?;
-        let bit = 1u64 << (id.i() % PAGE);
-        (page.used & bit != 0).then(|| &page.slots[page.rank(bit)])
+        let page = *self.pages.get(id.i() / PAGE)?;
+        let bit = 1 << (id.i() % PAGE);
+        (page.used & bit != 0)
+            .then(|| &self.slabs[page.class as usize].spans[page.start() + page.rank(bit)])
     }
     pub fn insert(&mut self, id: EntryId, span: Span) -> Option<Span> {
-        let page = id.i() / PAGE;
-        if self.pages.len() <= page {
-            self.pages.resize_with(page + 1, || None);
+        let i = id.i() / PAGE;
+        if self.pages.len() <= i {
+            self.pages.resize(i + 1, OriginalPage::default());
         }
-        let page = self.pages[page].get_or_insert_with(Box::default);
-        let bit = 1u64 << (id.i() % PAGE);
+        let page = &mut self.pages[i];
+        let bit = 1 << (id.i() % PAGE);
         let rank = page.rank(bit);
+        let count = page.used.count_ones() as usize;
+        let start = page.start();
+        let class = page.class as usize;
         if page.used & bit != 0 {
-            return Some(std::mem::replace(&mut page.slots[rank], span));
+            return Some(std::mem::replace(
+                &mut self.slabs[class].spans[start + rank],
+                span,
+            ));
         }
-        page.slots.insert(rank, span);
+        if count == 0 {
+            page.slot = self.slabs[0].take(0);
+        } else if count == 1 << class {
+            let (small, large) = self.slabs.split_at_mut(class + 1);
+            let old = &mut small[class];
+            let new = &mut large[0];
+            let slot = new.take(class + 1);
+            let dest = (slot as usize) << (class + 1);
+            new.spans[dest..dest + count].copy_from_slice(&old.spans[start..start + count]);
+            old.free.push(page.slot);
+            page.slot = slot;
+            page.class += 1;
+        }
+        let start = page.start();
+        let spans = &mut self.slabs[page.class as usize].spans;
+        spans.copy_within(start + rank..start + count, start + rank + 1);
+        spans[start + rank] = span;
         page.used |= bit;
         self.count += 1;
         None
     }
     fn remove(&mut self, id: EntryId) -> Option<Span> {
-        let slot = self.pages.get_mut(id.i() / PAGE)?;
-        let page = slot.as_mut()?;
-        let bit = 1u64 << (id.i() % PAGE);
+        let page = self.pages.get_mut(id.i() / PAGE)?;
+        let bit = 1 << (id.i() % PAGE);
         if page.used & bit == 0 {
             return None;
         }
-        let old = page.slots.remove(page.rank(bit));
+        let start = page.start();
+        let count = page.used.count_ones() as usize;
+        let rank = page.rank(bit);
+        let slab = &mut self.slabs[page.class as usize];
+        let old = slab.spans[start + rank];
+        slab.spans
+            .copy_within(start + rank + 1..start + count, start + rank);
         page.used &= !bit;
         self.count -= 1;
         if page.used == 0 {
-            *slot = None;
+            slab.free.push(page.slot);
+            *page = OriginalPage::default();
         }
         Some(old)
     }
@@ -69,32 +119,33 @@ impl Originals {
         self.pages
             .iter()
             .enumerate()
-            .filter_map(|(i, page)| Some((i, page.as_ref()?)))
+            .filter(|(_, p)| p.used != 0)
             .flat_map(|(i, page)| {
                 let mut bits = page.used;
-                page.slots.iter().map(move |span| {
-                    let id = i * PAGE + bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    (EntryId(id as u32), span)
-                })
+                let start = page.start();
+                self.slabs[page.class as usize].spans[start..start + bits.count_ones() as usize]
+                    .iter()
+                    .map(move |span| {
+                        let id = i * PAGE + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        (EntryId(id as u32), span)
+                    })
             })
     }
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut Span> {
-        self.pages
-            .iter_mut()
-            .flatten()
-            .flat_map(|page| page.slots.iter_mut())
-    }
     fn shrink_to_fit(&mut self) {
-        for page in self.pages.iter_mut().flatten() {
-            page.slots.shrink_to_fit();
+        let mut packed = Self::default();
+        for (id, span) in self.iter() {
+            packed.insert(id, *span);
         }
-        while self.pages.last().is_some_and(Option::is_none) {
-            self.pages.pop();
+        for slab in &mut packed.slabs {
+            slab.spans.shrink_to_fit();
+            slab.free.shrink_to_fit();
         }
-        self.pages.shrink_to_fit();
+        packed.pages.shrink_to_fit();
+        *self = packed;
     }
 }
+
 #[derive(Default)]
 pub(super) struct Names {
     external_compaction: bool,
@@ -306,71 +357,85 @@ impl VolumeIndex {
         }
         Ok(())
     }
-    fn needs_compaction(&self) -> bool {
+    fn compaction_parts(&self) -> (bool, bool) {
         let reclaim = |dead: usize, len: usize| dead >= 4 * 1024 * 1024 && dead >= len / 4;
-        reclaim(self.names.dead_lower, self.names.lower.len())
-            || reclaim(self.names.dead_originals, self.names.originals.len())
+        (
+            reclaim(self.names.dead_lower, self.names.lower.len()),
+            reclaim(self.names.dead_originals, self.names.originals.len()),
+        )
     }
     pub(super) fn compact_if_needed(&mut self) {
-        if !self.names.external_compaction && self.batch.is_none() && self.needs_compaction() {
-            self.compact_names();
+        if !self.names.external_compaction
+            && self.batch.is_none()
+            && let Some(plan) = self.pending_compaction()
+        {
+            drop(self.install_compaction(plan));
         }
     }
-    /// The catalog's single writer builds replacement arenas under a shared lock.
     pub fn defer_compaction(&mut self) {
         self.names.external_compaction = true;
     }
     #[must_use]
     pub fn pending_compaction(&self) -> Option<NameCompaction> {
-        self.needs_compaction().then(|| self.repack())
+        let (lower, original) = self.compaction_parts();
+        (lower || original).then(|| self.repack(lower, original))
     }
     pub fn compact_names(&mut self) {
-        let mut replacement = self.repack();
-        self.swap_names(&mut replacement);
+        let replacement = self.repack(self.names.dead_lower != 0, self.names.dead_originals != 0);
+        drop(self.install_compaction(replacement));
     }
-    fn repack(&self) -> NameCompaction {
+    fn repack(&self, lower: bool, original: bool) -> NameCompaction {
         let names = &self.names;
-        let mut spans = self.c.span.clone();
-        let mut lower = Vec::with_capacity(names.lower.len() - names.dead_lower);
-        for (span, flags) in spans.iter_mut().zip(&self.c.flags) {
-            if flags & F::TOMBSTONE.bits() != 0 {
-                continue;
+        let lower = lower.then(|| {
+            let mut spans = self.c.span.clone();
+            let mut bytes = Vec::with_capacity(names.lower.len() - names.dead_lower);
+            for (span, flags) in spans.iter_mut().zip(&self.c.flags) {
+                if flags & F::TOMBSTONE.bits() != 0 {
+                    continue;
+                }
+                let part = &names.lower[span.range()];
+                span.offset = bytes.len() as u32;
+                bytes.extend_from_slice(part);
             }
-            let bytes = &names.lower[span.range()];
-            span.offset = lower.len() as u32;
-            lower.extend_from_slice(bytes);
-        }
-        let mut exceptions = names.exceptions.clone();
-        let mut originals = Vec::with_capacity(names.originals.len() - names.dead_originals);
-        for span in exceptions.values_mut() {
-            let bytes = &names.originals[span.range()];
-            span.offset = originals.len() as u32;
-            originals.extend_from_slice(bytes);
-        }
-        exceptions.shrink_to_fit();
+            (bytes, spans)
+        });
+        let original = original.then(|| {
+            let mut exceptions = Originals::default();
+            let mut bytes = Vec::with_capacity(names.originals.len() - names.dead_originals);
+            for (id, span) in names.exceptions.iter() {
+                let part = &names.originals[span.range()];
+                exceptions.insert(
+                    id,
+                    Span {
+                        offset: bytes.len() as u32,
+                        ..*span
+                    },
+                );
+                bytes.extend_from_slice(part);
+            }
+            (bytes, exceptions)
+        });
         NameCompaction {
             revision: self.revision(),
-            spans,
             lower,
-            originals,
-            exceptions,
+            original,
         }
     }
-    /// The caller releases the displaced storage after dropping the catalog lock.
     /// # Panics
     /// A replacement belongs to exactly one index revision.
-    pub fn install_compaction(&mut self, mut replacement: NameCompaction) -> impl Sized + use<> {
+    pub fn install_compaction(&mut self, mut replacement: NameCompaction) -> NameCompaction {
         assert_eq!(self.revision(), replacement.revision);
-        self.swap_names(&mut replacement);
+        if let Some((bytes, spans)) = &mut replacement.lower {
+            std::mem::swap(&mut self.c.span, spans);
+            std::mem::swap(&mut self.names.lower, bytes);
+            self.names.dead_lower = 0;
+        }
+        if let Some((bytes, extras)) = &mut replacement.original {
+            std::mem::swap(&mut self.names.originals, bytes);
+            std::mem::swap(&mut self.names.exceptions, extras);
+            self.names.dead_originals = 0;
+        }
         replacement
-    }
-    fn swap_names(&mut self, replacement: &mut NameCompaction) {
-        std::mem::swap(&mut self.c.span, &mut replacement.spans);
-        std::mem::swap(&mut self.names.lower, &mut replacement.lower);
-        std::mem::swap(&mut self.names.originals, &mut replacement.originals);
-        std::mem::swap(&mut self.names.exceptions, &mut replacement.exceptions);
-        self.names.dead_lower = 0;
-        self.names.dead_originals = 0;
     }
     pub(super) fn trim(&mut self) {
         let c = &mut self.c;
@@ -397,8 +462,6 @@ impl VolumeIndex {
 
 pub struct NameCompaction {
     revision: (u64, u64),
-    spans: Vec<Span>,
-    lower: Vec<u8>,
-    originals: Vec<u8>,
-    exceptions: Originals,
+    lower: Option<(Vec<u8>, Vec<Span>)>,
+    original: Option<(Vec<u8>, Originals)>,
 }

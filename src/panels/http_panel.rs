@@ -97,7 +97,7 @@ fn live_share_reveal(
             );
         });
     }
-    let frame = Presence::appear_80(
+    let frame = Presence::appear(
         &ctx,
         ui.id().with("http-qr-presence"),
         server.is_some(),

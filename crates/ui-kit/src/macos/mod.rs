@@ -8,27 +8,23 @@ pub mod text;
 use block2::RcBlock;
 use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDidHideNotification,
-    NSApplicationDidUnhideNotification, NSFloatingWindowLevel, NSView,
-    NSViewLayerContentsPlacement, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
-    NSWindowCollectionBehavior, NSWindowDidEndLiveResizeNotification,
-    NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowWillCloseNotification, NSWorkspace,
-    NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification,
-    NSWorkspaceDidUnmountNotification,
+    NSApplication, NSFloatingWindowLevel, NSView, NSViewLayerContentsPlacement, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior,
+    NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
+    NSWindowWillCloseNotification,
 };
 use objc2_foundation::{
-    NSArray, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSPoint,
-    NSRect, NSSize, NSString,
+    NSArray, NSNotification, NSNotificationCenter, NSOperationQueue, NSPoint, NSRect, NSSize,
+    NSString,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::{
     ptr::NonNull,
     sync::{
-        Arc, Mutex, Once, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Mutex, Once, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -38,15 +34,24 @@ unsafe extern "C" {
 }
 
 static APP_HIDDEN: AtomicBool = AtomicBool::new(false);
-static VISIBILITY_CB: OnceLock<Arc<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
+static MAIN_DISMISSING: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_AUTO_REOPEN_DEPTH: AtomicU32 = AtomicU32::new(0);
+static OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
+static MAIN_WINDOW_TITLE: OnceLock<String> = OnceLock::new();
+mod dock;
+mod presentation;
+mod transition;
+use dock::desired_dock_visible;
+pub use dock::{dock_visible_for, set_dock_policy};
+use presentation::publish_presentation;
+pub use presentation::{
+    Presentation, ensure_reopen_handler, observe_system, presentation, presented_windows,
+};
+pub(crate) use transition::set_window_motion;
 
 fn set_hidden_state(hidden: bool) {
-    let prev = APP_HIDDEN.swap(hidden, Ordering::AcqRel);
-    if prev != hidden
-        && let Some(cb) = VISIBILITY_CB.get()
-    {
-        cb(!hidden);
-    }
+    APP_HIDDEN.store(hidden, Ordering::Release);
+    publish_presentation();
 }
 
 /// Immediately grant keyboard focus even when invoked from a global Carbon hotkey on macOS 14+
@@ -145,6 +150,13 @@ fn ensure_resize_observer() {
                 .lock()
                 .expect("tracked windows")
                 .remove(&window.windowNumber());
+            if !window.title().to_string().is_empty() {
+                let sync = RcBlock::new(sync_after_auxiliary_close);
+                // SAFETY: Runs on the main queue right after AppKit finishes closing the window.
+                unsafe {
+                    NSOperationQueue::mainQueue().addOperationWithBlock(&sync);
+                }
+            }
         });
         // SAFETY: All notification constants have process lifetime; `queue: None` delivers
         // synchronously on the posting (main) thread, and leaking the observer tokens keeps
@@ -389,187 +401,204 @@ pub fn preferred_languages() -> Vec<String> {
         .map(|lang| lang.to_string())
         .collect()
 }
+pub(super) fn set_main_window_title(title: &str) {
+    if !title.is_empty() {
+        let _ = MAIN_WINDOW_TITLE.set(title.to_owned());
+    }
+}
+
+pub(super) fn main_window_title() -> &'static str {
+    MAIN_WINDOW_TITLE.get().map_or("", String::as_str)
+}
+
+pub(super) fn has_visible_window(app: &NSApplication) -> bool {
+    app.windows()
+        .iter()
+        .any(|w| w.isVisible() && !w.isMiniaturized() && !w.title().to_string().is_empty())
+}
+
+#[must_use]
+pub fn is_key_window(title: &str) -> bool {
+    titled(title).is_some_and(|w| w.isVisible() && w.isKeyWindow())
+}
+
 #[must_use]
 pub fn is_hidden() -> bool {
     APP_HIDDEN.load(Ordering::Relaxed)
-}
-
-/// Install process-wide native macOS observers for appearance changes, app hide/unhide
-/// transitions, and volume mount/unmount events so the desktop never needs background polling.
-pub fn observe_system(
-    ctx: &egui::Context,
-    on_visibility: impl Fn(bool) + Send + Sync + 'static,
-    on_mounts_changed: impl Fn() + Send + Sync + 'static,
-) {
-    static INSTALL: Once = Once::new();
-    let ctx = ctx.clone();
-    let on_visibility: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(on_visibility);
-    let _ = VISIBILITY_CB.set(Arc::clone(&on_visibility));
-    let on_mounts_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(on_mounts_changed);
-    INSTALL.call_once(|| {
-        let theme_ctx = ctx.clone();
-        let theme_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-            // AppKit updates `effectiveAppearance` right after the distributed theme notification;
-            // request an immediate repaint plus one short follow-up so the resolved palette catches it.
-            theme_ctx.request_repaint();
-            theme_ctx.request_repaint_after(Duration::from_millis(120));
-        });
-        let theme_name = NSString::from_str("AppleInterfaceThemeChangedNotification");
-        let dist = NSDistributedNotificationCenter::defaultCenter();
-
-        let hide_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-            set_hidden_state(true);
-        });
-        let unhide_ctx = ctx.clone();
-        let unhide_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-            let was_hidden = APP_HIDDEN.load(Ordering::Acquire);
-            set_hidden_state(false);
-            if was_hidden {
-                // Re-open the main window when the user clicks the Dock icon after `orderOut`.
-                let app = app();
-                let any_visible = app
-                    .windows()
-                    .iter()
-                    .any(|w| w.isVisible() && !w.title().to_string().is_empty());
-                if !any_visible
-                    && let Some(w) = app
-                        .windows()
-                        .iter()
-                        .find(|w| !w.title().to_string().is_empty())
-                {
-                    configure_instant_window(&w);
-                    w.makeKeyAndOrderFront(None);
-                }
-            }
-            unhide_ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
-        let center = NSNotificationCenter::defaultCenter();
-
-        let mount_cb = Arc::clone(&on_mounts_changed);
-        let mount_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-            mount_cb();
-        });
-        let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
-
-        // SAFETY: Notification names are valid static AppKit constants or retained `NSString`s;
-        // `queue: None` delivers on the posting thread and forgetting tokens keeps them registered
-        // for the lifetime of the application.
-        unsafe {
-            let t = dist.addObserverForName_object_queue_usingBlock(
-                Some(&theme_name),
-                None,
-                None,
-                &theme_block,
-            );
-            std::mem::forget(t);
-
-            let h = center.addObserverForName_object_queue_usingBlock(
-                Some(NSApplicationDidHideNotification),
-                None,
-                None,
-                &hide_block,
-            );
-            std::mem::forget(h);
-
-            let u = center.addObserverForName_object_queue_usingBlock(
-                Some(NSApplicationDidUnhideNotification),
-                None,
-                None,
-                &unhide_block,
-            );
-            std::mem::forget(u);
-
-            for name in [
-                NSWorkspaceDidMountNotification,
-                NSWorkspaceDidUnmountNotification,
-                NSWorkspaceDidRenameVolumeNotification,
-            ] {
-                let m = ws_center.addObserverForName_object_queue_usingBlock(
-                    Some(name),
-                    None,
-                    None,
-                    &mount_block,
-                );
-                std::mem::forget(m);
-            }
-        }
-    });
 }
 
 pub fn mark_hidden(hidden: bool) {
     set_hidden_state(hidden);
 }
 
-/// Switch between menu-bar accessory mode (`visible = false`, hidden from Dock) and standard
-/// Dock app mode (`visible = true`). Preserves frontmost focus when toggled from Preferences.
-pub fn set_dock_visible(visible: bool, icon_png: &[u8]) {
-    let app = app();
-    let policy = if visible {
-        NSApplicationActivationPolicy::Regular
-    } else {
-        NSApplicationActivationPolicy::Accessory
-    };
-    let was_active = app.isActive();
-    if app.activationPolicy() != policy {
-        app.setActivationPolicy(policy);
-        if visible {
-            symbols::set_dock_icon_bytes(icon_png);
-        }
-        if was_active {
-            activate_immediately(&app);
-        }
-    } else if visible {
-        symbols::set_dock_icon_bytes(icon_png);
+pub(super) fn is_auto_reopen_suppressed() -> bool {
+    SUPPRESS_AUTO_REOPEN_DEPTH.load(Ordering::Acquire) > 0
+}
+
+pub(super) fn suppress_auto_reopen_for_turn() {
+    SUPPRESS_AUTO_REOPEN_DEPTH.fetch_add(1, Ordering::AcqRel);
+    let clear = RcBlock::new(|| {
+        SUPPRESS_AUTO_REOPEN_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    });
+    // SAFETY: Decrements the suppression guard on the next main-queue runloop turn after
+    // AppKit delivers synchronous/queued activation notifications for this transition.
+    unsafe {
+        NSOperationQueue::mainQueue().addOperationWithBlock(&clear);
     }
 }
 
-/// Close/dismiss visible application windows immediately and return focus to the previous app
-/// without touching menu-bar `NSStatusBarWindow` instances.
+fn restore_dock_if_enabled(app: &NSApplication) {
+    dock::request_policy(app, desired_dock_visible(false), false);
+}
+
+/// Close/dismiss the main window with a GPU fade + scale transition; if no other titled windows
+/// remain open, yield focus to the previous app and update Dock presence per `hide_on_close`.
 pub fn hide_main(title: &str) {
     let app = app();
-    set_hidden_state(true);
-    if let Some(w) = titled(title) {
-        w.orderOut(None);
+    let has_other_visible = app.windows().iter().any(|w| {
+        w.isVisible()
+            && !w.isMiniaturized()
+            && !w.title().to_string().is_empty()
+            && w.title().to_string() != title
+    });
+    if !has_other_visible && is_hidden() {
+        return;
     }
-    app.hide(None);
+    if MAIN_DISMISSING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let target = titled(title).filter(|w| w.isVisible());
+    if target.is_none() {
+        MAIN_DISMISSING.store(false, Ordering::Release);
+        if !has_other_visible {
+            set_hidden_state(true);
+            app.hide(None);
+            dock::request_policy(&app, desired_dock_visible(true), true);
+            publish_presentation();
+        }
+        return;
+    }
+    let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if !has_other_visible {
+        set_hidden_state(true);
+    }
+    let windows: Vec<_> = target.into_iter().collect();
+    transition::dismiss_animated(windows, epoch, move || {
+        MAIN_DISMISSING.store(false, Ordering::Release);
+        let app = self::app();
+        if has_visible_window(&app) {
+            publish_presentation();
+        } else {
+            app.hide(None);
+            dock::request_policy(&app, desired_dock_visible(true), true);
+            publish_presentation();
+        }
+    });
 }
 
 pub fn hide() {
-    let app = app();
-    set_hidden_state(true);
-    for w in &app.windows() {
-        if w.isVisible() && !w.title().to_string().is_empty() {
-            w.orderOut(None);
-        }
+    // Pressing `⌘W` or the global hotkey rapidly while a fade-out is already in flight (or
+    // when already hidden) must be strictly idempotent so we never restart `dismiss_animated`
+    // or churn AppKit hide / Dock activation-policy transitions.
+    if APP_HIDDEN.swap(true, Ordering::AcqRel) {
+        return;
     }
-    app.hide(None);
+    MAIN_DISMISSING.store(false, Ordering::Release);
+    publish_presentation();
+    let app = app();
+    let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let windows: Vec<_> = app
+        .windows()
+        .iter()
+        .filter(|w| w.isVisible() && !w.title().to_string().is_empty())
+        .collect();
+    transition::dismiss_animated(windows, epoch, move || {
+        let app = self::app();
+        app.hide(None);
+        dock::request_policy(&app, desired_dock_visible(true), true);
+        publish_presentation();
+    });
 }
 
-/// Bring the main window to the front on the active Space immediately (zero fade/Space-swipe delay).
-pub fn summon_open(title: &str) {
+/// After an auxiliary window (Preferences / FDA Guide) closes, sync hidden and Dock state when
+/// no titled windows remain visible on screen.
+pub fn sync_after_auxiliary_close() {
     let app = app();
+    if !has_visible_window(&app) {
+        set_hidden_state(true);
+        dock::request_policy(&app, desired_dock_visible(true), true);
+    }
+}
+
+fn schedule_reopen_confirm(epoch: u64, title: String) {
+    // On macOS 14+, transitioning from hidden or Accessory -> Regular during a Dock click can
+    // finish asynchronously on the next runloop pass and swallow the synchronous order-front.
+    // Re-confirm once on the main queue so the first Dock click always presents and focuses.
+    let block = RcBlock::new(move || {
+        if OPEN_EPOCH.load(Ordering::Acquire) != epoch || is_hidden() {
+            return;
+        }
+        let app = app();
+        let needs_present = app.isHidden()
+            || !app.isActive()
+            || titled(&title)
+                .is_some_and(|w| !w.isVisible() || w.isMiniaturized() || !w.isKeyWindow());
+        if needs_present {
+            restore_dock_if_enabled(&app);
+            if app.isHidden() {
+                app.unhideWithoutActivation();
+            }
+            if let Some(w) = titled(&title) {
+                configure_instant_window(&w);
+                if w.isMiniaturized() {
+                    w.deminiaturize(None);
+                }
+                w.orderFrontRegardless();
+                w.makeKeyAndOrderFront(None);
+            }
+            activate_immediately(&app);
+            publish_presentation();
+            presentation::request_root_repaint();
+        }
+    });
+    // SAFETY: Enqueueing a main-thread `RcBlock` on `NSOperationQueue::mainQueue()` runs
+    // safely on the AppKit main thread and retains the block until completion.
+    unsafe {
+        NSOperationQueue::mainQueue().addOperationWithBlock(&block);
+    }
+}
+
+/// Bring the main window to the front on the active Space with a GPU fade + scale entrance.
+pub fn summon_open(title: &str) {
+    set_main_window_title(title);
+    let was_hidden = is_hidden();
+    let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let app = app();
+    let app_was_hidden = app.isHidden();
+    MAIN_DISMISSING.store(false, Ordering::Release);
     set_hidden_state(false);
-    if app.isHidden() {
+    restore_dock_if_enabled(&app);
+    if app_was_hidden {
         app.unhideWithoutActivation();
     }
     if let Some(w) = titled(title) {
-        configure_instant_window(&w);
-        if w.isMiniaturized() {
-            w.deminiaturize(None);
-        }
-        w.orderFrontRegardless();
-        w.makeKeyAndOrderFront(None);
+        transition::present_animated(&app, &w, was_hidden || app_was_hidden);
+    } else {
+        activate_immediately(&app);
     }
-    activate_immediately(&app);
+    publish_presentation();
+    presentation::request_root_repaint();
+    schedule_reopen_confirm(epoch, title.to_owned());
 }
 
-/// Toggle the main window instantaneously: closes/hides if visible and active, otherwise
-/// teleports onto the active Space and focuses immediately. Returns `true` when summoned open.
+/// Toggle the main window smoothly: fades/scales out if visible and active, otherwise teleports
+/// onto the active Space with a GPU fade + scale entrance. Returns `true` when summoned open.
 #[must_use]
 pub fn summon(title: &str) -> bool {
+    set_main_window_title(title);
     let app = app();
     let main_visible = titled(title).is_some_and(|w| w.isVisible() && !w.isMiniaturized());
-    if app.isActive() && !app.isHidden() && main_visible {
+    if app.isActive() && !app.isHidden() && main_visible && !is_hidden() {
         hide();
         false
     } else {
@@ -580,9 +609,13 @@ pub fn summon(title: &str) -> bool {
 
 pub fn reveal_if_hidden() {
     let app = app();
+    suppress_auto_reopen_for_turn();
+    MAIN_DISMISSING.store(false, Ordering::Release);
+    set_hidden_state(false);
+    restore_dock_if_enabled(&app);
     if app.isHidden() {
         app.unhideWithoutActivation();
     }
-    set_hidden_state(false);
     activate_immediately(&app);
+    publish_presentation();
 }

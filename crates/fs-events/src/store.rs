@@ -1,4 +1,7 @@
-use crate::{LiveEvent, Origin};
+use crate::{
+    LiveEvent, Origin,
+    packed::{BLOCK, Block},
+};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 pub const CAPACITY: usize = 100_000;
@@ -82,7 +85,9 @@ impl Filter {
     }
 }
 pub struct EventStore {
-    rows: VecDeque<Arc<LiveEvent>>,
+    blocks: VecDeque<Block>,
+    count: usize,
+    skipped: usize,
     first: u64,
     visible: VecDeque<u64>,
     filter: Filter,
@@ -95,7 +100,9 @@ pub struct EventStore {
 impl Default for EventStore {
     fn default() -> Self {
         Self {
-            rows: VecDeque::new(),
+            blocks: VecDeque::new(),
+            count: 0,
+            skipped: 0,
             first: 0,
             visible: VecDeque::new(),
             filter: Filter::default(),
@@ -109,7 +116,7 @@ impl Default for EventStore {
 }
 impl EventStore {
     fn next(&self) -> u64 {
-        self.first + self.rows.len() as u64
+        self.first + self.count as u64
     }
     fn advance(&mut self, now: u64) {
         for i in self.second.saturating_add(1).max(now.saturating_sub(59))..=now {
@@ -117,11 +124,18 @@ impl EventStore {
         }
         self.second = now;
     }
+    /// # Panics
+    /// A populated store always has an active block.
     pub fn push(&mut self, event: LiveEvent) {
         self.advance(self.start.elapsed().as_secs());
         self.buckets[self.second as usize % 60] += 1;
-        if self.rows.len() == CAPACITY {
-            self.rows.pop_front();
+        if self.count == CAPACITY {
+            self.skipped += 1;
+            self.count -= 1;
+            if self.skipped == BLOCK {
+                self.blocks.pop_front();
+                self.skipped = 0;
+            }
             if self.visible.front() == Some(&self.first) {
                 self.visible.pop_front();
             }
@@ -131,7 +145,11 @@ impl EventStore {
         if self.filter.matches(&event) {
             self.visible.push_back(self.next());
         }
-        self.rows.push_back(Arc::new(event));
+        if self.blocks.back().is_none_or(|b| b.len() == BLOCK) {
+            self.blocks.push_back(Block::default());
+        }
+        self.blocks.back_mut().expect("active block").push(event);
+        self.count += 1;
     }
     /// Oldest second first. Empty seconds expire even when the input goes idle.
     #[must_use]
@@ -152,13 +170,11 @@ impl EventStore {
     }
     pub fn set_filter(&mut self, filter: Filter) {
         self.visible.clear();
-        self.visible.extend(
-            self.rows
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| filter.matches(e))
-                .map(|(i, _)| self.first + i as u64),
-        );
+        for i in 0..self.count {
+            if filter.matches(&self.decode(i)) {
+                self.visible.push_back(self.first + i as u64);
+            }
+        }
         self.filter = filter;
     }
     pub fn pause(&mut self, paused: bool) {
@@ -184,24 +200,34 @@ impl EventStore {
     }
     #[must_use]
     pub fn total(&self) -> usize {
-        self.rows.len()
+        self.count
     }
     #[must_use]
-    pub fn row(&self, i: usize) -> (u64, &LiveEvent) {
-        let seq = self.visible[i];
-        (seq, &self.rows[(seq - self.first) as usize])
+    pub fn sequence(&self, i: usize) -> u64 {
+        self.visible[i]
+    }
+    #[must_use]
+    pub fn row(&self, i: usize) -> (u64, LiveEvent) {
+        let seq = self.sequence(i);
+        (seq, self.decode((seq - self.first) as usize))
+    }
+    fn decode(&self, i: usize) -> LiveEvent {
+        let slot = self.skipped + i;
+        self.blocks[slot / BLOCK].get(slot % BLOCK)
     }
     #[must_use]
     pub fn snapshot(&self) -> Vec<Arc<LiveEvent>> {
         self.visible
             .iter()
             .take(self.len())
-            .map(|&seq| self.rows[(seq - self.first) as usize].clone())
+            .map(|&seq| Arc::new(self.decode((seq - self.first) as usize)))
             .collect()
     }
     pub fn clear(&mut self) {
         self.first = self.next();
-        self.rows.clear();
+        self.blocks.clear();
+        self.count = 0;
+        self.skipped = 0;
         self.visible.clear();
         self.buckets.fill(0);
         self.evicted = 0;
@@ -269,6 +295,29 @@ mod tests {
         assert_eq!(s.rates(), [0; 60]);
         s.push(deep());
         assert_eq!(s.row(0).0, 100_001);
+    }
+    #[test]
+    fn packed_retention_is_bounded_at_capacity() {
+        let mut store = EventStore::default();
+        for id in 0..200_000 {
+            let mut event = journal(id);
+            event.path =
+                format!("/Users/example/Library/Developer/BuildCache/tool-output-{id:07}.log")
+                    .into();
+            if id % 8 == 0 {
+                event.origin = deep().origin;
+            }
+            store.push(event);
+        }
+        assert_eq!(store.total(), CAPACITY);
+        assert_eq!(store.sequence(0), 100_000);
+        assert_eq!(store.row(0).1.process().unwrap().thread_id, 456);
+        assert_eq!(store.row(1).1.size_delta(), Some(-i128::from(u64::MAX)));
+        let bytes = store.blocks.iter().map(Block::allocated).sum::<usize>()
+            + store.visible.capacity() * size_of::<u64>()
+            + store.blocks.capacity() * size_of::<Block>();
+        println!("100k retained events: {bytes} bytes");
+        assert!(bytes <= 8_000_000);
     }
     #[test]
     fn idle_seconds_and_wrap() {

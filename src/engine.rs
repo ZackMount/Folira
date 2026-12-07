@@ -117,7 +117,8 @@ enum Task {
     Disk(Option<Request>),
     Wake,
     RefreshMounts,
-    Visible(bool),
+    Visible(ui_kit::macos::Presentation),
+    Panels(u8),
     Stop,
 }
 pub struct Engine {
@@ -130,6 +131,7 @@ pub struct Engine {
     log: Log,
     excluded: Vec<PathBuf>,
     ui_visible: Arc<AtomicBool>,
+    panels: u8,
     worker: Option<thread::JoinHandle<Result<()>>>,
     #[cfg(test)]
     metrics: Arc<Metrics>,
@@ -164,6 +166,9 @@ impl Engine {
             activity: Activity::default(),
             metrics: metrics.clone(),
             query: None,
+            presentation: ui_kit::macos::Presentation::Active,
+            panels: 7,
+            volumes_refresh: Refresh::default(),
             feed: timeline.journal.clone(),
             roots,
             ctx: ctx.clone(),
@@ -194,23 +199,46 @@ impl Engine {
             #[cfg(test)]
             metrics,
             ui_visible,
+            panels: 7,
             worker: Some(worker),
             scans: vec![],
             home: home.into(),
             scoped,
         })
     }
+    #[cfg(test)]
     pub fn visibility_notifier(&self) -> impl Fn(bool) + Send + Sync + 'static {
+        let notify = self.presentation_notifier();
+        move |visible| {
+            notify(if visible {
+                ui_kit::macos::Presentation::Active
+            } else {
+                ui_kit::macos::Presentation::Occluded
+            });
+        }
+    }
+    pub fn presentation_notifier(
+        &self,
+    ) -> impl Fn(ui_kit::macos::Presentation) + Send + Sync + 'static {
         let tx = self.tx.clone();
-        let visible = Arc::clone(&self.ui_visible);
+        let visible = self.ui_visible.clone();
         let generation = self.generation.clone();
-        move |is_visible| {
-            generation.set_suspended(!is_visible);
-            let prev = visible.swap(is_visible, Atomic::AcqRel);
-            if prev != is_visible && tx.send(Task::Visible(is_visible)).is_err() {
-                // Worker exited during shutdown.
+        move |state| {
+            let presented = state != ui_kit::macos::Presentation::Occluded;
+            generation.set_suspended(!presented);
+            visible.store(presented, Atomic::Release);
+            if tx.send(Task::Visible(state)).is_err() && presented {
+                eprintln!("presentation receiver closed");
             }
         }
+    }
+    pub fn panels(&mut self, search: bool, disk: bool, volumes: bool) -> Result<()> {
+        let mask = u8::from(search) | u8::from(disk) << 1 | u8::from(volumes) << 2;
+        if mask != self.panels {
+            self.send(Task::Panels(mask))?;
+            self.panels = mask;
+        }
+        Ok(())
     }
     pub fn mount_notifier(&self) -> impl Fn() + Send + Sync + 'static {
         let tx = self.tx.clone();
@@ -221,7 +249,20 @@ impl Engine {
         }
     }
     pub fn set_exclusions(&mut self, paths: &[PathBuf]) {
-        self.excluded = paths.to_vec();
+        let mut next = paths.to_vec();
+        next.sort();
+        next.dedup();
+        self.excluded = next;
+    }
+    pub fn exclusions(&self) -> &[PathBuf] {
+        &self.excluded
+    }
+    pub fn cancel_scan(&mut self, id: VolumeId) {
+        for (v, p, _) in &self.scans {
+            if *v == id {
+                p.cancelled.store(true, Atomic::Relaxed);
+            }
+        }
     }
     fn send(&self, task: Task) -> Result<()> {
         self.tx
@@ -314,8 +355,12 @@ impl Engine {
         }
         self.send(Task::Stop)?;
         for (_, _, job) in self.scans.drain(..) {
-            job.join()
-                .map_err(|_| anyhow::anyhow!("scan thread panicked"))?;
+            // Cancelled loads have no catalog or snapshot authority. A blocked
+            // filesystem syscall must not keep the window's exit handler alive.
+            if job.is_finished() {
+                job.join()
+                    .map_err(|_| anyhow::anyhow!("scan thread panicked"))?;
+            }
         }
         let result = worker
             .join()
@@ -413,19 +458,19 @@ struct Refresh {
     last: Option<Instant>,
 }
 impl Refresh {
+    #[cfg(test)]
     fn due(&self, now: Instant, explicit: bool) -> bool {
-        explicit
-            || self.dirty
-                && self
-                    .last
-                    .is_none_or(|t| now.duration_since(t) >= REFRESH_COALESCE)
+        self.due_after(now, explicit, REFRESH_COALESCE)
     }
-    fn remaining(&self, now: Instant) -> Option<Duration> {
+    fn due_after(&self, now: Instant, explicit: bool, interval: Duration) -> bool {
+        explicit || self.dirty && self.last.is_none_or(|t| now.duration_since(t) >= interval)
+    }
+    fn remaining(&self, now: Instant, interval: Duration) -> Option<Duration> {
         if !self.dirty {
             return None;
         }
         Some(self.last.map_or(Duration::ZERO, |t| {
-            REFRESH_COALESCE.saturating_sub(now.duration_since(t))
+            interval.saturating_sub(now.duration_since(t))
         }))
     }
     fn published(&mut self, now: Instant) {
@@ -443,6 +488,9 @@ fn mounts_changed(prev: &[Mount], next: &[Mount]) -> bool {
         })
 }
 struct Worker {
+    volumes_refresh: Refresh,
+    presentation: ui_kit::macos::Presentation,
+    panels: u8,
     wake: WakeCallback,
     log: Log,
     activity: Activity,

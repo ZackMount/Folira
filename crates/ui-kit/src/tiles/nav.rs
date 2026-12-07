@@ -217,7 +217,11 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
         let Some(root) = self.spaces[self.current].root.as_mut() else {
             return false;
         };
-        root.resize_axis(focused, axis, delta, &hidden)
+        let changed = root.resize_axis(focused, axis, delta, &hidden);
+        if changed {
+            self.layout_animate = true;
+        }
+        changed
     }
 
     /// Cycle tabs inside the currently focused multi-tab tile, if it has more than one tab.

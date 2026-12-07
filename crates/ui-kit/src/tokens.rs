@@ -17,6 +17,7 @@ pub const BORDER: std::ops::RangeInclusive<f32> = 1.0..=5.;
 pub const TEXT: std::ops::RangeInclusive<f32> = 11.0..=18.;
 pub const DIM: std::ops::RangeInclusive<f32> = 0.0..=0.7;
 pub const SPEED: std::ops::RangeInclusive<f32> = 0.25..=3.;
+pub const ENTER_SCALE: std::ops::RangeInclusive<f32> = 0.80..=1.0;
 pub const BAR: f32 = 36.;
 pub const STATUS: f32 = 24.;
 pub const HEADER: f32 = 28.;
@@ -326,6 +327,10 @@ impl Palette {
         }
     }
 }
+const fn default_enter_scale() -> f32 {
+    0.95
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Look {
     pub mode: ThemeMode,
@@ -338,6 +343,8 @@ pub struct Look {
     pub dim: f32,
     pub loop_border: bool,
     pub motion_speed: f32,
+    #[serde(default = "default_enter_scale")]
+    pub enter_scale: f32,
     pub reduce_motion: bool,
     pub system_font: bool,
 }
@@ -354,6 +361,7 @@ impl Default for Look {
             dim: 0.,
             loop_border: false,
             motion_speed: 1.,
+            enter_scale: default_enter_scale(),
             reduce_motion: false,
             system_font: true,
         }
@@ -374,6 +382,7 @@ pub fn palette(ctx: &Context) -> Palette {
         .expect("theme installed before drawing")
 }
 pub fn apply(ctx: &Context, l: Look, p: Palette) {
+    crate::macos::set_window_motion(l);
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::new("look"), l);
         d.insert_temp(egui::Id::new("palette"), p);

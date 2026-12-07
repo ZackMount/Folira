@@ -39,12 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size([1680., 860.])
         .with_min_inner_size([680., 460.])
         .with_visible(!start_hidden);
-    // Only set a runtime window icon when running as a bare dev binary (`cargo run`).
-    // Packaged `.app` bundles must keep their native `CFBundleIconFile` (`Folira.icns`) so
-    // macOS Dock renders the exact squircle plate matching Finder.
-    if !ui_kit::macos::symbols::is_app_bundle()
-        && let Some(icon) = ui_kit::macos::symbols::icon_data_from_bytes(APP_ICON_PNG, 256)
-    {
+    // Packaged `.app` bundles must pass an empty `IconData` so `eframe` skips its default
+    // embedded `"e"` icon and lets macOS render `CFBundleIconFile` (`Folira.icns`) natively.
+    // Bare dev binaries (`cargo run`) have no `.app` bundle, so supply the PNG explicitly.
+    if ui_kit::macos::symbols::is_app_bundle() {
+        viewport = viewport.with_icon(egui::IconData::default());
+    } else if let Some(icon) = ui_kit::macos::symbols::icon_data_from_bytes(APP_ICON_PNG, 256) {
         viewport = viewport.with_icon(icon);
     }
     let mut options = eframe::NativeOptions {
@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    options.wgpu_options.desired_maximum_frame_latency = Some(2);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::METAL;
         setup.power_preference = wgpu::PowerPreference::LowPower;

@@ -44,6 +44,7 @@ crates/ui-kit         ──▶ (no internal crate deps)
   - Do not swallow errors or mask bugs with `.unwrap_or_default()`, `.ok()`, `let _ = ...`, `catch_unwind`, or blind retry/sleep loops.
   - Keep a Single Source of Truth: command/shortcut table (`src/commands.rs`), tiling chrome (`crates/ui-kit/src/tiles/`), strongly-typed locales (`locales/*.json`), and design tokens (`crates/ui-kit/src/tokens.rs`).
 - **Keep files focused & YAGNI**: Target `<= 600` lines per `.rs` file (excluding tests); split multi-responsibility modules instead of creating god files. Avoid single-implementation traits, `Manager`/`Factory` wrappers, dead code, or `#[allow(dead_code)]` / `#[allow(clippy::...)]` suppressions. Write comments only for **Why** (invariants, APFS/macOS details, thread ordering, `// SAFETY:`).
+- **Open Customization & Never Lecture Users**: Design settings and power-user controls to be as open, direct, and freely customizable as possible (e.g., plain editable text boxes rather than rigid toggle-only lists when appropriate). Do **not** educate or lecture users with didactic paragraphs, usage tutorials, or scolding validation banners; in free-form configuration inputs, silently ignore invalid, commented, or non-existent entries at runtime and let users establish their own conventions.
 
 ---
 

@@ -75,7 +75,9 @@ impl Monitor {
         self.stats.running.load(Relaxed)
     }
     pub fn tick(&mut self, ctx: &Context, timeline: &mut Timeline) -> Result<Option<usize>> {
-        if !ui_kit::macos::is_hidden() && (self.active() || timeline.exporting()) {
+        if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded
+            && (self.active() || timeline.exporting())
+        {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         if self.session.as_ref().is_some_and(Session::finished) {

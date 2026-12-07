@@ -1,7 +1,8 @@
+mod index_actions;
 use crate::{
     browser::{Card, Model, Op, bytes, chain, target},
     commands::Command,
-    disk::{Metric, Object},
+    disk::Object,
     engine::{Catalog, Engine, Notice},
     i18n::Strings,
 };
@@ -16,7 +17,6 @@ use fs_macos::{
     volumes::Mount,
 };
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -115,6 +115,20 @@ impl Files {
         }
         Ok(())
     }
+    pub fn apply_exclusions(&mut self, paths: &[PathBuf]) -> Result<()> {
+        self.engine.set_exclusions(paths);
+        let mut ids: Vec<VolumeId> = self.model.filter.enabled.iter().copied().collect();
+        ids.sort_by_key(|id| id.0);
+        for id in ids {
+            self.engine.cancel_scan(id);
+            if let Some(card) = self.model.cards.get_mut(&id) {
+                card.progress = None;
+                card.failure = None;
+            }
+            self.scan(id, false)?;
+        }
+        Ok(())
+    }
     pub fn query(&mut self) -> Result<()> {
         self.model.ticket = self.engine.query(self.model.filter.clone())?;
         self.model.reset_scroll = true;
@@ -151,7 +165,7 @@ impl Files {
         let c = match catalog.try_read() {
             Ok(c) => c,
             Err(std::sync::TryLockError::WouldBlock) => {
-                if !ui_kit::macos::is_hidden() {
+                if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded {
                     ctx.request_repaint_after(crate::engine::BACKGROUND_REPAINT);
                 }
                 return Ok(errors);
@@ -198,7 +212,7 @@ impl Files {
                 }
             }
         }
-        if !ui_kit::macos::is_hidden() {
+        if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded {
             if self.model.cards.values().any(|c| c.progress.is_some()) {
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else if self.quick.is_active() {
@@ -237,8 +251,8 @@ impl Files {
         let Ok(c) = self.engine.catalog.try_read() else {
             return Vec::new();
         };
-        let keys: Vec<Key> = if self.model.selected.items.contains_key(&fallback) {
-            self.model.selected.items.keys().copied().collect()
+        let keys: Vec<Key> = if self.model.selected.contains(fallback) {
+            self.model.selected.collect_keys_limit(&c, 64)
         } else {
             vec![fallback]
         };
@@ -250,7 +264,7 @@ impl Files {
             })
             .collect()
     }
-    fn select(
+    pub(super) fn select(
         &mut self,
         c: &Catalog,
         k: Key,
@@ -272,16 +286,30 @@ impl Files {
             let v = c.volumes[&k.volume].index();
             let d = self.model.disk.as_mut().expect("selected volume");
             let parents = chain(v, k.entry);
-            if !parents.contains(&d.root.id) {
+            let root_pos = parents.iter().position(|&id| id == d.root.id);
+            let start = if let Some(pos) = root_pos {
+                pos + 1
+            } else {
                 d.root = Object::new(v, Id::ROOT);
-            }
+                1
+            };
             let old = d.expanded.len();
-            for &id in &parents[..parents.len() - 1] {
-                d.expanded.insert(Object::new(v, id));
+            let end = parents.len().saturating_sub(1);
+            if start < end {
+                for &id in &parents[start..end] {
+                    d.expanded.insert(Object::new(v, id));
+                }
             }
             self.model.selected.scroll_tree = true;
-            self.model.selected.jump_serial += 1;
-            if old != d.expanded.len() || c.disk.request.as_ref() != Some(d) {
+            let tree_matches = c.disk.request.as_ref().is_some_and(|r| {
+                r.volume == d.volume
+                    && r.instance == d.instance
+                    && r.root == d.root
+                    && r.expanded == d.expanded
+                    && r.tree_sort == d.tree_sort
+                    && r.tree_order == d.tree_order
+            });
+            if root_pos.is_none() || old != d.expanded.len() || !tree_matches {
                 self.engine.disk(Some(d.clone()))?;
             }
         }
@@ -351,6 +379,7 @@ impl Files {
                 self.model.selected.scroll_tree_row = None;
             }
             Op::ClearSelection => self.model.selected.clear(),
+            Op::EndMarquee => self.model.selected.end_marquee(),
             Op::Cancel => self.confirmation = None,
             action => {
                 let result = self.index_action(action, s)?;
@@ -360,227 +389,6 @@ impl Files {
         }
         ctx.request_repaint();
         Ok(None)
-    }
-    fn index_action(&mut self, op: Op, s: &Strings) -> Result<Option<Command>> {
-        let catalog = self.engine.catalog.clone();
-        let c = catalog
-            .try_read()
-            .map_err(|_| anyhow::anyhow!(s.updating))?;
-        match op {
-            Op::Enable(id, on) => {
-                if on {
-                    self.model.filter.enabled.insert(id);
-                    if c.index(id).is_none() {
-                        self.scan(id, false)?;
-                    }
-                } else {
-                    self.model.filter.enabled.remove(&id);
-                }
-                self.query()?;
-            }
-            Op::Rescan(id) => {
-                self.model.filter.enabled.insert(id);
-                self.scan(id, true)?;
-                self.query()?;
-            }
-            Op::Select(key, row, mods, reveal_in_tree) => {
-                ensure!(c.epoch == self.epoch, s.changed);
-                self.select(&c, key, row, mods, reveal_in_tree)?;
-                self.sync_quick_look(&c)?;
-            }
-            Op::SelectTree(key, row, mods) => {
-                ensure!(c.epoch == self.epoch, s.changed);
-                ensure!(c.live(key), "entry removed");
-                self.model.selected.select_tree(&c, key, row, mods);
-                self.sync_quick_look(&c)?;
-            }
-            Op::MiddleClickFile(_) | Op::DragFiles(_) => {
-                unreachable!("routed by App::dispatch")
-            }
-            Op::Context(key, cmd) => {
-                ensure!(c.epoch == self.epoch, s.changed);
-                if !self.model.selected.items.contains_key(&key) {
-                    self.select(&c, key, None, egui::Modifiers::NONE, false)?;
-                }
-                return Ok(Some(cmd));
-            }
-
-            Op::Extension(id) => {
-                ensure!(c.epoch == self.epoch, s.changed);
-                self.model.extension = id;
-            }
-            Op::FindExtension(id) => {
-                ensure!(c.epoch == self.epoch, s.changed);
-                let d = self.model.disk.as_ref().context(s.no_volume)?;
-                let v = c.index(d.volume).context(s.no_volume)?;
-                let filter = &mut self.model.filter;
-                filter.text = if id == 0 {
-                    r#"file: regex:"^(?:[^.]*|\.[^.]*|.*\.)$""#.into()
-                } else {
-                    format!(
-                        "ext:\"{}\"",
-                        std::str::from_utf8(v.extension(id))?.replace('"', "\\\"")
-                    )
-                };
-                filter.options = fs_query::parser::Options::default();
-                filter.enabled = HashSet::from([d.volume]);
-                filter.column = if d.metric == Metric::Allocated {
-                    Col::AllocSize
-                } else {
-                    Col::LogicalSize
-                };
-                filter.order = Order::Desc;
-                self.query()?;
-                return Ok(Some(Command::FocusSearch));
-            }
-            Op::Confirm => {
-                let pending = self.confirmation.take().context(s.changed)?;
-                drop(c);
-                actions::trash_items(&pending.targets)?;
-                self.model.selected = crate::browser::Selection::default();
-            }
-
-            Op::Choose(id) => {
-                self.choose(&c, id)?;
-                self.engine.disk(self.model.disk.clone())?;
-            }
-            Op::JumpFolder(vol, id) => self.jump_folder(&c, vol, id)?,
-            other => self.disk_action(&c, &other, s)?,
-        }
-        Ok(None)
-    }
-
-    fn jump_folder(&mut self, c: &Catalog, vol: VolumeId, id: Id) -> Result<()> {
-        let Some(v) = c.index(vol) else {
-            return Ok(());
-        };
-        if (id.0 as usize) >= v.slots() || !v.live(id) {
-            return Ok(());
-        }
-        let dir = if v.is_dir(id) { id } else { v.parent(id) };
-        if self.model.disk.as_ref().is_none_or(|d| d.volume != vol) {
-            self.choose(c, vol)?;
-        }
-        if let Some(d) = self.model.disk.as_mut() {
-            if d.root.id != dir {
-                self.model.history.push((d.volume, d.root));
-            }
-            d.root = Object::new(v, dir);
-            d.expanded.clear();
-            self.engine.disk(Some(d.clone()))?;
-        }
-        let dir_path = crate::browser::path(v, dir);
-        if let Some(text) = dir_path.to_str() {
-            self.model.filter.text = if dir == Id::ROOT {
-                String::new()
-            } else {
-                format!("path:\"{}\"", text.replace('"', "\\\""))
-            };
-            self.model.filter.options = fs_query::parser::Options::default();
-            self.model.filter.enabled = HashSet::from([vol]);
-            self.query()?;
-        }
-        Ok(())
-    }
-
-    fn disk_action(&mut self, c: &Catalog, op: &Op, s: &Strings) -> Result<()> {
-        let d = self.model.disk.as_mut().context(s.no_volume)?;
-        let v = c.index(d.volume).context(s.no_volume)?;
-        ensure!(self.epoch == c.epoch, s.changed);
-        match *op {
-            Op::Metric(metric) => {
-                d.metric = metric;
-                if matches!(
-                    d.tree_sort,
-                    crate::disk::TreeSort::Allocated | crate::disk::TreeSort::Logical
-                ) {
-                    d.tree_sort = if metric == Metric::Allocated {
-                        crate::disk::TreeSort::Allocated
-                    } else {
-                        crate::disk::TreeSort::Logical
-                    };
-                }
-            }
-            Op::TreeSort(col) => {
-                if d.tree_sort == col {
-                    d.tree_order = flip_order(d.tree_order);
-                } else {
-                    d.tree_sort = col;
-                    d.tree_order = if col == crate::disk::TreeSort::Name {
-                        Order::Asc
-                    } else {
-                        Order::Desc
-                    };
-                }
-            }
-            Op::ExtSort(col) => {
-                if d.ext_sort == col {
-                    d.ext_order = flip_order(d.ext_order);
-                } else {
-                    d.ext_sort = col;
-                    d.ext_order = if col == crate::disk::ExtSort::Name {
-                        Order::Asc
-                    } else {
-                        Order::Desc
-                    };
-                }
-            }
-            Op::Expand(id) => {
-                let item = Object::new(v, id);
-                if !d.expanded.remove(&item) {
-                    d.expanded.insert(item);
-                }
-            }
-            Op::ExpandSubtree(id) => {
-                toggle_subtree(v, id, &mut d.expanded);
-            }
-            Op::Drill(id) => {
-                if d.root.id != id {
-                    self.model.history.push((d.volume, d.root));
-                    d.root = Object::new(v, id);
-                    d.expanded.clear();
-                }
-            }
-            Op::DiskUp => {
-                if d.root.id != Id::ROOT {
-                    self.model.history.push((d.volume, d.root));
-                    d.root = Object::new(v, v.parent(d.root.id));
-                    d.expanded.clear();
-                }
-            }
-            Op::DiskBack => {
-                let cur = (d.volume, d.root);
-                if let Some((vol, obj)) = self.model.history.back(cur)
-                    && let Some(target_v) = c.index(vol)
-                    && obj.current(target_v)
-                    && target_v.is_dir(obj.id)
-                {
-                    let mut next = self.model.request_for(target_v);
-                    next.root = obj;
-                    self.model.disk = Some(next);
-                    self.model.extension = None;
-                    return self.engine.disk(self.model.disk.clone());
-                }
-                return Ok(());
-            }
-            Op::DiskForward => {
-                let cur = (d.volume, d.root);
-                if let Some((vol, obj)) = self.model.history.forward(cur)
-                    && let Some(target_v) = c.index(vol)
-                    && obj.current(target_v)
-                    && target_v.is_dir(obj.id)
-                {
-                    let mut next = self.model.request_for(target_v);
-                    next.root = obj;
-                    self.model.disk = Some(next);
-                    self.model.extension = None;
-                    return self.engine.disk(self.model.disk.clone());
-                }
-                return Ok(());
-            }
-            _ => unreachable!(),
-        }
-        self.engine.disk(Some(d.clone()))
     }
     pub fn command(&mut self, ctx: &Context, cmd: Command, s: &Strings) -> Result<()> {
         if cmd == Command::Rescan {
@@ -598,13 +406,8 @@ impl Files {
             .try_read()
             .map_err(|_| anyhow::anyhow!(s.updating))?;
         let primary = self.model.selected.primary.context(s.selection)?;
-        let mut selected = Vec::new();
-        for (&k, &stamp) in &self.model.selected.items {
-            let loaded = c.volumes.get(&k.volume).context(s.changed)?;
-            ensure!(stamp.current(loaded.index()), s.changed);
-            selected.push((k, target(loaded, k.entry)));
-        }
         if cmd == Command::Analyze {
+            ensure!(self.model.selected.primary_current(&c).is_some(), s.changed);
             let v = c.volumes[&primary.volume].index();
             let target_dir = if v.is_dir(primary.entry) {
                 primary.entry
@@ -621,31 +424,41 @@ impl Files {
             next.root = Object::new(next_v, target_dir);
             self.model.disk = Some(next);
             self.model.extension = None;
+            self.model.selected.scroll_tree = true;
             self.engine.disk(self.model.disk.clone())?;
             return Ok(());
         }
+        if cmd == Command::QuickLook {
+            ensure!(self.model.selected.primary_current(&c).is_some(), s.changed);
+            let loaded = c.volumes.get(&primary.volume).context(s.changed)?;
+            let primary_target = target(loaded, primary.entry);
+            drop(c);
+            primary_target.verify()?;
+            self.quick.quick_look(&primary_target.path)?;
+            return Ok(());
+        }
         if cmd == Command::Trash {
-            let mut targets = vec![];
+            let entries =
+                self.model
+                    .selected
+                    .collect_top_level_trash(&c, s.changed, s.protected)?;
+            let mut targets = Vec::with_capacity(entries.len());
             let mut allocated = 0u64;
-            for (k, t) in selected {
-                ensure!(k.entry != Id::ROOT, s.protected);
-                let v = c.volumes[&k.volume].index();
-                if chain(v, k.entry).into_iter().any(|id| {
-                    id != k.entry
-                        && self.model.selected.items.contains_key(&Key {
-                            volume: k.volume,
-                            entry: id,
-                        })
-                }) {
-                    continue;
-                }
+            for (k, bytes) in entries {
+                let loaded = c.volumes.get(&k.volume).context(s.changed)?;
                 allocated = allocated
-                    .checked_add(v.allocated(k.entry))
+                    .checked_add(bytes)
                     .context("allocation overflow")?;
-                targets.push(t);
+                targets.push(target(loaded, k.entry));
             }
             self.confirmation = Some(Confirmation { targets, allocated });
             return Ok(());
+        }
+        let keys = self.model.selected.collect_keys(&c, s.changed)?;
+        let mut selected = Vec::with_capacity(keys.len());
+        for k in keys {
+            let loaded = c.volumes.get(&k.volume).context(s.changed)?;
+            selected.push((k, target(loaded, k.entry)));
         }
         drop(c);
         let mut paths = vec![];
@@ -668,14 +481,6 @@ impl Files {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
-            Command::QuickLook => self.quick.quick_look(
-                &selected
-                    .iter()
-                    .find(|(k, _)| *k == primary)
-                    .expect("primary selection")
-                    .1
-                    .path,
-            )?,
             _ => unreachable!("file action"),
         }
         Ok(())
@@ -720,46 +525,5 @@ impl Files {
         ui_kit::components::wrap_caption(ui, s.trash_note, p.subtext);
         ui_kit::components::confirm_buttons(ui, s.cancel, s.trash, true)
             .map(|yes| if yes { Op::Confirm } else { Op::Cancel })
-    }
-}
-
-fn toggle_subtree(v: &fs_index::VolumeIndex, root: Id, expanded: &mut HashSet<Object>) {
-    const MAX_EXPAND: usize = 512;
-    let obj = Object::new(v, root);
-    let mut stack = vec![root];
-    if expanded.contains(&obj) {
-        while let Some(id) = stack.pop() {
-            expanded.remove(&Object::new(v, id));
-            for child in v.children(id) {
-                if v.is_dir(child) {
-                    stack.push(child);
-                }
-            }
-        }
-        return;
-    }
-    let mut added = 0usize;
-    let mut queue = std::collections::VecDeque::from([root]);
-    while let Some(id) = queue.pop_front() {
-        if added >= MAX_EXPAND {
-            break;
-        }
-        if v.is_dir(id) {
-            expanded.insert(Object::new(v, id));
-            added += 1;
-            for child in v.children(id) {
-                if v.is_dir(child) {
-                    queue.push_back(child);
-                }
-            }
-        }
-    }
-}
-
-fn flip_order(order: Order) -> Order {
-    if order == Order::Asc {
-        Order::Desc
-    } else {
-        Order::Asc
     }
 }

@@ -1,5 +1,6 @@
 use super::{
-    clear_egui_focus, consume_tab, controls::pick_control_neighbor, disk::pick_treemap_neighbor,
+    clear_egui_focus, consume_tab, controls::pick_control_neighbor, list::accel_step,
+    treemap::pick_treemap_neighbor,
 };
 use crate::{
     browser::DiskHistory,
@@ -334,7 +335,7 @@ fn cmd_arrows_jump_list_top_bottom_and_open_item_ignores_repeat() {
             ..Default::default()
         },
         |ctx| {
-            got_nav = super::consume_list_key(ctx, &table, true, true);
+            got_nav = super::consume_list_key(ctx, &table, crate::app::Panel::Search, true, true);
             open_fired = crate::commands::consume_command(
                 ctx,
                 &table,
@@ -374,4 +375,117 @@ fn cmd_arrows_jump_list_top_bottom_and_open_item_ignores_repeat() {
     );
     assert!(first);
     assert!(!second);
+}
+
+#[test]
+fn list_arrow_hold_accelerates_smoothly_and_resets_on_release_or_reversal() {
+    // Curve invariants: initial press and tiny lists stay 1-by-1; long holds ramp monotonically;
+    // Shift range-selection stays capped at viewport page size.
+    assert_eq!(accel_step(0.0, 0, false, 20, 100_000), 1);
+    assert_eq!(accel_step(0.05, 1, false, 20, 100_000), 1);
+    assert_eq!(accel_step(3.0, 90, false, 20, 20), 1);
+    let s1 = accel_step(0.6, 15, false, 20, 100_000);
+    let s2 = accel_step(1.4, 40, false, 20, 100_000);
+    let s3 = accel_step(2.6, 80, false, 20, 100_000);
+    assert!(s1 > 1 && s2 > s1 && s3 > s2, "steps: {s1}, {s2}, {s3}");
+    let shift_cap = accel_step(4.0, 120, true, 20, 100_000);
+    assert_eq!(shift_cap, 20);
+
+    let ctx = egui::Context::default();
+    let tiles = Tiles::new([(
+        Node::tile(crate::app::Panel::Search),
+        crate::app::Panel::Search,
+    )]);
+    let table = crate::commands::table(
+        crate::i18n::Locale::EN,
+        &tiles,
+        &crate::commands::ShortcutMap::default(),
+        true,
+    );
+    let key_ev = |key, pressed, repeat| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+
+    // Frame 0 (t=0.0s): initial press -> step 1, repeat = false.
+    let mut step = 0;
+    let mut is_rep = true;
+    let _ = ctx.run(
+        RawInput {
+            time: Some(0.0),
+            events: vec![key_ev(Key::ArrowDown, true, false)],
+            ..Default::default()
+        },
+        |ctx| {
+            super::sync_list_accel_release(ctx, Some(crate::app::Panel::Search));
+            if let Some(super::ListNav::Down(mv)) =
+                super::consume_list_key(ctx, &table, crate::app::Panel::Search, true, true)
+            {
+                step = mv.step(20, 50_000);
+                is_rep = mv.repeat;
+            }
+        },
+    );
+    assert_eq!(step, 1);
+    assert!(!is_rep);
+
+    // Simulate OS InitialKeyRepeat delay (0.45s), then 45 repeats at 35 ms intervals (~1.58s).
+    let mut max_step = 1;
+    let mut t = 0.45;
+    for _ in 0..45 {
+        let _ = ctx.run(
+            RawInput {
+                time: Some(t),
+                events: vec![key_ev(Key::ArrowDown, true, true)],
+                ..Default::default()
+            },
+            |ctx| {
+                super::sync_list_accel_release(ctx, Some(crate::app::Panel::Search));
+                if let Some(super::ListNav::Down(mv)) =
+                    super::consume_list_key(ctx, &table, crate::app::Panel::Search, true, true)
+                {
+                    let cur = mv.step(20, 50_000);
+                    assert!(mv.repeat);
+                    assert!(
+                        cur >= max_step,
+                        "expected monotonic ramp: {cur} < {max_step}"
+                    );
+                    max_step = cur;
+                }
+            },
+        );
+        t += 0.035;
+    }
+    assert!(
+        max_step >= 15,
+        "expected significant acceleration, got {max_step}"
+    );
+
+    // Reversing direction to ArrowUp immediately resets step back to 1.
+    let mut rev_step = 0;
+    let _ = ctx.run(
+        RawInput {
+            time: Some(t + 0.035),
+            events: vec![
+                key_ev(Key::ArrowDown, false, false),
+                key_ev(Key::ArrowUp, true, false),
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            assert!(super::sync_list_accel_release(
+                ctx,
+                Some(crate::app::Panel::Search)
+            ));
+            if let Some(super::ListNav::Up(mv)) =
+                super::consume_list_key(ctx, &table, crate::app::Panel::Search, true, true)
+            {
+                rev_step = mv.step(20, 50_000);
+            }
+        },
+    );
+    assert_eq!(rev_step, 1);
 }

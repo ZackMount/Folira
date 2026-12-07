@@ -2,7 +2,7 @@ use super::{
     ListNav, SEARCH_PAGE_ROWS_KEY, SearchFocus, clear_egui_focus, consume_list_key, consume_tab,
 };
 use crate::{
-    app::{Action, App, Command, Context},
+    app::{Action, App, Command, Context, Panel},
     browser::{InputFocus, Op},
     preferences::SearchEnterMode,
 };
@@ -217,7 +217,7 @@ impl App {
             .data(|d| d.get_temp::<usize>(Id::new(SEARCH_PAGE_ROWS_KEY)))
             .unwrap_or(15)
             .max(1);
-        let Some(action) = consume_list_key(ctx, table, true, true) else {
+        let Some(action) = consume_list_key(ctx, table, Panel::Search, true, true) else {
             return;
         };
         c::set_keyboard_focus_visible(ctx, true);
@@ -251,22 +251,36 @@ impl App {
             .selected
             .search_cursor
             .filter(|&row| row < len && self.files.model.selected.primary == Some(c.at(row)));
-        let (target, shift) = match action {
-            ListNav::Up(s) => {
-                if !s && current == Some(0) {
+        let (target, shift, fast_repeat) = match action {
+            ListNav::Up(mv) => {
+                // Only hop up to the Search input on a deliberate non-repeat press at row 0;
+                // holding ArrowUp to fly back to the top stops cleanly at row 0.
+                if !mv.shift && !mv.repeat && current == Some(0) {
                     drop(c);
                     self.nav.search = SearchFocus::Input;
                     self.files.model.input_focus = InputFocus::FocusEnd;
                     ctx.request_repaint();
                     return;
                 }
-                (current.map_or(0, |r| r.saturating_sub(1)), s)
+                let step = mv.step(page, len);
+                (
+                    current.map_or(0, |r| r.saturating_sub(step)),
+                    mv.shift,
+                    mv.repeat && step > 1,
+                )
             }
-            ListNav::Down(s) => (current.map_or(0, |r| (r + 1).min(len - 1)), s),
-            ListNav::PageUp(s) => (current.map_or(0, |r| r.saturating_sub(page)), s),
-            ListNav::PageDown(s) => (current.map_or(0, |r| (r + page).min(len - 1)), s),
-            ListNav::Home(s) => (0, s),
-            ListNav::End(s) => (len - 1, s),
+            ListNav::Down(mv) => {
+                let step = mv.step(page, len);
+                (
+                    current.map_or(0, |r| (r + step).min(len - 1)),
+                    mv.shift,
+                    mv.repeat && step > 1,
+                )
+            }
+            ListNav::PageUp(s) => (current.map_or(0, |r| r.saturating_sub(page)), s, false),
+            ListNav::PageDown(s) => (current.map_or(0, |r| (r + page).min(len - 1)), s, false),
+            ListNav::Home(s) => (0, s, false),
+            ListNav::End(s) => (len - 1, s, false),
             ListNav::Escape | ListNav::Horiz(_) => return,
         };
         let key = c.at(target);
@@ -283,7 +297,13 @@ impl App {
             .selected
             .select(&c, key, Some(target), mods);
         self.files.model.selected.scroll_search = Some(target);
-        let sync_res = self.files.sync_quick_look(&c);
+        let sync_res = if fast_repeat {
+            self.nav.quick_look_deferred = true;
+            Ok(())
+        } else {
+            self.nav.quick_look_deferred = false;
+            self.files.sync_quick_look(&c)
+        };
         drop(c);
         if let Err(e) = sync_res {
             self.error(ctx, &e);

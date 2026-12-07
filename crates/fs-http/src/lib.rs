@@ -8,7 +8,7 @@ mod log;
 mod server;
 mod upload;
 pub use access::SharedRoot;
-pub use api::{Item, SearchRequest, search_index};
+pub use api::{Item, SearchRequest, finish_search, search_candidates, search_index};
 pub use auth::{AuthMode, generate_pin};
 pub use log::{Outcome, Record, TransferLog};
 pub use server::{Config, QrMatrix, Server, lan_address};

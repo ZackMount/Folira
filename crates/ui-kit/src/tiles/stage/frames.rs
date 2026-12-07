@@ -1,7 +1,7 @@
 use super::{Placed, TileId};
 use crate::{
     layers::transform,
-    motion::{DurationPreset as D, Presence, RectTrack},
+    motion::{DurationPreset as D, Presence, RectTrack, Spring},
     tiles::WorkspaceTransition,
 };
 use egui::{
@@ -146,7 +146,8 @@ impl Frames {
         let id = Id::new(("tile", tile));
         let ctx = ui.ctx().clone();
         let bounds = ui.clip_rect();
-        let layout = RectTrack::sample(&ctx, id.with("layout"), target, self.moving, D::Smooth);
+        let layout =
+            RectTrack::spring(&ctx, id.with("layout"), target, self.moving, Spring::Layout);
         self.unfinished |= layout != target;
         let rect = layout.translate(vec2(self.offset, 0.));
         let entry = Presence::arrive(

@@ -65,9 +65,9 @@ fn scan_search_selection_live_updates_and_restore() -> Result<()> {
         let mut selection = Selection::default();
         selection.select(&c, c.at(0), Some(0), egui::Modifiers::NONE);
         selection.select(&c, c.at(2), Some(2), egui::Modifiers::SHIFT);
-        assert_eq!(selection.items.len(), 3);
+        assert_eq!(selection.len(), 3);
         selection.select(&c, c.at(1), Some(1), egui::Modifiers::COMMAND);
-        assert_eq!(selection.items.len(), 2);
+        assert_eq!(selection.len(), 2);
         (request, Stamp::new(v, entry))
     };
     engine.disk(Some(request))?;
@@ -271,6 +271,7 @@ fn rendered(
         table: &[],
         fda: true,
         focus: crate::app::navigation::PanelFocus::default(),
+        drag_behavior: crate::preferences::DragBehavior::default(),
     };
     let output = ctx.run(
         egui::RawInput {
@@ -688,6 +689,7 @@ impl TreemapMenuFixture {
             table: &self.table,
             fda: true,
             focus: crate::app::navigation::PanelFocus::default(),
+            drag_behavior: crate::preferences::DragBehavior::default(),
         };
         let _ = self.ctx.run(
             egui::RawInput {

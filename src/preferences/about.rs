@@ -1,4 +1,5 @@
 use super::Edit;
+use super::nav::PrefsNav;
 use crate::{
     browser::bytes,
     i18n::Strings,
@@ -9,7 +10,7 @@ use crate::{
 use egui::{Align, Layout, Ui, vec2};
 use ui_kit::{
     components as c,
-    theme::{Space, Tone, palette},
+    theme::{Radius, Space, Tone, palette},
 };
 
 fn meta_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
@@ -27,6 +28,7 @@ fn release_card(
     update: &UpdateStatus,
     info: &crate::updater::ReleaseInfo,
     card_w: f32,
+    nav: &mut PrefsNav,
     edits: &mut Vec<Edit>,
 ) {
     let p = palette(ui.ctx());
@@ -68,7 +70,7 @@ fn release_card(
                         ..
                     }
                 );
-                if c::button(
+                let cancel_btn = c::button(
                     ui,
                     s.cancel,
                     c::ButtonSpec {
@@ -76,9 +78,8 @@ fn release_card(
                         enabled: cancellable,
                         ..c::ButtonSpec::default()
                     },
-                )
-                .clicked()
-                {
+                );
+                if cancellable && nav.click_res(ui, &cancel_btn, Radius::CONTROL) {
                     edits.push(Edit::CancelUpdate);
                 }
             } else {
@@ -87,7 +88,7 @@ fn release_card(
                 } else {
                     s.update_install_now
                 };
-                if c::button(
+                let install_btn = c::button(
                     ui,
                     label,
                     c::ButtonSpec {
@@ -96,12 +97,11 @@ fn release_card(
                         enabled: can_install,
                         ..c::ButtonSpec::default()
                     },
-                )
-                .clicked()
-                {
+                );
+                if can_install && nav.click_res(ui, &install_btn, Radius::CONTROL) {
                     edits.push(Edit::InstallUpdate);
                 }
-                if c::button(
+                let open_btn = c::button(
                     ui,
                     s.update_open_release,
                     c::ButtonSpec {
@@ -109,9 +109,8 @@ fn release_card(
                         icon: Some(c::Icon::ExternalLink),
                         ..c::ButtonSpec::default()
                     },
-                )
-                .clicked()
-                {
+                );
+                if nav.click_res(ui, &open_btn, Radius::CONTROL) {
                     edits.push(Edit::OpenUrl(info.html_url.clone()));
                 }
             }
@@ -124,17 +123,18 @@ fn update_section(
     s: &Strings,
     update: &UpdateStatus,
     card_w: f32,
+    nav: &mut PrefsNav,
     edits: &mut Vec<Edit>,
 ) {
     let p = palette(ui.ctx());
     let checking = matches!(update, UpdateStatus::Checking);
 
     if let Some(info) = update.release() {
-        release_card(ui, s, update, info, card_w, edits);
+        release_card(ui, s, update, info, card_w, nav, edits);
         return;
     }
 
-    if c::button(
+    let check_btn = c::button(
         ui,
         if checking {
             s.checking_updates
@@ -146,9 +146,8 @@ fn update_section(
             enabled: !checking,
             ..c::ButtonSpec::default()
         },
-    )
-    .clicked()
-    {
+    );
+    if !checking && nav.click_res(ui, &check_btn, Radius::CONTROL) {
         edits.push(Edit::CheckUpdates);
     }
 
@@ -178,7 +177,13 @@ fn update_section(
     }
 }
 
-pub fn show(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut Vec<Edit>) -> f32 {
+pub(super) fn show(
+    ui: &mut Ui,
+    s: &Strings,
+    update: &UpdateStatus,
+    nav: &mut PrefsNav,
+    edits: &mut Vec<Edit>,
+) -> f32 {
     let version = format!("v{CURRENT_VERSION}");
     let icon_tex = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 76.);
     let card_w = ui.available_width().min(392.);
@@ -226,7 +231,7 @@ pub fn show(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut Vec<Edi
                         ),
                         s.open_repo_tip,
                     );
-                    if repo_btn.clicked() {
+                    if nav.click_res(ui, &repo_btn, Radius::CONTROL) {
                         edits.push(Edit::OpenUrl(REPO_URL.into()));
                     }
                 });
@@ -236,7 +241,7 @@ pub fn show(ui: &mut Ui, s: &Strings, update: &UpdateStatus, edits: &mut Vec<Edi
         ui.add_space(Space::LG);
         let before_update_y = ui.cursor().min.y;
         let ((), update_h) = c::animated_height_measured(ui, "about-update-section", |ui| {
-            update_section(ui, s, update, card_w, edits);
+            update_section(ui, s, update, card_w, nav, edits);
         });
         ui.add_space(Space::LG);
         natural_height = (before_update_y - start_y) + update_h + Space::LG;
@@ -304,7 +309,8 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            let r = ui.scope(|ui| show(ui, s, status, &mut edits));
+                            let mut nav = super::super::nav::PrefsNav::default();
+                            let r = ui.scope(|ui| show(ui, s, status, &mut nav, &mut edits));
                             used_w = r.response.rect.width();
                         });
                     },
@@ -375,10 +381,13 @@ mod tests {
                                 update: status,
                                 registered: true,
                                 launch_at_login: false,
+                                home: std::path::Path::new("/Users/tester"),
+                                active_exclusions: &[],
                             };
                             let _ = prefs.show(ui, &mut settings, &pctx);
                             let mut edits = Vec::new();
-                            let r = ui.scope(|ui| show(ui, s, status, &mut edits));
+                            let mut nav = super::super::nav::PrefsNav::default();
+                            let r = ui.scope(|ui| show(ui, s, status, &mut nav, &mut edits));
                             rendered_h = r.response.rect.height();
                         });
                     },

@@ -95,6 +95,7 @@
   "dim": "Inaktive Kacheln abdunkeln",
   "loop_border": "Fokusverlauf rotieren",
   "speed": "Animationsgeschwindigkeit",
+  "enter_scale": "Einblend-Skalierung",
   "reduce": "Bewegung reduzieren",
   "aurora": "Aurora",
   "mauve": "Mauve",
@@ -354,6 +355,7 @@
   "general_startup": "Start & Präsenz",
   "launch_at_login": "Beim Anmelden starten",
   "show_in_dock": "Symbol im Dock anzeigen",
+  "hide_dock_on_close": "Dock-Symbol beim Schließen ausblenden",
   "general_language_updates": "Sprache & Updates",
   "auto_check_updates": "Auto-Update-Prüfung",
   "general_navigation": "Tastatur & Maus",
@@ -361,6 +363,9 @@
   "search_enter_focus": "Zur Liste",
   "search_enter_open": "Erstes öffnen",
   "middle_click_file": "Mittelklick auf Datei",
+  "drag_behavior": "Linksziehen",
+  "drag_marquee_select": "Auswahl (Ctrl Ziehen)",
+  "drag_files": "Ziehen (Ctrl Auswahl)",
   "auto_select_first": "Erstes Ergebnis automatisch wählen",
   "disk_back": "Zurück",
   "disk_forward": "Vorwärts",
@@ -388,5 +393,9 @@
   "jump_top": "Zum Listenanfang springen",
   "jump_bottom": "Zum Listenende springen",
   "expand_subtree": "Unterbaum aus- / einklappen",
-  "focus_event_filter": "Ereignisfilter fokussieren"
+  "focus_event_filter": "Ereignisfilter fokussieren",
+  "exclusions": "Ausgeschlossene Ordner",
+  "exclusions_pending": "Ausschlüsse wurden geändert. Zum Aktualisieren des Index anwenden.",
+  "exclusions_apply": "Anwenden & neu scannen",
+  "exclusions_choose_folder": "Ordner wählen…"
 }

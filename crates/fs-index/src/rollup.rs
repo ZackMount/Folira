@@ -29,13 +29,14 @@ impl VolumeIndex {
         while parent != Id::NONE {
             let logical = self.logical(parent) - old.logical + new.logical;
             let allocated = self.allocated(parent) - old.allocated + new.allocated;
-            let dir = self.dirs.get_mut(&parent).expect("ancestor");
+            let dir = self.dirs.get_mut(parent).expect("ancestor");
             dir.files = dir.files - old.files + new.files;
             dir.dirs = dir.dirs - old.dirs + new.dirs;
             dir.revision = self.generation + 1;
             dir.upper = [dir.upper[0].max(bounds[0]), dir.upper[1].max(bounds[1])];
             self.c.logical.set(parent, logical);
             self.c.allocated.set(parent, allocated);
+            self.mark_dirty(parent);
             bounds = [logical, allocated];
             parent = self.parent(parent);
         }
@@ -83,7 +84,7 @@ impl VolumeIndex {
         if p == Id::NONE {
             return;
         }
-        let d = self.dirs.get_mut(&p).expect("parent directory");
+        let d = self.dirs.get_mut(p).expect("parent directory");
         let first = std::mem::replace(&mut d.first, n);
         self.c.next[n.i()] = first;
         self.register_name(n);
@@ -118,7 +119,7 @@ impl VolumeIndex {
         let mut child = [t.logical, t.allocated];
         let mut p = self.parent(n);
         while p != Id::NONE {
-            let d = self.dirs.get_mut(&p).expect("parent directory");
+            let d = self.dirs.get_mut(p).expect("parent directory");
             d.revision = self.generation + 1;
             if add {
                 d.upper[0] = d.upper[0].max(child[0]);
@@ -132,6 +133,7 @@ impl VolumeIndex {
             let mut allocated = self.c.allocated.get(p);
             adjust(&mut allocated, t.allocated, add);
             self.c.allocated.set(p, allocated);
+            self.mark_dirty(p);
             if self.batch.is_some() {
                 break;
             }
@@ -195,21 +197,20 @@ impl VolumeIndex {
                     upper: [0; 2],
                     first: Id::NONE,
                     direct: 0,
-                    lookup: None,
                     files: 0,
                     dirs: 0,
                 },
             );
         }
-        let owner = if meta.flags.contains(F::MULTILINK) {
+        let multilink = !dir && meta.flags.contains(F::MULTILINK);
+        let owner = if multilink {
             self.links(n)
-                .find(|&x| !self.flags(x).intersects(F::IS_DIR | F::IS_HARDLINK_DUP))
+                .find(|&id| !self.flags(id).contains(F::IS_HARDLINK_DUP))
         } else {
             None
         };
         let dup = owner.is_some();
-        if let Some(first) = owner {
-            self.c.flags[first.i()] |= F::MULTILINK.bits();
+        if dup {
             self.c.flags[i] |= F::IS_HARDLINK_DUP.bits();
         }
         self.c.logical.set(n, if dir { 0 } else { meta.logical });
@@ -220,11 +221,12 @@ impl VolumeIndex {
         };
         self.c.allocated.set(n, allocated);
         self.attach(n, p);
-        if !dir {
+        if multilink {
             self.register(n);
         }
 
         if incremental {
+            self.mark_dirty(n);
             self.propagate(n, true);
             self.changed();
         }
@@ -234,6 +236,14 @@ impl VolumeIndex {
     /// # Errors
     /// Invalid name or exhausted compact identifiers.
     pub fn insert(&mut self, p: Id, name: &[u8], m: Metadata) -> io::Result<Id> {
+        let promotion = self.find_untracked_hardlinks(std::iter::once(m));
+        self.promote_hardlinks(promotion);
+        self.insert_known_links(p, name, m)
+    }
+    /// Insert after resolving any untracked sibling links against this revision.
+    /// # Errors
+    /// Propagates encoding and capacity errors.
+    pub fn insert_known_links(&mut self, p: Id, name: &[u8], m: Metadata) -> io::Result<Id> {
         self.insert_inner(p, name, m, true)
     }
     /// Reserve the known scan batch sizes before merging worker arenas.
@@ -250,9 +260,6 @@ impl VolumeIndex {
         c.created.compact.reserve_exact(entries);
         c.inode.reserve_exact(entries);
         self.names.lower.reserve_exact(name_bytes);
-        self.inodes.reserve(entries, |id| {
-            super::hash_inode(c.inode[id.i()], c.flags[id.i()])
-        });
     }
     /// Parent IDs refer to preceding rows, with the root at zero.
     /// # Errors
@@ -298,7 +305,7 @@ impl VolumeIndex {
         let mut visited = 0;
         while let Some((parent, next, totals, upper)) = stack.last_mut() {
             if *next == Id::NONE {
-                let dir = self.dirs.get_mut(parent).expect("directory frame");
+                let dir = self.dirs.get_mut(*parent).expect("directory frame");
                 dir.files = totals.files;
                 dir.dirs = totals.dirs;
                 dir.upper = *upper;
@@ -334,6 +341,7 @@ impl VolumeIndex {
             stats.files += 1;
             visited += 1;
         }
+        self.mark_all_dirty();
         self.changed();
         visited
     }
@@ -364,6 +372,23 @@ impl VolumeIndex {
         self.set_name_flags(n, false);
         self.attach(n, p);
 
+        if self.is_dir(n) {
+            // A directory rename also changes every descendant path.
+            let mut pending = vec![n];
+            while let Some(id) = pending.pop() {
+                self.mark_dirty(id);
+                if self.views.floor == self.generation + 1 {
+                    break;
+                }
+                pending.extend(self.children(id).take(4097));
+                if pending.len() > 4096 {
+                    self.mark_all_dirty();
+                    break;
+                }
+            }
+        } else {
+            self.mark_dirty(n);
+        }
         self.propagate(n, true);
         self.changed();
         self.compact_if_needed();
@@ -372,12 +397,15 @@ impl VolumeIndex {
     /// Refresh an existing inode. Replacement and type changes use remove/insert.
     pub fn update(&mut self, n: Id, m: Metadata) {
         let linked = (self.flags(n) | m.flags).contains(F::MULTILINK) && !self.is_dir(n);
+        if linked && !self.flags(n).contains(F::MULTILINK) {
+            self.promote_link(n);
+        }
         let links = if linked {
             self.links(n).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        let multi = links.len() > 1 || m.flags.contains(F::MULTILINK);
+        let multi = linked;
         let mut logical = false;
         let mut allocated = false;
         let mut modified = false;
@@ -411,7 +439,10 @@ impl VolumeIndex {
             }
             self.set_name_flags(x, m.flags.contains(F::IS_HIDDEN));
             dataless |= (before.flags ^ self.flags(x)).contains(F::IS_DATALESS);
-            changed |= before != self.metadata(x);
+            if before != self.metadata(x) {
+                self.mark_dirty(x);
+                changed = true;
+            }
         }
         if changed {
             let next = self.generation + 1;
@@ -442,6 +473,7 @@ impl VolumeIndex {
         self.c.inode[n.i()] = m.inode;
         self.update(n, m);
         if inode_changed && self.generation == before {
+            self.mark_dirty(n);
             self.invalidate();
         }
     }
@@ -455,7 +487,7 @@ impl VolumeIndex {
         }
         let nodes = self.subtree(n);
         for &x in &nodes {
-            if self.is_dir(x) {
+            if !self.flags(x).contains(F::MULTILINK) || self.is_dir(x) {
                 continue;
             }
             let hash = self.inode_hash(x);
@@ -466,6 +498,7 @@ impl VolumeIndex {
             if self.flags(x).contains(F::MULTILINK) && !self.flags(x).contains(F::IS_HARDLINK_DUP) {
                 let next = self.links(x).next();
                 if let Some(y) = next {
+                    self.mark_dirty(y);
                     self.propagate(y, false);
                     self.c.flags[y.i()] &= !F::IS_HARDLINK_DUP.bits();
                     self.c.allocated.set(y, self.allocated(x));
@@ -479,6 +512,7 @@ impl VolumeIndex {
         }
         self.detach(n, self.name_hash(n));
         for x in nodes {
+            self.mark_dirty(x);
             if x != n && !self.is_dir(x) {
                 let e = self.ext(x) as usize;
                 let t = self.totals(x);
@@ -488,7 +522,10 @@ impl VolumeIndex {
                 s.allocated -= t.allocated;
             }
 
-            self.dirs.remove(&x);
+            if self.is_dir(x) {
+                self.dirs.remove(x);
+                self.wide_dirs.remove(&x);
+            }
             self.names.retire(x, self.c.span[x.i()]);
             self.c.flags[x.i()] = F::TOMBSTONE.bits();
             self.free.push(x);

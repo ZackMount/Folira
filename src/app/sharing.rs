@@ -164,8 +164,8 @@ impl App {
             let key = selected.primary.context(s.selection)?;
             let path = {
                 let c = catalog.read().expect("catalog");
+                ensure!(selected.primary_current(&c).is_some(), s.changed);
                 let v = c.index(key.volume).context(s.changed)?;
-                ensure!(selected.items[&key].current(v), s.changed);
                 crate::browser::path(
                     v,
                     if v.is_dir(key.entry) {
@@ -195,15 +195,17 @@ impl App {
             max_upload_bytes: u64::from(share.cap) * 1024 * 1024,
         };
         let server = Server::start(config, move |root, q| {
-            let c = catalog.read().expect("catalog");
-            let index = c
-                .volumes
-                .values()
-                .map(crate::engine::Loaded::index)
-                .filter(|v| root.path().starts_with(&v.volume.mount))
-                .max_by_key(|v| v.volume.mount.components().count())
-                .ok_or(fs_http::BUSY)?;
-            fs_http::search_index(index, root, q)
+            fs_http::finish_search(root, q, |offset| {
+                let c = catalog.read().expect("catalog");
+                let index = c
+                    .volumes
+                    .values()
+                    .map(crate::engine::Loaded::index)
+                    .filter(|v| root.path().starts_with(&v.volume.mount))
+                    .max_by_key(|v| v.volume.mount.components().count())
+                    .ok_or(fs_http::BUSY)?;
+                fs_http::search_candidates(index, root, q, offset)
+            })
         })?;
         share.log = server.log.clone();
         share.server = Some(server);

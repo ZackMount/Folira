@@ -83,7 +83,7 @@ impl View<'_> {
             c::caption(ui, s.updating, false);
             return;
         };
-        if model.selected.items.len() == 1
+        if model.selected.len() == 1
             && let Some(key) = model.selected.primary
             && let Some(index) = catalog.index(key.volume)
             && catalog.live(key)
@@ -91,25 +91,14 @@ impl View<'_> {
             self.selected_path_bar(ui, index, key, out);
             return;
         }
-        if !model.selected.items.is_empty() {
-            let total: u64 = model
-                .selected
-                .items
-                .keys()
-                .filter_map(|&k| {
-                    catalog
-                        .live(k)
-                        .then(|| catalog.index(k.volume).map(|v| v.allocated(k.entry)))
-                        .flatten()
-                })
-                .sum();
+        if !model.selected.is_empty() {
             c::caption(
                 ui,
                 format!(
                     "{} {} · {}",
-                    grouped(model.selected.items.len()),
+                    grouped(model.selected.len()),
                     s.selected,
-                    bytes(total)
+                    bytes(model.selected.allocated_bytes())
                 ),
                 true,
             );
@@ -120,6 +109,20 @@ impl View<'_> {
                 ui,
                 format!("{} {}", grouped(catalog.rows.len()), s.results),
                 true,
+            );
+        } else if let Some(disk) = &model.disk
+            && disk.root.id != fs_index::EntryId::ROOT
+            && let Some(index) = catalog.index(disk.volume)
+            && disk.root.current(index)
+        {
+            self.selected_path_bar(
+                ui,
+                index,
+                fs_index::GlobalEntryId {
+                    volume: disk.volume,
+                    entry: disk.root.id,
+                },
+                out,
             );
         } else {
             let indexed: usize = catalog.volumes.values().map(|v| v.index().count()).sum();
@@ -185,7 +188,7 @@ impl View<'_> {
                 out.push(Action::CopyText(full));
             }
         }
-        c::caption(ui, format!("· {}", bytes(index.allocated(key.entry))), true);
+        c::status_trailing_mono(ui, format!("· {}", bytes(index.allocated(key.entry))));
     }
 
     pub fn draw(&self, ctx: &Context, inset: f32, state: &mut Settings) -> Vec<Action> {

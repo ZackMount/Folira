@@ -1,7 +1,13 @@
+mod selection;
+mod volume_set;
+pub use selection::Selection;
+#[cfg(test)]
+pub use selection::Stamp;
+
 use crate::{
     commands::Command,
     disk::{ExtSort, Metric, Object, Request, TreeSort},
-    engine::{Catalog, Filter, Loaded},
+    engine::{Filter, Loaded},
     i18n::Strings,
 };
 use egui::{Color32, Vec2};
@@ -11,7 +17,7 @@ use fs_index::{
 };
 use fs_macos::{actions::Target, scanner::ScanProgress, volumes::Mount};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     os::unix::ffi::OsStringExt,
     path::PathBuf,
@@ -22,22 +28,6 @@ pub struct Card {
     pub mount: Mount,
     pub progress: Option<Arc<ScanProgress>>,
     pub failure: Option<String>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub instance: u64,
-    pub object: Object,
-}
-impl Stamp {
-    pub fn new(v: &Index, id: Id) -> Self {
-        Self {
-            instance: v.revision().0,
-            object: Object::new(v, id),
-        }
-    }
-    pub fn current(self, v: &Index) -> bool {
-        self.instance == v.revision().0 && self.object.current(v)
-    }
 }
 const MAX_DISK_HISTORY: usize = 64;
 
@@ -88,119 +78,6 @@ impl DiskHistory {
     }
 }
 
-#[derive(Default)]
-pub struct Selection {
-    pub items: HashMap<Key, Stamp>,
-    pub primary: Option<Key>,
-    pub anchor: Option<(usize, Key)>,
-    pub search_cursor: Option<usize>,
-    pub tree_anchor: Option<(usize, Key)>,
-    pub scroll_tree: bool,
-    pub scroll_tree_row: Option<usize>,
-    pub scroll_search: Option<usize>,
-    pub scroll_ext: Option<usize>,
-    pub search_horiz_delta: f32,
-    pub jump_serial: u64,
-}
-impl Selection {
-    pub fn clear(&mut self) {
-        self.items.clear();
-        self.primary = None;
-        self.anchor = None;
-        self.search_cursor = None;
-        self.tree_anchor = None;
-    }
-    pub fn retain(&mut self, c: &Catalog) {
-        self.items
-            .retain(|key, stamp| c.index(key.volume).is_some_and(|v| stamp.current(v)));
-        if self.primary.is_some_and(|k| !self.items.contains_key(&k)) {
-            self.primary = self.items.keys().next().copied();
-        }
-    }
-    pub fn select(
-        &mut self,
-        c: &Catalog,
-        key: Key,
-        row: Option<usize>,
-        modifiers: egui::Modifiers,
-    ) {
-        if !modifiers.command {
-            self.items.clear();
-        }
-        if modifiers.shift
-            && !c.rows_pending
-            && let (Some(end), Some((start, anchor))) = (row, self.anchor)
-            && end < c.rows.len()
-            && start < c.rows.len()
-            && c.at(start) == anchor
-        {
-            for k in c.page(start.min(end)..start.max(end) + 1) {
-                if c.live(k) {
-                    self.items
-                        .insert(k, Stamp::new(c.volumes[&k.volume].index(), k.entry));
-                }
-            }
-        } else {
-            self.anchor = row.map(|i| (i, key));
-            if !(modifiers.command && self.items.remove(&key).is_some()) {
-                self.items.insert(
-                    key,
-                    Stamp::new(c.volumes[&key.volume].index(), k_entry(key)),
-                );
-            }
-        }
-        self.search_cursor = row;
-        self.primary = if self.items.contains_key(&key) {
-            Some(key)
-        } else {
-            self.items.keys().next().copied()
-        };
-    }
-    pub fn select_tree(
-        &mut self,
-        c: &Catalog,
-        key: Key,
-        row: Option<usize>,
-        modifiers: egui::Modifiers,
-    ) {
-        if !modifiers.command {
-            self.items.clear();
-        }
-        if modifiers.shift
-            && let (Some(end), Some((start, anchor))) = (row, self.tree_anchor)
-            && end < c.disk.tree.len()
-            && start < c.disk.tree.len()
-            && c.disk.tree[start].0.id == anchor.entry
-            && anchor.volume == key.volume
-            && let Some(v) = c.index(key.volume)
-        {
-            for &(obj, _) in &c.disk.tree[start.min(end)..=start.max(end)] {
-                if obj.current(v) {
-                    let k = Key {
-                        volume: key.volume,
-                        entry: obj.id,
-                    };
-                    self.items.insert(k, Stamp::new(v, obj.id));
-                }
-            }
-        } else {
-            self.tree_anchor = row.map(|i| (i, key));
-            if !(modifiers.command && self.items.remove(&key).is_some()) {
-                self.items
-                    .insert(key, Stamp::new(c.volumes[&key.volume].index(), key.entry));
-            }
-        }
-        self.search_cursor = row;
-        self.primary = if self.items.contains_key(&key) {
-            Some(key)
-        } else {
-            self.items.keys().next().copied()
-        };
-    }
-}
-const fn k_entry(key: Key) -> Id {
-    key.entry
-}
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum MountVisibility {
     #[default]
@@ -279,6 +156,26 @@ pub enum Op {
     ClearSelection,
     Select(Key, Option<usize>, egui::Modifiers, bool),
     SelectTree(Key, Option<usize>, egui::Modifiers),
+    SelectSearchRange {
+        range: Option<(usize, usize)>,
+        primary_row: usize,
+        additive: bool,
+        begin: bool,
+    },
+    SelectTreeRange {
+        range: Option<(usize, usize)>,
+        primary_row: usize,
+        additive: bool,
+        begin: bool,
+    },
+    SelectEntries {
+        volume: VolumeId,
+        entries: Vec<Id>,
+        primary: Option<Id>,
+        additive: bool,
+        begin: bool,
+    },
+    EndMarquee,
     MiddleClickFile(Key),
     DragFiles(Key),
     Context(Key, Command),

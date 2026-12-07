@@ -546,3 +546,158 @@ fn highlight_pill_stays_tight_without_overlapping_preceding_glyph() {
         "pill right bled too far: pill={pill_rect:?} x1={x1}"
     );
 }
+
+#[test]
+fn breadcrumbs_scale_with_text_size_and_activate_by_keyboard() {
+    let ctx = test_context(true, true);
+    let segments = [
+        ("/", true),
+        ("Users", true),
+        ("zack", true),
+        ("file.txt", false),
+    ];
+    let mut small_h = 0.0_f32;
+    let mut big_h = 0.0_f32;
+    let mut activated = None;
+    let _ = ctx.run(screen(600., 2., 0.), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = ui.horizontal(|ui| {
+                activated = path_breadcrumbs_focused(
+                    ui,
+                    &segments,
+                    500.,
+                    "",
+                    BreadcrumbFocus {
+                        focused: Some(2),
+                        activate: true,
+                    },
+                );
+            });
+            small_h = r.response.rect.height();
+        });
+    });
+    assert_eq!(activated, Some(2));
+    tokens::apply(
+        &ctx,
+        tokens::Look {
+            text_size: 16.0,
+            reduce_motion: true,
+            ..tokens::Look::default()
+        },
+        tokens::Palette::new(false, tokens::Accent::Aurora),
+    );
+    let _ = ctx.run(screen(600., 2., 0.1), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = ui.horizontal(|ui| {
+                let _ = path_breadcrumbs(ui, &segments, 500., "");
+            });
+            big_h = r.response.rect.height();
+        });
+    });
+    assert!(
+        big_h > small_h + 1.5,
+        "breadcrumb bar should scale with font size: small={small_h}, big={big_h}"
+    );
+}
+
+fn step_nested_list_backdrop(
+    ctx: &egui::Context,
+    t: f64,
+    prim: Option<usize>,
+    jump: bool,
+) -> (Vec<(Rect, Color32, f32)>, Option<Rect>, std::time::Duration) {
+    let (total_rows, v_height, row_h) = (2000usize, 240.0_f32, tokens::ROW);
+    let mut target_row_rect = None;
+    let out = ctx.run(screen(600., 2., t), |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("h-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(540.);
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        let _ = ui.allocate_exact_size(vec2(540., tokens::HEADER), Sense::hover());
+                        let scroll_id = ui.id().with("disk-tree-scroll");
+                        let spring_id = scroll_id.with("scroll-spring");
+                        if jump && let Some(row_idx) = prim {
+                            let target_y = (row_idx as f32 * row_h - v_height / 3.).max(0.);
+                            ScalarTrack::chase_scroll(
+                                ctx,
+                                spring_id,
+                                0.,
+                                target_y,
+                                (v_height * 2.5).max(row_h * 20.),
+                            );
+                        }
+                        let mut scroll = egui::ScrollArea::vertical()
+                            .id_salt("disk-tree-rows")
+                            .max_height(v_height)
+                            .auto_shrink([false, false]);
+                        if let Some(off) = ScalarTrack::step_scroll_spring(ctx, spring_id) {
+                            scroll = scroll.vertical_scroll_offset(off);
+                        }
+                        scroll.show_rows(ui, row_h, total_rows, |ui, range| {
+                            let list_top = ui.cursor().top() - range.start as f32 * row_h;
+                            list_backdrop(
+                                ui,
+                                scroll_id,
+                                &ListBackdrop {
+                                    left: ui.cursor().left(),
+                                    top: list_top,
+                                    width: 540.,
+                                    row_h,
+                                    visible: range.clone(),
+                                    primary: prim,
+                                    active_focus: false,
+                                },
+                            );
+                            for i in range {
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(540., row_h), Sense::hover());
+                                if Some(i) == prim {
+                                    target_row_rect = Some(r);
+                                }
+                            }
+                        });
+                    });
+            });
+    });
+    let repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    let rects = out
+        .shapes
+        .iter()
+        .filter_map(|item| match &item.shape {
+            egui::Shape::Rect(r) if r.stroke.width > 0. => Some((r.rect, r.fill, r.stroke.width)),
+            _ => None,
+        })
+        .collect();
+    (rects, target_row_rect, repaint)
+}
+
+#[test]
+fn list_backdrop_paints_selection_pill_after_scroll_jump_in_nested_scroll_area() {
+    let ctx = egui::Context::default();
+    let p = tokens::Palette::new(false, tokens::Accent::Monochrome);
+    tokens::apply(&ctx, tokens::Look::default(), p);
+
+    let _ = step_nested_list_backdrop(&ctx, 0.0, Some(2), false);
+    let _ = step_nested_list_backdrop(&ctx, 0.5, Some(2), false);
+    let mut t = 5.0;
+    let (mut pills, mut row_rect, mut repaint) =
+        step_nested_list_backdrop(&ctx, t, Some(500), true);
+    let mut frames = 0;
+    while repaint < std::time::Duration::from_secs(1) && frames < 200 {
+        t += 0.016;
+        frames += 1;
+        (pills, row_rect, repaint) = step_nested_list_backdrop(&ctx, t, Some(500), false);
+    }
+    let row_rect = row_rect.expect("target row 500 should be visible");
+    let hit = pills
+        .iter()
+        .find(|(r, _, _)| (r.center().y - row_rect.center().y).abs() < 1.5)
+        .expect("expected selection pill on row 500");
+    assert_ne!(hit.1, p.mantle);
+    assert!(hit.2 >= 1.2);
+}

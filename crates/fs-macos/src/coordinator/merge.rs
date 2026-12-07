@@ -42,7 +42,13 @@ impl Repair {
             &self.policy,
             &ScanProgress::default(),
             |mut part| {
-                while !merge.step(c, &mut part)? {}
+                loop {
+                    let owners = merge.resolve_links(c, &part);
+                    c.index.promote_hardlinks(owners);
+                    if merge.step(c, &mut part)? {
+                        break;
+                    }
+                }
                 Ok(())
             },
         )
@@ -137,11 +143,28 @@ impl RepairStream {
             Err(TryRecvError::Disconnected) => Ready::Finished,
         }
     }
+    /// # Panics
+    /// Call after ready returns a slice.
+    pub fn resolve_links(&self, c: &IndexCoordinator) -> Vec<Id> {
+        self.merge
+            .resolve_links(c, self.part.as_ref().expect("ready slice"))
+    }
+    /// # Errors
+    /// Reports invalidated roots and index failures.
+    pub fn commit(&mut self, c: &mut IndexCoordinator) -> io::Result<bool> {
+        let owners = self.resolve_links(c);
+        self.commit_prepared(c, owners)
+    }
     /// # Errors
     /// Reports invalidated roots and index failures.
     /// # Panics
-    /// Call only after ready returns Slice.
-    pub fn commit(&mut self, c: &mut IndexCoordinator) -> io::Result<bool> {
+    /// Call after ready returns a slice.
+    pub fn commit_prepared(
+        &mut self,
+        c: &mut IndexCoordinator,
+        owners: Vec<Id>,
+    ) -> io::Result<bool> {
+        c.index.promote_hardlinks(owners);
         self.merge.step(c, self.part.as_mut().expect("ready slice"))
     }
     // Release page storage after unlocking the catalog.
@@ -174,6 +197,15 @@ struct Merge {
     protected_count: usize,
 }
 impl Merge {
+    fn resolve_links(&self, c: &IndexCoordinator, part: &Part) -> Vec<Id> {
+        match part {
+            Part::Rows(chunk) => c
+                .index
+                .find_untracked_hardlinks((self.offset..chunk.len()).map(|i| chunk.get(i).1)),
+            Part::Begin(_, meta) => c.index.find_untracked_hardlinks(std::iter::once(*meta)),
+            _ => Vec::new(),
+        }
+    }
     fn begin(
         &mut self,
         c: &mut IndexCoordinator,
@@ -196,7 +228,7 @@ impl Merge {
                 return Ok(false);
             }
             let (parent, name) = c.destination(path)?;
-            c.index.insert(parent, name, meta)?
+            c.index.insert_known_links(parent, name, meta)?
         };
         self.directory = Some(id);
         self.seen.clear();
@@ -311,7 +343,7 @@ fn upsert(
             return Ok(None);
         }
     }
-    index.insert(parent, name, meta).map(Some)
+    index.insert_known_links(parent, name, meta).map(Some)
 }
 fn remove(index: &mut VolumeIndex, root: Id, budget: &mut usize) -> bool {
     let mut id = root;

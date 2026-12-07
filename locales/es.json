@@ -95,6 +95,7 @@
   "dim": "Atenuar paneles inactivos",
   "loop_border": "Rotar degradado activo",
   "speed": "Velocidad de animación",
+  "enter_scale": "Escala de entrada",
   "reduce": "Reducir movimiento",
   "aurora": "Aurora",
   "mauve": "Malva",
@@ -354,6 +355,7 @@
   "general_startup": "Inicio y presencia",
   "launch_at_login": "Iniciar al iniciar sesión",
   "show_in_dock": "Mostrar icono en el Dock",
+  "hide_dock_on_close": "Ocultar icono del Dock al cerrar",
   "general_language_updates": "Idioma y actualizaciones",
   "auto_check_updates": "Buscar actualizaciones",
   "general_navigation": "Teclado y ratón",
@@ -361,6 +363,9 @@
   "search_enter_focus": "Ir a lista",
   "search_enter_open": "Abrir primero",
   "middle_click_file": "Clic central en archivo",
+  "drag_behavior": "Arrastre",
+  "drag_marquee_select": "Selección (Ctrl: arr.)",
+  "drag_files": "Arrastrar (Ctrl: sel.)",
   "auto_select_first": "Seleccionar primer resultado",
   "disk_back": "Atrás",
   "disk_forward": "Adelante",
@@ -388,5 +393,9 @@
   "jump_top": "Ir al inicio de la lista",
   "jump_bottom": "Ir al final de la lista",
   "expand_subtree": "Expandir / contraer subárbol",
-  "focus_event_filter": "Enfocar filtro de eventos"
+  "focus_event_filter": "Enfocar filtro de eventos",
+  "exclusions": "Directorios excluidos",
+  "exclusions_pending": "Los directorios excluidos han cambiado. Aplica para actualizar el índice.",
+  "exclusions_apply": "Aplicar y reescanear",
+  "exclusions_choose_folder": "Elegir carpeta…"
 }

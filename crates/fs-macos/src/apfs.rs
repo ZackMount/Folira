@@ -1,6 +1,6 @@
 use fs_index::{EntryFlags as F, Metadata, Volume, VolumeId};
 use std::{
-    ffi::{CString, OsStr},
+    ffi::{CString, OsString},
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -8,6 +8,7 @@ use std::{
 #[derive(Clone)]
 pub(crate) struct Policy {
     excluded_paths: Vec<PathBuf>,
+    excluded_by_parent: Vec<(PathBuf, Vec<OsString>)>,
     system: u64,
     data: u64,
     root: bool,
@@ -110,6 +111,7 @@ impl Policy {
         let full_disk_access = !boot || crate::permissions::has_full_disk_access();
         Ok(Self {
             excluded_paths: vec![],
+            excluded_by_parent: vec![],
             system,
             data,
             root: boot,
@@ -146,22 +148,50 @@ impl Policy {
                 Err(e) => return Err(e),
             };
             let path = policy.visible(&normalized);
-            if root.starts_with(&path) {
+            if root == path {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "indexed root is excluded",
                 ));
             }
-            if path.starts_with(root) {
+            if root.starts_with(&path) {
+                // `/Volumes` is the boot-volume mount container; excluding it skips `/Volumes`
+                // on `/` without rejecting external volumes explicitly enabled by the user.
+                if path == Path::new("/Volumes") {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "indexed root is excluded",
+                ));
+            }
+            if path.starts_with(root) && !policy.excluded_paths.contains(&path) {
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                    if let Some((_, names)) = policy
+                        .excluded_by_parent
+                        .iter_mut()
+                        .find(|(dir, _)| dir == parent)
+                    {
+                        names.push(name.to_os_string());
+                    } else {
+                        policy
+                            .excluded_by_parent
+                            .push((parent.to_path_buf(), vec![name.to_os_string()]));
+                    }
+                }
                 policy.excluded_paths.push(path);
             }
         }
         Ok(policy)
     }
-    pub fn excludes_child(&self, parent: &Path, name: &OsStr) -> bool {
-        self.excluded_paths
+    pub fn excluded_children_of(&self, parent: &Path) -> &[OsString] {
+        if self.excluded_by_parent.is_empty() {
+            return &[];
+        }
+        self.excluded_by_parent
             .iter()
-            .any(|p| p.file_name() == Some(name) && p.parent() == Some(parent))
+            .find(|(dir, _)| dir == parent)
+            .map_or(&[], |(_, names)| names.as_slice())
     }
     pub fn is_boot(&self) -> bool {
         self.root
@@ -367,6 +397,25 @@ mod tests {
         assert!(policy.excluded(&secret));
         assert!(policy.excluded(&impossible));
         assert!(!policy.excluded(&file));
+        assert_eq!(
+            policy.excluded_children_of(&locked),
+            vec![std::ffi::OsString::from("nested")]
+        );
+        assert_eq!(
+            policy.excluded_children_of(&root),
+            Vec::<std::ffi::OsString>::new()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn boot_volumes_exclusion_matches_root_child() -> std::io::Result<()> {
+        let policy = Policy::with_exclusions(Path::new("/"), &[Path::new("/Volumes").into()])?;
+        assert!(policy.excluded(Path::new("/Volumes")));
+        assert_eq!(
+            policy.excluded_children_of(Path::new("/")),
+            vec![std::ffi::OsString::from("Volumes")]
+        );
         Ok(())
     }
 }

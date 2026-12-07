@@ -95,6 +95,7 @@
   "dim": "Dim inactive tiles",
   "loop_border": "Rotate focused gradient",
   "speed": "Animation speed",
+  "enter_scale": "Entrance scale",
   "reduce": "Reduce motion",
   "aurora": "Aurora",
   "mauve": "Mauve",
@@ -354,6 +355,7 @@
   "general_startup": "Startup & presence",
   "launch_at_login": "Launch at login",
   "show_in_dock": "Show icon in Dock",
+  "hide_dock_on_close": "Hide Dock icon when window closes",
   "general_language_updates": "Language & updates",
   "auto_check_updates": "Auto-check updates",
   "general_navigation": "Keyboard & Mouse",
@@ -361,6 +363,9 @@
   "search_enter_focus": "Focus list",
   "search_enter_open": "Open first",
   "middle_click_file": "Middle-click file",
+  "drag_behavior": "Left-drag action",
+  "drag_marquee_select": "Select (Ctrl drag)",
+  "drag_files": "Drag (Ctrl select)",
   "auto_select_first": "Auto-select first result",
   "disk_back": "Back",
   "disk_forward": "Forward",
@@ -388,5 +393,9 @@
   "jump_top": "Jump to top of list",
   "jump_bottom": "Jump to bottom of list",
   "expand_subtree": "Expand / collapse subtree",
-  "focus_event_filter": "Focus event filter"
+  "focus_event_filter": "Focus event filter",
+  "exclusions": "Excluded Directories",
+  "exclusions_pending": "Excluded directories changed. Apply to update the index.",
+  "exclusions_apply": "Apply & Rescan",
+  "exclusions_choose_folder": "Choose Folder…"
 }

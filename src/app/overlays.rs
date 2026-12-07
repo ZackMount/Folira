@@ -73,18 +73,23 @@ impl App {
                 target_height,
                 resizable: true,
                 floating: false,
-                capture_keys: self.prefs.is_recording(),
+                capture_keys: true,
             },
             &mut open,
-            |ui| {
+            |ui, keep_open| {
                 let info = crate::preferences::PrefsContext {
                     table,
                     status,
                     update: self.updater.status(),
                     registered,
                     launch_at_login: self.launch_at_login,
+                    home: &self.home,
+                    active_exclusions: self.files.engine.exclusions(),
                 };
                 edits = self.prefs.show(ui, &mut self.state, &info);
+                if !self.prefs.open {
+                    *keep_open = false;
+                }
             },
         );
         if open && self.prefs.desired_window_height(self.state.look) != target_height {
@@ -93,6 +98,9 @@ impl App {
         self.prefs.open = open;
         if !open {
             self.prefs.stop_recording();
+            self.apply_exclusions(ctx);
+            ui_kit::macos::sync_after_auxiliary_close();
+            ctx.request_repaint();
         }
         for edit in edits {
             self.edit(ctx, edit, table);
@@ -128,11 +136,17 @@ impl App {
                 capture_keys: false,
             },
             &mut open,
-            |ui| {
+            |ui, keep_open| {
                 outcome = fda_guide_body(ui, s, granted, bundle.as_deref(), &app_name);
+                if outcome.close {
+                    *keep_open = false;
+                }
             },
         );
-        self.overlays.fda_guide_open = open && !outcome.close;
+        self.overlays.fda_guide_open = open;
+        if !open {
+            ui_kit::macos::sync_after_auxiliary_close();
+        }
         if outcome.drag
             && let Some(path) = bundle.as_deref()
             && !ui_kit::macos::drag::begin_file_drag(&window_title, path)

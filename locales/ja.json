@@ -95,6 +95,7 @@
   "dim": "非アクティブパネルを暗く",
   "loop_border": "フォーカス枠を回転",
   "speed": "アニメーション速度",
+  "enter_scale": "フェード縮小率",
   "reduce": "視差効果を減らす",
   "aurora": "オーロラ",
   "mauve": "モーブ",
@@ -354,6 +355,7 @@
   "general_startup": "起動と常駐",
   "launch_at_login": "ログイン時に自動起動",
   "show_in_dock": "Dock にアイコンを表示",
+  "hide_dock_on_close": "ウィンドウを閉じたら Dock アイコンを隠す",
   "general_language_updates": "言語とアップデート",
   "auto_check_updates": "自動アップデート確認",
   "general_navigation": "キーボードとマウス",
@@ -361,6 +363,9 @@
   "search_enter_focus": "一覧へ移動",
   "search_enter_open": "先頭を開く",
   "middle_click_file": "ファイルの中クリック",
+  "drag_behavior": "左ドラッグ動作",
+  "drag_marquee_select": "範囲選択 (Ctrl 移動)",
+  "drag_files": "ファイル移動 (Ctrl 選択)",
   "auto_select_first": "先頭の結果を自動選択",
   "disk_back": "戻る",
   "disk_forward": "進む",
@@ -388,5 +393,9 @@
   "jump_top": "リストの先頭へ",
   "jump_bottom": "リストの末尾へ",
   "expand_subtree": "サブツリーを展開 / 折りたたむ",
-  "focus_event_filter": "イベントフィルタにフォーカス"
+  "focus_event_filter": "イベントフィルタにフォーカス",
+  "exclusions": "除外ディレクトリ",
+  "exclusions_pending": "除外ディレクトリが変更されました。適用してインデックスを更新します。",
+  "exclusions_apply": "適用して再スキャン",
+  "exclusions_choose_folder": "フォルダを選択…"
 }

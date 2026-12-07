@@ -95,6 +95,7 @@
   "dim": "Atténuer les panneaux inactifs",
   "loop_border": "Animer la bordure active",
   "speed": "Vitesse d'animation",
+  "enter_scale": "Échelle d’apparition",
   "reduce": "Réduire les animations",
   "aurora": "Aurore",
   "mauve": "Mauve",
@@ -354,6 +355,7 @@
   "general_startup": "Démarrage et présence",
   "launch_at_login": "Lancer à l’ouverture de session",
   "show_in_dock": "Afficher l’icône dans le Dock",
+  "hide_dock_on_close": "Masquer l’icône du Dock à la fermeture",
   "general_language_updates": "Langue et mises à jour",
   "auto_check_updates": "Mises à jour auto",
   "general_navigation": "Clavier et souris",
@@ -361,6 +363,9 @@
   "search_enter_focus": "Vers la liste",
   "search_enter_open": "Ouvrir 1er",
   "middle_click_file": "Clic milieu sur fichier",
+  "drag_behavior": "Glisser gauche",
+  "drag_marquee_select": "Sélection (Ctrl glisser)",
+  "drag_files": "Glisser (Ctrl sélection)",
   "auto_select_first": "Sélectionner le 1er résultat",
   "disk_back": "Précédent",
   "disk_forward": "Suivant",
@@ -388,5 +393,9 @@
   "jump_top": "Aller en haut de la liste",
   "jump_bottom": "Aller en bas de la liste",
   "expand_subtree": "Déplier / replier la sous-arborescence",
-  "focus_event_filter": "Focaliser le filtre d'événements"
+  "focus_event_filter": "Focaliser le filtre d'événements",
+  "exclusions": "Dossiers exclus",
+  "exclusions_pending": "Les dossiers exclus ont changé. Appliquez pour mettre à jour l'index.",
+  "exclusions_apply": "Appliquer et réanalyser",
+  "exclusions_choose_folder": "Choisir un dossier…"
 }

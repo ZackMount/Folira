@@ -488,3 +488,71 @@ fn spatial_focus_and_keyboard_resize_work_in_2d_layouts() {
     assert_eq!(t.cycle_tab(false), Some(1));
     assert_eq!(t.cycle_tab(true), Some(2));
 }
+
+#[test]
+fn keyboard_resize_animates_smoothly_and_preserves_gap() {
+    let ctx = Context::default();
+    theme::apply(
+        &ctx,
+        Look::default(),
+        Palette::new(true, crate::tokens::Accent::Aurora),
+    );
+    let mut t = pair();
+    let rects = |rows: &[(u8, Rect)]| {
+        let a = rows.iter().find(|v| v.0 == 1).unwrap().1;
+        let b = rows.iter().find(|v| v.0 == 2).unwrap().1;
+        (a, b)
+    };
+    let (a0, b0) = rects(&geometry(&ctx, &mut t, 800., vec![], 0.));
+    let gap = b0.left() - a0.right();
+    let split_room = 800. - Look::default().gap;
+    // Idle for several seconds before triggering a keyboard split resize.
+    let (a_idle, _) = rects(&geometry(&ctx, &mut t, 800., vec![], 5.0));
+    assert!((a_idle.right() - a0.right()).abs() < 0.01);
+
+    assert!(t.resize_focused(super::NavDir::Right, 0.10));
+    let target_right = a0.right() + split_room * 0.10;
+    let (a1, b1) = rects(&geometry(&ctx, &mut t, 800., vec![], 5.016));
+    assert!(
+        a1.right() >= a0.right() && a1.right() < a0.right() + 15.,
+        "expected smooth initial launch, got {} (from {} to {})",
+        a1.right(),
+        a0.right(),
+        target_right
+    );
+    assert!(((b1.left() - a1.right()) - gap).abs() < 0.1);
+
+    let (a2, b2) = rects(&geometry(&ctx, &mut t, 800., vec![], 5.08));
+    assert!(
+        a2.right() > a0.right() + 5. && a2.right() < target_right - 5.,
+        "expected smooth intermediate frame, got {} (from {} to {})",
+        a2.right(),
+        a0.right(),
+        target_right
+    );
+    assert!(((b2.left() - a2.right()) - gap).abs() < 0.1);
+
+    // Repeating resize mid-flight continues smoothly toward the expanded target.
+    assert!(t.resize_focused(super::NavDir::Right, 0.10));
+    let (a3, b3) = rects(&geometry(&ctx, &mut t, 800., vec![], 5.14));
+    assert!(a3.right() > a2.right());
+    assert!(((b3.left() - a3.right()) - gap).abs() < 0.1);
+
+    let (a_end, b_end) = rects(&geometry(&ctx, &mut t, 800., vec![], 7.0));
+    let final_target = a0.right() + split_room * 0.20;
+    assert!(
+        (a_end.right() - final_target).abs() < 0.5,
+        "a_end={} final_target={}",
+        a_end.right(),
+        final_target
+    );
+    assert!(((b_end.left() - a_end.right()) - gap).abs() < 0.1);
+
+    // Reduced motion snaps immediately on the same frame.
+    let reduced = context();
+    let mut tr = pair();
+    let (ra0, _) = rects(&geometry(&reduced, &mut tr, 800., vec![], 0.));
+    assert!(tr.resize_focused(super::NavDir::Right, 0.10));
+    let (ra1, _) = rects(&geometry(&reduced, &mut tr, 800., vec![], 0.016));
+    assert!((ra1.right() - (ra0.right() + split_room * 0.10)).abs() < 0.5);
+}

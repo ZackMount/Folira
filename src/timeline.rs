@@ -134,7 +134,7 @@ impl Timeline {
                         }
                     }
                     if (ui_change || (ingested && listening.load(Ordering::Relaxed)))
-                        && !ui_kit::macos::is_hidden()
+                        && ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded
                     {
                         ctx.request_repaint_after(crate::engine::BACKGROUND_REPAINT);
                     }
@@ -180,7 +180,7 @@ impl Timeline {
                 let result = fs_events::export(&path, format, &rows)
                     .map(|()| rows.len())
                     .map_err(Into::into);
-                if !ui_kit::macos::is_hidden() {
+                if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded {
                     ctx.request_repaint();
                 }
                 result

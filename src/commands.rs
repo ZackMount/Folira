@@ -261,8 +261,6 @@ impl Command {
             Self::Analyze => "analyze",
             Self::Trash => "trash",
             Self::Preferences => "preferences",
-            Self::Hide => "hide",
-            Self::Quit => "quit",
             Self::Theme => "theme",
             Self::Notifications => "notifications",
             Self::Clear => "clear_notices",
@@ -1311,5 +1309,22 @@ mod tests {
             got.extend(super::pressed(ctx, &table, false));
         }));
         assert_eq!(got, [Command::Rescan]);
+    }
+
+    #[test]
+    fn system_close_and_quit_shortcuts_are_not_customizable_but_stay_protected() {
+        assert_eq!(Command::Hide.shortcut_id(), None);
+        assert_eq!(Command::Quit.shortcut_id(), None);
+        let specs = table(Locale::EN, &defaults(), &ShortcutMap::new(), false);
+        let hide = specs
+            .iter()
+            .find(|s| s.command == Command::Hide)
+            .expect("hide");
+        let quit = specs
+            .iter()
+            .find(|s| s.command == Command::Quit)
+            .expect("quit");
+        assert_eq!(hide.hint(""), "⌘W");
+        assert_eq!(quit.hint(""), "⌘Q");
     }
 }

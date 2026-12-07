@@ -3,6 +3,7 @@ pub mod events;
 mod extensions;
 mod http_panel;
 mod inspector;
+mod marquee;
 mod search;
 pub(crate) mod treemap;
 mod volumes;
@@ -111,6 +112,7 @@ pub struct View<'a> {
     pub table: &'a [Spec],
     pub fda: bool,
     pub focus: crate::app::navigation::PanelFocus,
+    pub drag_behavior: crate::preferences::DragBehavior,
 }
 pub(super) fn control_slot_with(
     ui: &Ui,
@@ -377,7 +379,7 @@ impl View<'_> {
         reveal_in_tree: bool,
         out: &mut Vec<Op>,
     ) {
-        if res.secondary_clicked() && !self.model.selected.items.contains_key(&key) {
+        if res.secondary_clicked() && !self.model.selected.contains(key) {
             // Keep secondary-click selection lightweight (no async Disk Tree reveal/rebuild)
             // so opening a context menu never races with projection updates.
             out.push(Op::Select(key, row, egui::Modifiers::NONE, false));
@@ -394,8 +396,75 @@ impl View<'_> {
     }
 }
 use c::table_cell as cell;
-fn row_bg(ui: &Ui, r: Rect, i: usize, selected: bool, hovered: bool, active_focus: bool) {
-    c::table_row_focused(ui, r, i, hovered, selected, active_focus);
+pub(super) fn row_overlay(
+    ui: &Ui,
+    r: Rect,
+    extra_selected: bool,
+    hovered: bool,
+    active_focus: bool,
+) {
+    c::table_row_overlay(ui, r, hovered, extra_selected, active_focus);
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScrollMetrics {
+    pub offset: f32,
+    pub viewport: f32,
+    pub rect: Rect,
+}
+
+impl ScrollMetrics {
+    pub(super) fn load(ctx: &Context, key: Id, fallback_viewport: f32) -> Self {
+        ctx.data(|d| d.get_temp::<Self>(key)).unwrap_or(Self {
+            offset: 0.,
+            viewport: fallback_viewport,
+            rect: Rect::NOTHING,
+        })
+    }
+
+    pub(super) fn store(self, ctx: &Context, key: Id) {
+        ctx.data_mut(|d| d.insert_temp(key, self));
+    }
+}
+
+/// Cancel an active vertical scroll spring immediately when the user takes over manually
+/// with a mouse wheel, trackpad swipe, or scrollbar drag.
+pub(super) fn cancel_scroll_on_manual_input(
+    ctx: &Context,
+    spring_id: Id,
+    scroll_rect: Rect,
+    has_new_target: bool,
+) {
+    let wheel =
+        ctx.input(|i| i.smooth_scroll_delta.y.abs() > 0.5 || i.raw_scroll_delta.y.abs() > 0.5);
+    let pointer_drag = !has_new_target
+        && scroll_rect.is_positive()
+        && ctx.input(|i| {
+            i.pointer.primary_down()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| scroll_rect.contains(pos))
+        });
+    if wheel || pointer_drag {
+        ui_kit::motion::ScalarTrack::cancel_scroll_spring(ctx, spring_id);
+    }
+}
+
+/// Smoothly chase `target_row` into view using a velocity-preserving scroll spring.
+pub(super) fn chase_row_scroll(
+    ctx: &Context,
+    spring_id: Id,
+    metrics: ScrollMetrics,
+    target_row: usize,
+    row_h: f32,
+) {
+    let anchor =
+        ui_kit::motion::ScalarTrack::scroll_spring_target(ctx, spring_id).unwrap_or(metrics.offset);
+    let next = keep_row_visible(anchor, metrics.viewport, target_row, row_h);
+    if (next - anchor).abs() > 0.5 {
+        let max_travel = (metrics.viewport * 2.5).max(row_h * 20.);
+        ui_kit::motion::ScalarTrack::chase_scroll(ctx, spring_id, metrics.offset, next, max_travel);
+    }
 }
 /// Minimal vertical scroll adjustment so `row_idx` stays cleanly inside the visible viewport
 /// during keyboard arrow navigation without jarring center jumps.

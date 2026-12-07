@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod export;
+mod packed;
 mod store;
 pub use export::{Format, export, write};
 use serde::Serialize;

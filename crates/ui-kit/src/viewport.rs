@@ -193,7 +193,7 @@ pub fn auxiliary_window(
     ctx: &Context,
     spec: AuxiliarySpec<'_>,
     open: &mut bool,
-    mut body: impl FnMut(&mut Ui),
+    mut body: impl FnMut(&mut Ui, &mut bool),
 ) {
     let geo_key = Id::new(("aux-window-geo", spec.id_salt));
     if !*open {
@@ -214,6 +214,8 @@ pub fn auxiliary_window(
         |ctx, _| {
             if ctx.input(|i| i.viewport().close_requested())
                 || (!spec.capture_keys
+                    && !egui::Popup::is_any_open(ctx)
+                    && !crate::components::is_text_input_focused(ctx)
                     && ctx.input_mut(|i| {
                         i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                             || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
@@ -267,7 +269,11 @@ pub fn auxiliary_window(
                                 .layout(Layout::top_down(Align::Min)),
                         );
                         child.set_clip_rect(content);
-                        body(&mut child);
+                        let mut keep_open = true;
+                        body(&mut child, &mut keep_open);
+                        if !keep_open {
+                            closed = true;
+                        }
                     }
                 });
             layers::show_tooltip(ctx);
@@ -325,6 +331,11 @@ fn paint_window_bar(ui: &mut Ui, top: egui::Rect, bar: WindowBarSpec<'_>) -> boo
     docked
 }
 
+#[must_use]
+pub fn detached_title(title: &str, application: &str) -> String {
+    format!("{title} — {application}")
+}
+
 fn paint_detached_card<P: Copy + Hash>(
     ui: &mut Ui,
     panel: P,
@@ -374,7 +385,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         for w in &mut self.windows {
             let panel = w.panel;
             let (title, glyph) = describe(panel);
-            let name = format!("{title} — {}", labels.application);
+            let name = detached_title(title, labels.application);
             let seed_key = Id::new(("detached-seed", panel));
             let (seed_size, seed_pos) =
                 ctx.data_mut(|d| *d.get_temp_mut_or(seed_key, (w.size, w.position)));

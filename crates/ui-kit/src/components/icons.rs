@@ -143,6 +143,9 @@ struct Entry {
     uv: Rect,
     width_pt: f32,
     height_pt: f32,
+    ink_width_pt: f32,
+    ink_height_pt: f32,
+    ink_bottom_from_top_pt: f32,
     ink_center_y_pt: f32,
 }
 
@@ -235,6 +238,9 @@ impl SymbolAtlas {
             ),
             width_pt: bitmap.width_pt,
             height_pt: bitmap.height_pt,
+            ink_width_pt: bitmap.ink_width_pt,
+            ink_height_pt: bitmap.ink_height_pt,
+            ink_bottom_from_top_pt: bitmap.ink_bottom_from_top_pt,
             ink_center_y_pt: bitmap.ink_center_y_pt,
         };
         self.entries.insert(key, Some(entry));
@@ -255,6 +261,109 @@ fn with_atlas<R>(ctx: &Context, f: impl FnOnce(&mut SymbolAtlas) -> R) -> R {
     };
     let mut guard = handle.lock().expect("sf-symbol atlas lock");
     f(&mut guard)
+}
+
+/// Measure the visual ink width of `which` when scaled to `target_ink_h` points tall.
+#[must_use]
+pub fn icon_fitted_width(ctx: &Context, target_ink_h: f32, which: Icon) -> f32 {
+    let target_ink_h = target_ink_h.max(6.);
+    let point_size = (target_ink_h * 1.15).clamp(8., 32.);
+    let scale = ctx.pixels_per_point().max(1.);
+    let key = Key {
+        icon: which,
+        pt_q: (point_size * 4.).round() as u16,
+        scale_q: (scale * 100.).round() as u16,
+        dark: palette(ctx).dark,
+    };
+    with_atlas(ctx, |atlas| {
+        atlas.get_or_rasterize(key).map_or(target_ink_h, |entry| {
+            let fit = target_ink_h / entry.ink_height_pt.max(1.);
+            (entry.ink_width_pt * fit).ceil().max(6.)
+        })
+    })
+}
+
+/// Draw `which` scaled so its actual rasterized ink height equals `target_ink_h` points, with
+/// its flat bottom ink edge anchored at `baseline_y + bottom_offset_pt` on the physical pixel grid
+/// (matching native macOS Finder `NSPathControl` baseline alignment).
+pub fn icon_on_baseline(
+    p: &Painter,
+    center_x: f32,
+    baseline_y: f32,
+    target_ink_h: f32,
+    bottom_offset_pt: f32,
+    which: Icon,
+    color: Color32,
+) {
+    if color.a() == 0 {
+        return;
+    }
+    let ctx = p.ctx();
+    let target_ink_h = target_ink_h.max(6.);
+    let point_size = (target_ink_h * 1.15).clamp(8., 32.);
+    let scale = ctx.pixels_per_point().max(1.);
+    let key = Key {
+        icon: which,
+        pt_q: (point_size * 4.).round() as u16,
+        scale_q: (scale * 100.).round() as u16,
+        dark: palette(ctx).dark,
+    };
+    let rendered = with_atlas(ctx, |atlas| {
+        let entry = atlas.get_or_rasterize(key)?;
+        Some((atlas.texture.id(), entry))
+    });
+    if let Some((tex_id, entry)) = rendered {
+        let fit = target_ink_h / entry.ink_height_pt.max(1.);
+        let draw_w = entry.width_pt * fit;
+        let draw_h = entry.height_pt * fit;
+        let left = ((center_x - draw_w * 0.5) * scale).round() / scale;
+        let top = ((baseline_y + bottom_offset_pt - entry.ink_bottom_from_top_pt * fit) * scale)
+            .round()
+            / scale;
+        let rect = Rect::from_min_size(pos2(left, top), vec2(draw_w, draw_h));
+        let mut mesh = Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(rect, entry.uv, color);
+        p.add(Shape::mesh(mesh));
+    }
+}
+
+/// Draw `which` scaled so its actual rasterized ink height equals `target_ink_h` points, with
+/// its optical vertical midpoint locked onto `center.y` on the physical pixel grid.
+pub fn icon_fitted_ink(
+    p: &Painter,
+    center: egui::Pos2,
+    target_ink_h: f32,
+    which: Icon,
+    color: Color32,
+) {
+    if color.a() == 0 {
+        return;
+    }
+    let ctx = p.ctx();
+    let target_ink_h = target_ink_h.max(6.);
+    let point_size = (target_ink_h * 1.15).clamp(8., 32.);
+    let scale = ctx.pixels_per_point().max(1.);
+    let key = Key {
+        icon: which,
+        pt_q: (point_size * 4.).round() as u16,
+        scale_q: (scale * 100.).round() as u16,
+        dark: palette(ctx).dark,
+    };
+    let rendered = with_atlas(ctx, |atlas| {
+        let entry = atlas.get_or_rasterize(key)?;
+        Some((atlas.texture.id(), entry))
+    });
+    if let Some((tex_id, entry)) = rendered {
+        let fit = target_ink_h / entry.ink_height_pt.max(1.);
+        let draw_w = entry.width_pt * fit;
+        let draw_h = entry.height_pt * fit;
+        let left = ((center.x - draw_w * 0.5) * scale).round() / scale;
+        let top = ((center.y - entry.ink_center_y_pt * fit) * scale).round() / scale;
+        let rect = Rect::from_min_size(pos2(left, top), vec2(draw_w, draw_h));
+        let mut mesh = Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(rect, entry.uv, color);
+        p.add(Shape::mesh(mesh));
+    }
 }
 
 pub fn icon(p: &Painter, r: Rect, which: Icon, color: Color32) {
@@ -317,6 +426,16 @@ pub fn icon_transformed(
     }
 }
 
+#[derive(Clone, Default)]
+struct Icons {
+    recent: std::collections::VecDeque<(Id, TextureHandle)>,
+    retired: Vec<TextureHandle>,
+    pass: u64,
+}
+
+/// # Panics
+/// Panics if the texture cache invariants fail.
+///
 /// Load and cache the native macOS application bundle icon for `path`.
 #[must_use]
 pub fn file_icon_texture(ctx: &Context, path: &Path, size_pt: f32) -> Option<TextureHandle> {
@@ -327,7 +446,20 @@ pub fn file_icon_texture(ctx: &Context, path: &Path, size_pt: f32) -> Option<Tex
         (size_pt * 4.) as u16,
         (scale * 100.) as u16,
     ));
-    if let Some(existing) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+    let pass = ctx.cumulative_pass_nr();
+    let cache = Id::new("native-file-icon-lru");
+    if let Some(existing) = ctx.data_mut(|d| {
+        let icons = d.get_temp_mut_or_default::<Icons>(cache);
+        if icons.pass != pass {
+            icons.retired.clear();
+            icons.pass = pass;
+        }
+        let i = icons.recent.iter().position(|(id, _)| *id == key)?;
+        let pair = icons.recent.remove(i).expect("cached icon");
+        let handle = pair.1.clone();
+        icons.recent.push_back(pair);
+        Some(handle)
+    }) {
         return Some(existing);
     }
     let bitmap = symbols::rasterize_file_icon(path, size_pt, scale)?;
@@ -338,7 +470,15 @@ pub fn file_icon_texture(ctx: &Context, path: &Path, size_pt: f32) -> Option<Tex
         image,
         TextureOptions::LINEAR,
     );
-    ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+    ctx.data_mut(|d| {
+        let icons = d.get_temp_mut_or_default::<Icons>(cache);
+        if icons.recent.len() == 256 {
+            icons
+                .retired
+                .push(icons.recent.pop_front().expect("full cache").1);
+        }
+        icons.recent.push_back((key, handle.clone()));
+    });
     Some(handle)
 }
 
@@ -394,19 +534,29 @@ mod tests {
         for glyph in Icon::ALL {
             let bmp = symbols::rasterize_sf_symbol(glyph.sf_symbol(), 16.0 * 0.78, scale).unwrap();
             let (mut min_y, mut max_y) = (bmp.height_px, 0usize);
+            let (mut wsum, mut ywsum) = (0.0_f64, 0.0_f64);
             for y in 0..bmp.height_px {
-                if bmp.alpha[y * bmp.width_px..(y + 1) * bmp.width_px]
-                    .iter()
-                    .any(|&a| a >= 24)
-                {
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
+                let mut row_ink = 0.0_f64;
+                for &a in &bmp.alpha[y * bmp.width_px..(y + 1) * bmp.width_px] {
+                    if a >= 24 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                    if a > 0 {
+                        row_ink += f64::from(a);
+                    }
+                }
+                if row_ink > 0.0 {
+                    wsum += row_ink;
+                    ywsum += (y as f64 + 0.5) * row_ink;
                 }
             }
             let max_dim = bmp.width_pt.max(bmp.height_pt).max(1.);
             let fit = (16.0 / max_dim).min(1.08);
             let draw_top = ((target_center_y - bmp.ink_center_y_pt * fit) * scale).round() / scale;
-            let ink_mid_pt = f32::midpoint(min_y as f32, (max_y + 1) as f32) / scale;
+            let bbox_mid_pt = f32::midpoint(min_y as f32, (max_y + 1) as f32) / scale;
+            let centroid_pt = (ywsum / wsum) as f32 / scale;
+            let ink_mid_pt = f32::midpoint(bbox_mid_pt, centroid_pt);
             let rendered_ink_mid = draw_top + ink_mid_pt * fit;
             let err_px = (rendered_ink_mid - target_center_y) * scale;
             assert!(
@@ -415,6 +565,75 @@ mod tests {
                 glyph.sf_symbol()
             );
         }
+    }
+
+    #[test]
+    fn breadcrumb_icons_and_latin_text_share_pixel_baseline_and_optical_center() {
+        use crate::macos::text::{FontStyle, font_metrics, rasterize_line};
+        let scale = 2.0_f32;
+        let center_y = 20.0_f32;
+        let font_pt = 11.5_f32;
+        let m = font_metrics(FontStyle::Regular, font_pt, true);
+        let cap_h = m.cap_height;
+        let baseline_y =
+            ((center_y + f32::midpoint(cap_h, m.x_height) * 0.5) * scale).round() / scale;
+
+        // Every breadcrumb label (slash, mixed-case, bold last, mono size) shares ONE exact baseline.
+        for (sample, style) in [
+            ("/", FontStyle::Regular),
+            ("Users", FontStyle::Regular),
+            ("zack", FontStyle::Regular),
+            ("Parallels", FontStyle::Regular),
+            ("Windows 11-0.hdd", FontStyle::Semibold),
+            ("· 91.1 GB", FontStyle::Mono),
+        ] {
+            let r = rasterize_line(sample, style, font_pt, true, None, None, scale);
+            let draw_top = ((baseline_y - r.baseline_from_top_pt) * scale).round() / scale;
+            let actual_baseline = draw_top + r.baseline_from_top_pt;
+            let diff_px = (actual_baseline - baseline_y) * scale;
+            assert!(
+                diff_px.abs() <= 0.5,
+                "breadcrumb label '{sample}' baseline drifted {diff_px:+.2}px"
+            );
+        }
+
+        // Drive & Folder flat bottoms must rest flush on `baseline_y` (±0.5px), matching Finder.
+        for (glyph, mult, bottom_off) in [
+            (Icon::HardDrive, 1.05_f32, 0.0_f32),
+            (Icon::Folder, 1.14_f32, 0.0_f32),
+            (Icon::File, 1.18_f32, 0.5_f32),
+        ] {
+            let target_h = cap_h * mult;
+            let pt = (target_h * 1.15).clamp(8., 32.);
+            let bmp = symbols::rasterize_sf_symbol(glyph.sf_symbol(), pt, scale).unwrap();
+            let fit = target_h / bmp.ink_height_pt.max(1.);
+            let draw_top = ((baseline_y + bottom_off - bmp.ink_bottom_from_top_pt * fit) * scale)
+                .round()
+                / scale;
+            let ink_bottom = draw_top + bmp.ink_bottom_from_top_pt * fit;
+            let err_px = (ink_bottom - (baseline_y + bottom_off)) * scale;
+            assert!(
+                err_px.abs() <= 0.55,
+                "{glyph:?} bottom drifted {err_px:+.2}px from baseline target"
+            );
+        }
+
+        // Chevron optical center locks dead-center onto `baseline_y - cap_h * 0.5`.
+        let chev_h = cap_h * 0.78;
+        let chev_bmp = symbols::rasterize_sf_symbol(
+            Icon::ChevronRight.sf_symbol(),
+            (chev_h * 1.15).clamp(8., 32.),
+            scale,
+        )
+        .unwrap();
+        let fit = chev_h / chev_bmp.ink_height_pt.max(1.);
+        let chev_target_y = baseline_y - cap_h * 0.5;
+        let draw_top = ((chev_target_y - chev_bmp.ink_center_y_pt * fit) * scale).round() / scale;
+        let chev_mid = draw_top + chev_bmp.ink_center_y_pt * fit;
+        assert!(
+            ((chev_mid - chev_target_y) * scale).abs() <= 0.55,
+            "chevron drifted from cap-center"
+        );
     }
 
     #[test]

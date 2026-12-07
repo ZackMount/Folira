@@ -26,10 +26,12 @@ pub struct Volume {
     pub uuid: String,
     pub name: String,
 }
+mod directories;
 mod names;
 mod rollup;
 pub mod snapshot;
 pub mod sort;
+use directories::Directories;
 use hashbrown::HashTable;
 pub use names::{NameCompaction, fold};
 use names::{Names, Span};
@@ -74,7 +76,6 @@ struct Dir {
     revision: u64,
     upper: [u64; 2],
     direct: u32,
-    lookup: Option<Box<HashTable<EntryId>>>,
     first: EntryId,
     files: u32,
     dirs: u32,
@@ -100,7 +101,8 @@ pub struct VolumeIndex {
     identity: u64,
     c: Columns,
     names: Names,
-    dirs: FxHashMap<EntryId, Dir>,
+    dirs: Directories,
+    wide_dirs: FxHashMap<EntryId, HashTable<EntryId>>,
     free: Vec<EntryId>,
     inodes: HashTable<EntryId>,
 
@@ -120,7 +122,8 @@ impl VolumeIndex {
             identity: NEXT.fetch_add(1, Ordering::Relaxed),
             c: Columns::default(),
             names: Names::default(),
-            dirs: FxHashMap::default(),
+            dirs: Directories::default(),
+            wide_dirs: FxHashMap::default(),
             free: Vec::new(),
             inodes: HashTable::new(),
 
@@ -197,7 +200,7 @@ impl VolumeIndex {
     }
     #[must_use]
     pub fn totals(&self, id: EntryId) -> Totals {
-        let (files, dirs) = self.dirs.get(&id).map_or((0, 0), |d| (d.files, d.dirs));
+        let (files, dirs) = self.dirs.get(id).map_or((0, 0), |d| (d.files, d.dirs));
         Totals {
             logical: self.logical(id),
             allocated: self.allocated(id),
@@ -220,15 +223,15 @@ impl VolumeIndex {
         (next != EntryId::NONE).then_some(next)
     }
     pub fn children(&self, id: EntryId) -> impl Iterator<Item = EntryId> + '_ {
-        std::iter::successors(self.dirs.get(&id).map(|d| d.first), |n| {
+        std::iter::successors(self.dirs.get(id).map(|d| d.first), |n| {
             (*n != EntryId::NONE).then(|| self.c.next[n.i()])
         })
         .take_while(|n| *n != EntryId::NONE)
     }
     #[must_use]
     pub fn child(&self, parent: EntryId, name: &[u8]) -> Option<EntryId> {
-        let dir = self.dirs.get(&parent)?;
-        if let Some(table) = &dir.lookup {
+        let dir = self.dirs.get(parent)?;
+        if let Some(table) = self.wide_dirs.get(&parent) {
             let entry = |prev| successor(&self.c.next, dir.first, prev);
             return table
                 .find(FxBuildHasher.hash_one(name), |&prev| {
@@ -245,12 +248,12 @@ impl VolumeIndex {
         // A bounded sibling walk avoids a second full-volume hash table.
         // Promote wide directories once and drop their table with the subtree.
         let parent = self.parent(n);
-        let dir = self.dirs.get_mut(&parent).expect("parent directory");
+        let dir = self.dirs.get_mut(parent).expect("parent directory");
         dir.direct += 1;
         let names = &self.names;
         let spans = &self.c.span;
         let hash = |id: EntryId| FxBuildHasher.hash_one(names.original(id, spans[id.i()]));
-        if let Some(table) = &mut dir.lookup {
+        if let Some(table) = self.wide_dirs.get_mut(&parent) {
             let next = self.c.next[n.i()];
             if next != EntryId::NONE {
                 table
@@ -275,14 +278,14 @@ impl VolumeIndex {
             });
             previous = id;
         }
-        self.dirs.get_mut(&parent).expect("parent directory").lookup = Some(Box::new(table));
+        self.wide_dirs.insert(parent, table);
     }
     fn detach(&mut self, n: EntryId, hash: u64) {
         let parent = self.parent(n);
         let next = self.c.next[n.i()];
-        let dir = self.dirs.get_mut(&parent).expect("parent directory");
+        let dir = self.dirs.get_mut(parent).expect("parent directory");
         dir.direct -= 1;
-        let previous = if let Some(table) = &mut dir.lookup {
+        let previous = if let Some(table) = self.wide_dirs.get_mut(&parent) {
             let (link, _vacant) = table
                 .find_entry(hash, |&prev| successor(&self.c.next, dir.first, prev) == n)
                 .expect("registered component")
@@ -327,6 +330,64 @@ impl VolumeIndex {
                     && (self.flags(x) ^ self.flags(n)) & F::DATA_DEVICE == F::empty()
             })
     }
+    /// Collect single-link owners for incoming hard links in one linear pass.
+    /// The index owner applies the result before any further edits.
+    pub fn find_untracked_hardlinks(
+        &self,
+        metadata: impl IntoIterator<Item = Metadata>,
+    ) -> Vec<EntryId> {
+        let mask = F::MULTILINK | F::IS_DIR;
+        let key = |inode: u64, flags: u16| (inode, flags & F::DATA_DEVICE.bits());
+        let mut wanted: rustc_hash::FxHashSet<_> = metadata
+            .into_iter()
+            .filter(|m| m.flags & mask == F::MULTILINK)
+            .map(|m| key(m.inode, m.flags.bits()))
+            .filter(|&(inode, device)| {
+                self.inodes
+                    .find(hash_inode(inode, device), |&id| {
+                        key(self.c.inode[id.i()], self.c.flags[id.i()]) == (inode, device)
+                    })
+                    .is_none()
+            })
+            .collect();
+        let mut owners = Vec::with_capacity(wanted.len());
+        if let Some(&(inode, device)) = wanted.iter().next().filter(|_| wanted.len() == 1) {
+            let found = self
+                .c
+                .inode
+                .iter()
+                .zip(&self.c.flags)
+                .position(|(&value, &flags)| {
+                    value == inode
+                        && flags & (F::IS_DIR | F::TOMBSTONE | F::MULTILINK | F::DATA_DEVICE).bits()
+                            == device
+                });
+            owners.extend(found.map(|i| EntryId(i as u32)));
+        } else if !wanted.is_empty() {
+            for (i, (&inode, &flags)) in self.c.inode.iter().zip(&self.c.flags).enumerate() {
+                if flags & (F::IS_DIR | F::TOMBSTONE | F::MULTILINK).bits() == 0
+                    && wanted.remove(&key(inode, flags))
+                {
+                    owners.push(EntryId(i as u32));
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        owners
+    }
+    pub fn promote_hardlinks(&mut self, owners: Vec<EntryId>) {
+        for id in owners {
+            self.promote_link(id);
+        }
+    }
+
+    fn promote_link(&mut self, n: EntryId) {
+        self.c.flags[n.i()] |= F::MULTILINK.bits();
+        self.register(n);
+    }
+
     fn register(&mut self, n: EntryId) {
         let hash = self.inode_hash(n);
         let c = &self.c;

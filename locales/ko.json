@@ -95,6 +95,7 @@
   "dim": "비활성 패널 흐리게",
   "loop_border": "포커스 테두리 회전",
   "speed": "애니메이션 속도",
+  "enter_scale": "페이드 시작 크기",
   "reduce": "동작 줄이기",
   "aurora": "오로라",
   "mauve": "모브",
@@ -354,6 +355,7 @@
   "general_startup": "시작 및 상주",
   "launch_at_login": "로그인 시 자동 실행",
   "show_in_dock": "Dock에 아이콘 표시",
+  "hide_dock_on_close": "창을 닫으면 Dock 아이콘 숨기기",
   "general_language_updates": "언어 및 업데이트",
   "auto_check_updates": "자동 업데이트 확인",
   "general_navigation": "키보드 및 마우스",
@@ -361,6 +363,9 @@
   "search_enter_focus": "목록 이동",
   "search_enter_open": "첫 항목 열기",
   "middle_click_file": "파일 가운데 클릭",
+  "drag_behavior": "왼쪽 드래그",
+  "drag_marquee_select": "범위 선택 (Ctrl 드래그)",
+  "drag_files": "파일 드래그 (Ctrl 선택)",
   "auto_select_first": "첫 번째 결과 자동 선택",
   "disk_back": "뒤로",
   "disk_forward": "앞으로",
@@ -388,5 +393,9 @@
   "jump_top": "목록 맨 위로 이동",
   "jump_bottom": "목록 맨 아래로 이동",
   "expand_subtree": "하위 트리 펼치기 / 접기",
-  "focus_event_filter": "이벤트 필터로 포커스"
+  "focus_event_filter": "이벤트 필터로 포커스",
+  "exclusions": "제외 디렉터리",
+  "exclusions_pending": "제외 디렉터리가 변경되었습니다. 적용하여 인덱스를 갱신하세요.",
+  "exclusions_apply": "적용 및 다시 스캔",
+  "exclusions_choose_folder": "폴더 선택…"
 }

@@ -1,13 +1,17 @@
 mod controls;
 mod disk;
+mod list;
 mod search;
 #[cfg(test)]
 mod tests;
+mod treemap;
+
+pub(crate) use controls::pick_control_neighbor;
+use list::{ListNav, clear_list_accel, consume_list_key, sync_list_accel_release};
 
 use super::{Action, App, Command, Context, Panel};
-use crate::browser::{InputFocus, Op, Stamp};
+use crate::browser::{InputFocus, Op};
 use egui::{Event, Id, Key, Modifiers, PointerButton, Rect};
-use fs_index::GlobalEntryId as KeyId;
 use ui_kit::{components as c, theme::TEXT, tiles::NavDir};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +73,7 @@ pub struct PanelFocus {
     pub server: usize,
     pub activate: bool,
     pub scroll_to_control: bool,
+    pub(super) quick_look_deferred: bool,
 }
 
 pub(crate) const SEARCH_INPUT_ID_KEY: &str = "folira-search-input-id";
@@ -77,7 +82,6 @@ pub(crate) const TREE_PAGE_ROWS_KEY: &str = "folira-tree-page-rows";
 pub(crate) const EXT_PAGE_ROWS_KEY: &str = "folira-ext-page-rows";
 pub(crate) const EVENTS_PAGE_ROWS_KEY: &str = "folira-events-page-rows";
 pub(crate) const TREEMAP_BLOCKS_KEY: &str = "folira-treemap-visible-blocks";
-const MAX_SELECT_ALL: usize = 10_000;
 
 /// Per-panel layout metadata captured during the previous frame so `Tab` and arrow keys
 /// navigate exact visual control grids and hand off cleanly to embedded `TextEdit` slots.
@@ -251,6 +255,7 @@ impl App {
         self.nav.search = SearchFocus::Results;
         self.nav.events = EventsFocus::List;
         self.nav.extensions = ExtensionsFocus::List;
+        clear_list_accel(ctx);
         ctx.request_repaint();
     }
 
@@ -264,53 +269,14 @@ impl App {
         };
         match panel {
             Panel::Search if !c.rows_pending && !c.rows.is_empty() => {
-                let count = c.rows.len().min(MAX_SELECT_ALL);
-                self.files.model.selected.items.clear();
-                let mut first_key = None;
-                for k in c.page(0..count) {
-                    if c.live(k) {
-                        if first_key.is_none() {
-                            first_key = Some(k);
-                        }
-                        self.files
-                            .model
-                            .selected
-                            .items
-                            .insert(k, Stamp::new(c.volumes[&k.volume].index(), k.entry));
-                    }
-                }
-                self.files.model.selected.primary = first_key;
-                self.files.model.selected.anchor = first_key.map(|k| (0, k));
-                self.files.model.selected.search_cursor = first_key.map(|_| 0);
+                self.files.model.selected.select_all_search(&c);
                 ctx.request_repaint();
             }
             Panel::Tree if !c.disk.tree.is_empty() => {
                 let Some(disk) = &self.files.model.disk else {
                     return;
                 };
-                let Some(v) = c.index(disk.volume) else {
-                    return;
-                };
-                self.files.model.selected.items.clear();
-                let mut first_key = None;
-                for &(obj, _) in c.disk.tree.iter().take(MAX_SELECT_ALL) {
-                    if obj.current(v) {
-                        let k = KeyId {
-                            volume: disk.volume,
-                            entry: obj.id,
-                        };
-                        if first_key.is_none() {
-                            first_key = Some(k);
-                        }
-                        self.files
-                            .model
-                            .selected
-                            .items
-                            .insert(k, Stamp::new(v, obj.id));
-                    }
-                }
-                self.files.model.selected.primary = first_key;
-                self.files.model.selected.tree_anchor = first_key.map(|k| (0, k));
+                self.files.model.selected.select_all_tree(&c, disk.volume);
                 ctx.request_repaint();
             }
             _ => {}
@@ -325,11 +291,21 @@ impl App {
         self.nav.activate = false;
         self.nav.scroll_to_control = false;
         self.nav.active_panel = self.state.tiles.focused();
+        if sync_list_accel_release(ctx, self.nav.active_panel) && self.nav.quick_look_deferred {
+            self.nav.quick_look_deferred = false;
+            let catalog = self.files.engine.catalog.clone();
+            if let Ok(c) = catalog.try_read()
+                && let Err(e) = self.files.sync_quick_look(&c)
+            {
+                self.error(ctx, &e);
+            }
+        }
         if self.overlays.host.active().is_some()
             || self.confirmation().is_some()
             || self.prefs.is_recording()
             || egui::Popup::is_any_open(ctx)
         {
+            clear_list_accel(ctx);
             return;
         }
         // Disarm egui's built-in Focus::begin_pass Tab/Arrow focus traversal in the main
@@ -486,6 +462,7 @@ impl App {
         self.nav.events = EventsFocus::List;
         self.nav.extensions = ExtensionsFocus::List;
         self.nav.scroll_to_control = true;
+        clear_list_accel(ctx);
         c::set_keyboard_focus_visible(ctx, true);
         ctx.request_repaint();
     }
@@ -622,79 +599,5 @@ pub(super) fn consume_tab(ctx: &Context) -> Option<bool> {
         } else {
             None
         }
-    })
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ListNav {
-    Up(bool),
-    Down(bool),
-    PageUp(bool),
-    PageDown(bool),
-    Home(bool),
-    End(bool),
-    Horiz(f32),
-    Escape,
-}
-
-pub(super) fn consume_list_key(
-    ctx: &Context,
-    table: &[crate::commands::Spec],
-    allow_horiz: bool,
-    allow_jump_top: bool,
-) -> Option<ListNav> {
-    let jump_top = allow_jump_top
-        .then(|| crate::commands::spec_for(table, Command::JumpTop).and_then(|s| s.binding))
-        .flatten();
-    let jump_bottom = crate::commands::spec_for(table, Command::JumpBottom).and_then(|s| s.binding);
-    ctx.input_mut(|i| {
-        let mut found = None;
-        i.events.retain(|ev| {
-            if found.is_some() {
-                return true;
-            }
-            let Event::Key {
-                key,
-                modifiers,
-                pressed: true,
-                ..
-            } = ev
-            else {
-                return true;
-            };
-            if let Some(b) = jump_top
-                && let Some(shift) = b.matches_with_extra_shift(*key, *modifiers)
-            {
-                found = Some(ListNav::Home(shift));
-                return false;
-            }
-            if let Some(b) = jump_bottom
-                && let Some(shift) = b.matches_with_extra_shift(*key, *modifiers)
-            {
-                found = Some(ListNav::End(shift));
-                return false;
-            }
-            let plain = !modifiers.command && !modifiers.ctrl && !modifiers.alt;
-            let shift = modifiers.shift;
-            let nav = match *key {
-                Key::ArrowUp if plain => Some(ListNav::Up(shift)),
-                Key::ArrowDown if plain => Some(ListNav::Down(shift)),
-                Key::PageUp if plain => Some(ListNav::PageUp(shift)),
-                Key::PageDown if plain => Some(ListNav::PageDown(shift)),
-                Key::Home if plain => Some(ListNav::Home(shift)),
-                Key::End if plain => Some(ListNav::End(shift)),
-                Key::ArrowLeft if allow_horiz && plain && !shift => Some(ListNav::Horiz(-80.)),
-                Key::ArrowRight if allow_horiz && plain && !shift => Some(ListNav::Horiz(80.)),
-                Key::Escape if plain && !shift => Some(ListNav::Escape),
-                _ => None,
-            };
-            if nav.is_some() {
-                found = nav;
-                false
-            } else {
-                true
-            }
-        });
-        found
     })
 }

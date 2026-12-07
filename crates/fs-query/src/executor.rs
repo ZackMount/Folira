@@ -65,6 +65,14 @@ fn implies(new: &Expr, old: &Expr) -> bool {
         _ => false,
     }
 }
+fn has_duplicate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Dup(_) => true,
+        Expr::All(xs) | Expr::Any(xs) => xs.iter().any(has_duplicate),
+        Expr::Not(x) => has_duplicate(x),
+        _ => false,
+    }
+}
 enum Plan<'a> {
     All(Vec<Self>),
     Any(Vec<Self>),
@@ -232,13 +240,26 @@ impl Search {
         generation.check(ticket)?;
         if matches!(&query.0,Expr::All(xs) if xs.is_empty()) {
             self.previous = None;
-            return Ok(Matches::Cached(index.sorted(col, order)));
+            return index
+                .try_sorted(col, order, &|| generation.check(ticket).is_err())
+                .map(Matches::Cached)
+                .map_err(|_| Cancelled);
         }
-
-        let prior = self
+        let dirty = self
             .previous
             .as_ref()
-            .filter(|old| old.revision == index.revision() && implies(&query.0, &old.query.0));
+            .filter(|old| implies(&query.0, &old.query.0))
+            .and_then(|old| {
+                if old.revision == index.revision() {
+                    return Some(Vec::new());
+                }
+                if has_duplicate(&query.0) || has_duplicate(&old.query.0) {
+                    return None;
+                }
+                index.dirty_since(old.revision)
+            });
+        let prior = self.previous.as_ref().filter(|_| dirty.is_some());
+        let changed: FxHashSet<_> = dirty.iter().flatten().copied().collect();
         let plan = Plan::compile(
             &query.0,
             prior.map(|old| &old.query.0),
@@ -247,7 +268,8 @@ impl Search {
             ticket,
             None,
         )?;
-        let ordered = prior.is_some_and(|old| old.column == col && old.order == order);
+        let ordered =
+            changed.is_empty() && prior.is_some_and(|old| old.column == col && old.order == order);
         let prior = prior.map(|old| &old.ids);
         let len = prior.map_or_else(|| index.slots(), |xs| xs.len());
         let chunks: Vec<Vec<Id>> = (0..len.div_ceil(8192))
@@ -257,7 +279,10 @@ impl Search {
                 let mut out = Vec::new();
                 for i in block * 8192..len.min((block + 1) * 8192) {
                     let id = prior.map_or_else(|| Id(i as u32), |xs| xs[i]);
-                    if (prior.is_some() || index.live(id)) && plan.test(index, id, buf, None) {
+                    if !changed.contains(&id)
+                        && (prior.is_some() || index.live(id))
+                        && plan.test(index, id, buf, None)
+                    {
                         out.push(id);
                     }
                 }
@@ -268,9 +293,21 @@ impl Search {
         for chunk in chunks {
             ids.extend_from_slice(&chunk);
         }
+        if !changed.is_empty() {
+            let updated = Plan::compile(&query.0, None, index, generation, ticket, None)?;
+            let mut path = Vec::new();
+            ids.extend(
+                changed
+                    .iter()
+                    .copied()
+                    .filter(|&id| index.live(id) && updated.test(index, id, &mut path, None)),
+            );
+        }
         generation.check(ticket)?;
         if !ordered {
-            index.sort_ids(&mut ids, col);
+            index
+                .try_sort_ids(&mut ids, col, &|| generation.check(ticket).is_err())
+                .map_err(|_| Cancelled)?;
             if order == SortOrder::Desc {
                 ids.reverse();
             }
@@ -313,10 +350,10 @@ pub fn subtree(
     index: &Index,
     root: Id,
     query: &Query,
-    column: SortColumn,
-    order: SortOrder,
+    (column, order): (SortColumn, SortOrder),
     generation: &Generation,
     include: impl Fn(Id) -> bool,
+    prefix: usize,
 ) -> Result<Vec<Id>, Cancelled> {
     let mut ids = Vec::new();
     let mut dirs = vec![root];
@@ -347,7 +384,20 @@ pub fn subtree(
         .collect::<Result<_, Cancelled>>()?;
     let mut hits: Vec<_> = chunks.into_iter().flatten().collect();
     generation.check(0)?;
-    index.sort_ids(&mut hits, column);
+    if prefix < hits.len() {
+        hits.select_nth_unstable_by(prefix, |&a, &b| {
+            let key = index.compare_key(column, a, b);
+            if order == SortOrder::Desc {
+                key.reverse()
+            } else {
+                key
+            }
+        });
+        hits.truncate(prefix);
+    }
+    index
+        .try_sort_ids(&mut hits, column, &|| generation.check(0).is_err())
+        .map_err(|_| Cancelled)?;
     if order == SortOrder::Desc {
         hits.reverse();
     }

@@ -60,6 +60,128 @@ pub fn table_header(ui: &Ui, r: Rect) {
     ui.painter()
         .line_segment([r.left_bottom(), r.right_bottom()], (1., p.surface0));
 }
+fn row_pill_rect(r: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(r.left() + 3., r.top() + 1.),
+        pos2(
+            (r.right() - 3.).max(r.left() + 6.),
+            (r.bottom() - 1.).max(r.top() + 2.),
+        ),
+    )
+}
+
+fn paint_selection_chrome(
+    painter: &egui::Painter,
+    r: Rect,
+    p: tokens::Palette,
+    active_focus: bool,
+    velocity_norm: f32,
+) {
+    let base_pill = row_pill_rect(r);
+    let v = velocity_norm.clamp(-1., 1.);
+    let stretch = v.abs();
+    let pill = if v >= 0. {
+        Rect::from_min_max(
+            pos2(base_pill.left(), base_pill.top()),
+            pos2(
+                base_pill.right(),
+                (base_pill.bottom() + stretch).min(r.bottom()),
+            ),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(base_pill.left(), (base_pill.top() - stretch).max(r.top())),
+            pos2(base_pill.right(), base_pill.bottom()),
+        )
+    };
+    let radius = 5.5_f32;
+    // Keep synced selections in inactive panes (e.g. Disk Tree synced from Treemap) clearly
+    // highlighted over both `p.base` and `p.mantle` zebra rows, while active focus stays bolder.
+    let (bg, stroke) = if active_focus {
+        (
+            mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 }),
+            egui::Stroke::new(
+                1.5_f32,
+                p.accent[0].gamma_multiply(if p.dark { 0.76 } else { 0.72 }),
+            ),
+        )
+    } else {
+        (
+            mix(p.base, p.accent[0], if p.dark { 0.19 } else { 0.13 }),
+            egui::Stroke::new(
+                1.25_f32,
+                p.accent[0].gamma_multiply(if p.dark { 0.52 } else { 0.48 }),
+            ),
+        )
+    };
+    painter.rect(pill, radius, bg, stroke, egui::StrokeKind::Inside);
+}
+
+pub struct ListBackdrop {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub row_h: f32,
+    pub visible: std::ops::Range<usize>,
+    pub primary: Option<usize>,
+    pub active_focus: bool,
+}
+
+/// Paint zebra stripes for visible rows and a critically-damped gliding macOS selection pill
+/// behind the row text.
+pub fn list_backdrop(ui: &Ui, id: Id, spec: &ListBackdrop) {
+    let p = palette(ui.ctx());
+    let painter = ui.painter();
+    for i in spec.visible.clone() {
+        let r = Rect::from_min_size(
+            pos2(spec.left, spec.top + i as f32 * spec.row_h),
+            vec2(spec.width, spec.row_h),
+        );
+        let base = if i.is_multiple_of(2) {
+            p.mantle
+        } else {
+            p.base
+        };
+        painter.rect_filled(r, 0., base);
+    }
+    let glide_id = id.with("sel-glide");
+    let Some(primary) = spec.primary else {
+        ScalarTrack::forget(ui.ctx(), glide_id);
+        return;
+    };
+    let target_y = primary as f32 * spec.row_h;
+    let viewport_h = if ui.clip_rect().height().is_finite() {
+        ui.clip_rect().height()
+    } else {
+        spec.visible.len() as f32 * spec.row_h
+    };
+    let max_jump = (viewport_h * 0.85).clamp(spec.row_h * 4., spec.row_h * 14.);
+    let frame = ScalarTrack::glide_list_selection(ui.ctx(), glide_id, target_y, max_jump);
+    let sel_rect = Rect::from_min_size(
+        pos2(spec.left, spec.top + frame.y),
+        vec2(spec.width, spec.row_h),
+    );
+    if sel_rect.intersects(ui.clip_rect()) {
+        paint_selection_chrome(painter, sel_rect, p, spec.active_focus, frame.velocity_norm);
+    }
+}
+
+pub fn forget_list_selection(ctx: &egui::Context, id: Id) {
+    ScalarTrack::forget(ctx, id.with("sel-glide"));
+}
+
+/// Paint per-row hover tint or additional multi-selection highlight on top of [`list_backdrop`].
+pub fn table_row_overlay(ui: &Ui, r: Rect, hover: bool, extra_selected: bool, active_focus: bool) {
+    let p = palette(ui.ctx());
+    if extra_selected {
+        paint_selection_chrome(ui.painter(), r, p, active_focus, 0.);
+    } else if hover {
+        let alpha = if p.dark { 0.55 } else { 0.65 };
+        ui.painter()
+            .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
+    }
+}
+
 pub fn table_row(ui: &Ui, r: Rect, index: usize, hover: bool, selected: bool) {
     table_row_focused(ui, r, index, hover, selected, true);
 }
@@ -77,33 +199,13 @@ pub fn table_row_focused(
     } else {
         p.base
     };
-    let bg = if selected {
-        if active_focus {
-            mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 })
-        } else {
-            mix(base, p.surface1, 0.55)
-        }
-    } else if hover {
-        mix(base, p.surface0, 0.85)
-    } else {
-        base
-    };
-    ui.painter().rect_filled(r, 0., bg);
+    ui.painter().rect_filled(r, 0., base);
     if selected {
-        let bar_w = if active_focus { 3.0 } else { 2.0 };
-        let bar_color = if active_focus { p.accent[0] } else { p.overlay };
-        ui.painter().rect_filled(
-            Rect::from_min_size(r.min, vec2(bar_w, r.height())),
-            0.,
-            bar_color,
-        );
-        if active_focus {
-            let line = p.accent[0].gamma_multiply(if p.dark { 0.36 } else { 0.24 });
-            ui.painter()
-                .line_segment([r.left_top(), r.right_top()], (1., line));
-            ui.painter()
-                .line_segment([r.left_bottom(), r.right_bottom()], (1., line));
-        }
+        paint_selection_chrome(ui.painter(), r, p, active_focus, 0.);
+    } else if hover {
+        let alpha = if p.dark { 0.55 } else { 0.65 };
+        ui.painter()
+            .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
     }
 }
 pub fn table_cell(ui: &Ui, r: Rect, text_str: impl std::fmt::Display, color: Color32, right: bool) {
@@ -228,4 +330,19 @@ pub fn column_edge(ui: &Ui, r: Rect, active: bool) {
 }
 pub fn swatch(ui: &Ui, r: Rect, color: Color32) {
     ui.painter().rect_filled(r, 3., color);
+}
+
+/// Paint a macOS-style translucent rubber-band marquee box for area/range selection.
+pub fn marquee_rect(ui: &Ui, rect: Rect) {
+    if rect.width() < 1. && rect.height() < 1. {
+        return;
+    }
+    let p = palette(ui.ctx());
+    let fill = p.accent[0].gamma_multiply(if p.dark { 0.18 } else { 0.10 });
+    let stroke = egui::Stroke::new(
+        1_f32,
+        p.accent[0].gamma_multiply(if p.dark { 0.72 } else { 0.56 }),
+    );
+    ui.painter()
+        .rect(rect, 2., fill, stroke, egui::StrokeKind::Inside);
 }

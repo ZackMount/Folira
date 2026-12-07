@@ -495,3 +495,50 @@ fn published_pages_keep_their_order_across_mutation() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn narrowing_reconsiders_journal_edits_and_reused_slots() -> Result<()> {
+    let mut v = fixture()?;
+    let stale = v.insert(
+        Id::ROOT,
+        b"foo-stale",
+        Metadata {
+            inode: 101,
+            ..Metadata::default()
+        },
+    )?;
+    let renamed = v.insert(
+        Id::ROOT,
+        b"delayed-name",
+        Metadata {
+            inode: 102,
+            ..Metadata::default()
+        },
+    )?;
+    let mut session = Search::default();
+    assert!(hits(&mut session, &mut v, "foo")?.contains(&stale.0));
+    v.remove(stale);
+    v.insert(
+        Id::ROOT,
+        b"unrelated",
+        Metadata {
+            inode: 103,
+            ..Metadata::default()
+        },
+    )?;
+    v.move_entry(renamed, Id::ROOT, b"foobar-rename")?;
+    let inserted = v.insert(
+        Id::ROOT,
+        b"foobar-new",
+        Metadata {
+            inode: 104,
+            ..Metadata::default()
+        },
+    )?;
+    let found = hits(&mut session, &mut v, "foobar")?;
+    assert_eq!(found, hits(&mut Search::default(), &mut v, "foobar")?);
+    assert!(found.contains(&renamed.0));
+    assert!(found.contains(&inserted.0));
+    assert!(!found.contains(&stale.0));
+    Ok(())
+}

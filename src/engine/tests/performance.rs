@@ -130,3 +130,34 @@ fn two_scopes_throttle_sort_and_suspend_hidden_projections() -> Result<()> {
     );
     engine.shutdown()
 }
+
+#[test]
+fn panel_demand_wakes_only_the_requested_view() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("scope");
+    fs::create_dir(&root)?;
+    let id = VolumeId(1);
+    let mut engine = Engine::new(&egui::Context::default(), &base, vec![root.clone()])?;
+    engine.panels(false, false, false)?;
+    engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
+    let mut filter = Filter::default();
+    filter.enabled.insert(id);
+    let ticket = engine.query(filter)?;
+    until(&engine, |c| c.volumes.contains_key(&id))?;
+    assert_eq!(engine.metrics.searches.load(Relaxed), 0);
+    assert_eq!(engine.metrics.projects.load(Relaxed), 0);
+    engine.panels(true, false, false)?;
+    until(&engine, |c| c.ticket == ticket && c.rows.len() == 1)?;
+    assert_eq!(engine.metrics.searches.load(Relaxed), 1);
+    assert_eq!(engine.metrics.projects.load(Relaxed), 0);
+    engine.panels(false, true, false)?;
+    let request = {
+        let c = engine.catalog.read().unwrap();
+        crate::disk::Request::new(c.index(id).unwrap())
+    };
+    engine.disk(Some(request))?;
+    until(&engine, |c| !c.disk.tree.is_empty())?;
+    assert_eq!(engine.metrics.searches.load(Relaxed), 1);
+    engine.shutdown()
+}

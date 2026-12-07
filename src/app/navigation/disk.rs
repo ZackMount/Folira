@@ -1,16 +1,11 @@
-use super::{
-    ARROWS, EXT_PAGE_ROWS_KEY, ExtensionsFocus, ListNav, TREE_PAGE_ROWS_KEY, TREEMAP_BLOCKS_KEY,
-    TreeFocus, consume_list_key, consume_tab,
-};
+use super::{ListNav, TREE_PAGE_ROWS_KEY, TreeFocus, consume_list_key, consume_tab};
 use crate::{
-    app::{Action, App, Command, Context},
+    app::{Action, App, Command, Context, Panel},
     browser::Op,
-    map::Block,
 };
-use egui::{Id, Key, Modifiers, Rect};
+use egui::{Id, Key, Modifiers};
 use fs_index::GlobalEntryId as KeyId;
-use std::sync::Arc;
-use ui_kit::{components as c, tiles::NavDir};
+use ui_kit::components as c;
 
 enum TreeKeyAction {
     Open,
@@ -20,8 +15,8 @@ enum TreeKeyAction {
 
 impl App {
     pub(super) fn handle_disk_tree_keys(&mut self, ctx: &Context, table: &[crate::commands::Spec]) {
-        if let TreeFocus::Toolbar(idx) = self.nav.tree {
-            self.handle_tree_toolbar_keys(ctx, idx);
+        if matches!(self.nav.tree, TreeFocus::Toolbar(_)) {
+            self.handle_tree_toolbar_keys(ctx);
             return;
         }
         if let Some(reverse) = consume_tab(ctx) {
@@ -137,7 +132,8 @@ impl App {
         let disk_up_overlaps = crate::commands::spec_for(table, Command::DiskUp)
             .and_then(|s| s.binding)
             == crate::commands::spec_for(table, Command::JumpTop).and_then(|s| s.binding);
-        let Some(action) = consume_list_key(ctx, table, false, !disk_up_overlaps) else {
+        let Some(action) = consume_list_key(ctx, table, Panel::Tree, false, !disk_up_overlaps)
+        else {
             return;
         };
         c::set_keyboard_focus_visible(ctx, true);
@@ -161,23 +157,37 @@ impl App {
     ) {
         let tree = &c.disk.tree;
         let len = tree.len();
-        let (target, shift) = match action {
-            ListNav::Up(s) => (current.map_or(0, |r| r.saturating_sub(1)), s),
-            ListNav::Down(s) => (current.map_or(0, |r| (r + 1).min(len - 1)), s),
-            ListNav::PageUp(s) => (current.map_or(0, |r| r.saturating_sub(page)), s),
-            ListNav::PageDown(s) => (current.map_or(0, |r| (r + page).min(len - 1)), s),
-            ListNav::Home(s) => (0, s),
-            ListNav::End(s) => (len - 1, s),
+        let (target, shift, fast_repeat) = match action {
+            ListNav::Up(mv) => {
+                let step = mv.step(page, len);
+                (
+                    current.map_or(0, |r| r.saturating_sub(step)),
+                    mv.shift,
+                    mv.repeat && step > 1,
+                )
+            }
+            ListNav::Down(mv) => {
+                let step = mv.step(page, len);
+                (
+                    current.map_or(0, |r| (r + step).min(len - 1)),
+                    mv.shift,
+                    mv.repeat && step > 1,
+                )
+            }
+            ListNav::PageUp(s) => (current.map_or(0, |r| r.saturating_sub(page)), s, false),
+            ListNav::PageDown(s) => (current.map_or(0, |r| (r + page).min(len - 1)), s, false),
+            ListNav::Home(s) => (0, s, false),
+            ListNav::End(s) => (len - 1, s, false),
             ListNav::Escape | ListNav::Horiz(_) => return,
         };
         let key = KeyId {
             volume: disk_vol,
             entry: tree[target].0.id,
         };
-        self.select_tree_row(ctx, c, key, target, shift);
+        self.select_tree_row_opts(ctx, c, key, target, shift, fast_repeat);
     }
 
-    fn handle_tree_toolbar_keys(&mut self, ctx: &Context, idx: u8) {
+    fn handle_tree_toolbar_keys(&mut self, ctx: &Context) {
         let (tab, shift_tab, left, right, up, down, activate, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Tab),
@@ -193,19 +203,21 @@ impl App {
         });
         if tab || right {
             c::set_keyboard_focus_visible(ctx, true);
-            if idx < 3 {
-                self.nav.tree = TreeFocus::Toolbar(idx + 1);
-            } else {
-                self.nav.tree = TreeFocus::List;
-            }
+            self.nav.tree = match self.nav.tree {
+                TreeFocus::Toolbar(0) => TreeFocus::Toolbar(1),
+                TreeFocus::Toolbar(1) => TreeFocus::Toolbar(2),
+                TreeFocus::Toolbar(2) => TreeFocus::Toolbar(3),
+                TreeFocus::Toolbar(_) | TreeFocus::List => TreeFocus::List,
+            };
             ctx.request_repaint();
         } else if shift_tab || left {
             c::set_keyboard_focus_visible(ctx, true);
-            if idx > 0 {
-                self.nav.tree = TreeFocus::Toolbar(idx - 1);
-            } else {
-                self.nav.tree = TreeFocus::List;
-            }
+            self.nav.tree = match self.nav.tree {
+                TreeFocus::Toolbar(3) => TreeFocus::Toolbar(2),
+                TreeFocus::Toolbar(2) => TreeFocus::Toolbar(1),
+                TreeFocus::Toolbar(1) => TreeFocus::Toolbar(0),
+                TreeFocus::Toolbar(_) | TreeFocus::List => TreeFocus::List,
+            };
             ctx.request_repaint();
         } else if down || up || esc {
             c::set_keyboard_focus_visible(ctx, true);
@@ -310,6 +322,18 @@ impl App {
         row: usize,
         shift: bool,
     ) {
+        self.select_tree_row_opts(ctx, c, key, row, shift, false);
+    }
+
+    fn select_tree_row_opts(
+        &mut self,
+        ctx: &Context,
+        c: &crate::engine::Catalog,
+        key: KeyId,
+        row: usize,
+        shift: bool,
+        fast_repeat: bool,
+    ) {
         let mods = if shift {
             Modifiers::SHIFT
         } else {
@@ -320,336 +344,14 @@ impl App {
             .selected
             .select_tree(c, key, Some(row), mods);
         self.files.model.selected.scroll_tree_row = Some(row);
-        if let Err(e) = self.files.sync_quick_look(c) {
-            self.error(ctx, &e);
-        }
-        ctx.request_repaint();
-    }
-
-    pub(super) fn handle_treemap_keys(&mut self, ctx: &Context, table: &[crate::commands::Spec]) {
-        if let Some(reverse) = consume_tab(ctx) {
-            c::set_keyboard_focus_visible(ctx, true);
-            self.cycle_treemap_block(ctx, reverse);
-            return;
-        }
-        let enter_or_open = crate::commands::consume_command(ctx, table, Command::OpenItem, false);
-        let (back_up, esc, arrow) = ctx.input_mut(|i| {
-            let dir = ARROWS
-                .into_iter()
-                .find_map(|(k, d)| i.consume_key(Modifiers::NONE, k).then_some(d));
-            (
-                i.consume_key(Modifiers::NONE, Key::Backspace),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-                dir,
-            )
-        });
-        if let Some(dir) = arrow {
-            c::set_keyboard_focus_visible(ctx, true);
-            self.navigate_treemap_block(ctx, dir);
-            return;
-        }
-        if back_up {
-            c::set_keyboard_focus_visible(ctx, true);
-            self.dispatch(ctx, Action::Browse(Op::DiskUp));
-            return;
-        }
-        if esc {
-            if self.files.model.extension.is_some() {
-                self.dispatch(ctx, Action::Browse(Op::Extension(None)));
-            } else {
-                self.files.model.selected.clear();
-                ctx.request_repaint();
-            }
-            return;
-        }
-        if enter_or_open && let Some(primary) = self.files.model.selected.primary {
-            let is_dir = self
-                .files
-                .engine
-                .catalog
-                .try_read()
-                .ok()
-                .and_then(|c| c.index(primary.volume).map(|v| v.is_dir(primary.entry)))
-                .unwrap_or(false);
-            if is_dir {
-                self.dispatch(ctx, Action::Browse(Op::Drill(primary.entry)));
-            } else {
-                self.dispatch(ctx, Action::Run(Command::OpenItem));
-            }
-        }
-    }
-
-    fn cycle_treemap_block(&mut self, ctx: &Context, reverse: bool) {
-        let Some(blocks) = ctx.data(|d| d.get_temp::<Arc<Vec<Block>>>(Id::new(TREEMAP_BLOCKS_KEY)))
-        else {
-            return;
-        };
-        let Some(disk) = self.files.model.disk.as_ref() else {
-            return;
-        };
-        let vol = disk.volume;
-        let catalog = self.files.engine.catalog.clone();
-        let Ok(c) = catalog.try_read() else {
-            return;
-        };
-        let Some(v) = c.index(vol) else {
-            return;
-        };
-        let leaves: Vec<Block> = blocks
-            .iter()
-            .copied()
-            .filter(|b| b.aggregate || !v.is_dir(b.id) || !b.expanded)
-            .collect();
-        if leaves.is_empty() {
-            return;
-        }
-        let len = leaves.len();
-        let cur = self
-            .files
-            .model
-            .selected
-            .primary
-            .filter(|k| k.volume == vol)
-            .and_then(|k| leaves.iter().position(|b| b.id == k.entry));
-        let next = match cur {
-            Some(i) if reverse => (i + len - 1) % len,
-            Some(i) => (i + 1) % len,
-            None if reverse => len - 1,
-            None => 0,
-        };
-        self.select_treemap_leaf(ctx, &c, vol, leaves[next]);
-    }
-
-    fn navigate_treemap_block(&mut self, ctx: &Context, dir: NavDir) {
-        let Some(blocks) = ctx.data(|d| d.get_temp::<Arc<Vec<Block>>>(Id::new(TREEMAP_BLOCKS_KEY)))
-        else {
-            return;
-        };
-        let Some(disk) = self.files.model.disk.as_ref() else {
-            return;
-        };
-        let vol = disk.volume;
-        let catalog = self.files.engine.catalog.clone();
-        let Ok(c) = catalog.try_read() else {
-            return;
-        };
-        let Some(v) = c.index(vol) else {
-            return;
-        };
-        let leaves: Vec<Block> = blocks
-            .iter()
-            .copied()
-            .filter(|b| b.aggregate || !v.is_dir(b.id) || !b.expanded)
-            .collect();
-        if leaves.is_empty() {
-            return;
-        }
-        let current = self
-            .files
-            .model
-            .selected
-            .primary
-            .filter(|k| k.volume == vol)
-            .and_then(|k| leaves.iter().find(|b| b.id == k.entry).copied());
-        let target = if let Some(cur) = current {
-            pick_treemap_neighbor(&leaves, cur, dir)
+        if fast_repeat {
+            self.nav.quick_look_deferred = true;
         } else {
-            leaves.first().copied()
-        };
-        if let Some(picked) = target {
-            self.select_treemap_leaf(ctx, &c, vol, picked);
-        }
-    }
-
-    fn select_treemap_leaf(
-        &mut self,
-        ctx: &Context,
-        c: &crate::engine::Catalog,
-        vol: fs_index::VolumeId,
-        picked: Block,
-    ) {
-        let key = KeyId {
-            volume: vol,
-            entry: picked.id,
-        };
-        self.files
-            .model
-            .selected
-            .select(c, key, None, Modifiers::NONE);
-        self.files.model.selected.scroll_tree = true;
-        if let Err(e) = self.files.sync_quick_look(c) {
-            self.error(ctx, &e);
+            self.nav.quick_look_deferred = false;
+            if let Err(e) = self.files.sync_quick_look(c) {
+                self.error(ctx, &e);
+            }
         }
         ctx.request_repaint();
     }
-
-    pub(super) fn handle_extensions_keys(
-        &mut self,
-        ctx: &Context,
-        table: &[crate::commands::Spec],
-    ) {
-        if self.files.model.extension.is_none() {
-            self.nav.extensions = ExtensionsFocus::List;
-        }
-        if let ExtensionsFocus::Control(idx) = self.nav.extensions {
-            self.handle_extensions_control_keys(ctx, idx);
-            return;
-        }
-        if let Some(reverse) = consume_tab(ctx) {
-            if self.files.model.extension.is_some() {
-                c::set_keyboard_focus_visible(ctx, true);
-                self.nav.extensions = ExtensionsFocus::Control(u8::from(reverse));
-                ctx.request_repaint();
-            }
-            return;
-        }
-        let page = ctx
-            .data(|d| d.get_temp::<usize>(Id::new(EXT_PAGE_ROWS_KEY)))
-            .unwrap_or(12)
-            .max(1);
-        let (enter, esc) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::Enter)
-                    || i.consume_key(Modifiers::NONE, Key::Space),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-            )
-        });
-        if esc {
-            self.dispatch(ctx, Action::Browse(Op::Extension(None)));
-            return;
-        }
-        if enter {
-            if let Some(ext) = self.files.model.extension {
-                self.dispatch(ctx, Action::Browse(Op::FindExtension(ext)));
-            }
-            return;
-        }
-        let Some(action) = consume_list_key(ctx, table, false, true) else {
-            return;
-        };
-        c::set_keyboard_focus_visible(ctx, true);
-        let catalog = self.files.engine.catalog.clone();
-        let Ok(c) = catalog.try_read() else {
-            return;
-        };
-        let exts = &c.disk.extensions;
-        if exts.is_empty() {
-            return;
-        }
-        let current = self
-            .files
-            .model
-            .extension
-            .and_then(|id| exts.iter().position(|&e| e == id));
-        let len = exts.len();
-        let target = match action {
-            ListNav::Up(_) => current.map_or(0, |r| r.saturating_sub(1)),
-            ListNav::Down(_) => current.map_or(0, |r| (r + 1).min(len - 1)),
-            ListNav::PageUp(_) => current.map_or(0, |r| r.saturating_sub(page)),
-            ListNav::PageDown(_) => current.map_or(0, |r| (r + page).min(len - 1)),
-            ListNav::Home(_) => 0,
-            ListNav::End(_) => len - 1,
-            ListNav::Escape | ListNav::Horiz(_) => return,
-        };
-        let picked = exts[target];
-        drop(c);
-        self.files.model.extension = Some(picked);
-        self.files.model.selected.scroll_ext = Some(target);
-        ctx.request_repaint();
-    }
-
-    fn handle_extensions_control_keys(&mut self, ctx: &Context, idx: u8) {
-        let (tab, shift_tab, left, right, down, activate, esc) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
-                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
-                i.consume_key(Modifiers::NONE, Key::ArrowRight),
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::NONE, Key::Space)
-                    || i.consume_key(Modifiers::NONE, Key::Enter),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-            )
-        });
-        if tab || right {
-            c::set_keyboard_focus_visible(ctx, true);
-            self.nav.extensions = if idx == 0 {
-                ExtensionsFocus::Control(1)
-            } else {
-                ExtensionsFocus::List
-            };
-            ctx.request_repaint();
-        } else if shift_tab || left {
-            c::set_keyboard_focus_visible(ctx, true);
-            self.nav.extensions = if idx == 1 {
-                ExtensionsFocus::Control(0)
-            } else {
-                ExtensionsFocus::List
-            };
-            ctx.request_repaint();
-        } else if down || esc {
-            c::set_keyboard_focus_visible(ctx, true);
-            self.nav.extensions = ExtensionsFocus::List;
-            ctx.request_repaint();
-        } else if activate {
-            c::set_keyboard_focus_visible(ctx, true);
-            self.nav.activate = true;
-            ctx.request_repaint();
-        }
-    }
-}
-
-pub(crate) fn pick_treemap_neighbor(leaves: &[Block], cur: Block, dir: NavDir) -> Option<Block> {
-    let cur_c = cur.rect.center();
-    leaves
-        .iter()
-        .copied()
-        .filter(|b| b.id != cur.id)
-        .filter_map(|b| {
-            let score = treemap_score(cur.rect, cur_c, b.rect, dir)?;
-            Some((b, score))
-        })
-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(b, _)| b)
-}
-
-fn treemap_score(cur: Rect, cur_c: egui::Pos2, cand: Rect, dir: NavDir) -> Option<(f32, f32, f32)> {
-    const EPS: f32 = 1.0;
-    let cand_c = cand.center();
-    let (primary, overlap, perp) = match dir {
-        NavDir::Right => {
-            if cand_c.x <= cur_c.x + EPS || cand.left() < cur.right() - 2.0 {
-                return None;
-            }
-            let gap = (cand.left() - cur.right()).max(0.);
-            let ov = (cur.bottom().min(cand.bottom()) - cur.top().max(cand.top())).max(0.);
-            (gap, ov, (cand_c.y - cur_c.y).abs())
-        }
-        NavDir::Left => {
-            if cand_c.x >= cur_c.x - EPS || cand.right() > cur.left() + 2.0 {
-                return None;
-            }
-            let gap = (cur.left() - cand.right()).max(0.);
-            let ov = (cur.bottom().min(cand.bottom()) - cur.top().max(cand.top())).max(0.);
-            (gap, ov, (cand_c.y - cur_c.y).abs())
-        }
-        NavDir::Down => {
-            if cand_c.y <= cur_c.y + EPS || cand.top() < cur.bottom() - 2.0 {
-                return None;
-            }
-            let gap = (cand.top() - cur.bottom()).max(0.);
-            let ov = (cur.right().min(cand.right()) - cur.left().max(cand.left())).max(0.);
-            (gap, ov, (cand_c.x - cur_c.x).abs())
-        }
-        NavDir::Up => {
-            if cand_c.y >= cur_c.y - EPS || cand.bottom() > cur.top() + 2.0 {
-                return None;
-            }
-            let gap = (cur.top() - cand.bottom()).max(0.);
-            let ov = (cur.right().min(cand.right()) - cur.left().max(cand.left())).max(0.);
-            (gap, ov, (cand_c.x - cur_c.x).abs())
-        }
-    };
-    let overlap_rank = if overlap > 0.5 { 0. } else { 1. };
-    Some((overlap_rank, primary, perp))
 }

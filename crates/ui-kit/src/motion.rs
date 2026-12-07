@@ -7,15 +7,18 @@ pub enum Easing {
     EaseInCubic,
 }
 impl Easing {
+    pub(crate) const fn control_points(self) -> [f32; 4] {
+        match self {
+            Self::EaseOutQuint => [0.23, 1., 0.32, 1.],
+            Self::EaseOutCubic => [0.16, 1., 0.30, 1.],
+            Self::EaseInCubic => [0.40, 0., 1., 1.],
+        }
+    }
     fn at(self, x: f32) -> f32 {
         if x <= 0. || x >= 1. {
             return x.clamp(0., 1.);
         }
-        let (x1, y1, x2, y2) = match self {
-            Self::EaseOutQuint => (0.23, 1., 0.32, 1.),
-            Self::EaseOutCubic => (0.16, 1., 0.30, 1.),
-            Self::EaseInCubic => (0.40, 0., 1., 1.),
-        };
+        let [x1, y1, x2, y2] = self.control_points();
         let bezier = |x1: f32, y1: f32, t: f32| {
             let u = 1. - t;
             3. * u * u * t * x1 + 3. * u * t * t * y1 + t * t * t
@@ -52,6 +55,43 @@ impl DurationPreset {
         }) / l.motion_speed
     }
 }
+/// Pure-math timing & scale descriptor consumed by native macOS GPU-composited window transitions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindowTransition {
+    pub duration_secs: f64,
+    pub scale_from: f32,
+    pub bezier: [f32; 4],
+}
+
+#[must_use]
+pub(crate) fn window_transition(l: Look, opening: bool) -> Option<WindowTransition> {
+    if l.reduce_motion {
+        return None;
+    }
+    let preset = if opening {
+        DurationPreset::Normal
+    } else {
+        DurationPreset::Fast
+    };
+    let duration_secs = f64::from(preset.seconds(l));
+    if duration_secs <= 0.001 {
+        return None;
+    }
+    let curve = if opening {
+        Easing::EaseOutQuint
+    } else {
+        Easing::EaseInCubic
+    };
+    Some(WindowTransition {
+        duration_secs,
+        scale_from: l.enter_scale.clamp(
+            *crate::tokens::ENTER_SCALE.start(),
+            *crate::tokens::ENTER_SCALE.end(),
+        ),
+        bezier: curve.control_points(),
+    })
+}
+
 fn now(ctx: &Context) -> f64 {
     ctx.input(|i| i.time)
 }
@@ -61,15 +101,21 @@ pub enum Spring {
     Snappy,
     /// Smooth organic spring for thumbs, modals, toasts, and QR reveals.
     Smooth,
-    /// Critically damped spring (zero overshoot) for scroll-to-target and progress values.
+    /// Critically damped spring (zero overshoot) for scroll-to-target and window height.
     Scroll,
+    /// Critically damped spring (zero overshoot) for tile layout and keyboard split resizes.
+    Layout,
+    /// Fast critically damped spring (zero overshoot) for list row selection glide.
+    ListSelection,
 }
 impl Spring {
     fn params(self) -> (f32, f32) {
         match self {
             Self::Snappy => (24., 0.90),
             Self::Smooth => (17., 0.92),
-            Self::Scroll => (13., 1.0),
+            Self::Scroll => (16., 1.0),
+            Self::Layout => (19., 1.0),
+            Self::ListSelection => (28., 1.0),
         }
     }
 }
@@ -127,6 +173,15 @@ pub struct ScalarTrack {
     duration: f32,
     curve: Easing,
 }
+/// Output of [`ScalarTrack::glide_list_selection`]: gliding content Y plus signed velocity
+/// for motion-reactive indicator geometry (zero flashing).
+#[derive(Clone, Copy, Debug)]
+pub struct ListSelectionFrame {
+    pub y: f32,
+    /// Normalized signed vertical velocity in `-1.0..=1.0`, relaxing cleanly to `0.0` at rest.
+    pub velocity_norm: f32,
+}
+
 impl ScalarTrack {
     fn value(self, time: f64) -> f32 {
         let elapsed = (time - self.start).max(0.) as f32;
@@ -227,7 +282,7 @@ impl ScalarTrack {
     pub fn phase(ctx: &Context, active: bool, period_seconds: f32) -> f32 {
         let l = look(ctx);
         if active && !l.reduce_motion && period_seconds > 0. {
-            if !crate::macos::is_hidden() {
+            if crate::macos::presentation() != crate::macos::Presentation::Occluded {
                 ctx.request_repaint();
             }
             let period = f64::from(period_seconds / l.motion_speed);
@@ -240,7 +295,7 @@ impl ScalarTrack {
     pub fn rotation(ctx: &Context, enabled: bool) -> f32 {
         let l = look(ctx);
         if enabled && !l.reduce_motion {
-            if !crate::macos::is_hidden() {
+            if crate::macos::presentation() != crate::macos::Presentation::Occluded {
                 ctx.request_repaint();
             }
             (now(ctx) * f64::from(l.motion_speed) % std::f64::consts::TAU) as f32
@@ -299,6 +354,13 @@ impl ScalarTrack {
                     last_time: time,
                 },
             );
+            // When a previously settled spring receives a brand-new target after sitting idle,
+            // cap the wake delta to one 60 Hz frame so motion launches immediately without a
+            // multi-second idle gap teleporting straight to the target.
+            let was_settled = (state.value - state.target).abs() <= eps && state.velocity == 0.;
+            if was_settled && state.target.to_bits() != target.to_bits() {
+                state.last_time = state.last_time.max(time - (1.0 / 60.0));
+            }
             state.target = target;
             let settled = state.step(time, l.motion_speed, spring, eps);
             (state.value, settled)
@@ -350,8 +412,169 @@ impl ScalarTrack {
             Some(state.value)
         }
     }
+    /// Return the destination offset of an active scroll spring, if any.
+    #[must_use]
+    pub fn scroll_spring_target(ctx: &Context, id: Id) -> Option<f32> {
+        ctx.data(|d| d.get_temp::<SpringState>(id).map(|s| s.target))
+    }
+    /// Arm or smoothly retarget a velocity-preserving, critically-damped scroll spring toward
+    /// `target`. Repeated calls (e.g. accelerated arrow-key holds) preserve momentum, while
+    /// jumps exceeding `max_travel` snap close before gliding cleanly into the destination.
+    pub fn chase_scroll(ctx: &Context, id: Id, current: f32, target: f32, max_travel: f32) {
+        let l = look(ctx);
+        let time = now(ctx);
+        let max_dist = max_travel.max(1.0);
+        ctx.data_mut(|d| {
+            if l.reduce_motion {
+                d.insert_temp(
+                    id,
+                    SpringState {
+                        value: target,
+                        velocity: 0.,
+                        target,
+                        last_time: time,
+                    },
+                );
+                return;
+            }
+            if let Some(mut state) = d.get_temp::<SpringState>(id) {
+                let dist = target - state.value;
+                if dist.abs() > max_dist {
+                    let sign = dist.signum();
+                    state.value = target - sign * max_dist;
+                    if state.velocity * sign <= 0. {
+                        state.velocity = 0.;
+                        state.last_time = time;
+                    }
+                }
+                state.target = target;
+                d.insert_temp(id, state);
+            } else if (target - current).abs() <= 0.5 {
+                d.insert_temp(
+                    id,
+                    SpringState {
+                        value: target,
+                        velocity: 0.,
+                        target,
+                        last_time: time,
+                    },
+                );
+            } else {
+                let dist = target - current;
+                let start = if dist.abs() > max_dist {
+                    target - dist.signum() * max_dist
+                } else {
+                    current
+                };
+                d.insert_temp(
+                    id,
+                    SpringState {
+                        value: start,
+                        velocity: 0.,
+                        target,
+                        last_time: time,
+                    },
+                );
+            }
+        });
+        ctx.request_repaint();
+    }
+    /// Velocity-preserving, critically-damped vertical glide for virtualized list selection
+    /// highlights. Returns the current content `y` and a smooth normalized signed velocity in
+    /// `-1.0..=1.0` so indicator chrome can stretch organically while moving and settle crisply
+    /// at rest without jarring flashes.
+    #[must_use]
+    pub fn glide_list_selection(
+        ctx: &Context,
+        id: Id,
+        target_y: f32,
+        max_jump: f32,
+    ) -> ListSelectionFrame {
+        let l = look(ctx);
+        let time = now(ctx);
+        if l.reduce_motion {
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    id,
+                    SpringState {
+                        value: target_y,
+                        velocity: 0.,
+                        target: target_y,
+                        last_time: time,
+                    },
+                );
+            });
+            return ListSelectionFrame {
+                y: target_y,
+                velocity_norm: 0.,
+            };
+        }
+        let max_dist = max_jump.max(1.0);
+        let eps = 0.25;
+        let (y, velocity_norm, settled) = ctx.data_mut(|d| {
+            let state = d.get_temp_mut_or(
+                id,
+                SpringState {
+                    value: target_y,
+                    velocity: 0.,
+                    target: target_y,
+                    last_time: time,
+                },
+            );
+            let was_settled = (state.value - state.target).abs() <= eps && state.velocity == 0.;
+            if was_settled && state.target.to_bits() != target_y.to_bits() {
+                state.last_time = state.last_time.max(time - (1.0 / 60.0));
+            }
+            let dist = target_y - state.value;
+            if dist.abs() > max_dist {
+                let sign = dist.signum();
+                state.value = target_y - sign * max_dist;
+                if state.velocity * sign <= 0. {
+                    state.velocity = 0.;
+                    state.last_time = time;
+                }
+            }
+            state.target = target_y;
+            let settled = state.step(time, l.motion_speed, Spring::ListSelection, eps);
+            let velocity_norm = if settled {
+                0.
+            } else {
+                (state.velocity / 520.).tanh()
+            };
+            (state.value, velocity_norm, settled)
+        });
+        if !settled {
+            ctx.request_repaint();
+        }
+        ListSelectionFrame { y, velocity_norm }
+    }
     pub fn cancel_scroll_spring(ctx: &Context, id: Id) {
         ctx.data_mut(|d| d.remove::<SpringState>(id));
+    }
+    /// Compute a frame-rate-independent scroll delta when a drag pointer enters or crosses
+    /// the top/bottom auto-scroll edge bands of a list viewport.
+    #[must_use]
+    pub fn edge_auto_scroll_delta(
+        ctx: &Context,
+        viewport_min: f32,
+        viewport_max: f32,
+        pointer_pos: f32,
+    ) -> f32 {
+        const EDGE: f32 = 28.;
+        const BASE_SPEED: f32 = 540.;
+        if viewport_max <= viewport_min {
+            return 0.;
+        }
+        let signed = if pointer_pos < viewport_min + EDGE {
+            -((viewport_min + EDGE - pointer_pos) / EDGE).clamp(0.15, 3.0)
+        } else if pointer_pos > viewport_max - EDGE {
+            ((pointer_pos - (viewport_max - EDGE)) / EDGE).clamp(0.15, 3.0)
+        } else {
+            return 0.;
+        };
+        let dt = ctx.input(|i| i.unstable_dt).clamp(1. / 240., 0.05);
+        ctx.request_repaint();
+        signed * BASE_SPEED * dt
     }
     pub fn forget(ctx: &Context, id: Id) {
         ctx.data_mut(|d| {
@@ -412,6 +635,11 @@ impl RectTrack {
             pos2(axis(0, target.left()), axis(1, target.top())),
             pos2(axis(2, target.right()), axis(3, target.bottom())),
         )
+    }
+    pub fn forget(ctx: &Context, id: Id) {
+        for i in 0..4usize {
+            ScalarTrack::forget(ctx, id.with(i));
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -476,27 +704,31 @@ impl Presence {
                 alive: true,
             };
         }
-        Self::appear_80(ctx, id, true, Spring::Smooth, slide_px)
+        Self::appear(ctx, id, true, Spring::Smooth, slide_px)
     }
 
     pub fn forget(ctx: &Context, id: Id) {
         ScalarTrack::forget(ctx, id);
     }
 
-    /// 80% -> 100% spring presence for appear / disappear transitions (nothing <-> something).
+    /// Configurable scale-and-fade spring presence (default 95% -> 100%, adjustable in Motion settings).
     #[must_use]
-    pub fn appear_80(
+    pub fn appear(
         ctx: &Context,
         id: Id,
         visible: bool,
         spring: Spring,
         slide_px: f32,
     ) -> PresenceFrame {
+        let base = look(ctx).enter_scale.clamp(
+            *crate::tokens::ENTER_SCALE.start(),
+            *crate::tokens::ENTER_SCALE.end(),
+        );
         if !visible && ctx.data(|d| d.get_temp::<SpringState>(id).is_none()) {
             return PresenceFrame {
                 progress: 0.,
                 opacity: 0.,
-                scale: 0.80,
+                scale: base,
                 slide_y: slide_px,
                 alive: false,
             };
@@ -510,7 +742,7 @@ impl Presence {
         PresenceFrame {
             progress: clamped,
             opacity: clamped,
-            scale: 0.80 + 0.20 * raw,
+            scale: base + (1.0 - base) * raw,
             slide_y: slide_px * (1. - raw),
             alive,
         }
@@ -518,12 +750,12 @@ impl Presence {
 
     #[must_use]
     pub fn hover_reveal(ctx: &Context, id: Id, visible: bool) -> PresenceFrame {
-        Self::appear_80(ctx, id, visible, Spring::Snappy, 5.)
+        Self::appear(ctx, id, visible, Spring::Snappy, 5.)
     }
 
     #[must_use]
     pub fn tooltip(ctx: &Context, id: Id, visible: bool) -> PresenceFrame {
-        Self::appear_80(ctx, id, visible, Spring::Snappy, 4.)
+        Self::appear(ctx, id, visible, Spring::Snappy, 4.)
     }
 
     /// Gate hover activation behind a strict dwell delay per distinct `target_key`.
@@ -740,24 +972,135 @@ mod tests {
         assert_eq!(ScalarTrack::step_scroll_spring(&ctx, id), None);
     }
     #[test]
-    fn appear_80_starts_at_eighty_percent_scale_and_exits_cleanly() {
+    fn appear_defaults_to_ninety_five_percent_and_respects_custom_enter_scale() {
         let ctx = context(false);
-        let id = Id::new("appear-80-test");
+        let id = Id::new("appear-95-test");
         time(&ctx, 0.0);
-        let first = Presence::appear_80(&ctx, id, true, Spring::Smooth, 6.);
-        assert!((first.scale - 0.80).abs() < 0.01);
+        let first = Presence::appear(&ctx, id, true, Spring::Smooth, 6.);
+        assert!((first.scale - 0.95).abs() < 0.01);
         assert!(first.alive);
         for step in 1..=35 {
             time(&ctx, f64::from(step) * 0.02);
-            let _ = Presence::appear_80(&ctx, id, true, Spring::Smooth, 6.);
+            let _ = Presence::appear(&ctx, id, true, Spring::Smooth, 6.);
         }
-        let settled = Presence::appear_80(&ctx, id, true, Spring::Smooth, 6.);
+        let settled = Presence::appear(&ctx, id, true, Spring::Smooth, 6.);
         assert!((settled.scale - 1.0).abs() < 0.01 && (settled.opacity - 1.0).abs() < 0.01);
         let mut alive = true;
         for step in 36..=80 {
             time(&ctx, f64::from(step) * 0.02);
-            alive = Presence::appear_80(&ctx, id, false, Spring::Smooth, 6.).alive;
+            alive = Presence::appear(&ctx, id, false, Spring::Smooth, 6.).alive;
         }
         assert!(!alive);
+
+        let custom = Context::default();
+        let l = Look {
+            enter_scale: 0.88,
+            ..Look::default()
+        };
+        apply(&custom, l, Palette::new(true, l.accent));
+        time(&custom, 0.0);
+        let custom_first = Presence::appear(&custom, id, true, Spring::Smooth, 4.);
+        assert!((custom_first.scale - 0.88).abs() < 0.01);
+
+        let open = window_transition(l, true).expect("open transition");
+        let close = window_transition(l, false).expect("close transition");
+        assert!((open.scale_from - 0.88).abs() < 1e-4);
+        assert!(open.duration_secs > close.duration_secs);
+        assert_eq!(
+            window_transition(
+                Look {
+                    reduce_motion: true,
+                    ..l
+                },
+                true
+            ),
+            None
+        );
+    }
+    #[test]
+    fn idle_spring_wakes_smoothly_instead_of_teleporting() {
+        let ctx = context(false);
+        let id = Id::new("idle-wake-test");
+        time(&ctx, 1.0);
+        assert!((ScalarTrack::spring(&ctx, id, 100., Spring::Layout) - 100.).abs() < 0.01);
+        // After sitting idle for 10 seconds, a new target launches with at most one frame's
+        // impulse rather than snapping directly to 200.
+        time(&ctx, 11.0);
+        let first = ScalarTrack::spring(&ctx, id, 200., Spring::Layout);
+        assert!(
+            (100. ..120.).contains(&first),
+            "expected smooth launch near 100, got {first}"
+        );
+        time(&ctx, 11.05);
+        let mid = ScalarTrack::spring(&ctx, id, 200., Spring::Layout);
+        assert!(mid > 110. && mid < 190., "expected mid-glide, got {mid}");
+        time(&ctx, 12.5);
+        let end = ScalarTrack::spring(&ctx, id, 200., Spring::Layout);
+        assert!((end - 200.).abs() < 0.01);
+    }
+    #[test]
+    fn chase_scroll_preserves_momentum_and_clamps_huge_jumps() {
+        let ctx = context(false);
+        let id = Id::new("chase-scroll-test");
+        time(&ctx, 0.0);
+        ScalarTrack::chase_scroll(&ctx, id, 0., 120., 600.);
+        assert_eq!(ScalarTrack::scroll_spring_target(&ctx, id), Some(120.));
+        let v0 = ScalarTrack::step_scroll_spring(&ctx, id).unwrap();
+        assert!(v0.abs() < 0.01);
+        time(&ctx, 0.04);
+        let v1 = ScalarTrack::step_scroll_spring(&ctx, id).unwrap();
+        assert!(v1 > 10. && v1 < 120.);
+        // Retarget mid-flight (accelerated arrow hold): should keep progressing smoothly.
+        ScalarTrack::chase_scroll(&ctx, id, v1, 300., 600.);
+        assert_eq!(ScalarTrack::scroll_spring_target(&ctx, id), Some(300.));
+        time(&ctx, 0.08);
+        let v2 = ScalarTrack::step_scroll_spring(&ctx, id).unwrap();
+        assert!(v2 > v1 && v2 < 300.);
+        // Huge jump (e.g. pressing End on 3M rows) clamps within max_travel before gliding in.
+        ScalarTrack::chase_scroll(&ctx, id, v2, 50_000., 600.);
+        time(&ctx, 0.12);
+        let v3 = ScalarTrack::step_scroll_spring(&ctx, id).unwrap();
+        assert!((49_400. ..50_000.).contains(&v3), "v3={v3}");
+        time(&ctx, 2.0);
+        let end = ScalarTrack::step_scroll_spring(&ctx, id).unwrap();
+        assert!((end - 50_000.).abs() < 0.01);
+        assert_eq!(ScalarTrack::step_scroll_spring(&ctx, id), None);
+    }
+    #[test]
+    fn list_selection_glides_with_signed_velocity_and_relaxes_at_rest() {
+        let ctx = context(false);
+        let id = Id::new("glide-list-test");
+        time(&ctx, 0.0);
+        let init = ScalarTrack::glide_list_selection(&ctx, id, 48., 400.);
+        assert!((init.y - 48.).abs() < 0.01 && init.velocity_norm.abs() < f32::EPSILON);
+        // Move downward after idle pause: velocity_norm is positive while moving.
+        time(&ctx, 5.0);
+        let start = ScalarTrack::glide_list_selection(&ctx, id, 96., 400.);
+        assert!((48. ..75.).contains(&start.y), "start={}", start.y);
+        assert!(start.velocity_norm > 0.05, "v={}", start.velocity_norm);
+        time(&ctx, 5.04);
+        let mid = ScalarTrack::glide_list_selection(&ctx, id, 96., 400.);
+        assert!(mid.y > start.y && mid.y < 95.5, "mid={}", mid.y);
+        assert!(mid.velocity_norm > 0.05 && mid.velocity_norm <= 1.0);
+        // Settles smoothly with zero overshoot and zero resting velocity.
+        time(&ctx, 5.6);
+        let settled = ScalarTrack::glide_list_selection(&ctx, id, 96., 400.);
+        assert!((settled.y - 96.).abs() < 0.01);
+        assert!(settled.velocity_norm.abs() < f32::EPSILON);
+        // Moving upward yields negative velocity_norm.
+        time(&ctx, 5.7);
+        let up = ScalarTrack::glide_list_selection(&ctx, id, 48., 400.);
+        assert!(up.velocity_norm < -0.05, "up v={}", up.velocity_norm);
+        // Huge jump clamps within max_jump and glides cleanly.
+        time(&ctx, 6.0);
+        let jumped = ScalarTrack::glide_list_selection(&ctx, id, 240_000., 400.);
+        assert!(
+            (239_600. ..=240_000.).contains(&jumped.y),
+            "jumped={}",
+            jumped.y
+        );
+        let reduced = context(true);
+        let r = ScalarTrack::glide_list_selection(&reduced, id, 960., 400.);
+        assert!((r.y - 960.).abs() < 0.01 && r.velocity_norm.abs() < f32::EPSILON);
     }
 }

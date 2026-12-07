@@ -127,11 +127,11 @@ fn snapshot_roundtrip_and_rejection() -> Result<()> {
     fs::write(&path, &original[..50])?;
     assert!(VolumeIndex::load(volume(), &path).is_err());
     let mut bad = original;
-    bad[8] = 2;
+    bad[8] = 3;
     fs::write(&path, bad)?;
     assert!(matches!(
         VolumeIndex::load(volume(), &path),
-        Err(SnapshotError::VersionMismatch(2))
+        Err(SnapshotError::VersionMismatch(3))
     ));
     Ok(())
 }
@@ -365,5 +365,177 @@ fn rekey_directory_updates_inode_without_disturbing_children_or_rollups() -> Res
     assert_eq!(v.child(dir, b"doc.txt"), Some(child));
     assert_eq!(v.totals(Id::ROOT), before);
     check(&v);
+    Ok(())
+}
+
+#[test]
+fn random_edits_match_cold_order_for_every_column() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let left = v.insert(Id::ROOT, b"foo", item(2, F::IS_DIR))?;
+    let right = v.insert(Id::ROOT, b"foo-bar", item(3, F::IS_DIR))?;
+    v.insert(Id::ROOT, b"foo_bar", item(4, F::empty()))?;
+    let columns = [
+        Col::Name,
+        Col::Path,
+        Col::AllocSize,
+        Col::LogicalSize,
+        Col::Modified,
+        Col::Extension,
+    ];
+    let mut rng = 37u64;
+    for i in 0..500u64 {
+        let name = format!("Item-{i:04}.bin");
+        v.insert(left, name.as_bytes(), item(i + 5, F::empty()))?;
+    }
+    for col in columns {
+        v.sorted(col, Order::Asc);
+        for step in 0..98u64 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let id = Id(4 + (rng >> 32) as u32 % 500);
+            let m = v.metadata(id);
+            match rng % 4 {
+                0 => v.move_entry(id, right, format!("z-{id:?}.txt").as_bytes())?,
+                1 => {
+                    let parent = v.parent(id);
+                    v.remove(id);
+                    assert_eq!(
+                        v.insert(
+                            parent,
+                            format!("{step}-reused").as_bytes(),
+                            item(800 + step, F::empty())
+                        )?,
+                        id
+                    );
+                }
+                2 => v.update(
+                    id,
+                    Metadata {
+                        logical: rng >> 30,
+                        allocated: (rng >> 34) * 512,
+                        modified: step.cast_signed(),
+                        ..m
+                    },
+                ),
+                _ => v.move_entry(left, Id::ROOT, if step % 2 == 0 { b"a.f" } else { b"f-s" })?,
+            }
+            let mut expected: Vec<_> = v.ids().collect();
+            v.sort_ids(&mut expected, col);
+            if col == Col::Path {
+                let mut reference: Vec<_> = v
+                    .ids()
+                    .map(|key| {
+                        let mut buf = vec![];
+                        v.write_path(key, true, &mut buf);
+                        (buf, key)
+                    })
+                    .collect();
+                reference.sort_unstable();
+                assert_eq!(
+                    expected,
+                    reference
+                        .into_iter()
+                        .map(|(_, key)| key)
+                        .collect::<Vec<_>>()
+                );
+            }
+            let rows = v.sorted(col, Order::Asc);
+            assert_eq!(rows.shared().as_slice(), expected);
+            let reversed = v.sorted(col, Order::Desc);
+            assert!(
+                (0..expected.len()).all(|i| reversed.at(i) == expected[expected.len() - 1 - i])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_leaves_cold_cache_unpublished() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let root = v.insert(Id::ROOT, b"foo", item(2, F::IS_DIR))?;
+    for i in 0..100_000 {
+        v.insert(
+            root,
+            format!("f{i}").as_bytes(),
+            Metadata {
+                logical: i,
+                ..item(i + 3, F::empty())
+            },
+        )?;
+    }
+    for col in [Col::LogicalSize, Col::Path, Col::Name] {
+        let count = AtomicUsize::new(0);
+        assert!(
+            v.try_sorted(col, Order::Asc, &|| count.fetch_add(1, Ordering::Relaxed)
+                > 15)
+                .is_err()
+        );
+        assert!(v.cached(col, Order::Asc).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_names_preserve_non_utf8_and_hardlink_mutations() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let id = v.insert(Id::ROOT, b"UPPER-\xff", item(7, F::empty()))?;
+    let duplicate = v.insert(Id::ROOT, "İ-中文".as_bytes(), item(7, F::MULTILINK))?;
+    v.update(
+        duplicate,
+        Metadata {
+            allocated: 8192,
+            ..item(7, F::MULTILINK)
+        },
+    );
+    assert_eq!(v.allocated(id), 8192);
+    assert_eq!(v.allocated(duplicate), 0);
+    assert_eq!(v.name(id), b"UPPER-\xff");
+    assert_eq!(v.name(duplicate), "İ-中文".as_bytes());
+    let d = tempfile::tempdir()?;
+    let path = d.path().join("names.idx");
+    v.save(&path)?;
+    let mut v = VolumeIndex::load(volume(), &path)?;
+    assert_eq!(v.name(id), b"UPPER-\xff");
+    assert_eq!(v.name(duplicate), "İ-中文".as_bytes());
+    v.remove(id);
+    assert_eq!(v.allocated(duplicate), 8192);
+    v.update(
+        duplicate,
+        Metadata {
+            allocated: 512,
+            ..item(7, F::empty())
+        },
+    );
+    assert_eq!(v.allocated(duplicate), 512);
+    v.remove(duplicate);
+    assert_eq!(v.allocated(Id::ROOT), 0);
+    Ok(())
+}
+
+#[test]
+fn full_path_walk_merges_folded_sibling_subtrees() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let a = v.insert(Id::ROOT, b"Foo", item(2, F::IS_DIR))?;
+    let b = v.insert(Id::ROOT, b"foo", item(3, F::IS_DIR))?;
+    for (i, (parent, name)) in [(b, b"ab"), (a, b"ac"), (b, b"ad"), (Id::ROOT, b"f-")]
+        .into_iter()
+        .enumerate()
+    {
+        v.insert(parent, name, item(i as u64 + 4, F::empty()))?;
+    }
+    let mut expected: Vec<_> = v
+        .ids()
+        .map(|id| {
+            let mut path = vec![];
+            v.write_path(id, true, &mut path);
+            (path, id)
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        v.sorted(Col::Path, Order::Asc).shared().as_slice(),
+        expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+    );
     Ok(())
 }

@@ -1,10 +1,11 @@
+use super::nav::PrefsNav;
 use super::{ColorAction, Edit, Settings};
 use crate::i18n::Strings;
 use egui::{Align, Layout, Ui};
 use ui_kit::{
     components as c,
     theme::{self, Palette, ThemeColorSlot, TreemapCategory, palette},
-    tokens::Space,
+    tokens::{Radius, Space},
 };
 
 impl Settings {
@@ -123,28 +124,49 @@ pub struct ColorEditor {
 }
 
 impl ColorEditor {
-    pub fn show(&mut self, ui: &mut Ui, state: &mut Settings, edits: &mut Vec<Edit>) {
+    pub fn has_open_picker(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn close_picker(&mut self) {
+        self.active = None;
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        state: &mut Settings,
+        nav: &mut PrefsNav,
+        edits: &mut Vec<Edit>,
+    ) {
         let s = state.locale.strings();
         let dark = palette(ui.ctx()).dark;
         let resolved = Palette::from_scheme(dark, state.look.accent, &state.colors);
 
-        self.toolbar(ui, state, s, edits);
+        self.toolbar(ui, state, s, nav, edits);
         ui.add_space(Space::MD);
-        accent_presets_section(ui, state, dark, s);
+        accent_presets_section(ui, state, dark, s, nav);
         if !state.custom_colors.is_empty() {
             ui.add_space(Space::SM);
-            custom_presets_section(ui, state, dark, s);
+            custom_presets_section(ui, state, dark, s, nav);
         }
         ui.add_space(Space::MD);
-        self.theme_section(ui, state, dark, resolved, s);
+        self.theme_section(ui, state, dark, resolved, s, nav);
         ui.add_space(Space::MD);
-        self.treemap_section(ui, state, resolved, s);
+        self.treemap_section(ui, state, resolved, s, nav);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, state: &mut Settings, s: &Strings, edits: &mut Vec<Edit>) {
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        state: &mut Settings,
+        s: &Strings,
+        nav: &mut PrefsNav,
+        edits: &mut Vec<Edit>,
+    ) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(Space::SM, Space::SM);
-            if c::button(
+            let export = c::button(
                 ui,
                 s.export_colors,
                 c::ButtonSpec {
@@ -152,25 +174,23 @@ impl ColorEditor {
                     size: c::Size::Sm,
                     ..c::ButtonSpec::variant(c::Variant::Secondary)
                 },
-            )
-            .clicked()
-            {
+            );
+            if nav.click_res(ui, &export, Radius::CONTROL) {
                 edits.push(Edit::Color(ColorAction::Export));
             }
-            if c::button(
+            let import = c::button(
                 ui,
                 s.import_colors,
                 c::ButtonSpec {
                     size: c::Size::Sm,
                     ..c::ButtonSpec::variant(c::Variant::Secondary)
                 },
-            )
-            .clicked()
-            {
+            );
+            if nav.click_res(ui, &import, Radius::CONTROL) {
                 edits.push(Edit::Color(ColorAction::Import));
             }
-            if state.active_color_preset.is_some()
-                && c::button(
+            if state.active_color_preset.is_some() {
+                let del = c::button(
                     ui,
                     s.delete_color_preset,
                     c::ButtonSpec {
@@ -178,11 +198,11 @@ impl ColorEditor {
                         size: c::Size::Sm,
                         ..c::ButtonSpec::variant(c::Variant::Danger)
                     },
-                )
-                .clicked()
-            {
-                self.active = None;
-                state.delete_active_custom_color();
+                );
+                if nav.click_res(ui, &del, Radius::CONTROL) {
+                    self.active = None;
+                    state.delete_active_custom_color();
+                }
             }
         });
     }
@@ -194,6 +214,7 @@ impl ColorEditor {
         dark: bool,
         resolved: Palette,
         s: &Strings,
+        nav: &mut PrefsNav,
     ) {
         c::strong(ui, s.custom_theme_colors);
         ui.add_space(Space::XS);
@@ -210,28 +231,36 @@ impl ColorEditor {
                     c::label(ui, theme_slot_label(slot, s));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = Space::XS;
-                        if is_custom
-                            && c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false)
-                                .clicked()
-                        {
-                            state.edit_active_colors(|colors| {
-                                slot.set(colors.theme_mut(dark), None);
-                            });
+                        if is_custom {
+                            let reset =
+                                c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false);
+                            if nav.click_res(ui, &reset, Radius::CONTROL) {
+                                state.edit_active_colors(|colors| {
+                                    slot.set(colors.theme_mut(dark), None);
+                                });
+                            }
                         }
-                        if c::color_swatch_button(ui, ("theme-sw", slot), current, is_open)
-                            .clicked()
-                        {
+                        let sw = c::color_swatch_button(ui, ("theme-sw", slot), current, is_open);
+                        if nav.click_res(ui, &sw, Radius::CONTROL) {
                             self.active = (!is_open).then_some(target);
                         }
                     });
                 });
                 if is_open {
-                    match c::color_picker_inline(
+                    match c::color_picker_inline_with_nav(
                         ui,
                         ("theme-pick", slot),
                         current,
                         s.reset_single_color,
                         is_custom,
+                        &mut |ui, res, is_text| {
+                            if is_text {
+                                nav.text_slot(ui, res, Radius::CONTROL);
+                                false
+                            } else {
+                                nav.click(ui, res.rect, Radius::CONTROL)
+                            }
+                        },
                     ) {
                         c::ColorEdit::Changed(hex) => {
                             state.edit_active_colors(|colors| {
@@ -256,6 +285,7 @@ impl ColorEditor {
         state: &mut Settings,
         resolved: Palette,
         s: &Strings,
+        nav: &mut PrefsNav,
     ) {
         c::strong(ui, s.treemap_color_table);
         ui.add_space(Space::XS);
@@ -275,24 +305,34 @@ impl ColorEditor {
                     c::caption(ui, cat.sample_exts(), true);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = Space::XS;
-                        if is_custom
-                            && c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false)
-                                .clicked()
-                        {
-                            state.edit_active_colors(|colors| colors.treemap.set(cat, None));
+                        if is_custom {
+                            let reset =
+                                c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false);
+                            if nav.click_res(ui, &reset, Radius::CONTROL) {
+                                state.edit_active_colors(|colors| colors.treemap.set(cat, None));
+                            }
                         }
-                        if c::color_swatch_button(ui, ("tm-sw", cat), current, is_open).clicked() {
+                        let sw = c::color_swatch_button(ui, ("tm-sw", cat), current, is_open);
+                        if nav.click_res(ui, &sw, Radius::CONTROL) {
                             self.active = (!is_open).then_some(target);
                         }
                     });
                 });
                 if is_open {
-                    match c::color_picker_inline(
+                    match c::color_picker_inline_with_nav(
                         ui,
                         ("tm-pick", cat),
                         current,
                         s.reset_single_color,
                         is_custom,
+                        &mut |ui, res, is_text| {
+                            if is_text {
+                                nav.text_slot(ui, res, Radius::CONTROL);
+                                false
+                            } else {
+                                nav.click(ui, res.rect, Radius::CONTROL)
+                            }
+                        },
                     ) {
                         c::ColorEdit::Changed(hex) => {
                             state.edit_active_colors(|colors| colors.treemap.set(cat, Some(hex)));
@@ -309,7 +349,13 @@ impl ColorEditor {
     }
 }
 
-fn accent_presets_section(ui: &mut Ui, state: &mut Settings, dark: bool, s: &Strings) {
+fn accent_presets_section(
+    ui: &mut Ui,
+    state: &mut Settings,
+    dark: bool,
+    s: &Strings,
+    nav: &mut PrefsNav,
+) {
     c::strong(ui, s.accent);
     ui.add_space(Space::XS);
     ui.horizontal_wrapped(|ui| {
@@ -324,14 +370,21 @@ fn accent_presets_section(ui: &mut Ui, state: &mut Settings, dark: bool, s: &Str
         ]) {
             let colors = Palette::new(dark, accent).accent;
             let selected = state.active_color_preset.is_none() && state.look.accent == accent;
-            if c::accent_pill(ui, label, colors, selected).clicked() {
+            let pill = c::accent_pill(ui, label, colors, selected);
+            if nav.click_res(ui, &pill, theme::BUTTON / 2.) {
                 state.select_builtin_accent(accent);
             }
         }
     });
 }
 
-fn custom_presets_section(ui: &mut Ui, state: &mut Settings, dark: bool, s: &Strings) {
+fn custom_presets_section(
+    ui: &mut Ui,
+    state: &mut Settings,
+    dark: bool,
+    s: &Strings,
+    nav: &mut PrefsNav,
+) {
     c::small(ui, s.custom_color_presets);
     ui.add_space(Space::XS);
     let mut picked = None;
@@ -340,7 +393,8 @@ fn custom_presets_section(ui: &mut Ui, state: &mut Settings, dark: bool, s: &Str
         for (idx, preset) in state.custom_colors.iter().enumerate() {
             let colors = Palette::from_scheme(dark, preset.accent, &preset.colors).accent;
             let selected = state.active_color_preset == Some(idx);
-            if c::accent_pill(ui, &preset.name, colors, selected).clicked() {
+            let pill = c::accent_pill(ui, &preset.name, colors, selected);
+            if nav.click_res(ui, &pill, theme::BUTTON / 2.) {
                 picked = Some(idx);
             }
         }

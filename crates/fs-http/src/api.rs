@@ -192,14 +192,21 @@ pub(crate) async fn search(
     })
     .await
 }
+pub struct SearchPage {
+    base_inode: u64,
+    revision: (u64, u64),
+    hits: Vec<(String, u64)>,
+}
+
 /// # Errors
-/// Reports unavailable indexes, invalid queries and filesystem failures.
-pub fn search_index(
+/// Rejects invalid queries and paths outside the selected indexed volume.
+pub fn search_candidates(
     index: &VolumeIndex,
     root: &SharedRoot,
     q: &SearchRequest,
-) -> Result<Vec<Item>> {
-    let n = q.limit()?;
+    offset: usize,
+) -> Result<SearchPage> {
+    let prefix = offset.saturating_add(q.limit()? + 32);
     let query = parser::parse(&q.q).map_err(|_| BAD)?;
     let mut base = EntryId::ROOT;
     for name in root
@@ -209,29 +216,86 @@ pub fn search_index(
     {
         base = index.child(base, name.as_bytes()).ok_or(BUSY)?;
     }
-    if resolve_allowed_path(root, "")?.meta.ino() != index.metadata(base).inode {
-        return Err(BUSY);
-    }
     let (col, order) = q.sort.keys();
-    let hits = subtree(index, base, &query, col, order, &q.generation, |id| {
-        !index.flags(id).contains(EntryFlags::IS_SYMLINK)
-            && std::str::from_utf8(index.name(id)).is_ok_and(component)
-    })
+    let ids = subtree(
+        index,
+        base,
+        &query,
+        (col, order),
+        &q.generation,
+        |id| {
+            !index.flags(id).contains(EntryFlags::IS_SYMLINK)
+                && std::str::from_utf8(index.name(id)).is_ok_and(component)
+        },
+        prefix,
+    )
     .map_err(|_| BUSY)?;
     let mut buf = vec![];
-    let mut rows = vec![];
-    for id in hits.into_iter().skip(q.offset) {
+    let hits = ids
+        .into_iter()
+        .skip(offset)
+        .map(|id| {
+            relative_path(index, base, id, false, &mut buf);
+            let path = std::str::from_utf8(&buf[1..]).map_err(|_| INTERNAL)?;
+            Ok((path.to_owned(), index.metadata(id).inode))
+        })
+        .collect::<Result<_>>()?;
+    Ok(SearchPage {
+        base_inode: index.metadata(base).inode,
+        revision: index.revision(),
+        hits,
+    })
+}
+
+/// # Errors
+/// Reports a changed shared root, stale continuation or filesystem errors.
+pub fn finish_search(
+    root: &SharedRoot,
+    q: &SearchRequest,
+    mut candidates: impl FnMut(usize) -> Result<SearchPage>,
+) -> Result<Vec<Item>> {
+    let limit = q.limit()?;
+    let mut rows = Vec::with_capacity(limit);
+    let mut offset = q.offset;
+    let mut revision = None;
+    loop {
         q.generation.check(0).map_err(|_| BUSY)?;
-        relative_path(index, base, id, false, &mut buf);
-        let path = std::str::from_utf8(&buf[1..]).map_err(|_| INTERNAL)?;
-        if let Some(p) = visible(resolve_allowed_path(root, path))?
-            && p.meta.ino() == index.metadata(id).inode
-        {
-            rows.push(p.into());
-            if rows.len() == n {
-                break;
+        let page = candidates(offset)?;
+        if let Some(revision) = revision {
+            if revision != page.revision {
+                return Err(BUSY);
+            }
+        } else {
+            if resolve_allowed_path(root, "")?.meta.ino() != page.base_inode {
+                return Err(BUSY);
+            }
+            revision = Some(page.revision);
+        }
+        let end = page.hits.len() < limit + 32;
+        offset = offset.saturating_add(page.hits.len());
+        for (path, inode) in page.hits {
+            q.generation.check(0).map_err(|_| BUSY)?;
+            if let Some(p) = visible(resolve_allowed_path(root, &path))?
+                && p.meta.ino() == inode
+            {
+                rows.push(p.into());
+                if rows.len() == limit {
+                    return Ok(rows);
+                }
             }
         }
+        if end {
+            return Ok(rows);
+        }
     }
-    Ok(rows)
+}
+
+/// # Errors
+/// Reports unavailable indexes, invalid queries and filesystem failures.
+pub fn search_index(
+    index: &VolumeIndex,
+    root: &SharedRoot,
+    q: &SearchRequest,
+) -> Result<Vec<Item>> {
+    finish_search(root, q, |offset| search_candidates(index, root, q, offset))
 }

@@ -201,13 +201,23 @@ impl App {
             return;
         }
         let len = store.len();
-        let current = self
-            .monitor
-            .selected_seq
-            .and_then(|seq| (0..len).find(|&i| store.row(i).0 == seq));
+        // `store.sequence(i)` is strictly ascending; binary-search in O(log N) instead of O(N).
+        let current = self.monitor.selected_seq.and_then(|seq| {
+            let mut lo = 0usize;
+            let mut hi = len;
+            while lo < hi {
+                let mid = usize::midpoint(lo, hi);
+                match store.sequence(mid).cmp(&seq) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(mid),
+                }
+            }
+            None
+        });
         if enter || copy {
             if let Some(idx) = current {
-                let path = store.row(idx).1.path.clone();
+                let path = store.row(idx).1.path;
                 drop(store);
                 if !path.as_os_str().is_empty() {
                     let act = if enter {
@@ -220,20 +230,20 @@ impl App {
             }
             return;
         }
-        let Some(action) = consume_list_key(ctx, table, false, true) else {
+        let Some(action) = consume_list_key(ctx, table, Panel::Events, false, true) else {
             return;
         };
         c::set_keyboard_focus_visible(ctx, true);
         let target = match action {
-            ListNav::Up(_) => current.map_or(len - 1, |r| r.saturating_sub(1)),
-            ListNav::Down(_) => current.map_or(0, |r| (r + 1).min(len - 1)),
+            ListNav::Up(mv) => current.map_or(len - 1, |r| r.saturating_sub(mv.step(page, len))),
+            ListNav::Down(mv) => current.map_or(0, |r| (r + mv.step(page, len)).min(len - 1)),
             ListNav::PageUp(_) => current.map_or(0, |r| r.saturating_sub(page)),
             ListNav::PageDown(_) => current.map_or(0, |r| (r + page).min(len - 1)),
             ListNav::Home(_) => 0,
             ListNav::End(_) => len - 1,
             ListNav::Escape | ListNav::Horiz(_) => return,
         };
-        let seq = store.row(target).0;
+        let seq = store.sequence(target);
         self.monitor.selected_seq = Some(seq);
         self.monitor.follow = false;
         self.monitor.scroll_row = Some(target);

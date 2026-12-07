@@ -95,6 +95,7 @@
   "dim": "弱化非焦点面板",
   "loop_border": "旋转焦点渐变",
   "speed": "动效速度",
+  "enter_scale": "淡入淡出缩放",
   "reduce": "减少动效",
   "aurora": "极光",
   "mauve": "淡紫",
@@ -354,6 +355,7 @@
   "general_startup": "启动与常驻",
   "launch_at_login": "开机自动启动",
   "show_in_dock": "在程序坞中显示图标",
+  "hide_dock_on_close": "关闭窗口后隐藏程序坞图标",
   "general_language_updates": "语言与更新",
   "auto_check_updates": "自动检查更新",
   "general_navigation": "键盘与鼠标",
@@ -361,6 +363,9 @@
   "search_enter_focus": "进入列表",
   "search_enter_open": "打开首项",
   "middle_click_file": "鼠标中键点击文件",
+  "drag_behavior": "左键拖动",
+  "drag_marquee_select": "框选 (Ctrl 拖拽)",
+  "drag_files": "拖拽 (Ctrl 框选)",
   "auto_select_first": "自动选中首条结果",
   "disk_back": "后退",
   "disk_forward": "前进",
@@ -388,5 +393,9 @@
   "jump_top": "跳到列表顶部",
   "jump_bottom": "跳到列表底部",
   "expand_subtree": "展开 / 折叠整个子树",
-  "focus_event_filter": "聚焦事件筛选框"
+  "focus_event_filter": "聚焦事件筛选框",
+  "exclusions": "排除目录",
+  "exclusions_pending": "排除目录已变更，应用后将重新扫描更新索引。",
+  "exclusions_apply": "应用并重扫",
+  "exclusions_choose_folder": "选择文件夹…"
 }

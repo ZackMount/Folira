@@ -1,4 +1,6 @@
-use super::{View, keep_row_visible, percentage, row_bg};
+use super::{
+    ScrollMetrics, View, cancel_scroll_on_manual_input, chase_row_scroll, percentage, row_overlay,
+};
 use crate::{
     app::navigation::{EXT_PAGE_ROWS_KEY, ExtensionsFocus},
     browser::{Op, bytes, color, compact_count, ext, fraction, grouped},
@@ -9,6 +11,7 @@ use egui::{Rect, ScrollArea, Sense, Ui, Vec2, vec2};
 use fs_index::sort::SortOrder;
 use ui_kit::{
     components as c,
+    motion::ScalarTrack,
     theme::{self, palette},
 };
 
@@ -45,44 +48,67 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     header_row(ui, width, density, disk, strings, p, out);
     ui.spacing_mut().item_spacing.y = 0.;
     let scroll_id = ui.id().with("ext-rows-scroll");
+    let spring_id = scroll_id.with("scroll-spring");
     let metrics_key = scroll_id.with("metrics");
-    let (last_off, last_view) = ui
-        .ctx()
-        .data(|d| d.get_temp::<(f32, f32)>(metrics_key))
-        .unwrap_or((0., ui.available_height().max(theme::ROW)));
+    let metrics = ScrollMetrics::load(ui.ctx(), metrics_key, ui.available_height().max(theme::ROW));
+    cancel_scroll_on_manual_input(
+        ui.ctx(),
+        spring_id,
+        metrics.rect,
+        model.selected.scroll_ext.is_some(),
+    );
+    if let Some(target_row) = model.selected.scroll_ext {
+        chase_row_scroll(ui.ctx(), spring_id, metrics, target_row, theme::ROW);
+        out.push(Op::ExtScrolled);
+    }
     let mut scroll = ScrollArea::vertical()
         .id_salt(scroll_id)
         .auto_shrink([false, false]);
-    if let Some(target_row) = model.selected.scroll_ext {
-        let next = keep_row_visible(last_off, last_view, target_row, theme::ROW);
-        if (next - last_off).abs() > 0.5 {
-            scroll = scroll.vertical_scroll_offset(next);
-        }
-        out.push(Op::ExtScrolled);
+    if let Some(off) = ScalarTrack::step_scroll_spring(ui.ctx(), spring_id) {
+        scroll = scroll.vertical_scroll_offset(off);
     }
     let layout = ExtLayout {
         width,
         density,
         total,
     };
+    let selected_idx = model
+        .extension
+        .and_then(|id| catalog.disk.extensions.iter().position(|&x| x == id));
+    let active_focus = view.focus.active_panel == Some(Panel::Extensions);
     let output = scroll.show_rows(
         ui,
         theme::ROW,
         catalog.disk.extensions.len(),
         |ui, range| {
+            let list_top = ui.cursor().top() - range.start as f32 * theme::ROW;
+            c::list_backdrop(
+                ui,
+                scroll_id,
+                &c::ListBackdrop {
+                    left: ui.cursor().left(),
+                    top: list_top,
+                    width,
+                    row_h: theme::ROW,
+                    visible: range.clone(),
+                    primary: selected_idx,
+                    active_focus,
+                },
+            );
             for i in range {
-                ext_row(view, ui, index, catalog.disk.extensions[i], i, layout, out);
+                ext_row(view, ui, index, catalog.disk.extensions[i], layout, out);
             }
         },
     );
     let page_rows = ((output.inner_rect.height() / theme::ROW).floor() as usize).max(1);
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            metrics_key,
-            (output.state.offset.y, output.inner_rect.height()),
-        );
-        d.insert_temp(egui::Id::new(EXT_PAGE_ROWS_KEY), page_rows);
-    });
+    ScrollMetrics {
+        offset: output.state.offset.y,
+        viewport: output.inner_rect.height(),
+        rect: output.inner_rect,
+    }
+    .store(ui.ctx(), metrics_key);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(EXT_PAGE_ROWS_KEY), page_rows));
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +123,6 @@ fn ext_row(
     ui: &mut Ui,
     index: &fs_index::VolumeIndex,
     id: u16,
-    i: usize,
     layout: ExtLayout,
     out: &mut Vec<Op>,
 ) {
@@ -116,12 +141,11 @@ fn ext_row(
         stats.logical
     };
     let selected = model.extension == Some(id);
-    row_bg(
+    row_overlay(
         ui,
         row,
-        i,
-        selected,
-        res.hovered(),
+        false,
+        res.hovered() && !selected,
         view.focus.active_panel == Some(Panel::Extensions),
     );
     let cols = columns(row, layout.density);

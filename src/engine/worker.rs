@@ -2,6 +2,7 @@ use super::{
     Arc, Atomic, Duration, Instant, MOUNT_POLL_INTERVAL, Notice, Ordering, Projection, Receiver,
     Refresh, Result, Rows, Task, Worker, json, mounts_changed, parser,
 };
+use ui_kit::macos::Presentation;
 #[derive(Default, Clone, Copy)]
 struct Cycle(u8);
 impl Cycle {
@@ -53,6 +54,7 @@ impl Worker {
         }
     }
     fn next_wait(
+        &self,
         visible: bool,
         pump_more: bool,
         discovery: Option<Instant>,
@@ -71,13 +73,31 @@ impl Worker {
         let mut soonest = discovery.map_or(Duration::ZERO, |last| {
             MOUNT_POLL_INTERVAL.saturating_sub(now.duration_since(last))
         });
-        for rem in [search_refresh.remaining(now), disk_refresh.remaining(now)]
-            .into_iter()
-            .flatten()
+        let interval = self.refresh_interval();
+        for rem in [
+            (self.panels & 4 != 0)
+                .then(|| self.volumes_refresh.remaining(now, interval))
+                .flatten(),
+            (self.panels & Cycle::QUERY != 0)
+                .then(|| search_refresh.remaining(now, interval))
+                .flatten(),
+            (self.panels & Cycle::DISK != 0)
+                .then(|| disk_refresh.remaining(now, interval))
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
         {
             soonest = soonest.min(rem);
         }
         Some(soonest)
+    }
+    fn refresh_interval(&self) -> Duration {
+        if self.presentation == Presentation::Inactive {
+            Duration::from_secs(8)
+        } else {
+            super::REFRESH_COALESCE
+        }
     }
     fn handle_task(
         &mut self,
@@ -98,8 +118,18 @@ impl Worker {
             Task::Stop => return false,
             Task::Wake => cycle.set(Cycle::PUMP),
             Task::RefreshMounts => cycle.set(Cycle::MOUNTS),
-            Task::Visible(now_visible) => {
-                if now_visible {
+            Task::Panels(mask) => {
+                cycle.set((mask & !self.panels) & (Cycle::QUERY | Cycle::DISK));
+                self.panels = mask;
+            }
+            Task::Visible(state) => {
+                let before = self.presentation;
+                self.presentation = state;
+                self.log
+                    .debug(|| json!({"event":"presentation","state":format!("{state:?}")}));
+                if state != Presentation::Occluded
+                    && (before == Presentation::Occluded || state == Presentation::Active)
+                {
                     cycle.set(Cycle::PUMP);
                     if search_refresh.dirty {
                         cycle.set(Cycle::QUERY);
@@ -135,6 +165,7 @@ impl Worker {
             Task::Load(id, _, Err(e)) => self.notify(Notice::Failed(id, format!("{e:#}"))),
             Task::Load(id, _, Ok(mut v)) => {
                 v.coordinator.index.defer_compaction();
+                v.coordinator.index.defer_sort_drop();
                 let cold = v.cold;
                 self.activity.install(id, &v);
                 self.log
@@ -170,7 +201,7 @@ impl Worker {
                 discovery = Some(Instant::now());
                 self.discover_mounts();
             }
-            let wait = Self::next_wait(
+            let wait = self.next_wait(
                 visible,
                 pump_more,
                 discovery,
@@ -213,17 +244,28 @@ impl Worker {
             if !self.ui_visible.load(Atomic::Acquire) {
                 continue;
             }
-            let run_search = search_refresh.due(Instant::now(), want_query);
-            if run_search && self.search() {
+            let interval = self.refresh_interval();
+            let run_search = self.panels & Cycle::QUERY != 0
+                && search_refresh.due_after(Instant::now(), want_query, interval)
+                && self.search();
+            if run_search {
                 search_refresh.published(Instant::now());
             }
             let project = self.ui_visible.load(Atomic::Acquire)
-                && disk_refresh.due(Instant::now(), want_disk);
+                && self.panels & Cycle::DISK != 0
+                && disk_refresh.due_after(Instant::now(), want_disk, interval);
             if project {
                 self.project();
                 disk_refresh.published(Instant::now());
             }
-            if self.ui_visible.load(Atomic::Acquire) && (run_search || project) {
+            let volumes = self.panels & 4 != 0
+                && self
+                    .volumes_refresh
+                    .due_after(Instant::now(), false, interval);
+            if volumes {
+                self.volumes_refresh.published(Instant::now());
+            }
+            if self.ui_visible.load(Atomic::Acquire) && (run_search || project || volumes) {
                 if want_query || want_disk {
                     self.ctx.request_repaint();
                 } else {
@@ -257,7 +299,16 @@ impl Worker {
                 let order = self.filter.order;
                 let g = &self.generation;
                 let ticket = self.ticket;
-                let Ok(rows) = self.multi.prepare(indices, &query, col, order, g, ticket) else {
+                let prepared =
+                    self.multi
+                        .prepare(indices.iter().copied(), &query, col, order, g, ticket);
+                let retired: Vec<_> = indices
+                    .into_iter()
+                    .flat_map(fs_index::VolumeIndex::take_retired_sorts)
+                    .collect();
+                drop(c);
+                drop(retired);
+                let Ok(rows) = prepared else {
                     return false;
                 };
                 (rows, None)

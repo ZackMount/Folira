@@ -1,3 +1,4 @@
+use super::nav::PrefsNav;
 use super::{Edit, LayoutEdit, Settings};
 use crate::commands::workspace_name;
 use egui::{Align, Layout, Ui};
@@ -5,7 +6,7 @@ use std::collections::BTreeSet;
 use ui_kit::{
     components as c,
     theme::palette,
-    tokens::{Space, Tone},
+    tokens::{Radius, Space, Tone},
 };
 
 #[derive(Default)]
@@ -13,10 +14,26 @@ pub struct LayoutManager {
     selected: BTreeSet<usize>,
     rename_idx: Option<usize>,
     rename_draft: String,
+    focus_rename: bool,
 }
 
 impl LayoutManager {
-    pub fn show(&mut self, ui: &mut Ui, state: &Settings, edits: &mut Vec<Edit>) {
+    pub fn is_renaming(&self) -> bool {
+        self.rename_idx.is_some()
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.rename_idx = None;
+        self.focus_rename = false;
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        state: &Settings,
+        nav: &mut PrefsNav,
+        edits: &mut Vec<Edit>,
+    ) {
         let s = state.locale.strings();
         let p = palette(ui.ctx());
         let count = state.tiles.len();
@@ -25,14 +42,14 @@ impl LayoutManager {
             self.rename_idx = None;
         }
 
-        self.toolbar(ui, s, count, edits);
+        self.toolbar(ui, s, count, nav, edits);
         ui.add_space(Space::MD);
 
         c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.;
             for i in 0..count {
-                let row_rect = self.workspace_row(ui, state, i, count, edits);
+                let row_rect = self.workspace_row(ui, state, i, count, nav, edits);
                 if i + 1 < count {
                     ui.painter().line_segment(
                         [row_rect.left_bottom(), row_rect.right_bottom()],
@@ -43,13 +60,20 @@ impl LayoutManager {
         });
 
         ui.add_space(Space::MD);
-        self.restore_card(ui, s, edits);
+        self.restore_card(ui, s, nav, edits);
     }
 
-    fn toolbar(&self, ui: &mut Ui, s: &crate::i18n::Strings, count: usize, edits: &mut Vec<Edit>) {
+    fn toolbar(
+        &self,
+        ui: &mut Ui,
+        s: &crate::i18n::Strings,
+        count: usize,
+        nav: &mut PrefsNav,
+        edits: &mut Vec<Edit>,
+    ) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(Space::SM, Space::SM);
-            if c::button(
+            let add_btn = c::button(
                 ui,
                 s.new_workspace,
                 c::ButtonSpec {
@@ -57,9 +81,8 @@ impl LayoutManager {
                     size: c::Size::Sm,
                     ..c::ButtonSpec::variant(c::Variant::Primary)
                 },
-            )
-            .clicked()
-            {
+            );
+            if nav.click_res(ui, &add_btn, Radius::CONTROL) {
                 edits.push(Edit::Layout(LayoutEdit::Add));
             }
             let export_indices: Vec<usize> = if self.selected.is_empty() {
@@ -67,7 +90,7 @@ impl LayoutManager {
             } else {
                 self.selected.iter().copied().collect()
             };
-            if c::button(
+            let export_btn = c::button(
                 ui,
                 s.export_layouts,
                 c::ButtonSpec {
@@ -75,33 +98,30 @@ impl LayoutManager {
                     size: c::Size::Sm,
                     ..c::ButtonSpec::variant(c::Variant::Secondary)
                 },
-            )
-            .clicked()
-            {
+            );
+            if nav.click_res(ui, &export_btn, Radius::CONTROL) {
                 edits.push(Edit::Layout(LayoutEdit::Export(export_indices)));
             }
-            if c::button(
+            let append_btn = c::button(
                 ui,
                 s.import_append,
                 c::ButtonSpec {
                     size: c::Size::Sm,
                     ..c::ButtonSpec::variant(c::Variant::Secondary)
                 },
-            )
-            .clicked()
-            {
+            );
+            if nav.click_res(ui, &append_btn, Radius::CONTROL) {
                 edits.push(Edit::Layout(LayoutEdit::Import { replace: false }));
             }
-            if c::button(
+            let replace_btn = c::button(
                 ui,
                 s.import_replace,
                 c::ButtonSpec {
                     size: c::Size::Sm,
                     ..c::ButtonSpec::variant(c::Variant::Secondary)
                 },
-            )
-            .clicked()
-            {
+            );
+            if nav.click_res(ui, &replace_btn, Radius::CONTROL) {
                 edits.push(Edit::Layout(LayoutEdit::Import { replace: true }));
             }
         });
@@ -113,6 +133,7 @@ impl LayoutManager {
         state: &Settings,
         i: usize,
         count: usize,
+        nav: &mut PrefsNav,
         edits: &mut Vec<Edit>,
     ) -> egui::Rect {
         let s = state.locale.strings();
@@ -122,7 +143,7 @@ impl LayoutManager {
             ui.set_min_height(34.);
             ui.spacing_mut().item_spacing.x = Space::SM;
             let mut checked = self.selected.contains(&i);
-            if c::checkbox(ui, &mut checked, "").changed() {
+            if nav.checkbox_slot(ui, &mut checked, "") {
                 if checked {
                     self.selected.insert(i);
                 } else {
@@ -144,8 +165,14 @@ impl LayoutManager {
                         ..c::TextInputSpec::new(("lm-rename", i))
                     },
                 );
+                if self.focus_rename {
+                    edit.request_focus();
+                    self.focus_rename = false;
+                }
+                nav.text_slot(ui, &edit, Radius::CONTROL);
                 let enter = edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
-                if (c::secondary(ui, s.apply).clicked() || enter)
+                let apply_btn = c::secondary(ui, s.apply);
+                if (nav.click_res(ui, &apply_btn, Radius::CONTROL) || enter)
                     && !self.rename_draft.trim().is_empty()
                 {
                     edits.push(Edit::Layout(LayoutEdit::Rename(
@@ -154,41 +181,50 @@ impl LayoutManager {
                     )));
                     self.rename_idx = None;
                 }
-            } else if c::ghost(ui, &name).clicked() {
-                edits.push(Edit::Layout(LayoutEdit::Switch(i)));
+            } else {
+                let switch_btn = c::ghost(ui, &name);
+                if nav.click_res(ui, &switch_btn, Radius::CONTROL) {
+                    edits.push(Edit::Layout(LayoutEdit::Switch(i)));
+                }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.;
-                if count > 1
-                    && c::icon_button_danger(ui, c::Icon::Trash, s.delete_workspace).clicked()
-                {
-                    edits.push(Edit::Layout(LayoutEdit::Delete(i)));
+                if count > 1 {
+                    let del = c::icon_button_danger(ui, c::Icon::Trash, s.delete_workspace);
+                    if nav.click_res(ui, &del, Radius::CONTROL) {
+                        edits.push(Edit::Layout(LayoutEdit::Delete(i)));
+                    }
                 }
-                if c::icon_button(ui, c::Icon::Copy, s.duplicate_workspace, false).clicked() {
+                let dup = c::icon_button(ui, c::Icon::Copy, s.duplicate_workspace, false);
+                if nav.click_res(ui, &dup, Radius::CONTROL) {
                     edits.push(Edit::Layout(LayoutEdit::Duplicate(i)));
                 }
-                if ui
-                    .add_enabled_ui(i + 1 < count, |ui| {
+                let can_down = i + 1 < count;
+                let down = ui
+                    .add_enabled_ui(can_down, |ui| {
                         c::icon_button(ui, c::Icon::ChevronDown, s.move_down, false)
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if can_down && nav.click_res(ui, &down, Radius::CONTROL) {
                     edits.push(Edit::Layout(LayoutEdit::Move(i, i + 1)));
                 }
-                if ui
-                    .add_enabled_ui(i > 0, |ui| {
+                let can_up = i > 0;
+                let up = ui
+                    .add_enabled_ui(can_up, |ui| {
                         c::icon_button(ui, c::Icon::ChevronUp, s.move_up, false)
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if can_up && nav.click_res(ui, &up, Radius::CONTROL) {
                     edits.push(Edit::Layout(LayoutEdit::Move(i, i - 1)));
                 }
-                if self.rename_idx != Some(i) && c::ghost(ui, s.rename_workspace).clicked() {
-                    self.rename_idx = Some(i);
-                    self.rename_draft = name;
+                if self.rename_idx != Some(i) {
+                    let ren = c::ghost(ui, s.rename_workspace);
+                    if nav.click_res(ui, &ren, Radius::CONTROL) {
+                        self.rename_idx = Some(i);
+                        self.rename_draft = name;
+                        self.focus_rename = true;
+                    }
                 }
             });
         })
@@ -196,7 +232,13 @@ impl LayoutManager {
         .rect
     }
 
-    fn restore_card(&mut self, ui: &mut Ui, s: &crate::i18n::Strings, edits: &mut Vec<Edit>) {
+    fn restore_card(
+        &mut self,
+        ui: &mut Ui,
+        s: &crate::i18n::Strings,
+        nav: &mut PrefsNav,
+        edits: &mut Vec<Edit>,
+    ) {
         let p = palette(ui.ctx());
         c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
             ui.set_width(ui.available_width());
@@ -218,16 +260,15 @@ impl LayoutManager {
                     egui::vec2(ui.available_width(), row_h),
                     Layout::right_to_left(Align::Center),
                     |ui| {
-                        if c::button(
+                        let reset_btn = c::button(
                             ui,
                             s.reset,
                             c::ButtonSpec {
                                 size: c::Size::Sm,
                                 ..c::ButtonSpec::variant(c::Variant::Danger)
                             },
-                        )
-                        .clicked()
-                        {
+                        );
+                        if nav.click_res(ui, &reset_btn, Radius::CONTROL) {
                             self.selected.clear();
                             self.rename_idx = None;
                             edits.push(Edit::Command(crate::commands::Command::Reset));

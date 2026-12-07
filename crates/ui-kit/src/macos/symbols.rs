@@ -12,7 +12,13 @@ pub struct AlphaBitmap {
     pub height_px: usize,
     pub width_pt: f32,
     pub height_pt: f32,
-    /// Vertical midpoint of actual non-transparent symbol ink, measured downward from bitmap top in points.
+    /// Visual ink width of non-transparent symbol pixels, in points.
+    pub ink_width_pt: f32,
+    /// Visual ink height of non-transparent symbol pixels, in points.
+    pub ink_height_pt: f32,
+    /// Bottom edge of non-transparent symbol ink, measured downward from bitmap top in points.
+    pub ink_bottom_from_top_pt: f32,
+    /// Optical vertical midpoint of non-transparent symbol ink, measured downward from bitmap top in points.
     pub ink_center_y_pt: f32,
     pub alpha: Vec<u8>,
 }
@@ -101,24 +107,55 @@ pub fn rasterize_sf_symbol(name: &str, point_size: f32, scale: f32) -> Option<Al
         .iter()
         .map(|px| px[3])
         .collect();
+    let (mut min_x, mut max_x) = (rgba.width_px, 0usize);
     let (mut min_y, mut max_y) = (rgba.height_px, 0usize);
+    let (mut wsum, mut ywsum) = (0.0_f64, 0.0_f64);
     for y in 0..rgba.height_px {
         let row = &alpha[y * rgba.width_px..(y + 1) * rgba.width_px];
-        if row.iter().any(|&a| a >= 24) {
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
+        let mut row_ink = 0.0_f64;
+        for (x, &a) in row.iter().enumerate() {
+            if a >= 24 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            if a > 0 {
+                row_ink += f64::from(a);
+            }
+        }
+        if row_ink > 0.0 {
+            wsum += row_ink;
+            ywsum += (y as f64 + 0.5) * row_ink;
         }
     }
-    let ink_center_y_pt = if min_y <= max_y {
-        f32::midpoint(min_y as f32, (max_y + 1) as f32) / actual_scale
-    } else {
-        height_pt * 0.5
-    };
+    let (ink_width_pt, ink_height_pt, ink_bottom_from_top_pt, ink_center_y_pt) =
+        if min_y <= max_y && min_x <= max_x {
+            let bbox_mid = f32::midpoint(min_y as f32, (max_y + 1) as f32) / actual_scale;
+            let centroid = if wsum > 0.0 {
+                (ywsum / wsum) as f32 / actual_scale
+            } else {
+                bbox_mid
+            };
+            // Blend geometric ink bounds with alpha center-of-mass so top-tabbed / bottom-heavy
+            // symbols (`folder`, `internaldrive`) never visually sink below adjacent text baselines.
+            (
+                (max_x + 1 - min_x) as f32 / actual_scale,
+                (max_y + 1 - min_y) as f32 / actual_scale,
+                (max_y + 1) as f32 / actual_scale,
+                f32::midpoint(bbox_mid, centroid),
+            )
+        } else {
+            (width_pt, height_pt, height_pt, height_pt * 0.5)
+        };
     Some(AlphaBitmap {
         width_px: rgba.width_px,
         height_px: rgba.height_px,
         width_pt,
         height_pt,
+        ink_width_pt,
+        ink_height_pt,
+        ink_bottom_from_top_pt,
         ink_center_y_pt,
         alpha,
     })

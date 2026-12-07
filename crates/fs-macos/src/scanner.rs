@@ -12,7 +12,13 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    sync::{
+        Condvar, Mutex,
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
+    },
     thread,
 };
 pub(crate) mod background;
@@ -118,7 +124,9 @@ fn directory(
         .open(path)?;
     let mut chunk = Chunk::default();
     let mut children = Vec::new();
+    let (mut files, mut dirs, mut bytes) = (0, 0, 0);
     let check_firmlinks = policy.may_have_firmlink_children(path);
+    let excluded_children = policy.excluded_children_of(path);
     let result = bulk::read(&dir, buf, &progress.cancelled, |name, result| {
         let component = OsStr::from_bytes(name);
         let (dev, mut meta) = match result {
@@ -128,7 +136,10 @@ fn directory(
                 return Ok(());
             }
         };
-        if !policy.accepts(dev) || policy.excludes_child(path, component) {
+        if !policy.accepts(dev)
+            || (!excluded_children.is_empty()
+                && excluded_children.iter().any(|n| n.as_os_str() == component))
+        {
             issues.excluded += 1;
             return Ok(());
         }
@@ -159,17 +170,17 @@ fn directory(
                 }
             }
             if meta.flags.contains(F::IS_DIR) {
-                progress.dirs_scanned.fetch_add(1, Relaxed);
+                dirs += 1;
                 if !meta.flags.contains(F::IS_DATALESS) {
                     children.push(sub);
                 }
             } else {
-                progress.files_scanned.fetch_add(1, Relaxed);
-                progress.bytes_scanned.fetch_add(meta.logical, Relaxed);
+                files += 1;
+                bytes += meta.logical;
             }
         } else {
-            progress.files_scanned.fetch_add(1, Relaxed);
-            progress.bytes_scanned.fetch_add(meta.logical, Relaxed);
+            files += 1;
+            bytes += meta.logical;
         }
         chunk.push(name, meta)?;
         if chunk.len() == PAGE {
@@ -177,6 +188,9 @@ fn directory(
         }
         Ok(())
     });
+    progress.files_scanned.fetch_add(files, Relaxed);
+    progress.dirs_scanned.fetch_add(dirs, Relaxed);
+    progress.bytes_scanned.fetch_add(bytes, Relaxed);
     if chunk.len() > 0 && !progress.cancelled.load(Relaxed) {
         emit(chunk, children)?;
     }
@@ -198,27 +212,60 @@ struct Pool<'a> {
     aborted: AtomicBool,
     pending: AtomicUsize,
     next: AtomicUsize,
-    send: crossbeam_channel::Sender<bool>,
-    recv: crossbeam_channel::Receiver<bool>,
+    waiting: AtomicUsize,
+    parked: Mutex<()>,
+    wake: Condvar,
 }
 impl Pool<'_> {
+    fn steal(&self, local: &Worker<Job>) -> Option<Job> {
+        loop {
+            if let Some(job) = local.pop() {
+                return Some(job);
+            }
+            let mut retry = false;
+            for peer in &self.peers {
+                match peer.steal() {
+                    Steal::Success(job) => return Some(job),
+                    Steal::Retry => retry = true,
+                    Steal::Empty => (),
+                }
+            }
+            if !retry {
+                return None;
+            }
+        }
+    }
+    fn next_job(&self, local: &Worker<Job>) -> Option<Job> {
+        if let Some(job) = self.steal(local) {
+            return Some(job);
+        }
+        let mut parked = self.parked.lock().expect("scanner parking");
+        self.waiting.fetch_add(1, SeqCst);
+        let job = loop {
+            if let Some(job) = self.steal(local) {
+                break Some(job);
+            }
+            if self.pending.load(SeqCst) == 0 {
+                break None;
+            }
+            parked = self.wake.wait(parked).expect("scanner parking");
+        };
+        self.waiting.fetch_sub(1, SeqCst);
+        job
+    }
+    fn wake_workers(&self) {
+        // Pair with `waiting.fetch_add(1, SeqCst)` before `steal()` so a worker
+        // pushing new jobs cannot miss a sibling entering sleep.
+        std::sync::atomic::fence(SeqCst);
+        if self.waiting.load(SeqCst) != 0 {
+            let _parked = self.parked.lock().expect("scanner parking");
+            self.wake.notify_all();
+        }
+    }
     fn run(&self, local: &Worker<Job>, pages: &crossbeam_channel::Sender<Page>) -> Issues {
         let mut issues = Issues::default();
         let mut buf = vec![0; 128 * 1024];
-        while self.recv.recv().expect("pool owns sender") {
-            // A token owns one job even when a concurrent steal invalidates the deque snapshot.
-            let job = loop {
-                if let Some(j) = local.pop() {
-                    break j;
-                }
-                if let Some(j) = self.peers.iter().find_map(|p| match p.steal() {
-                    Steal::Success(j) => Some(j),
-                    Steal::Retry | Steal::Empty => None,
-                }) {
-                    break j;
-                }
-            };
-
+        while let Some(job) = self.next_job(local) {
             if !self.aborted.load(Relaxed)
                 && !self.progress.cancelled.load(Relaxed)
                 && let Err(e) = directory(
@@ -239,9 +286,12 @@ impl Pool<'_> {
                             })
                             .map_err(|_| io::ErrorKind::Interrupted)?;
                         self.pending.fetch_add(children.len(), Relaxed);
+                        let added_jobs = !children.is_empty();
                         for (dir, path) in (first_child..).zip(children) {
                             local.push(Job { path, dir });
-                            self.send.send(true).expect("pool owns receiver");
+                        }
+                        if added_jobs {
+                            self.wake_workers();
                         }
                         Ok(())
                     },
@@ -249,10 +299,8 @@ impl Pool<'_> {
             {
                 issues.record(job.path, e, self.progress);
             }
-            if self.pending.fetch_sub(1, Relaxed) == 1 {
-                for _ in &self.peers {
-                    self.send.send(false).expect("pool owns receiver");
-                }
+            if self.pending.fetch_sub(1, SeqCst) == 1 {
+                self.wake_workers();
             }
         }
         issues
@@ -281,8 +329,6 @@ pub(crate) fn scan_with(
         path: volume.mount.clone(),
         dir: 0,
     });
-    let (send, recv) = crossbeam_channel::unbounded();
-    send.send(true).map_err(io::Error::other)?;
     let pool = Pool {
         progress,
         policy,
@@ -290,10 +336,19 @@ pub(crate) fn scan_with(
         aborted: AtomicBool::new(false),
         pending: AtomicUsize::new(1),
         next: AtomicUsize::new(1),
-        send,
-        recv,
+        waiting: AtomicUsize::new(0),
+        parked: Mutex::new(()),
+        wake: Condvar::new(),
+    };
+    let estimate = if volume.mount == Path::new("/") {
+        used_inodes(&volume.mount)?
+            .saturating_add(used_inodes(Path::new("/System/Volumes/Data"))?)
+            .min(8_000_000)
+    } else {
+        2048
     };
     let mut index = VolumeIndex::new(volume, root)?;
+    index.reserve(estimate, estimate * 20);
     let mut issues = Issues::default();
     thread::scope(|scope| -> io::Result<()> {
         let (tx, rx) = crossbeam_channel::bounded(32);
@@ -346,4 +401,20 @@ pub(crate) fn scan_with(
         vanished: issues.vanished,
         excluded: issues.excluded,
     })
+}
+
+fn used_inodes(path: &Path) -> io::Result<usize> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: Darwin statfs receives a NUL-terminated path and a writable statfs output.
+    let result = unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: A successful statfs initialized the output structure.
+    let info = unsafe { info.assume_init() };
+    Ok(info
+        .f_files
+        .saturating_sub(info.f_ffree)
+        .clamp(2048, 8_000_000) as usize)
 }

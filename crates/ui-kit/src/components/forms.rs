@@ -315,6 +315,16 @@ pub fn navigation_list<T: Copy + PartialEq>(
     current: &mut T,
     items: &[(T, Icon, &str)],
 ) -> bool {
+    navigation_list_focused(ui, id_salt, current, items, false)
+}
+
+pub fn navigation_list_focused<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    current: &mut T,
+    items: &[(T, Icon, &str)],
+    focused: bool,
+) -> bool {
     let p = palette(ui.ctx());
     let group_id = ui.make_persistent_id(id_salt);
     let origin = ui.cursor().min;
@@ -374,6 +384,7 @@ pub fn navigation_list<T: Copy + PartialEq>(
         vec2(3., 16.),
     );
     paint.rect_filled(accent_bar, 1.5, p.accent[0]);
+    super::paint_focus_ring_if(ui, tracked.shrink(0.5), Radius::CONTROL, focused);
     for &(r, value, g, label, _) in &rows {
         let selected = *current == value;
         let on = ScalarTrack::hover(ui.ctx(), group_id.with(("nav", label)), selected);
@@ -405,12 +416,34 @@ pub enum Unit {
     Percent,
     Speed,
 }
+impl Unit {
+    /// Adjust `value` by `steps` discrete slider increments (`i8::MIN` / `i8::MAX` jump to min/max).
+    pub fn step_value(self, value: &mut f32, range: std::ops::RangeInclusive<f32>, steps: i8) {
+        let min = *range.start();
+        let max = *range.end();
+        if steps == i8::MIN {
+            *value = min;
+            return;
+        }
+        if steps == i8::MAX {
+            *value = max;
+            return;
+        }
+        let (scale, step) = match self {
+            Self::Points => (1., 0.5_f32),
+            Self::Percent => (100., 1.0_f32),
+            Self::Speed => (1., 0.05_f32),
+        };
+        let next = (*value * scale / step).round() * step + f32::from(steps) * step;
+        *value = (next / scale).clamp(min, max);
+    }
+}
 pub fn setting_slider(
     ui: &mut Ui,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     unit: Unit,
-) {
+) -> Rect {
     let p = palette(ui.ctx());
     let (scale, precision, suffix, step) = match unit {
         Unit::Points => (1., 1, " pt", 0.5_f32),
@@ -504,7 +537,9 @@ pub fn setting_slider(
             false,
             p.text,
         );
-    });
+    })
+    .response
+    .rect
 }
 
 pub fn numeric_input_response(

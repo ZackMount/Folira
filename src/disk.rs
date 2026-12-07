@@ -103,8 +103,12 @@ impl Request {
 #[derive(Default)]
 pub struct Ordering {
     lists: HashMap<(Id, Metric), Ranked>,
+    used: std::collections::BTreeSet<(u64, u32, bool)>,
+    clock: u64,
+    cached_ids: usize,
 }
 struct Ranked {
+    touched: u64,
     revision: u64,
     minimum: u64,
     ids: Vec<Id>,
@@ -112,16 +116,16 @@ struct Ranked {
 impl Ordering {
     pub fn children(&mut self, v: &Index, parent: Id, metric: Metric, minimum: u64) -> &[Id] {
         let revision = v.directory_revision(parent);
-        let list = self
-            .lists
-            .entry((parent, metric))
-            .or_insert_with(|| Ranked {
-                revision: u64::MAX,
-                minimum: 0,
-                ids: vec![],
-            });
-        // A list prepared at a lower threshold is already ordered for every
-        // smaller viewport. A tree expansion requests the entire list with zero.
+        let order_key = |clock, parent: Id, metric| (clock, parent.0, metric == Metric::Allocated);
+        let key = (parent, metric);
+        let mut list = self.lists.remove(&key).unwrap_or_else(|| Ranked {
+            touched: 0,
+            revision: u64::MAX,
+            minimum: 0,
+            ids: vec![],
+        });
+        self.used.remove(&order_key(list.touched, parent, metric));
+        self.cached_ids -= list.ids.capacity();
         if list.revision != revision || list.minimum > minimum {
             list.ids.clear();
             list.ids.extend(
@@ -133,7 +137,29 @@ impl Ordering {
             list.revision = revision;
             list.minimum = minimum;
         }
-        &list.ids
+        while self.lists.len() >= 4096 || self.cached_ids + list.ids.capacity() > 500_000 {
+            let Some((_, id, allocated)) = self.used.pop_first() else {
+                break;
+            };
+            let evicted = self
+                .lists
+                .remove(&(
+                    Id(id),
+                    if allocated {
+                        Metric::Allocated
+                    } else {
+                        Metric::Logical
+                    },
+                ))
+                .expect("LRU entry");
+            self.cached_ids -= evicted.ids.capacity();
+        }
+        self.clock += 1;
+        list.touched = self.clock;
+        self.cached_ids += list.ids.capacity();
+        self.used.insert(order_key(list.touched, parent, metric));
+        self.lists.insert(key, list);
+        &self.lists[&key].ids
     }
 }
 #[derive(Default, Clone)]
@@ -281,18 +307,39 @@ impl Projection {
 }
 
 fn sort_tree_children(v: &Index, kids: &mut [Id], col: TreeSort, order: SortOrder) {
+    if matches!(col, TreeSort::Items | TreeSort::Files | TreeSort::Folders) {
+        let mut keyed: Vec<_> = kids
+            .iter()
+            .map(|&id| {
+                let counts = v.totals(id);
+                let key = match col {
+                    TreeSort::Items => counts.files + counts.dirs,
+                    TreeSort::Files => counts.files,
+                    TreeSort::Folders => counts.dirs,
+                    _ => unreachable!(),
+                };
+                (id, key)
+            })
+            .collect();
+        keyed.sort_unstable_by(|&(a, x), &(b, y)| {
+            let rank = if order == SortOrder::Asc {
+                x.cmp(&y)
+            } else {
+                y.cmp(&x)
+            };
+            rank.then_with(|| v.lower(a).cmp(v.lower(b)))
+        });
+        for (id, (sorted, _)) in kids.iter_mut().zip(keyed) {
+            *id = sorted;
+        }
+        return;
+    }
     kids.sort_unstable_by(|&a, &b| {
         let ord = match col {
             TreeSort::Name => v.lower(a).cmp(v.lower(b)),
             TreeSort::Logical => v.logical(a).cmp(&v.logical(b)),
             TreeSort::Allocated => v.allocated(a).cmp(&v.allocated(b)),
-            TreeSort::Items => {
-                let ta = v.totals(a);
-                let tb = v.totals(b);
-                (ta.files + ta.dirs).cmp(&(tb.files + tb.dirs))
-            }
-            TreeSort::Files => v.totals(a).files.cmp(&v.totals(b).files),
-            TreeSort::Folders => v.totals(a).dirs.cmp(&v.totals(b).dirs),
+            TreeSort::Items | TreeSort::Files | TreeSort::Folders => unreachable!(),
             TreeSort::Modified => v.modified(a).cmp(&v.modified(b)),
         };
         let ord = if order == SortOrder::Desc {

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.5 - 2026-12-07
+
+- Remove the 10,000-item Select All (`Cmd+A`) cap with a compact `O(1)` full-volume and `1-bit/slot` bitset selection architecture, supporting multi-million-item selection, bulk `Shift+Click` ranges, O(1) `Cmd+Click` toggles, deduplicated status-bar byte totals, and top-level Trash pruning
+- Add rubber-band marquee drag selection across Search, Disk Tree, and Treemap with edge auto-scroll and `Command+drag` additive selection, paired with `Control+drag` native macOS file dragging and a new General preference (`Left-drag action`, defaulting to marquee selection)
+- Add native GPU-composited window open/close fade & scale transitions (`95% → 100%` default, customizable enter scale in Motion preferences), smooth keyboard split-resize springs, gliding list selection pills, and decoupled Treemap hover/selection animations
+- Fix `Cmd+W` Dock reopen reliability, add a Clash-style "Hide Dock icon when closed" option with serialized cooldown protection against duplicate Dock icons on rapid close/reopen bursts, and preserve the native macOS `.icns` Dock icon in packaged `.app` bundles
+- Improve Disk Tree & Treemap synchronization (mouse, keyboard arrows/Tab, and Analyze), raise synced selection contrast without overlapping icons, align breadcrumb/row icons and text optically, and replace rigid exclusion toggles with an open multi-line exclusion path editor + master toggle
+- Optimize core index, parallel radix sort, packed event storage, and `fs_usage` parsing throughput and memory footprint across `fs-index`, `fs-events`, `fs-macos`, `fs-query`, and `fs-http`
+
 ## v0.1.4 - 2026-12-07
 
 - Full keyboard & mouse navigation across all panels: spatial 2D pane focus (`Option+Arrows`), keyboard split resizing (`Option+Shift+Arrows`), 2D spatial control grids, type-to-search (including CJK IME) from results and filter pills, `Command+Up/Down` list top/bottom jump, Treemap block navigation, middle-click Quick Look/open, back/forward mouse buttons, and dynamic `Command+1–9` layout shortcuts

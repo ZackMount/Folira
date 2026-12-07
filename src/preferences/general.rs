@@ -1,36 +1,47 @@
-use super::{Edit, MiddleClickFileAction, SearchEnterMode, Settings};
+use super::nav::PrefsNav;
+use super::{DragBehavior, Edit, MiddleClickFileAction, SearchEnterMode, Settings};
 use crate::i18n::{Language, Locale};
-use egui::Ui;
-use ui_kit::{
-    components::{self as c, switch},
-    theme,
-};
+use egui::{Key, Modifiers, Ui};
+use ui_kit::{components as c, theme, tokens::Radius};
 
-pub fn show(ui: &mut Ui, state: &mut Settings, launch_at_login: bool, edits: &mut Vec<Edit>) {
+pub(super) fn show(
+    ui: &mut Ui,
+    state: &mut Settings,
+    launch_at_login: bool,
+    nav: &mut PrefsNav,
+    edits: &mut Vec<Edit>,
+) {
     let s = state.locale.strings();
 
     c::small(ui, s.general_startup);
     let mut autostart = launch_at_login;
     c::key_value_row(ui, s.launch_at_login, |ui| {
-        if c::tooltip(switch(ui, &mut autostart, ""), s.launch_at_login).changed() {
+        if nav.switch_slot(ui, &mut autostart, s.launch_at_login) {
             edits.push(Edit::LaunchAtLogin(autostart));
         }
     });
     c::key_value_row(ui, s.show_in_dock, |ui| {
-        c::tooltip(
-            switch(ui, &mut state.general.show_in_dock, ""),
-            s.show_in_dock,
-        );
+        let _ = nav.switch_slot(ui, &mut state.general.dock.show_in_dock, s.show_in_dock);
     });
+    if state.general.dock.show_in_dock {
+        c::key_value_row(ui, s.hide_dock_on_close, |ui| {
+            let _ = nav.switch_slot(
+                ui,
+                &mut state.general.dock.hide_dock_on_close,
+                s.hide_dock_on_close,
+            );
+        });
+    }
 
     ui.separator();
     c::small(ui, s.general_language_updates);
     c::key_value_row(ui, s.language, |ui| {
-        let _ = language_picker(ui, state);
+        let _ = language_picker(ui, state, nav);
     });
     c::key_value_row(ui, s.auto_check_updates, |ui| {
-        c::tooltip(
-            switch(ui, &mut state.general.auto_check_updates, ""),
+        let _ = nav.switch_slot(
+            ui,
+            &mut state.general.auto_check_updates,
             s.auto_check_updates,
         );
     });
@@ -38,7 +49,7 @@ pub fn show(ui: &mut Ui, state: &mut Settings, launch_at_login: bool, edits: &mu
     ui.separator();
     c::small(ui, s.general_navigation);
     c::key_value_row(ui, s.search_enter_action, |ui| {
-        c::segmented(
+        nav.segmented_slot(
             ui,
             &mut state.general.search_enter,
             &[
@@ -48,7 +59,7 @@ pub fn show(ui: &mut Ui, state: &mut Settings, launch_at_login: bool, edits: &mu
         );
     });
     c::key_value_row(ui, s.middle_click_file, |ui| {
-        c::segmented(
+        nav.segmented_slot(
             ui,
             &mut state.general.middle_click_file,
             &[
@@ -57,15 +68,30 @@ pub fn show(ui: &mut Ui, state: &mut Settings, launch_at_login: bool, edits: &mu
             ],
         );
     });
+    c::key_value_row(ui, s.drag_behavior, |ui| {
+        nav.segmented_slot(
+            ui,
+            &mut state.general.drag_behavior,
+            &[
+                (DragBehavior::MarqueeSelect, s.drag_marquee_select),
+                (DragBehavior::DragFiles, s.drag_files),
+            ],
+        );
+    });
     c::key_value_row(ui, s.auto_select_first, |ui| {
-        c::tooltip(
-            switch(ui, &mut state.general.auto_select_first_result, ""),
+        let _ = nav.switch_slot(
+            ui,
+            &mut state.general.auto_select_first_result,
             s.auto_select_first,
         );
     });
 }
 
-fn language_picker(ui: &mut Ui, state: &mut Settings) -> (egui::Response, Option<egui::Rect>) {
+fn language_picker(
+    ui: &mut Ui,
+    state: &mut Settings,
+    nav: &mut PrefsNav,
+) -> (egui::Response, Option<egui::Rect>) {
     let s = state.locale.strings();
     let system_label = format!("{} ({})", s.system, Locale::system().native_name());
     let current_label = match state.locale {
@@ -80,50 +106,106 @@ fn language_picker(ui: &mut Ui, state: &mut Settings) -> (egui::Response, Option
             ..c::ButtonSpec::default()
         },
     );
-    let popup = egui::Popup::menu(&button).show(|ui| {
-        let max_label_w = std::iter::once(system_label.as_str())
-            .chain(Locale::ALL.iter().map(|lang| lang.native_name()))
-            .map(|label| {
-                ui_kit::text::measure_line(ui.ctx(), label, theme::TextRole::Body, false)
-                    .width_pt
-                    .ceil()
-            })
-            .fold(0.0_f32, f32::max);
-        let menu_w = (max_label_w + 46.).clamp(156., 240.);
-        ui.set_width(menu_w);
-        ui.set_max_width(menu_w);
-        ui.spacing_mut().item_spacing.y = 2.;
-        if c::menu_item(
-            ui,
-            &system_label,
-            c::MenuItemSpec {
-                checked: Some(state.locale == Language::System),
-                ..c::MenuItemSpec::default()
-            },
-        )
-        .clicked()
-        {
-            state.locale = Language::System;
-            ui.close();
-        }
-        c::menu_divider(ui);
-        for &lang in Locale::ALL {
-            if c::menu_item(
-                ui,
-                lang.native_name(),
-                c::MenuItemSpec {
-                    checked: Some(state.locale == Language::Fixed(lang)),
-                    ..c::MenuItemSpec::default()
-                },
-            )
-            .clicked()
-            {
-                state.locale = Language::Fixed(lang);
-                ui.close();
-            }
-        }
+    let popup_id = ui.make_persistent_id("prefs-language-popup");
+    let cursor_key = popup_id.with("cursor");
+    let current_idx = match state.locale {
+        Language::System => 0,
+        Language::Fixed(loc) => Locale::ALL
+            .iter()
+            .position(|&l| l == loc)
+            .map_or(0, |i| i + 1),
+    };
+    if nav.click(ui, button.rect, Radius::CONTROL) {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(cursor_key, current_idx));
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
+        ui.ctx().request_repaint();
+    }
+    let popup = egui::Popup::menu(&button).id(popup_id).show(|ui| {
+        language_popup_menu(ui, state, &system_label, cursor_key, current_idx);
     });
     (button, popup.map(|inner| inner.response.rect))
+}
+
+fn language_popup_menu(
+    ui: &mut Ui,
+    state: &mut Settings,
+    system_label: &str,
+    cursor_key: egui::Id,
+    current_idx: usize,
+) {
+    let total = 1 + Locale::ALL.len();
+    let mut cursor = ui
+        .ctx()
+        .data(|d| d.get_temp::<usize>(cursor_key))
+        .unwrap_or(current_idx)
+        .min(total - 1);
+    let (up, down, confirm, esc) = ui.ctx().input_mut(|i| {
+        (
+            i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(Modifiers::NONE, Key::Enter)
+                || i.consume_key(Modifiers::NONE, Key::Space),
+            i.consume_key(Modifiers::NONE, Key::Escape),
+        )
+    });
+    if esc {
+        ui.close();
+        return;
+    }
+    if up || down {
+        cursor = if up {
+            (cursor + total - 1) % total
+        } else {
+            (cursor + 1) % total
+        };
+        c::set_keyboard_focus_visible(ui.ctx(), true);
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(cursor_key, cursor));
+
+    let max_label_w = std::iter::once(system_label)
+        .chain(Locale::ALL.iter().map(|lang| lang.native_name()))
+        .map(|label| {
+            ui_kit::text::measure_line(ui.ctx(), label, theme::TextRole::Body, false)
+                .width_pt
+                .ceil()
+        })
+        .fold(0.0_f32, f32::max);
+    let menu_w = (max_label_w + 46.).clamp(156., 240.);
+    ui.set_width(menu_w);
+    ui.set_max_width(menu_w);
+    ui.spacing_mut().item_spacing.y = 2.;
+    let sys_res = c::menu_item(
+        ui,
+        system_label,
+        c::MenuItemSpec {
+            checked: Some(state.locale == Language::System),
+            ..c::MenuItemSpec::default()
+        },
+    );
+    c::paint_focus_ring_if(ui, sys_res.rect, Radius::CONTROL, cursor == 0);
+    if sys_res.clicked() || (confirm && cursor == 0) {
+        state.locale = Language::System;
+        ui.close();
+    }
+    c::menu_divider(ui);
+    for (i, &lang) in Locale::ALL.iter().enumerate() {
+        let item_idx = i + 1;
+        let res = c::menu_item(
+            ui,
+            lang.native_name(),
+            c::MenuItemSpec {
+                checked: Some(state.locale == Language::Fixed(lang)),
+                ..c::MenuItemSpec::default()
+            },
+        );
+        c::paint_focus_ring_if(ui, res.rect, Radius::CONTROL, cursor == item_idx);
+        if res.clicked() || (confirm && cursor == item_idx) {
+            state.locale = Language::Fixed(lang);
+            ui.close();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,8 +240,9 @@ mod tests {
                     ..egui::RawInput::default()
                 },
                 |ctx| {
+                    let mut nav = super::super::nav::PrefsNav::default();
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let r = ui.scope(|ui| show(ui, &mut state, true, &mut edits));
+                        let r = ui.scope(|ui| show(ui, &mut state, true, &mut nav, &mut edits));
                         used_w = r.response.rect.width();
                     });
                 },
@@ -201,8 +284,9 @@ mod tests {
                     ..egui::RawInput::default()
                 },
                 |ctx| {
+                    let mut nav = super::super::nav::PrefsNav::default();
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let (btn, pop) = language_picker(ui, state);
+                        let (btn, pop) = language_picker(ui, state, &mut nav);
                         *button_rect = btn.rect;
                         *popup_rect = pop;
                     });

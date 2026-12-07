@@ -2,7 +2,7 @@ use super::{
     GAP, HISTORY, INVALIDATED, IndexCoordinator, Policy, Repair, State, apfs, kind, same_object,
 };
 use fs_events::{EventKind, RawFsEvent};
-use fs_index::{EntryFlags as F, Metadata};
+use fs_index::{EntryFlags as F, EntryId, Metadata};
 use std::{
     collections::HashMap,
     fs, io,
@@ -115,16 +115,31 @@ impl IndexCoordinator {
         }
         probes
     }
-    /// Only in-memory mutations occur here. The owner advances the durable cursor
-    /// once all returned repairs and any events concurrent with them are committed.
-    /// # Panics
-    /// A matched entry must have an indexed ID.
+    pub fn resolve_hardlinks(&self, observations: &[Observation]) -> Vec<EntryId> {
+        self.index
+            .find_untracked_hardlinks(observations.iter().filter_map(|obs| match obs.meta {
+                Ok(Some(metadata)) => Some(metadata),
+                Ok(None) | Err(_) => None,
+            }))
+    }
     /// # Errors
     /// Reports journal invalidation and index capacity failures.
     pub fn commit(&mut self, observations: Vec<Observation>) -> io::Result<Vec<Repair>> {
+        let owners = self.resolve_hardlinks(&observations);
+        self.commit_prepared(observations, owners)
+    }
+    /// The single owner prepares hard-link promotions under a shared lock.
+    /// # Errors
+    /// Reports journal invalidation and index capacity failures.
+    pub fn commit_prepared(
+        &mut self,
+        observations: Vec<Observation>,
+        owners: Vec<EntryId>,
+    ) -> io::Result<Vec<Repair>> {
         if self.state == State::NeedsRescan {
             return Err(io::Error::other("invalidated index"));
         }
+        self.index.promote_hardlinks(owners);
         self.index.begin_batch();
         let result = self.commit_batch(observations);
         self.index.finish_batch();
@@ -186,7 +201,7 @@ impl IndexCoordinator {
                     if let Some(id) = old {
                         self.index.remove(id);
                     }
-                    self.index.insert(parent, name, m)?;
+                    self.index.insert_known_links(parent, name, m)?;
                 } else {
                     repairs.push(self.repair(self.index.volume.mount.clone(), "parent changed"));
                 }

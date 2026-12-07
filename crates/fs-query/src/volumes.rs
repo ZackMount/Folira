@@ -76,6 +76,15 @@ impl Node {
             }
         }
     }
+    fn for_each_source(&self, f: &mut impl FnMut(VolumeId, &[EntryId])) {
+        match self {
+            Self::Leaf(source) => f(source.volume, &source.ids),
+            Self::Pair { left, right, .. } => {
+                left.for_each_source(f);
+                right.for_each_source(f);
+            }
+        }
+    }
 }
 struct Merge<'a> {
     indices: HashMap<VolumeId, &'a VolumeIndex>,
@@ -171,6 +180,11 @@ impl MergedRows {
         let root = self.root.clone();
         let end = range.end.min(self.len());
         (range.start..end).map(move |i| root.as_ref().expect("nonempty page").at(i))
+    }
+    pub fn for_each_source(&self, mut f: impl FnMut(VolumeId, &[EntryId])) {
+        if let Some(root) = &self.root {
+            root.for_each_source(&mut f);
+        }
     }
 }
 impl VolumeSearch {

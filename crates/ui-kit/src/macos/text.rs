@@ -1085,7 +1085,7 @@ fn line_optical_mid_from_top(
     } else if text.chars().any(char::is_lowercase) {
         // Mixed-case Latin (en/de/es/fr) visual mass lies between cap-height and x-height;
         // using `(cap + x) / 4` centers words like "Inspector", "Deutsch", and "Français"
-        // optically against SF Symbols while keeping all mixed-case labels on one steady baseline.
+        // optically inside buttons/tabs while path strips use explicit shared-baseline alignment.
         f32::midpoint(metrics.cap_height, metrics.x_height) * 0.5
     } else {
         metrics.cap_height * 0.5

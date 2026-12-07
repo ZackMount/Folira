@@ -1,4 +1,7 @@
-use super::View;
+use super::{
+    View,
+    marquee::{self, TreemapMarqueeEvent},
+};
 use crate::{
     app::navigation::TREEMAP_BLOCKS_KEY,
     browser::{Op, bytes, color, ext, fraction, name, path},
@@ -254,6 +257,7 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     let menu_target_id = res.id.with("context-target");
     let own_menu_open = res.context_menu_opened();
     let any_popup_open = egui::Popup::is_any_open(ui.ctx());
+    let marquee_active = marquee::is_treemap_marquee_active(ui.ctx(), res.id);
     let pointer_pos = if res.secondary_clicked()
         || res.clicked()
         || res.double_clicked()
@@ -265,9 +269,9 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
         res.hover_pos()
     };
     let hit = pointer_pos.and_then(|pos| map::hit(&blocks, pos - origin));
-    // Freeze live hover focus and tooltips while a popup/context menu is open so moving the
-    // cursor toward menu items never hijacks the target or pops up a competing tooltip card.
-    let hovered = if any_popup_open || res.secondary_clicked() {
+    // Freeze live hover focus and tooltips while a popup/context menu or marquee is active so
+    // moving the cursor never hijacks the target or pops up a competing tooltip card.
+    let hovered = if any_popup_open || res.secondary_clicked() || marquee_active {
         None
     } else {
         hit
@@ -281,6 +285,22 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
         hovered,
         view.focus.active_panel == Some(Panel::Map),
     );
+    match marquee::update_treemap_marquee(ui, res.id, rect, &blocks, index, view.drag_behavior) {
+        Some(TreemapMarqueeEvent::Update {
+            entries,
+            primary,
+            additive,
+            begin,
+        }) => out.push(Op::SelectEntries {
+            volume: disk.volume,
+            entries,
+            primary,
+            additive,
+            begin,
+        }),
+        Some(TreemapMarqueeEvent::End) => out.push(Op::EndMarquee),
+        None => {}
+    }
 
     let mut menu_key = if own_menu_open && !res.secondary_clicked() {
         ui.ctx().data(|d| d.get_temp::<Key>(menu_target_id))
@@ -293,12 +313,12 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
             entry: b.id,
         };
         if res.secondary_clicked() {
-            if !model.selected.items.contains_key(&key) {
+            if !model.selected.contains(key) {
                 out.push(Op::Select(key, None, egui::Modifiers::NONE, false));
             }
             menu_key = Some(key);
             ui.ctx().data_mut(|d| d.insert_temp(menu_target_id, key));
-        } else if !any_popup_open {
+        } else if !any_popup_open && !marquee_active {
             handle_hit(view, ui, index, disk, &res, b, out);
         }
     }
@@ -331,7 +351,11 @@ fn handle_hit(
     if res.clicked() {
         out.push(Op::Select(key, None, ui.input(|i| i.modifiers), true));
     }
-    if res.drag_started() {
+    if res.drag_started_by(egui::PointerButton::Primary)
+        && view
+            .drag_behavior
+            .wants_file_drag(ui.input(|i| i.modifiers.ctrl))
+    {
         out.push(Op::DragFiles(key));
     }
     if res.middle_clicked() {
@@ -485,6 +509,152 @@ fn stroke_concentric_block(
         painter.add(Shape::closed_line(pts, stroke));
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Highlights {
+    selected: Option<(Key, Rect)>,
+    hover: Option<(Key, Rect)>,
+}
+
+/// Resolve the Treemap's two completely independent highlight rectangles:
+/// - `selected`: strictly locked to `model.selected` (preferring `primary`), never influenced by hover.
+/// - `hover`: strictly follows the direct cursor block (or cross-panel `model.hover` from Disk Tree).
+fn resolve_highlight_rects(
+    blocks: &[Block],
+    volume: fs_index::VolumeId,
+    origin: Vec2,
+    model: &crate::browser::Model,
+    hovered: Option<Block>,
+) -> Highlights {
+    let mut selected_primary = None;
+    let mut selected_fallback = None;
+    let mut cross_hovered = None;
+    for b in blocks {
+        let key = Key {
+            volume,
+            entry: b.id,
+        };
+        if model.selected.primary == Some(key) {
+            selected_primary = Some((key, b.rect.translate(origin)));
+        } else if selected_fallback.is_none() && model.selected.contains(key) {
+            selected_fallback = Some((key, b.rect.translate(origin)));
+        }
+        if hovered.is_none() && model.hover == Some(key) {
+            cross_hovered = Some((key, b.rect.translate(origin)));
+        }
+    }
+    let selected = selected_primary.or(selected_fallback);
+    let hover = hovered
+        .map(|b| {
+            (
+                Key {
+                    volume,
+                    entry: b.id,
+                },
+                b.rect.translate(origin),
+            )
+        })
+        .or(cross_hovered);
+    Highlights { selected, hover }
+}
+
+fn paint_treemap_highlights(
+    ui: &Ui,
+    bounds: Rect,
+    bottom_radius: f32,
+    highlights: Highlights,
+    panel_focused: bool,
+) {
+    let palette_values = palette(ui.ctx());
+    let origin = bounds.min.to_vec2();
+    let size_key = ui.id().with("map-last-size");
+    let prev_size = ui.ctx().data_mut(|d| {
+        let old = d.get_temp::<Vec2>(size_key);
+        d.insert_temp(size_key, bounds.size());
+        old
+    });
+    // Live window or split-divider resizes snap 1:1 immediately; normal hover/selection moves glide.
+    let animate = prev_size.is_none_or(|s| (s - bounds.size()).length_sq() <= 0.25);
+    let hover_id = ui.id().with("map-hovered");
+    let sel_id = ui.id().with("map-selected");
+    // Paint hover underneath selection using the secondary accent with its own independent spring.
+    if let Some((hover_key, rect)) = highlights.hover {
+        let tracked = RectTrack::spring(
+            ui.ctx(),
+            hover_id,
+            rect.translate(-origin),
+            animate,
+            Spring::Snappy,
+        )
+        .translate(origin);
+        let merged_into_selected = highlights.selected.map(|(k, _)| k) == Some(hover_key)
+            && (tracked.center() - rect.center()).length() <= 1.0
+            && (tracked.size() - rect.size()).length() <= 1.0;
+        if !merged_into_selected {
+            let secondary = palette_values.accent[1];
+            let halo = theme::contrast_ink(secondary).gamma_multiply(0.78);
+            stroke_concentric_block(
+                ui.painter(),
+                tracked,
+                bounds,
+                bottom_radius,
+                0.,
+                Stroke::new(3.0_f32, halo),
+            );
+            stroke_concentric_block(
+                ui.painter(),
+                tracked,
+                bounds,
+                bottom_radius,
+                0.75,
+                Stroke::new(1.75_f32, secondary),
+            );
+            stroke_concentric_block(
+                ui.painter(),
+                tracked,
+                bounds,
+                bottom_radius,
+                2.25,
+                Stroke::new(1.5_f32, secondary.gamma_multiply(0.32)),
+            );
+        }
+    } else {
+        RectTrack::forget(ui.ctx(), hover_id);
+    }
+    // Paint the selected box with its own strictly decoupled spring (never driven by hover)
+    // using the primary accent and a high-contrast outer halo.
+    if let Some((_, rect)) = highlights.selected {
+        let tracked = RectTrack::spring(
+            ui.ctx(),
+            sel_id,
+            rect.translate(-origin),
+            animate,
+            Spring::Snappy,
+        )
+        .translate(origin);
+        let primary = palette_values.accent[0];
+        let halo = theme::contrast_ink(primary).gamma_multiply(0.92);
+        let width = if panel_focused { 2.5_f32 } else { 2.25_f32 };
+        stroke_concentric_block(
+            ui.painter(),
+            tracked,
+            bounds,
+            bottom_radius,
+            0.,
+            Stroke::new(4.0_f32, halo),
+        );
+        stroke_concentric_block(
+            ui.painter(),
+            tracked,
+            bounds,
+            bottom_radius,
+            0.75,
+            Stroke::new(width, primary),
+        );
+    } else {
+        RectTrack::forget(ui.ctx(), sel_id);
+    }
+}
+
 pub(crate) fn draw_blocks(
     ui: &Ui,
     index: &Index,
@@ -500,16 +670,8 @@ pub(crate) fn draw_blocks(
     let origin = bounds.min.to_vec2();
     let disk = model.disk.as_ref().expect("active disk");
     paint(ui, index, blocks, model.extension, bounds, bottom_radius);
-    let mut selected = None;
     for b in blocks.iter() {
         let rect = b.rect.translate(origin);
-        let key = Key {
-            volume: disk.volume,
-            entry: b.id,
-        };
-        if model.selected.items.contains_key(&key) || model.hover == Some(key) {
-            selected = Some(rect);
-        }
         let is_leaf = b.aggregate || !index.is_dir(b.id) || !b.expanded;
         if rect.width() >= 34. && rect.height() >= 14. && is_leaf {
             let label = name(index, b.id);
@@ -517,69 +679,45 @@ pub(crate) fn draw_blocks(
             leaf_label(ui, rect, &label, b.weight, corners[1]);
         }
     }
-    if let Some(rect) = selected {
-        let tracked = RectTrack::spring(
-            ui.ctx(),
-            ui.id().with("map-selected"),
-            rect.translate(-origin),
-            true,
-            Spring::Snappy,
-        )
-        .translate(origin);
-        if panel_focused {
-            stroke_concentric_block(
-                ui.painter(),
-                tracked,
-                bounds,
-                bottom_radius,
-                0.,
-                Stroke::new(3.5_f32, palette_values.crust.gamma_multiply(0.9)),
-            );
-            stroke_concentric_block(
-                ui.painter(),
-                tracked,
-                bounds,
-                bottom_radius,
-                1.0,
-                Stroke::new(2.0_f32, palette_values.accent[0]),
-            );
-        } else {
-            stroke_concentric_block(
-                ui.painter(),
-                tracked,
-                bounds,
-                bottom_radius,
-                0.,
-                Stroke::new(2_f32, palette_values.text),
-            );
+    let highlights = resolve_highlight_rects(blocks, disk.volume, origin, model, hovered);
+    if model.selected.len() > 1 {
+        let primary_key = highlights.selected.map(|(k, _)| k);
+        let accent = palette_values.accent[0];
+        let halo = theme::contrast_ink(accent).gamma_multiply(0.75);
+        for b in blocks.iter() {
+            let is_leaf = b.aggregate || !index.is_dir(b.id) || !b.expanded;
+            if !is_leaf {
+                continue;
+            }
+            let key = Key {
+                volume: disk.volume,
+                entry: b.id,
+            };
+            if Some(key) == primary_key || !model.selected.contains(key) {
+                continue;
+            }
+            let r = b.rect.translate(origin);
+            if r.width() >= 4. && r.height() >= 4. {
+                stroke_concentric_block(
+                    ui.painter(),
+                    r,
+                    bounds,
+                    bottom_radius,
+                    0.,
+                    Stroke::new(2.5_f32, halo),
+                );
+                stroke_concentric_block(
+                    ui.painter(),
+                    r,
+                    bounds,
+                    bottom_radius,
+                    0.5,
+                    Stroke::new(1.5_f32, accent),
+                );
+            }
         }
     }
-    if let Some(b) = hovered {
-        let tracked = RectTrack::spring(
-            ui.ctx(),
-            ui.id().with("map-hovered"),
-            b.rect,
-            true,
-            Spring::Snappy,
-        )
-        .translate(origin);
-        stroke_concentric_block(
-            ui.painter(),
-            tracked,
-            bounds,
-            bottom_radius,
-            0.,
-            Stroke::new(3_f32, palette_values.crust.gamma_multiply(0.85)),
-        );
-        stroke_concentric_block(
-            ui.painter(),
-            tracked,
-            bounds,
-            bottom_radius,
-            1.,
-            Stroke::new(1.75_f32, palette_values.accent[0]),
-        );
-    }
+    paint_treemap_highlights(ui, bounds, bottom_radius, highlights, panel_focused);
 }
 
 fn leaf_label(ui: &Ui, rect: egui::Rect, name_str: &str, weight: u64, body_fill: egui::Color32) {
@@ -879,5 +1017,95 @@ mod tests {
             bottom_radius,
         );
         assert_eq!(sibling_mesh.vertices.len(), 4);
+    }
+
+    #[test]
+    fn selected_and_hover_highlight_rects_stay_strictly_independent() {
+        let vol = VolumeId(0);
+        let mut index = Index::new(
+            Volume {
+                id: vol,
+                mount: "/".into(),
+                uuid: String::new(),
+                name: String::new(),
+            },
+            Metadata::default(),
+        )
+        .unwrap();
+        let id1 = index
+            .insert(EntryId::ROOT, b"a.bin", Metadata::default())
+            .unwrap();
+        let id2 = index
+            .insert(EntryId::ROOT, b"b.bin", Metadata::default())
+            .unwrap();
+        let first = Block {
+            id: id1,
+            rect: egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(50., 50.)),
+            aggregate: false,
+            expanded: false,
+            weight: 100,
+        };
+        let second = Block {
+            id: id2,
+            rect: egui::Rect::from_min_size(egui::pos2(60., 0.), egui::vec2(50., 50.)),
+            aggregate: false,
+            expanded: false,
+            weight: 100,
+        };
+        let blocks = [first, second];
+        let k1 = super::Key {
+            volume: vol,
+            entry: first.id,
+        };
+        let k2 = super::Key {
+            volume: vol,
+            entry: second.id,
+        };
+        let mut model = crate::browser::Model::default();
+        model.selected.select_single_for_test(k1, &index);
+        // Even when `model.hover` points to a block later in `blocks`, `selected` must stay locked on `k1`.
+        model.hover = Some(k2);
+        let h_direct =
+            super::resolve_highlight_rects(&blocks, vol, egui::Vec2::ZERO, &model, Some(second));
+        assert_eq!(h_direct.selected, Some((k1, first.rect)));
+        assert_eq!(h_direct.hover, Some((k2, second.rect)));
+
+        // Cross-panel hover (cursor outside Treemap) drives `hover`, never `selected`.
+        let h_cross = super::resolve_highlight_rects(&blocks, vol, egui::Vec2::ZERO, &model, None);
+        assert_eq!(h_cross.selected, Some((k1, first.rect)));
+        assert_eq!(h_cross.hover, Some((k2, second.rect)));
+    }
+
+    #[test]
+    fn treemap_hover_glides_independently_without_perturbing_selection() {
+        let first = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(50., 50.));
+        let second = egui::Rect::from_min_size(egui::pos2(60., 0.), egui::vec2(50., 50.));
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look::default();
+        ui_kit::tokens::apply(&ctx, look, Palette::new(true, look.accent));
+        let sel_id = egui::Id::new("test-map-sel");
+        let hov_id = egui::Id::new("test-map-hov");
+        ctx.input_mut(|i| i.time = 0.0);
+        assert_eq!(
+            ui_kit::motion::RectTrack::spring(&ctx, sel_id, first, true, super::Spring::Snappy),
+            first
+        );
+        assert_eq!(
+            ui_kit::motion::RectTrack::spring(&ctx, hov_id, first, true, super::Spring::Snappy),
+            first
+        );
+        ctx.input_mut(|i| i.time = 0.04);
+        let _ =
+            ui_kit::motion::RectTrack::spring(&ctx, hov_id, second, true, super::Spring::Snappy);
+        ctx.input_mut(|i| i.time = 0.08);
+        let sel_while_hover_moves =
+            ui_kit::motion::RectTrack::spring(&ctx, sel_id, first, true, super::Spring::Snappy);
+        let mid_hover =
+            ui_kit::motion::RectTrack::spring(&ctx, hov_id, second, true, super::Spring::Snappy);
+        assert_eq!(sel_while_hover_moves, first);
+        assert!(
+            mid_hover.left() > first.left() + 5. && mid_hover.left() < second.left() - 5.,
+            "expected smooth hover glide, got {mid_hover:?}"
+        );
     }
 }
