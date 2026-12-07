@@ -1,5 +1,7 @@
+mod codec;
 mod legacy;
 mod v2;
+mod v3;
 
 use super::{Dir, EntryId as Id, F, Span, Volume, VolumeIndex};
 use std::{
@@ -23,9 +25,6 @@ pub enum SnapshotError {
 
 use SnapshotError::Corrupted;
 type Result<T> = std::result::Result<T, SnapshotError>;
-
-const MAGIC: &[u8; 8] = b"AEFS0001";
-const VERSION: u32 = 2;
 
 #[must_use]
 pub fn cache_path(home: &Path, uuid: &str) -> PathBuf {
@@ -89,7 +88,7 @@ impl VolumeIndex {
     /// # Errors
     /// Propagates encoding and write failures. Durability is a separate phase.
     pub fn encode_snapshot(&self, snapshot: &SnapshotFile) -> Result<()> {
-        v2::encode(self, &snapshot.file)?;
+        v3::encode(self, &snapshot.file)?;
         Ok(())
     }
 
@@ -108,8 +107,11 @@ impl VolumeIndex {
             (b"AEFS0001", 1) | (b"AEFS0002", 2) => {
                 legacy::load_uncompressed(volume, file, &header, version, remaining)
             }
-            (b"AEFS0001", VERSION) => v2::load(volume, file, &header, remaining),
-            (b"AEFS0001" | b"AEFS0002", other) => Err(SnapshotError::VersionMismatch(other)),
+            (b"AEFS0001", 2) => v2::load(volume, file, &header, remaining),
+            (b"AEFS0003", v3::VERSION) => v3::load(volume, file, &header, remaining),
+            (b"AEFS0001" | b"AEFS0002" | b"AEFS0003", other) => {
+                Err(SnapshotError::VersionMismatch(other))
+            }
             _ => Err(Corrupted),
         }
     }

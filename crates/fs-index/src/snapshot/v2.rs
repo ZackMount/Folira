@@ -1,26 +1,18 @@
-use super::{Corrupted, Id, MAGIC, Result, SnapshotError, Span, VERSION, Volume, VolumeIndex};
-use crate::{FxHashMap, Packed};
-use bytemuck::{cast_slice, cast_slice_mut};
-use rayon::prelude::*;
-use std::{
-    fs,
-    io::{self, BufWriter, Read, Write},
-};
+//! Read-only decoder for `AEFS0001` v2 chunked zstd snapshots (introduced in PR #2) so
+//! existing v2 caches auto-upgrade seamlessly to `AEFS0003` v3 on the next checkpoint.
 
-const CHUNK_SIZE: usize = 512 * 1024;
+use super::{
+    Corrupted, Id, Result, SnapshotError, Span, Volume, VolumeIndex,
+    codec::{Cursor, decompress_exact, unpack_wide},
+};
+use bytemuck::cast_slice_mut;
+use rayon::prelude::*;
+use std::{fs, io::Read};
+
 const MIN_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
-const ZSTD_LEVEL: i32 = 1;
 const EXC_RECORD_BYTES: usize = 10;
 const WIDE_RECORD_BYTES: usize = 12;
-
-enum EncodeJob<'a> {
-    Raw(&'a [u8]),
-    Exc(&'a [(Id, Span)]),
-    DeltaU32(&'a [u32]),
-    DeltaU64(&'a [u64]),
-    Spans(&'a [Span]),
-}
 
 enum DecodeJob<'a> {
     Raw(&'a [u8], &'a mut [u8]),
@@ -28,77 +20,6 @@ enum DecodeJob<'a> {
     DeltaU32(&'a [u8], &'a mut [u32]),
     DeltaU64(&'a [u8], &'a mut [u64]),
     Spans(&'a [u8], &'a mut [Span]),
-}
-
-fn push_u32_delta(src: impl Iterator<Item = u32>, out: &mut Vec<u8>) {
-    let mut prev = 0u32;
-    for x in src {
-        out.extend_from_slice(&x.wrapping_sub(prev).to_le_bytes());
-        prev = x;
-    }
-}
-
-fn push_u64_delta(src: &[u64], out: &mut Vec<u8>) {
-    let mut prev = 0u64;
-    for &x in src {
-        out.extend_from_slice(&x.wrapping_sub(prev).to_le_bytes());
-        prev = x;
-    }
-}
-
-fn encode_job(
-    job: &EncodeJob<'_>,
-    compressor: &mut zstd::bulk::Compressor<'_>,
-    scratch: &mut Vec<u8>,
-) -> io::Result<Vec<u8>> {
-    let input: &[u8] = match job {
-        EncodeJob::Raw(bytes) => bytes,
-        EncodeJob::Exc(items) => {
-            scratch.clear();
-            push_u32_delta(items.iter().map(|&(id, _)| id.0), scratch);
-            push_u32_delta(items.iter().map(|&(_, s)| s.offset), scratch);
-            for &(_, s) in *items {
-                scratch.extend_from_slice(&s.len.to_le_bytes());
-            }
-            scratch
-        }
-        EncodeJob::DeltaU32(vals) => {
-            scratch.clear();
-            push_u32_delta(vals.iter().copied(), scratch);
-            scratch
-        }
-        EncodeJob::DeltaU64(vals) => {
-            scratch.clear();
-            push_u64_delta(vals, scratch);
-            scratch
-        }
-        EncodeJob::Spans(spans) => {
-            scratch.clear();
-            push_u32_delta(spans.iter().map(|s| s.offset), scratch);
-            for s in *spans {
-                scratch.extend_from_slice(&s.len.to_le_bytes());
-            }
-            for s in *spans {
-                scratch.extend_from_slice(&s.ext.to_le_bytes());
-            }
-            scratch
-        }
-    };
-    compressor.compress(input)
-}
-
-fn decompress_exact(
-    decompressor: &mut zstd::bulk::Decompressor<'_>,
-    src: &[u8],
-    dst: &mut [u8],
-) -> Result<()> {
-    let written = decompressor
-        .decompress_to_buffer(src, dst)
-        .map_err(|_| Corrupted)?;
-    if written != dst.len() {
-        return Err(Corrupted);
-    }
-    Ok(())
 }
 
 fn decode_job(
@@ -177,28 +98,6 @@ fn decode_job(
     }
 }
 
-struct Cursor<'a> {
-    data: &'a [u8],
-}
-
-impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (head, tail) = self.data.split_at_checked(n).ok_or(Corrupted)?;
-        self.data = tail;
-        Ok(head)
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    fn bytes(&mut self) -> Result<&'a [u8]> {
-        let len = self.u32()? as usize;
-        self.take(len)
-    }
-}
-
 struct Meta {
     lower_len: usize,
     originals_len: usize,
@@ -237,42 +136,6 @@ impl Meta {
         }
         Some(total)
     }
-}
-
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn pack_wides(out: &mut Vec<u8>, wide: &FxHashMap<Id, u64>) {
-    let mut entries: Vec<(u32, u64)> = wide.iter().map(|(&id, &val)| (id.0, val)).collect();
-    entries.sort_unstable_by_key(|&(id, _)| id);
-    for (id, val) in entries {
-        out.extend_from_slice(&id.to_le_bytes());
-        out.extend_from_slice(&val.to_le_bytes());
-    }
-}
-
-fn unpack_wide<const UNIT: u64>(
-    compact: Vec<u32>,
-    count: usize,
-    cursor: &mut Cursor<'_>,
-) -> Result<Packed<UNIT>> {
-    if compact.iter().filter(|&&x| x == u32::MAX).count() != count {
-        return Err(Corrupted);
-    }
-    let mut wide = FxHashMap::with_capacity_and_hasher(count, rustc_hash::FxBuildHasher);
-    for _ in 0..count {
-        let id = Id(cursor.u32()?);
-        let val = cursor.u64()?;
-        if id.i() >= compact.len() || compact[id.i()] != u32::MAX || wide.insert(id, val).is_some()
-        {
-            return Err(Corrupted);
-        }
-    }
-    Ok(Packed { compact, wide })
 }
 
 fn parse_meta<'a>(
@@ -339,176 +202,6 @@ fn parse_meta<'a>(
         return Err(Corrupted);
     }
     Ok((meta, slices))
-}
-
-fn collect_encode_jobs<'a>(
-    index: &'a VolumeIndex,
-    exc: &'a [(Id, Span)],
-    wide_buf: &'a [u8],
-) -> Vec<EncodeJob<'a>> {
-    let c = &index.c;
-    let mut jobs = Vec::new();
-    jobs.extend(index.names.lower.chunks(CHUNK_SIZE).map(EncodeJob::Raw));
-    jobs.extend(index.names.originals.chunks(CHUNK_SIZE).map(EncodeJob::Raw));
-    jobs.extend(
-        exc.chunks(CHUNK_SIZE / EXC_RECORD_BYTES)
-            .map(EncodeJob::Exc),
-    );
-    jobs.extend(
-        cast_slice::<Id, u32>(&c.parent)
-            .chunks(CHUNK_SIZE / 4)
-            .map(EncodeJob::DeltaU32),
-    );
-    jobs.extend(c.span.chunks(CHUNK_SIZE / 8).map(EncodeJob::Spans));
-    jobs.extend(
-        c.flags
-            .chunks(CHUNK_SIZE / 2)
-            .map(|s| EncodeJob::Raw(cast_slice(s))),
-    );
-    jobs.extend(
-        c.logical
-            .compact
-            .chunks(CHUNK_SIZE / 4)
-            .map(|s| EncodeJob::Raw(cast_slice(s))),
-    );
-    jobs.extend(
-        c.allocated
-            .compact
-            .chunks(CHUNK_SIZE / 4)
-            .map(|s| EncodeJob::Raw(cast_slice(s))),
-    );
-    jobs.extend(
-        c.modified
-            .compact
-            .chunks(CHUNK_SIZE / 4)
-            .map(EncodeJob::DeltaU32),
-    );
-    jobs.extend(
-        c.created
-            .compact
-            .chunks(CHUNK_SIZE / 4)
-            .map(EncodeJob::DeltaU32),
-    );
-    jobs.extend(c.inode.chunks(CHUNK_SIZE / 8).map(EncodeJob::DeltaU64));
-    jobs.extend(wide_buf.chunks(CHUNK_SIZE).map(EncodeJob::Raw));
-    jobs
-}
-
-pub(super) fn encode(index: &VolumeIndex, file: &fs::File) -> io::Result<()> {
-    let mut exc = Vec::with_capacity(index.names.exceptions.len());
-    exc.extend(index.names.exceptions.iter().map(|(id, &s)| (id, s)));
-    let total_wides = index.c.logical.wide.len()
-        + index.c.allocated.wide.len()
-        + index.c.modified.wide.len()
-        + index.c.created.wide.len();
-    let mut wide_buf = Vec::with_capacity(total_wides * WIDE_RECORD_BYTES);
-    pack_wides(&mut wide_buf, &index.c.logical.wide);
-    pack_wides(&mut wide_buf, &index.c.allocated.wide);
-    pack_wides(&mut wide_buf, &index.c.modified.wide);
-    pack_wides(&mut wide_buf, &index.c.created.wide);
-
-    let jobs = collect_encode_jobs(index, &exc, &wide_buf);
-    let compressed: Vec<Vec<u8>> = jobs
-        .par_iter()
-        .map_init(
-            || {
-                (
-                    zstd::bulk::Compressor::new(ZSTD_LEVEL),
-                    Vec::with_capacity(CHUNK_SIZE),
-                )
-            },
-            |(comp, scratch), job| {
-                let comp = comp
-                    .as_mut()
-                    .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
-                encode_job(job, comp, scratch)
-            },
-        )
-        .collect::<io::Result<Vec<_>>>()?;
-
-    let mut meta = Vec::with_capacity(1024 + compressed.len() * 4);
-    push_bytes(&mut meta, index.volume.uuid.as_bytes())?;
-    push_bytes(&mut meta, index.volume.mount.as_os_str().as_encoded_bytes())?;
-    meta.extend_from_slice(&(index.names.extensions.len() as u32).to_le_bytes());
-    for ext in &index.names.extensions {
-        push_bytes(&mut meta, ext)?;
-    }
-    meta.extend_from_slice(&(index.names.lower.len() as u64).to_le_bytes());
-    meta.extend_from_slice(&(index.names.originals.len() as u64).to_le_bytes());
-    meta.extend_from_slice(&(exc.len() as u32).to_le_bytes());
-    for count in [
-        index.c.logical.wide.len(),
-        index.c.allocated.wide.len(),
-        index.c.modified.wide.len(),
-        index.c.created.wide.len(),
-    ] {
-        meta.extend_from_slice(&(count as u32).to_le_bytes());
-    }
-    meta.extend_from_slice(&(CHUNK_SIZE as u32).to_le_bytes());
-    meta.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-    for block in &compressed {
-        let len = u32::try_from(block.len()).map_err(io::Error::other)?;
-        meta.extend_from_slice(&len.to_le_bytes());
-    }
-
-    let mut header = [0u8; 64];
-    header[..8].copy_from_slice(MAGIC);
-    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    header[16..24].copy_from_slice(&index.last_fsevent_id.to_le_bytes());
-    header[24..28].copy_from_slice(&(index.slots() as u32).to_le_bytes());
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&header[..32]);
-    hasher.update_rayon(&meta);
-    for block in &compressed {
-        hasher.update_rayon(block);
-    }
-    header[32..64].copy_from_slice(hasher.finalize().as_bytes());
-
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    writer.write_all(&header)?;
-    writer.write_all(&meta)?;
-    for block in &compressed {
-        writer.write_all(block)?;
-    }
-    writer.flush()
-}
-
-pub(super) fn load(
-    volume: Volume,
-    mut file: fs::File,
-    header: &[u8; 64],
-    remaining: u64,
-) -> Result<VolumeIndex> {
-    let payload_len = usize::try_from(remaining).map_err(|_| Corrupted)?;
-    let mut payload = vec![0u8; payload_len];
-    file.read_exact(&mut payload)?;
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&header[..32]);
-    hasher.update_rayon(&payload);
-    if hasher.finalize().as_bytes() != &header[32..64] {
-        return Err(Corrupted);
-    }
-
-    let mut index = VolumeIndex::blank(volume);
-    index.last_fsevent_id = bytemuck::pod_read_unaligned(&header[16..24]);
-    let n = bytemuck::pod_read_unaligned::<u32>(&header[24..28]) as usize;
-    if n == 0 {
-        return Err(Corrupted);
-    }
-
-    let mut cursor = Cursor { data: &payload };
-    let (meta, slices) = parse_meta(&mut cursor, &mut index, n)?;
-    decode_columns(&mut index, &meta, &slices, n)?;
-
-    if !index.live(Id::ROOT) || !index.is_dir(Id::ROOT) || index.parent(Id::ROOT) != Id::NONE {
-        return Err(Corrupted);
-    }
-    index.restore_tree()?;
-    index.recount_names()?;
-    index.trim();
-    Ok(index)
 }
 
 fn decode_columns(index: &mut VolumeIndex, meta: &Meta, slices: &[&[u8]], n: usize) -> Result<()> {
@@ -600,4 +293,41 @@ fn decode_columns(index: &mut VolumeIndex, meta: &Meta, slices: &[&[u8]], n: usi
     index.c.created = unpack_wide(created_c, meta.wide_counts[3], &mut wide_cursor)?;
     index.c.inode = inode;
     Ok(())
+}
+
+pub(super) fn load(
+    volume: Volume,
+    mut file: fs::File,
+    header: &[u8; 64],
+    remaining: u64,
+) -> Result<VolumeIndex> {
+    let payload_len = usize::try_from(remaining).map_err(|_| Corrupted)?;
+    let mut payload = vec![0u8; payload_len];
+    file.read_exact(&mut payload)?;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header[..32]);
+    hasher.update_rayon(&payload);
+    if hasher.finalize().as_bytes() != &header[32..64] {
+        return Err(Corrupted);
+    }
+
+    let mut index = VolumeIndex::blank(volume);
+    index.last_fsevent_id = bytemuck::pod_read_unaligned(&header[16..24]);
+    let n = bytemuck::pod_read_unaligned::<u32>(&header[24..28]) as usize;
+    if n == 0 {
+        return Err(Corrupted);
+    }
+
+    let mut cursor = Cursor { data: &payload };
+    let (meta, slices) = parse_meta(&mut cursor, &mut index, n)?;
+    decode_columns(&mut index, &meta, &slices, n)?;
+
+    if !index.live(Id::ROOT) || !index.is_dir(Id::ROOT) || index.parent(Id::ROOT) != Id::NONE {
+        return Err(Corrupted);
+    }
+    index.restore_tree()?;
+    index.recount_names()?;
+    index.trim();
+    Ok(index)
 }

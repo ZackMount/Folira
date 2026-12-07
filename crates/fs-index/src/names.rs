@@ -47,9 +47,6 @@ pub(super) struct Originals {
     count: usize,
 }
 impl Originals {
-    pub fn len(&self) -> usize {
-        self.count
-    }
     fn get(&self, id: EntryId) -> Option<&Span> {
         let page = *self.pages.get(id.i() / PAGE)?;
         let bit = 1 << (id.i() % PAGE);
@@ -160,7 +157,7 @@ pub(super) struct Names {
     pub(super) dead_lower: usize,
     dead_originals: usize,
 }
-fn fold_into(bytes: &[u8], target: &mut Vec<u8>) {
+pub(super) fn fold_into(bytes: &[u8], target: &mut Vec<u8>) {
     target.clear();
     if bytes.is_ascii() {
         target.extend_from_slice(bytes);

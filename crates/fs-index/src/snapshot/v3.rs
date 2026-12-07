@@ -1,0 +1,407 @@
+//! Ultra-compact parallel chunked `AEFS0003` v3 snapshot container.
+//!
+//! Eliminates redundant on-disk columns (`names.lower`, `names.originals`/`exceptions` duplicates,
+//! `span.offset`, `span.ext`, directory rollup sizes, and dead tombstone bytes), applies APFS
+//! correlation predictors (`allocated` 4 KiB block residual and `created - modified` delta) plus
+//! `ZigZag` Delta + Byte-Shuffle transforms before parallel 1 MiB `zstd` compression.
+
+use super::{
+    Corrupted, Id, Result, SnapshotError, Volume, VolumeIndex,
+    codec::{
+        Cursor, DecodeJob, EncodeJob, collect_live_names, decode_job, encode_job,
+        predict_allocated, rebuild_names, unpack_wide,
+    },
+};
+use crate::{F, FxHashMap};
+use bytemuck::cast_slice;
+use rayon::prelude::*;
+use std::{
+    fs,
+    io::{self, BufWriter, Read, Write},
+};
+
+pub(super) const MAGIC: &[u8; 8] = b"AEFS0003";
+pub(super) const VERSION: u32 = 3;
+
+const CHUNK_SIZE: usize = 1024 * 1024;
+const MIN_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+const ZSTD_LEVEL: i32 = 4;
+const WIDE_RECORD_BYTES: usize = 12;
+
+struct Meta {
+    raw_names_len: usize,
+    wide_counts: [usize; 4],
+    chunk_size: usize,
+}
+
+impl Meta {
+    fn expected_blocks(&self, n: usize) -> Option<usize> {
+        let c = self.chunk_size;
+        let total_wide = self
+            .wide_counts
+            .iter()
+            .try_fold(0usize, |acc, &w| acc.checked_add(w))?;
+        let wide_bytes = total_wide.checked_mul(WIDE_RECORD_BYTES)?;
+        let u16_blocks = n.div_ceil(c / 2);
+        let u32_blocks = n.div_ceil(c / 4);
+        let u64_blocks = n.div_ceil(c / 8);
+        let mut total = 0usize;
+        for count in [
+            self.raw_names_len.div_ceil(c),
+            u16_blocks,
+            u32_blocks,
+            u16_blocks,
+            u32_blocks,
+            u32_blocks,
+            u32_blocks,
+            u32_blocks,
+            u64_blocks,
+            wide_bytes.div_ceil(c),
+        ] {
+            total = total.checked_add(count)?;
+        }
+        Some(total)
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn pack_wides(out: &mut Vec<u8>, wide: &FxHashMap<Id, u64>, flags: &[u16], skip_mask: u16) -> u32 {
+    let mut entries: Vec<(u32, u64)> = wide
+        .iter()
+        .filter(|&(&id, _)| flags[id.i()] & skip_mask == 0)
+        .map(|(&id, &val)| (id.0, val))
+        .collect();
+    entries.sort_unstable_by_key(|&(id, _)| id);
+    let count = entries.len() as u32;
+    for (id, val) in entries {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    count
+}
+
+fn collect_encode_jobs<'a>(
+    index: &'a VolumeIndex,
+    raw_names: &'a [u8],
+    name_lens: &'a [u16],
+    wide_buf: &'a [u8],
+) -> Vec<EncodeJob<'a>> {
+    let c = &index.c;
+    let flags = &c.flags;
+    let u32_step = CHUNK_SIZE / 4;
+    let u64_step = CHUNK_SIZE / 8;
+    let mut jobs = Vec::new();
+    jobs.extend(raw_names.chunks(CHUNK_SIZE).map(EncodeJob::Raw));
+    jobs.extend(name_lens.chunks(CHUNK_SIZE / 2).map(EncodeJob::ShuffledU16));
+    jobs.extend(
+        cast_slice::<Id, u32>(&c.parent)
+            .chunks(u32_step)
+            .zip(flags.chunks(u32_step))
+            .map(|(p, f)| EncodeJob::DeltaU32(p, f)),
+    );
+    jobs.extend(flags.chunks(CHUNK_SIZE / 2).map(EncodeJob::ShuffledU16));
+    jobs.extend(
+        c.logical
+            .compact
+            .chunks(u32_step)
+            .zip(flags.chunks(u32_step))
+            .map(|(l, f)| EncodeJob::LogicalU32(l, f)),
+    );
+    jobs.extend(
+        c.allocated
+            .compact
+            .chunks(u32_step)
+            .zip(c.logical.compact.chunks(u32_step))
+            .zip(flags.chunks(u32_step))
+            .map(|((a, l), f)| EncodeJob::AllocResidualU32(a, l, f)),
+    );
+    jobs.extend(
+        c.modified
+            .compact
+            .chunks(u32_step)
+            .zip(flags.chunks(u32_step))
+            .map(|(m, f)| EncodeJob::DeltaU32(m, f)),
+    );
+    jobs.extend(
+        c.created
+            .compact
+            .chunks(u32_step)
+            .zip(c.modified.compact.chunks(u32_step))
+            .zip(flags.chunks(u32_step))
+            .map(|((cr, m), f)| EncodeJob::CreatedDiffU32(cr, m, f)),
+    );
+    jobs.extend(
+        c.inode
+            .chunks(u64_step)
+            .zip(flags.chunks(u64_step))
+            .map(|(ino, f)| EncodeJob::DeltaU64(ino, f)),
+    );
+    jobs.extend(wide_buf.chunks(CHUNK_SIZE).map(EncodeJob::Raw));
+    jobs
+}
+
+pub(super) fn encode(index: &VolumeIndex, file: &fs::File) -> io::Result<()> {
+    let (raw_names, name_lens) = collect_live_names(index)?;
+    let flags = &index.c.flags;
+    let dir_or_tomb = F::IS_DIR.bits() | F::TOMBSTONE.bits();
+    let tomb = F::TOMBSTONE.bits();
+    let mut wide_buf = Vec::new();
+    let wide_counts = [
+        pack_wides(&mut wide_buf, &index.c.logical.wide, flags, dir_or_tomb),
+        pack_wides(&mut wide_buf, &index.c.allocated.wide, flags, dir_or_tomb),
+        pack_wides(&mut wide_buf, &index.c.modified.wide, flags, tomb),
+        pack_wides(&mut wide_buf, &index.c.created.wide, flags, tomb),
+    ];
+
+    let jobs = collect_encode_jobs(index, &raw_names, &name_lens, &wide_buf);
+    let compressed: Vec<Vec<u8>> = jobs
+        .par_iter()
+        .map_init(
+            || {
+                (
+                    zstd::bulk::Compressor::new(ZSTD_LEVEL),
+                    Vec::with_capacity(CHUNK_SIZE),
+                )
+            },
+            |(comp, scratch), job| {
+                let comp = comp
+                    .as_mut()
+                    .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                encode_job(job, comp, scratch)
+            },
+        )
+        .collect::<io::Result<Vec<_>>>()?;
+
+    let mut meta = Vec::with_capacity(1024 + compressed.len() * 4);
+    push_bytes(&mut meta, index.volume.uuid.as_bytes())?;
+    push_bytes(&mut meta, index.volume.mount.as_os_str().as_encoded_bytes())?;
+    meta.extend_from_slice(&(index.names.extensions.len() as u32).to_le_bytes());
+    for ext in &index.names.extensions {
+        push_bytes(&mut meta, ext)?;
+    }
+    meta.extend_from_slice(&(raw_names.len() as u64).to_le_bytes());
+    for count in wide_counts {
+        meta.extend_from_slice(&count.to_le_bytes());
+    }
+    meta.extend_from_slice(&(CHUNK_SIZE as u32).to_le_bytes());
+    meta.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    for block in &compressed {
+        let len = u32::try_from(block.len()).map_err(io::Error::other)?;
+        meta.extend_from_slice(&len.to_le_bytes());
+    }
+
+    let mut header = [0u8; 64];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    header[16..24].copy_from_slice(&index.last_fsevent_id.to_le_bytes());
+    header[24..28].copy_from_slice(&(index.slots() as u32).to_le_bytes());
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header[..32]);
+    hasher.update_rayon(&meta);
+    for block in &compressed {
+        hasher.update_rayon(block);
+    }
+    header[32..64].copy_from_slice(hasher.finalize().as_bytes());
+
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    writer.write_all(&header)?;
+    writer.write_all(&meta)?;
+    for block in &compressed {
+        writer.write_all(block)?;
+    }
+    writer.flush()
+}
+
+fn parse_meta<'a>(
+    cursor: &mut Cursor<'a>,
+    index: &mut VolumeIndex,
+    n: usize,
+) -> Result<(Meta, Vec<&'a [u8]>)> {
+    if cursor.bytes()? != index.volume.uuid.as_bytes()
+        || cursor.bytes()? != index.volume.mount.as_os_str().as_encoded_bytes()
+    {
+        return Err(SnapshotError::WrongVolume);
+    }
+    let ext_count = cursor.u32()? as usize;
+    if !(1..=65536).contains(&ext_count) {
+        return Err(Corrupted);
+    }
+    index.init_names()?;
+    for i in 0..ext_count {
+        let key = cursor.bytes()?;
+        if usize::from(index.names.intern(key)?) != i {
+            return Err(Corrupted);
+        }
+    }
+    let raw_names_len = usize::try_from(cursor.u64()?).map_err(|_| Corrupted)?;
+    if u32::try_from(raw_names_len).is_err() {
+        return Err(Corrupted);
+    }
+    let mut wide_counts = [0usize; 4];
+    for slot in &mut wide_counts {
+        let count = cursor.u32()? as usize;
+        if count > n {
+            return Err(Corrupted);
+        }
+        *slot = count;
+    }
+    let chunk_size = cursor.u32()? as usize;
+    if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) || !chunk_size.is_multiple_of(8) {
+        return Err(Corrupted);
+    }
+    let meta = Meta {
+        raw_names_len,
+        wide_counts,
+        chunk_size,
+    };
+    let block_count = cursor.u32()? as usize;
+    if meta.expected_blocks(n) != Some(block_count) {
+        return Err(Corrupted);
+    }
+    let table_bytes = block_count.checked_mul(4).ok_or(Corrupted)?;
+    let table = cursor.take(table_bytes)?;
+    let mut slices = Vec::with_capacity(block_count);
+    for &entry in table.as_chunks::<4>().0 {
+        let size = u32::from_le_bytes(entry) as usize;
+        slices.push(cursor.take(size)?);
+    }
+    if !cursor.data.is_empty() {
+        return Err(Corrupted);
+    }
+    Ok((meta, slices))
+}
+
+fn decode_columns(index: &mut VolumeIndex, meta: &Meta, slices: &[&[u8]], n: usize) -> Result<()> {
+    let chunk = meta.chunk_size;
+    let mut raw_names = vec![0u8; meta.raw_names_len];
+    let mut name_lens = vec![0u16; n];
+    let total_wides: usize = meta.wide_counts.iter().sum();
+    let mut wide_buf = vec![0u8; total_wides * WIDE_RECORD_BYTES];
+
+    let mut parent = vec![0u32; n];
+    let mut flags = vec![0u16; n];
+    let mut logical_c = vec![0u32; n];
+    let mut alloc_res = vec![0u32; n];
+    let mut modified_c = vec![0u32; n];
+    let mut created_diff = vec![0u32; n];
+    let mut inode = vec![0u64; n];
+
+    let mut jobs = Vec::with_capacity(slices.len());
+    let mut si = slices.iter().copied();
+    let mut next = || si.next().expect("validated block count");
+    for dst in raw_names.chunks_mut(chunk) {
+        jobs.push(DecodeJob::Raw(next(), dst));
+    }
+    for dst in name_lens.chunks_mut(chunk / 2) {
+        jobs.push(DecodeJob::ShuffledU16(next(), dst));
+    }
+    for dst in parent.chunks_mut(chunk / 4) {
+        jobs.push(DecodeJob::DeltaU32(next(), dst));
+    }
+    for dst in flags.chunks_mut(chunk / 2) {
+        jobs.push(DecodeJob::ShuffledU16(next(), dst));
+    }
+    for dst in logical_c.chunks_mut(chunk / 4) {
+        jobs.push(DecodeJob::ShuffledU32(next(), dst));
+    }
+    for dst in alloc_res.chunks_mut(chunk / 4) {
+        jobs.push(DecodeJob::ZigZagU32(next(), dst));
+    }
+    for dst in modified_c.chunks_mut(chunk / 4) {
+        jobs.push(DecodeJob::DeltaU32(next(), dst));
+    }
+    for dst in created_diff.chunks_mut(chunk / 4) {
+        jobs.push(DecodeJob::ZigZagU32(next(), dst));
+    }
+    for dst in inode.chunks_mut(chunk / 8) {
+        jobs.push(DecodeJob::DeltaU64(next(), dst));
+    }
+    for dst in wide_buf.chunks_mut(chunk) {
+        jobs.push(DecodeJob::Raw(next(), dst));
+    }
+
+    jobs.into_par_iter().try_for_each_init(
+        || (zstd::bulk::Decompressor::new(), Vec::with_capacity(chunk)),
+        |(decomp, scratch), job| {
+            let decomp = decomp.as_mut().map_err(|_| Corrupted)?;
+            decode_job(job, decomp, scratch)
+        },
+    )?;
+
+    let tomb = F::TOMBSTONE.bits();
+    let mut parent_ids = Vec::with_capacity(n);
+    let mut allocated_c = Vec::with_capacity(n);
+    let mut created_c = Vec::with_capacity(n);
+    for i in 0..n {
+        let f = flags[i];
+        if f & tomb != 0 {
+            parent_ids.push(Id::NONE);
+            logical_c[i] = 0;
+            allocated_c.push(0);
+            modified_c[i] = 0;
+            created_c.push(0);
+            inode[i] = 0;
+        } else {
+            parent_ids.push(Id(parent[i]));
+            allocated_c.push(alloc_res[i].wrapping_add(predict_allocated(logical_c[i], f)));
+            created_c.push(modified_c[i].wrapping_add(created_diff[i]));
+        }
+    }
+
+    rebuild_names(index, &raw_names, &name_lens, &flags)?;
+
+    let mut wide_cursor = Cursor { data: &wide_buf };
+    index.c.parent = parent_ids;
+    index.c.flags = flags;
+    index.c.logical = unpack_wide(logical_c, meta.wide_counts[0], &mut wide_cursor)?;
+    index.c.allocated = unpack_wide(allocated_c, meta.wide_counts[1], &mut wide_cursor)?;
+    index.c.modified = unpack_wide(modified_c, meta.wide_counts[2], &mut wide_cursor)?;
+    index.c.created = unpack_wide(created_c, meta.wide_counts[3], &mut wide_cursor)?;
+    index.c.inode = inode;
+    Ok(())
+}
+
+pub(super) fn load(
+    volume: Volume,
+    mut file: fs::File,
+    header: &[u8; 64],
+    remaining: u64,
+) -> Result<VolumeIndex> {
+    let payload_len = usize::try_from(remaining).map_err(|_| Corrupted)?;
+    let mut payload = vec![0u8; payload_len];
+    file.read_exact(&mut payload)?;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header[..32]);
+    hasher.update_rayon(&payload);
+    if hasher.finalize().as_bytes() != &header[32..64] {
+        return Err(Corrupted);
+    }
+
+    let mut index = VolumeIndex::blank(volume);
+    index.last_fsevent_id = bytemuck::pod_read_unaligned(&header[16..24]);
+    let n = bytemuck::pod_read_unaligned::<u32>(&header[24..28]) as usize;
+    if n == 0 {
+        return Err(Corrupted);
+    }
+
+    let mut cursor = Cursor { data: &payload };
+    let (meta, slices) = parse_meta(&mut cursor, &mut index, n)?;
+    decode_columns(&mut index, &meta, &slices, n)?;
+
+    if !index.live(Id::ROOT) || !index.is_dir(Id::ROOT) || index.parent(Id::ROOT) != Id::NONE {
+        return Err(Corrupted);
+    }
+    index.restore_tree()?;
+    index.recount_names()?;
+    index.trim();
+    Ok(index)
+}
