@@ -160,6 +160,29 @@ impl Glob {
         match_atoms(&self.atoms, text, self.path_mode)
     }
 
+    /// Returns the longest contiguous literal substring that must appear in any matching path.
+    /// Excludes a `/` immediately after `**` because `**/` may match zero leading directories.
+    #[must_use]
+    pub(crate) fn required_literal(&self) -> Option<Vec<u8>> {
+        let mut best = String::new();
+        let mut current = String::new();
+        for (i, atom) in self.atoms.iter().enumerate() {
+            let optional_slash =
+                *atom == Atom::Literal('/') && i > 0 && self.atoms[i - 1] == Atom::DoubleStar;
+            if let Atom::Literal(c) = *atom
+                && !optional_slash
+            {
+                current.push(c);
+                if current.len() > best.len() {
+                    best.clone_from(&current);
+                }
+            } else {
+                current.clear();
+            }
+        }
+        (best.len() >= 2).then(|| best.into_bytes())
+    }
+
     /// Build an anchored regex that captures only literal segments (never `*`/`?`/`[...]` wildcards)
     /// so `*.png` highlights only `.png` and `weed_*_4k.png` highlights `weed_` and `_4k.png`.
     pub(crate) fn highlight_regex(
