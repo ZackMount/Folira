@@ -172,7 +172,9 @@ fn term(key: &str, value: &str) -> Result<Expr, String> {
             "file" => Ok(Expr::Dir(false)),
             "folder" => Ok(Expr::Dir(true)),
             "dataless" => Ok(Expr::Dataless),
-            _ => Err("missing value".into()),
+            "ext" | "size" | "alloc" | "dm" | "depth" | "dup" | "regex" | "ww" | "case"
+            | "path" | "parent" => Err("missing value".into()),
+            _ => Err(format!("unknown or invalid modifier {key}")),
         };
     }
     match k {
@@ -261,7 +263,7 @@ fn range(f: Field, s: &str) -> Option<(i128, i128)> {
     }
     value(s)
 }
-fn size(s: &str) -> Option<u64> {
+pub(crate) fn size(s: &str) -> Option<u64> {
     if s == "empty" {
         return Some(0);
     }
@@ -276,7 +278,7 @@ fn size(s: &str) -> Option<u64> {
     };
     s[..i].parse::<u64>().ok()?.checked_mul(1024u64.pow(power))
 }
-fn dates(s: &str) -> Option<(i128, i128)> {
+pub(crate) fn dates(s: &str) -> Option<(i128, i128)> {
     let today = Local::now().date_naive();
     let jan = |y| NaiveDate::from_ymd_opt(y, 1, 1);
     let (a, b) = match s {

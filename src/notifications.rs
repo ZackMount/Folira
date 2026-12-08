@@ -1,4 +1,4 @@
-use crate::{browser::grouped, i18n::Strings};
+use crate::{browser::grouped, engine::VolumeFailure, i18n::Strings};
 use egui::{Align, Context, Id, Layout};
 use std::collections::VecDeque;
 use ui_kit::{
@@ -15,6 +15,12 @@ pub struct ScanActivity {
     pub scanned: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeAction {
+    OpenUpdate,
+    RevealLog,
+}
+
 pub enum Message {
     Indexed(usize),
     AccessGranted,
@@ -25,10 +31,27 @@ pub enum Message {
     LayoutsImported(usize),
     ColorsExported,
     ColorsImported,
-    UpdateAvailable { version: String },
+    UpdateAvailable {
+        version: String,
+    },
     Saved,
+    Cut(usize),
+    Pasted {
+        count: usize,
+        moved: bool,
+    },
+    Excluded(usize),
+    Restored(usize),
+    DeletedPermanently(usize),
     Reset,
-    Error(String),
+    VolumeFailed {
+        volume: String,
+        failure: VolumeFailure,
+    },
+    Error {
+        summary: String,
+        has_log: bool,
+    },
 }
 impl Message {
     fn text(&self, s: &Strings) -> String {
@@ -46,13 +69,35 @@ impl Message {
             Self::AccessDenied => s.fda_denied_notice.into(),
             Self::Cancelled => s.auth_cancelled.into(),
             Self::Saved => s.saved.into(),
+            Self::Cut(n) => format!("{} · {} {}", s.cut_ready, grouped(*n), s.items),
+            Self::Pasted { count, moved } => {
+                let verb = if *moved {
+                    s.pasted_moved
+                } else {
+                    s.pasted_copied
+                };
+                format!("{verb} · {} {}", grouped(*count), s.items)
+            }
+            Self::Excluded(n) => format!("{} · {} {}", s.excluded_added, grouped(*n), s.items),
+            Self::Restored(n) => format!("{} · {} {}", s.restored_notice, grouped(*n), s.items),
+            Self::DeletedPermanently(n) => format!(
+                "{} · {} {}",
+                s.deleted_permanently_notice,
+                grouped(*n),
+                s.items
+            ),
             Self::Reset => s.reset_done.into(),
-            Self::Error(e) => format!("{} · {e}", s.error),
+            Self::VolumeFailed { volume, failure } => format!(
+                "{volume} · {} — {}",
+                failure.title(s),
+                failure.description(s)
+            ),
+            Self::Error { summary, .. } => format!("{} · {summary}", s.error),
         }
     }
     fn tone(&self) -> Tone {
         match self {
-            Self::Error(_) => Tone::Danger,
+            Self::Error { .. } | Self::VolumeFailed { .. } => Tone::Danger,
             Self::AccessDenied | Self::Cancelled => Tone::Warning,
             Self::UpdateAvailable { .. } => Tone::Info,
             _ => Tone::Success,
@@ -60,20 +105,33 @@ impl Message {
     }
     fn icon(&self) -> c::Icon {
         match self {
-            Self::Error(_) | Self::AccessDenied | Self::Cancelled => c::Icon::Info,
+            Self::VolumeFailed { .. } | Self::Error { .. } => c::Icon::AlertTriangle,
+            Self::AccessDenied | Self::Cancelled => c::Icon::Info,
             Self::AccessGranted => c::Icon::Shield,
             Self::UpdateAvailable { .. } => c::Icon::Refresh,
             _ => c::Icon::Check,
         }
     }
-    fn action<'a>(&self, s: &'a Strings) -> Option<&'a str> {
+    pub fn action_kind(&self) -> Option<NoticeAction> {
         match self {
-            Self::UpdateAvailable { .. } => Some(s.update_view_details),
+            Self::UpdateAvailable { .. } => Some(NoticeAction::OpenUpdate),
+            Self::VolumeFailed { .. } | Self::Error { has_log: true, .. } => {
+                Some(NoticeAction::RevealLog)
+            }
             _ => None,
         }
     }
+    fn action<'a>(&self, s: &'a Strings) -> Option<&'a str> {
+        match self.action_kind()? {
+            NoticeAction::OpenUpdate => Some(s.update_view_details),
+            NoticeAction::RevealLog => Some(s.view_log),
+        }
+    }
     fn sticky(&self) -> bool {
-        matches!(self, Self::Error(_) | Self::UpdateAvailable { .. })
+        matches!(
+            self,
+            Self::Error { .. } | Self::VolumeFailed { .. } | Self::UpdateAvailable { .. }
+        )
     }
 }
 struct Notice {
@@ -103,14 +161,30 @@ fn scan_card(ui: &mut egui::Ui, s: &Strings, activity: &ScanActivity, dismiss: b
         Space::MD,
         |ui| {
             ui.set_width(ui.available_width());
-            let row_h = ui_kit::tokens::BUTTON;
+            let row_h = (ui_kit::text::line_height(ui.ctx(), ui_kit::tokens::TextRole::Body, true)
+                .ceil()
+                + 6.)
+                .max(ui_kit::tokens::BUTTON);
+            let title = format!("{} · {}", s.indexing_title, activity.volume);
             let closed = ui
                 .allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), row_h),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         c::glyph(ui, c::Icon::HardDrive, p.accent[0]);
-                        c::strong(ui, format!("{} · {}", s.indexing_title, activity.volume));
+                        let close_w = if dismiss {
+                            ui_kit::tokens::BUTTON + ui.spacing().item_spacing.x
+                        } else {
+                            0.
+                        };
+                        let label_w = (ui.available_width() - close_w).max(40.);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(label_w, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                c::truncate_label(ui, &title, p.text);
+                            },
+                        );
                         if dismiss {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 c::icon_button(ui, c::Icon::Close, s.dismiss, false).clicked()
@@ -133,7 +207,7 @@ fn scan_card(ui: &mut egui::Ui, s: &Strings, activity: &ScanActivity, dismiss: b
     )
     .inner
 }
-fn toast_card(ui: &mut egui::Ui, s: &Strings, n: &Notice) -> (bool, bool) {
+fn toast_card(ui: &mut egui::Ui, s: &Strings, n: &Notice) -> (bool, Option<NoticeAction>) {
     let text = n.message.text(s);
     let action = n.message.action(s);
     let out = c::notice_card(
@@ -150,9 +224,18 @@ fn toast_card(ui: &mut egui::Ui, s: &Strings, n: &Notice) -> (bool, bool) {
             divider: false,
         },
     );
-    (out.dismissed || out.action_clicked, out.action_clicked)
+    let triggered = out
+        .action_clicked
+        .then(|| n.message.action_kind())
+        .flatten();
+    (out.dismissed || out.action_clicked, triggered)
 }
-fn drawer_card(ui: &mut egui::Ui, s: &Strings, n: &Notice, divider: bool) -> (bool, bool) {
+fn drawer_card(
+    ui: &mut egui::Ui,
+    s: &Strings,
+    n: &Notice,
+    divider: bool,
+) -> (bool, Option<NoticeAction>) {
     let text = n.message.text(s);
     let action = n.message.action(s);
     let out = c::notice_card(
@@ -169,7 +252,11 @@ fn drawer_card(ui: &mut egui::Ui, s: &Strings, n: &Notice, divider: bool) -> (bo
             divider,
         },
     );
-    (out.dismissed, out.action_clicked)
+    let triggered = out
+        .action_clicked
+        .then(|| n.message.action_kind())
+        .flatten();
+    (out.dismissed, triggered)
 }
 impl Notices {
     pub fn push(&mut self, ctx: &Context, message: Message) {
@@ -203,11 +290,16 @@ impl Notices {
         self.was_scanning = scan.is_some();
         finished
     }
-    pub fn toasts(&mut self, ctx: &Context, s: &Strings, scan: Option<&ScanActivity>) -> bool {
+    pub fn toasts(
+        &mut self,
+        ctx: &Context,
+        s: &Strings,
+        scan: Option<&ScanActivity>,
+    ) -> Option<NoticeAction> {
         let _ = self.track_scan(scan);
         let live_visible = scan.is_some() && !self.scan_dismissed;
         let snapshot = scan.or(self.last_scan.as_ref()).cloned();
-        let mut open_update = false;
+        let mut triggered_action = None;
         let dismissed = self.stack.show_live(
             ctx,
             live_visible,
@@ -219,29 +311,27 @@ impl Notices {
             },
             |ui, id| {
                 ui.set_width(316.);
-                let (close, triggered) = toast_card(
-                    ui,
-                    s,
-                    self.history
-                        .iter()
-                        .find(|n| n.id == id)
-                        .expect("recent toast"),
-                );
-                open_update |= triggered;
+                let Some(notice) = self.history.iter().find(|n| n.id == id) else {
+                    return true;
+                };
+                let (close, triggered) = toast_card(ui, s, notice);
+                if triggered.is_some() {
+                    triggered_action = triggered;
+                }
                 close
             },
         );
         if dismissed {
             self.scan_dismissed = true;
         }
-        open_update
+        triggered_action
     }
     pub fn drawer(
         &mut self,
         ui: &mut egui::Ui,
         s: &Strings,
         scan: Option<&ScanActivity>,
-    ) -> (bool, bool) {
+    ) -> (bool, Option<NoticeAction>) {
         self.unread = 0;
         self.stack.dismiss(ui.ctx());
         let width = 360.;
@@ -249,7 +339,7 @@ impl Notices {
         let height = (ui.ctx().content_rect().height() - 104.).max(240.);
         ui.set_min_height(height);
         let mut clear = false;
-        let mut open_update = false;
+        let mut triggered_action = None;
         if let Some(activity) = scan {
             c::small(ui, s.active_tasks);
             scan_card(ui, s, activity, false);
@@ -289,7 +379,9 @@ impl Notices {
                             if dismissed {
                                 remove_id = Some(n.id);
                             }
-                            open_update |= triggered;
+                            if triggered.is_some() {
+                                triggered_action = triggered;
+                            }
                         });
                     }
                 });
@@ -297,7 +389,7 @@ impl Notices {
                 self.history.retain(|n| n.id != id);
             }
         }
-        (clear, open_update)
+        (clear, triggered_action)
     }
 }
 #[cfg(test)]
@@ -344,6 +436,57 @@ mod tests {
             let first = notices.history.front().expect("available notice");
             assert!(first.message.action(s).is_some());
             assert_ne!(first.message.text(s), "");
+        }
+    }
+    #[test]
+    fn volume_failed_message_is_localized_without_raw_os_error() {
+        let ctx = egui::Context::default();
+        let mut notices = super::Notices::default();
+        let raw = anyhow::Error::new(std::io::Error::from_raw_os_error(22));
+        let failure = crate::engine::VolumeFailure::from_error(&raw);
+        let msg = super::Message::VolumeFailed {
+            volume: "esd2iso.BF302DE0".into(),
+            failure,
+        };
+        assert!(msg.sticky());
+        notices.push(&ctx, msg);
+        let item = notices.history.front().expect("volume error notice");
+        for locale in crate::i18n::Locale::ALL {
+            let s = locale.strings();
+            let rendered = item.message.text(s);
+            assert!(rendered.contains("esd2iso.BF302DE0"));
+            assert!(rendered.contains(s.vol_err_unsupported));
+            assert!(rendered.contains(s.vol_err_unsupported_desc));
+            assert!(!rendered.contains("os error 22"), "{rendered}");
+            assert_eq!(
+                item.message.action_kind(),
+                Some(super::NoticeAction::RevealLog)
+            );
+            assert_eq!(item.message.action(s), Some(s.view_log));
+        }
+    }
+
+    #[test]
+    fn error_notice_exposes_reveal_log_action_in_all_locales() {
+        let ctx = egui::Context::default();
+        let mut notices = super::Notices::default();
+        notices.push(
+            &ctx,
+            super::Message::Error {
+                summary: "localized summary".into(),
+                has_log: true,
+            },
+        );
+        let item = notices.history.front().expect("error notice");
+        assert!(item.message.sticky());
+        assert_eq!(
+            item.message.action_kind(),
+            Some(super::NoticeAction::RevealLog)
+        );
+        for locale in crate::i18n::Locale::ALL {
+            let s = locale.strings();
+            assert_eq!(item.message.action(s), Some(s.view_log));
+            assert!(item.message.text(s).contains("localized summary"));
         }
     }
 }

@@ -1,3 +1,5 @@
+mod treemap;
+
 use super::nav::PrefsNav;
 use super::{ColorAction, Edit, Settings};
 use crate::i18n::Strings;
@@ -98,24 +100,17 @@ impl Settings {
                 self.active_color_preset = None;
                 self.colors = theme::ColorScheme::default();
             }
-        } else if !self.colors.is_empty() {
-            // Migrate legacy pre-profile overrides into a named custom preset so built-in
-            // presets remain strictly pristine.
-            let name = self.next_custom_color_name();
-            self.custom_colors.push(theme::SavedColorPreset {
-                name,
-                accent: self.look.accent,
-                colors: self.colors.clone(),
-            });
-            self.active_color_preset = Some(self.custom_colors.len() - 1);
+        } else {
+            self.colors = theme::ColorScheme::default();
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ActiveSlot {
+pub(super) enum ActiveSlot {
     Theme(ThemeColorSlot),
     Treemap(TreemapCategory),
+    CustomTreemap(usize),
 }
 
 #[derive(Default)]
@@ -153,7 +148,7 @@ impl ColorEditor {
         ui.add_space(Space::MD);
         self.theme_section(ui, state, dark, resolved, s, nav);
         ui.add_space(Space::MD);
-        self.treemap_section(ui, state, resolved, s, nav);
+        treemap::show(&mut self.active, ui, state, resolved, s, nav);
     }
 
     fn toolbar(
@@ -226,8 +221,11 @@ impl ColorEditor {
                 let is_open = self.active == Some(target);
                 let current = resolved.theme_slot(slot);
                 let is_custom = slot.get(state.colors.theme(dark)).is_some();
+                let row_h =
+                    (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Body, false).ceil() + 8.)
+                        .max(28.);
                 ui.horizontal(|ui| {
-                    ui.set_min_height(28.);
+                    ui.set_min_height(row_h);
                     c::label(ui, theme_slot_label(slot, s));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = Space::XS;
@@ -246,7 +244,7 @@ impl ColorEditor {
                         }
                     });
                 });
-                if is_open {
+                c::animated_reveal(ui, ("theme-drawer", slot), is_open, |ui| {
                     match c::color_picker_inline_with_nav(
                         ui,
                         ("theme-pick", slot),
@@ -254,6 +252,9 @@ impl ColorEditor {
                         s.reset_single_color,
                         is_custom,
                         &mut |ui, res, is_text| {
+                            if !is_open {
+                                return false;
+                            }
                             if is_text {
                                 nav.text_slot(ui, res, Radius::CONTROL);
                                 false
@@ -274,78 +275,9 @@ impl ColorEditor {
                         }
                         c::ColorEdit::None => {}
                     }
-                }
-            }
-        });
-    }
-
-    fn treemap_section(
-        &mut self,
-        ui: &mut Ui,
-        state: &mut Settings,
-        resolved: Palette,
-        s: &Strings,
-        nav: &mut PrefsNav,
-    ) {
-        c::strong(ui, s.treemap_color_table);
-        ui.add_space(Space::XS);
-        c::palette_strip(ui, &resolved.treemap.as_array());
-        ui.add_space(Space::SM);
-        c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = Space::XS;
-            for cat in TreemapCategory::ALL {
-                let target = ActiveSlot::Treemap(cat);
-                let is_open = self.active == Some(target);
-                let current = resolved.treemap.get(cat);
-                let is_custom = state.colors.treemap.get(cat).is_some();
-                ui.horizontal(|ui| {
-                    ui.set_min_height(28.);
-                    c::label(ui, treemap_cat_label(cat, s));
-                    c::caption(ui, cat.sample_exts(), true);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = Space::XS;
-                        if is_custom {
-                            let reset =
-                                c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false);
-                            if nav.click_res(ui, &reset, Radius::CONTROL) {
-                                state.edit_active_colors(|colors| colors.treemap.set(cat, None));
-                            }
-                        }
-                        let sw = c::color_swatch_button(ui, ("tm-sw", cat), current, is_open);
-                        if nav.click_res(ui, &sw, Radius::CONTROL) {
-                            self.active = (!is_open).then_some(target);
-                        }
-                    });
                 });
-                if is_open {
-                    match c::color_picker_inline_with_nav(
-                        ui,
-                        ("tm-pick", cat),
-                        current,
-                        s.reset_single_color,
-                        is_custom,
-                        &mut |ui, res, is_text| {
-                            if is_text {
-                                nav.text_slot(ui, res, Radius::CONTROL);
-                                false
-                            } else {
-                                nav.click(ui, res.rect, Radius::CONTROL)
-                            }
-                        },
-                    ) {
-                        c::ColorEdit::Changed(hex) => {
-                            state.edit_active_colors(|colors| colors.treemap.set(cat, Some(hex)));
-                        }
-                        c::ColorEdit::Reset => {
-                            state.edit_active_colors(|colors| colors.treemap.set(cat, None));
-                        }
-                        c::ColorEdit::None => {}
-                    }
-                }
             }
         });
-        let _ = theme::PAD;
     }
 }
 
@@ -371,7 +303,7 @@ fn accent_presets_section(
             let colors = Palette::new(dark, accent).accent;
             let selected = state.active_color_preset.is_none() && state.look.accent == accent;
             let pill = c::accent_pill(ui, label, colors, selected);
-            if nav.click_res(ui, &pill, theme::BUTTON / 2.) {
+            if nav.click_res(ui, &pill, pill.rect.height() * 0.5) {
                 state.select_builtin_accent(accent);
             }
         }
@@ -394,7 +326,7 @@ fn custom_presets_section(
             let colors = Palette::from_scheme(dark, preset.accent, &preset.colors).accent;
             let selected = state.active_color_preset == Some(idx);
             let pill = c::accent_pill(ui, &preset.name, colors, selected);
-            if nav.click_res(ui, &pill, theme::BUTTON / 2.) {
+            if nav.click_res(ui, &pill, pill.rect.height() * 0.5) {
                 picked = Some(idx);
             }
         }
@@ -412,23 +344,6 @@ fn theme_slot_label(slot: ThemeColorSlot, s: &Strings) -> &'static str {
         ThemeColorSlot::WindowBg => s.color_window_bg,
         ThemeColorSlot::SurfaceBg => s.color_surface_bg,
         ThemeColorSlot::Text => s.color_text,
-    }
-}
-
-fn treemap_cat_label(cat: TreemapCategory, s: &Strings) -> &'static str {
-    match cat {
-        TreemapCategory::Video => s.tm_cat_video,
-        TreemapCategory::Audio => s.tm_cat_audio,
-        TreemapCategory::Image => s.tm_cat_image,
-        TreemapCategory::Archive => s.tm_cat_archive,
-        TreemapCategory::Code => s.tm_cat_code,
-        TreemapCategory::Document => s.tm_cat_document,
-        TreemapCategory::DiskImage => s.tm_cat_disk_image,
-        TreemapCategory::VirtualDisk => s.tm_cat_virtual_disk,
-        TreemapCategory::AiModel => s.tm_cat_ai_model,
-        TreemapCategory::AppBinary => s.tm_cat_app_binary,
-        TreemapCategory::GamePack => s.tm_cat_game_pack,
-        TreemapCategory::Other => s.tm_cat_other,
     }
 }
 
@@ -507,21 +422,77 @@ mod tests {
     }
 
     #[test]
-    fn loading_legacy_color_overrides_migrates_into_custom_preset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let mut legacy = Settings::default();
-        legacy.look.accent = Accent::Ocean;
-        legacy.colors.dark.text = Some(HexColor(0xEE, 0xEE, 0xEE));
-        legacy.save(&path).unwrap();
+    fn expandable_treemap_color_table_and_custom_categories_render_cleanly() {
+        use crate::i18n::{Language, Locale};
+        use ui_kit::theme::CustomTreemapCategory;
 
-        let loaded = Settings::load(&path).unwrap();
-        assert_eq!(loaded.custom_colors.len(), 1);
-        assert_eq!(loaded.active_color_preset, Some(0));
-        assert_eq!(loaded.custom_colors[0].accent, Accent::Ocean);
-        assert_eq!(
-            loaded.custom_colors[0].colors.dark.text,
-            Some(HexColor(0xEE, 0xEE, 0xEE))
-        );
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look {
+            text_size: 18.0,
+            ..ui_kit::tokens::Look::default()
+        };
+        ui_kit::tokens::apply(&ctx, look, Palette::new(false, look.accent));
+
+        for &locale in Locale::ALL {
+            let mut state = Settings {
+                locale: Language::Fixed(locale),
+                ..Default::default()
+            };
+            state.edit_active_colors(|c| {
+                c.treemap.custom_categories.push(CustomTreemapCategory {
+                    name: "3D Models".into(),
+                    color: HexColor(0x06, 0xB6, 0xD4),
+                    extensions: ".blend .fbx .usd".into(),
+                });
+            });
+            let mut editor = super::ColorEditor {
+                active: Some(super::ActiveSlot::Treemap(TreemapCategory::Video)),
+            };
+            let mut nav = super::PrefsNav::default();
+            let mut edits = Vec::new();
+            let mut used_w = 0.0_f32;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540., 900.),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = ui.scope(|ui| editor.show(ui, &mut state, &mut nav, &mut edits));
+                        used_w = r.response.rect.width();
+                    });
+                },
+            );
+            assert!(
+                used_w <= 540.0,
+                "treemap color editor overflowed for {} at 18pt: {used_w}",
+                locale.code()
+            );
+
+            editor.active = Some(super::ActiveSlot::CustomTreemap(0));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540., 900.),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = ui.scope(|ui| editor.show(ui, &mut state, &mut nav, &mut edits));
+                        used_w = r.response.rect.width();
+                    });
+                },
+            );
+            assert!(
+                used_w <= 540.0,
+                "custom treemap category drawer overflowed for {} at 18pt: {used_w}",
+                locale.code()
+            );
+        }
     }
 }

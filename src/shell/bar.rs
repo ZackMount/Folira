@@ -121,12 +121,13 @@ impl Bar<'_> {
         let scroll_id = egui::Id::new("workspace-pills-scroll");
         let strip_rect_key = egui::Id::new("workspace-strip-rect");
         let selected_span_key = egui::Id::new("workspace-strip-selected-span");
+        let pill_h = c::workspace_pill_height(ui.ctx());
         let max_slot = egui::Rect::from_min_size(
             egui::pos2(
                 ui.cursor().left().round(),
-                (ui.max_rect().center().y - theme::BUTTON * 0.5).round(),
+                (ui.max_rect().center().y - pill_h * 0.5).round(),
             ),
-            vec2(max_w.floor(), theme::BUTTON),
+            vec2(max_w.floor(), pill_h),
         );
         let mut slot = ui.new_child(
             egui::UiBuilder::new()
@@ -136,14 +137,14 @@ impl Bar<'_> {
         );
         // Zero egui's default 3 pt ScrollArea clip_rect_margin so overflowing pills
         // clip at the exact edge-fade boundary without leaking past the mask, while
-        // keeping 2 pt of vertical AA headroom inside the 5 pt top/bottom bar padding.
+        // keeping 2 pt of vertical AA headroom inside the top/bottom bar padding.
         slot.style_mut().visuals.clip_rect_margin = 0.0;
         slot.set_clip_rect(max_slot.expand2(vec2(0., 2.)).intersect(ui.clip_rect()));
 
         let mut scroll = egui::ScrollArea::horizontal()
             .id_salt(scroll_id)
             .max_width(max_slot.width())
-            .max_height(theme::BUTTON)
+            .max_height(pill_h)
             .auto_shrink([true, true])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         if let Some(target_x) = workspace_strip_offset(
@@ -157,11 +158,7 @@ impl Bar<'_> {
             scroll = scroll.horizontal_scroll_offset(target_x);
         }
         let output = scroll.show(&mut slot, |ui| self.pill_row(ui, tiles, out));
-        let strip_w = output
-            .content_size
-            .x
-            .min(max_slot.width())
-            .max(theme::BUTTON);
+        let strip_w = output.content_size.x.min(max_slot.width()).max(pill_h);
         let strip_rect = egui::Rect::from_min_size(max_slot.min, vec2(strip_w, max_slot.height()));
         ui.advance_cursor_after_rect(strip_rect);
         ui.ctx().data_mut(|d| {
@@ -197,7 +194,8 @@ impl Bar<'_> {
         let can_delete = tiles.len() > 1;
         let content_left = ui.min_rect().left();
         let mut selected_span = None;
-        ui.set_min_height(theme::BUTTON);
+        let pill_h = c::workspace_pill_height(ui.ctx());
+        ui.set_min_height(pill_h);
         for i in 0..tiles.len() {
             let name = workspace_name(tiles, i, s);
             let selected = self.workspace == i;
@@ -211,7 +209,7 @@ impl Bar<'_> {
                 )
                 .width_pt
                 .ceil();
-                let full_w = theme::BUTTON + name_w + 10.;
+                let full_w = pill_h + name_w + 10.;
                 let left = res.rect.left() - content_left;
                 selected_span = Some((left, left + full_w.max(res.rect.width())));
             }
@@ -244,11 +242,7 @@ impl Bar<'_> {
         can_delete: bool,
         out: &mut Vec<Action>,
     ) {
-        const MENU_W: f32 = 212.;
         let s = self.s;
-        ui.set_width(MENU_W);
-        ui.set_max_width(MENU_W);
-        ui.spacing_mut().item_spacing.y = 2.;
         let draft_id = ui.id().with(("ws-rename-draft", i));
         let mut draft = ui
             .data_mut(|d| d.get_temp::<(String, String)>(draft_id))
@@ -264,9 +258,22 @@ impl Bar<'_> {
             )
             .width_pt
             .ceil();
+        let item_w = [s.duplicate_workspace, s.delete_workspace]
+            .into_iter()
+            .map(|lbl| {
+                ui_kit::text::measure_line(ui.ctx(), lbl, ui_kit::tokens::TextRole::Body, false)
+                    .width_pt
+                    .ceil()
+                    + 46.
+            })
+            .fold(0_f32, f32::max);
+        let menu_w = item_w.max(apply_w + 110.).clamp(212., 320.);
+        ui.set_width(menu_w);
+        ui.set_max_width(menu_w);
+        ui.spacing_mut().item_spacing.y = 2.;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            let input_w = (MENU_W - apply_w - 6.).max(96.);
+            let input_w = (menu_w - apply_w - 6.).max(96.);
             let edit = c::text_input(
                 ui,
                 &mut draft,

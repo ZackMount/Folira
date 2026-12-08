@@ -1,5 +1,30 @@
+mod bits;
+
+use bits::{
+    all_selected_bytes, bits_clear, bits_get, bits_selected_summary, bits_set,
+    collect_all_top_level, has_selected_ancestor_in_bits, mark_ancestors,
+};
 use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
 use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionSummary {
+    pub count: usize,
+    pub files: usize,
+    pub dirs: usize,
+    pub logical: u64,
+    pub allocated: u64,
+}
+
+impl SelectionSummary {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.files = self.files.saturating_add(other.files);
+        self.dirs = self.dirs.saturating_add(other.dirs);
+        self.logical = self.logical.saturating_add(other.logical);
+        self.allocated = self.allocated.saturating_add(other.allocated);
+    }
+}
 
 /// Compact per-volume selection store for unlimited `Cmd+A` and large `Shift+Click` ranges.
 #[derive(Clone)]
@@ -14,6 +39,10 @@ pub(super) enum VolumeSet {
         identity: u64,
         words: Vec<u64>,
         count: usize,
+        files: usize,
+        dirs: usize,
+        logical_sum: u64,
+        allocated_sum: u64,
         has_dirs: bool,
     },
 }
@@ -31,18 +60,31 @@ impl VolumeSet {
         }
         let mut words = vec![0u64; v.slots().div_ceil(64)];
         let mut count = 0usize;
-        let mut has_dirs = false;
+        let mut files = 0usize;
+        let mut dirs = 0usize;
+        let mut logical_sum = 0u64;
+        let mut allocated_sum = 0u64;
         for &id in ids {
             if (id.0 as usize) < v.slots() && v.live(id) && bits_set(&mut words, id) {
                 count += 1;
-                has_dirs |= v.is_dir(id);
+                if v.is_dir(id) {
+                    dirs += 1;
+                } else {
+                    files += 1;
+                }
+                logical_sum = logical_sum.saturating_add(v.logical(id));
+                allocated_sum = allocated_sum.saturating_add(v.allocated(id));
             }
         }
         (count > 0).then_some(Self::Bits {
             identity: v.revision().0,
             words,
             count,
-            has_dirs,
+            files,
+            dirs,
+            logical_sum,
+            allocated_sum,
+            has_dirs: dirs > 0,
         })
     }
 
@@ -51,7 +93,40 @@ impl VolumeSet {
             identity: v.revision().0,
             words: vec![0u64; v.slots().div_ceil(64)],
             count: 0,
+            files: 0,
+            dirs: 0,
+            logical_sum: 0,
+            allocated_sum: 0,
             has_dirs: false,
+        }
+    }
+
+    pub(super) fn clear_in_place(&mut self, v: &Index) {
+        match self {
+            Self::All { .. } => *self = Self::empty_bits(v),
+            Self::Bits {
+                identity,
+                words,
+                count,
+                files,
+                dirs,
+                logical_sum,
+                allocated_sum,
+                has_dirs,
+            } => {
+                *identity = v.revision().0;
+                let needed = v.slots().div_ceil(64);
+                words.fill(0);
+                if words.len() < needed {
+                    words.resize(needed, 0);
+                }
+                *count = 0;
+                *files = 0;
+                *dirs = 0;
+                *logical_sum = 0;
+                *allocated_sum = 0;
+                *has_dirs = false;
+            }
         }
     }
 
@@ -76,25 +151,59 @@ impl VolumeSet {
             Self::Bits {
                 words,
                 count,
+                files,
+                dirs,
+                logical_sum,
+                allocated_sum,
                 has_dirs,
                 ..
             } => {
                 if bits_set(words, id) {
                     *count += 1;
-                    *has_dirs |= v.is_dir(id);
+                    if v.is_dir(id) {
+                        *dirs += 1;
+                        *has_dirs = true;
+                    } else {
+                        *files += 1;
+                    }
+                    *logical_sum = logical_sum.saturating_add(v.logical(id));
+                    *allocated_sum = allocated_sum.saturating_add(v.allocated(id));
                 }
             }
         }
     }
 
-    pub(super) fn remove(&mut self, id: Id) {
+    pub(super) fn remove(&mut self, v: Option<&Index>, id: Id) {
         match self {
             Self::All { excluded, .. } => {
                 excluded.insert(id);
             }
-            Self::Bits { words, count, .. } => {
+            Self::Bits {
+                words,
+                count,
+                files,
+                dirs,
+                logical_sum,
+                allocated_sum,
+                has_dirs,
+                ..
+            } => {
                 if bits_clear(words, id) {
                     *count = count.saturating_sub(1);
+                    if let Some(index) = v
+                        && (id.0 as usize) < index.slots()
+                    {
+                        if index.is_dir(id) {
+                            *dirs = dirs.saturating_sub(1);
+                            if *dirs == 0 {
+                                *has_dirs = false;
+                            }
+                        } else {
+                            *files = files.saturating_sub(1);
+                        }
+                        *logical_sum = logical_sum.saturating_sub(index.logical(id));
+                        *allocated_sum = allocated_sum.saturating_sub(index.allocated(id));
+                    }
                 }
             }
         }
@@ -112,11 +221,18 @@ impl VolumeSet {
             Self::Bits {
                 words,
                 count,
+                files,
+                dirs,
+                logical_sum,
+                allocated_sum,
                 has_dirs,
                 ..
             } => {
                 let mut live_count = 0usize;
-                let mut any_dir = false;
+                let mut live_files = 0usize;
+                let mut live_dirs = 0usize;
+                let mut live_logical = 0u64;
+                let mut live_allocated = 0u64;
                 for (wi, word) in words.iter_mut().enumerate() {
                     let mut w = *word;
                     while w != 0 {
@@ -125,14 +241,24 @@ impl VolumeSet {
                         let id = Id((wi * 64 + bit) as u32);
                         if (id.0 as usize) < v.slots() && v.live(id) {
                             live_count += 1;
-                            any_dir |= v.is_dir(id);
+                            if v.is_dir(id) {
+                                live_dirs += 1;
+                            } else {
+                                live_files += 1;
+                            }
+                            live_logical = live_logical.saturating_add(v.logical(id));
+                            live_allocated = live_allocated.saturating_add(v.allocated(id));
                         } else {
                             *word &= !(1u64 << bit);
                         }
                     }
                 }
                 *count = live_count;
-                *has_dirs = any_dir;
+                *files = live_files;
+                *dirs = live_dirs;
+                *logical_sum = live_logical;
+                *allocated_sum = live_allocated;
+                *has_dirs = live_dirs > 0;
                 live_count > 0
             }
         }
@@ -168,29 +294,89 @@ impl VolumeSet {
         }
     }
 
-    pub(super) fn summary(&self, v: &Index) -> (usize, u64) {
+    pub(super) fn summary(&self, v: &Index) -> SelectionSummary {
         match self {
             Self::All { excluded, .. } => {
                 let count = v.count().saturating_sub(excluded.len());
                 if count == 0 {
-                    return (0, 0);
+                    return SelectionSummary::default();
                 }
+                let root = v.totals(Id::ROOT);
+                let mut files = root.files as usize;
+                let mut dirs = v.count().saturating_sub(files);
                 if excluded.is_empty() {
-                    return (count, v.allocated(Id::ROOT));
+                    return SelectionSummary {
+                        count,
+                        files,
+                        dirs,
+                        logical: root.logical,
+                        allocated: root.allocated,
+                    };
                 }
-                (count, all_selected_bytes(v, excluded))
+                for &id in excluded {
+                    if (id.0 as usize) < v.slots() && v.live(id) {
+                        if v.is_dir(id) {
+                            dirs = dirs.saturating_sub(1);
+                        } else {
+                            files = files.saturating_sub(1);
+                        }
+                    }
+                }
+                let (logical, allocated) = all_selected_bytes(v, excluded);
+                SelectionSummary {
+                    count: files + dirs,
+                    files,
+                    dirs,
+                    logical,
+                    allocated,
+                }
             }
             Self::Bits {
                 words,
                 count,
+                files,
+                dirs,
+                logical_sum,
+                allocated_sum,
                 has_dirs,
                 ..
             } => {
                 if *count == 0 {
-                    return (0, 0);
+                    return SelectionSummary::default();
                 }
-                (*count, bits_selected_bytes(v, words, *has_dirs))
+                if !*has_dirs {
+                    return SelectionSummary {
+                        count: *count,
+                        files: *files,
+                        dirs: *dirs,
+                        logical: *logical_sum,
+                        allocated: *allocated_sum,
+                    };
+                }
+                bits_selected_summary(v, words, true)
             }
+        }
+    }
+
+    /// O(1) summary used during high-frequency live marquee drags; exact ancestor deduplication
+    /// runs once when the drag ends via [`Self::summary`].
+    pub(super) fn fast_summary(&self, v: &Index) -> SelectionSummary {
+        match self {
+            Self::All { .. } => self.summary(v),
+            Self::Bits {
+                count,
+                files,
+                dirs,
+                logical_sum,
+                allocated_sum,
+                ..
+            } => SelectionSummary {
+                count: *count,
+                files: *files,
+                dirs: *dirs,
+                logical: *logical_sum,
+                allocated: *allocated_sum,
+            },
         }
     }
 
@@ -294,124 +480,6 @@ impl VolumeSet {
     }
 }
 
-fn bits_get(words: &[u64], id: Id) -> bool {
-    let idx = id.0 as usize;
-    words
-        .get(idx >> 6)
-        .is_some_and(|w| (w >> (idx & 63)) & 1 != 0)
-}
-
-fn bits_set(words: &mut Vec<u64>, id: Id) -> bool {
-    let idx = id.0 as usize;
-    let word_idx = idx >> 6;
-    if word_idx >= words.len() {
-        words.resize(word_idx + 1, 0);
-    }
-    let mask = 1u64 << (idx & 63);
-    let was_set = words[word_idx] & mask != 0;
-    words[word_idx] |= mask;
-    !was_set
-}
-
-fn bits_clear(words: &mut [u64], id: Id) -> bool {
-    let idx = id.0 as usize;
-    let Some(word) = words.get_mut(idx >> 6) else {
-        return false;
-    };
-    let mask = 1u64 << (idx & 63);
-    let was_set = *word & mask != 0;
-    *word &= !mask;
-    was_set
-}
-
-fn has_selected_ancestor_in_bits(v: &Index, words: &[u64], mut id: Id) -> bool {
-    while id != Id::ROOT {
-        let parent = v.parent(id);
-        if parent == Id::NONE || parent == id {
-            break;
-        }
-        if bits_get(words, parent) {
-            return true;
-        }
-        id = parent;
-    }
-    false
-}
-
-fn mark_ancestors(v: &Index, mut id: Id, out: &mut HashSet<Id>) {
-    while id != Id::ROOT {
-        let parent = v.parent(id);
-        if parent == Id::NONE || parent == id {
-            break;
-        }
-        if !out.insert(parent) {
-            break;
-        }
-        id = parent;
-    }
-}
-
-fn all_selected_bytes(v: &Index, excluded: &HashSet<Id>) -> u64 {
-    let mut has_ex_desc = HashSet::new();
-    for &ex in excluded {
-        mark_ancestors(v, ex, &mut has_ex_desc);
-    }
-    bytes_in_all(v, excluded, &has_ex_desc, Id::ROOT)
-}
-
-fn bytes_in_all(v: &Index, excluded: &HashSet<Id>, has_ex_desc: &HashSet<Id>, id: Id) -> u64 {
-    if !excluded.contains(&id) && !has_ex_desc.contains(&id) {
-        return v.allocated(id);
-    }
-    if !v.is_dir(id) {
-        return 0;
-    }
-    let mut total = 0u64;
-    for child in v.children(id) {
-        total = total.saturating_add(bytes_in_all(v, excluded, has_ex_desc, child));
-    }
-    total
-}
-
-fn collect_all_top_level(
-    v: &Index,
-    volume: VolumeId,
-    excluded: &HashSet<Id>,
-    has_ex_desc: &HashSet<Id>,
-    id: Id,
-    out: &mut Vec<(Key, u64)>,
-) {
-    if !excluded.contains(&id) && !has_ex_desc.contains(&id) {
-        out.push((Key { volume, entry: id }, v.allocated(id)));
-        return;
-    }
-    if !v.is_dir(id) {
-        return;
-    }
-    for child in v.children(id) {
-        collect_all_top_level(v, volume, excluded, has_ex_desc, child, out);
-    }
-}
-
-fn bits_selected_bytes(v: &Index, words: &[u64], has_dirs: bool) -> u64 {
-    let mut total = 0u64;
-    for (wi, &word) in words.iter().enumerate() {
-        let mut w = word;
-        while w != 0 {
-            let bit = w.trailing_zeros() as usize;
-            w &= w - 1;
-            let id = Id((wi * 64 + bit) as u32);
-            if (id.0 as usize) >= v.slots() || !v.live(id) {
-                continue;
-            }
-            if !has_dirs || !has_selected_ancestor_in_bits(v, words, id) {
-                total = total.saturating_add(v.allocated(id));
-            }
-        }
-    }
-    total
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,16 +545,34 @@ mod tests {
         // Full-volume selection uses O(1) `All` variant and exact deduplicated root bytes.
         let mut full = VolumeSet::from_ids(&index, &all_ids).unwrap();
         assert!(matches!(full, VolumeSet::All { .. }));
-        assert_eq!(full.summary(&index), (n + 3, (n as u64) * 4096));
+        assert_eq!(
+            full.summary(&index),
+            SelectionSummary {
+                count: n + 3,
+                files: n,
+                dirs: 3,
+                logical: (n as u64) * 4096,
+                allocated: (n as u64) * 4096,
+            }
+        );
 
         // Excluding one file decrements both count and exact byte total.
         let last = *files.last().unwrap();
-        full.remove(last);
+        full.remove(Some(&index), last);
         assert!(!full.contains(last));
-        assert_eq!(full.summary(&index), (n + 2, ((n - 1) as u64) * 4096));
+        assert_eq!(
+            full.summary(&index),
+            SelectionSummary {
+                count: n + 2,
+                files: n - 1,
+                dirs: 3,
+                logical: ((n - 1) as u64) * 4096,
+                allocated: ((n - 1) as u64) * 4096,
+            }
+        );
 
         // Excluding root leaves dir_a (whole) plus dir_b's remaining children (without `last`).
-        full.remove(Id::ROOT);
+        full.remove(Some(&index), Id::ROOT);
         let mut top = Vec::new();
         full.collect_top_level(&index, vol, &mut top);
         assert!(top.iter().any(|&(k, _)| k.entry == dir_a));
@@ -503,7 +589,16 @@ mod tests {
         // Filtered subset (all 100k files without dirs) uses dense bitset with exact totals.
         let subset = VolumeSet::from_ids(&index, &files).unwrap();
         assert!(matches!(subset, VolumeSet::Bits { .. }));
-        assert_eq!(subset.summary(&index), (n, (n as u64) * 4096));
+        assert_eq!(
+            subset.summary(&index),
+            SelectionSummary {
+                count: n,
+                files: n,
+                dirs: 0,
+                logical: (n as u64) * 4096,
+                allocated: (n as u64) * 4096,
+            }
+        );
         assert!(!subset.contains(dir_a));
         assert!(subset.contains(last));
     }

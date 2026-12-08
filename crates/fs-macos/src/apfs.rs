@@ -1,3 +1,4 @@
+use crate::permissions;
 use fs_index::{EntryFlags as F, Metadata, Volume, VolumeId};
 use std::{
     ffi::{CString, OsString},
@@ -5,10 +6,24 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+/// Explicit permission scope applied when macOS Full Disk Access is not granted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AccessScope {
+    /// Directories explicitly approved by the user (only approvals at or below a protected
+    /// TCC directory unlock that protected subtree).
+    pub approved: Vec<PathBuf>,
+    /// Opt-in flag permitting traversal of protected media library bundles
+    /// (`.photoslibrary`, `.musiclibrary`, `.tvlibrary`) without Full Disk Access.
+    pub include_media_libraries: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Policy {
     excluded_paths: Vec<PathBuf>,
     excluded_by_parent: Vec<(PathBuf, Vec<OsString>)>,
+    approved_paths: Vec<PathBuf>,
+    include_media_libraries: bool,
     system: u64,
     data: u64,
     root: bool,
@@ -108,10 +123,12 @@ impl Policy {
             }
             aliases.sort_by_key(|x| std::cmp::Reverse(x.0.as_os_str().len()));
         }
-        let full_disk_access = !boot || crate::permissions::has_full_disk_access();
+        let full_disk_access = permissions::has_full_disk_access();
         Ok(Self {
             excluded_paths: vec![],
             excluded_by_parent: vec![],
+            approved_paths: vec![],
+            include_media_libraries: false,
             system,
             data,
             root: boot,
@@ -120,8 +137,28 @@ impl Policy {
             firmlink_parents,
         })
     }
+    #[cfg(test)]
     pub fn with_exclusions(root: &Path, paths: &[PathBuf]) -> io::Result<Self> {
+        let scope = if root == Path::new("/") {
+            AccessScope::default()
+        } else {
+            AccessScope {
+                approved: vec![root.to_path_buf()],
+                include_media_libraries: false,
+            }
+        };
+        Self::with_scope(root, paths, &scope)
+    }
+    pub fn with_scope(root: &Path, paths: &[PathBuf], scope: &AccessScope) -> io::Result<Self> {
         let mut policy = Self::new(root)?;
+        policy.include_media_libraries = scope.include_media_libraries;
+        for approved in &scope.approved {
+            let normalized = approved.canonicalize().unwrap_or_else(|_| approved.clone());
+            let visible = policy.visible(&normalized);
+            if !policy.approved_paths.contains(&visible) {
+                policy.approved_paths.push(visible);
+            }
+        }
         for path in paths {
             if !path.is_absolute()
                 || path
@@ -133,19 +170,28 @@ impl Policy {
                     "excluded paths must be absolute and contain no ..",
                 ));
             }
-            let normalized = match path.canonicalize() {
-                Ok(p) => p,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound
-                            | io::ErrorKind::PermissionDenied
-                            | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    path.clone()
+            let is_symlink =
+                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+            let normalized = if is_symlink {
+                path.parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .zip(path.file_name())
+                    .map_or_else(|| path.clone(), |(parent, name)| parent.join(name))
+            } else {
+                match path.canonicalize() {
+                    Ok(p) => p,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::PermissionDenied
+                                | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        path.clone()
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             };
             let path = policy.visible(&normalized);
             if root == path {
@@ -184,6 +230,10 @@ impl Policy {
         }
         Ok(policy)
     }
+    #[must_use]
+    pub fn excluded_paths(&self) -> &[PathBuf] {
+        &self.excluded_paths
+    }
     pub fn excluded_children_of(&self, parent: &Path) -> &[OsString] {
         if self.excluded_by_parent.is_empty() {
             return &[];
@@ -221,29 +271,61 @@ impl Policy {
     pub fn accepts(&self, dev: u64) -> bool {
         dev == self.system || dev == self.data
     }
+    fn is_approved_protected(&self, p: &Path) -> bool {
+        self.approved_paths.iter().any(|approved| {
+            // Approving `~` or `/` must never implicitly unlock macOS TCC-protected subfolders;
+            // only an explicit approval at or inside the protected subtree unlocks it.
+            p.starts_with(approved)
+                && (permissions::is_protected_user_path(approved)
+                    || permissions::is_removable_volume_path(approved)
+                    || is_tcc_app_data_path(approved))
+        })
+    }
+    fn is_approved_media_bundle(&self, p: &Path) -> bool {
+        self.approved_paths.iter().any(|approved| {
+            p.starts_with(approved) && permissions::is_media_library_bundle(approved)
+        })
+    }
     pub fn excluded(&self, p: &Path) -> bool {
         if self.excluded_paths.iter().any(|path| p.starts_with(path)) {
             return true;
         }
-        if !self.root {
-            return false;
+        if self.root {
+            let system_excluded = [
+                "/dev",
+                "/Volumes/.timemachine",
+                "/System/Volumes/Data",
+                "/System/Volumes/VM",
+                "/System/Volumes/Preboot",
+                "/System/Volumes/Update",
+                "/System/Volumes/Recovery",
+                "/System/Volumes/FieldService",
+                "/System/Volumes/Hardware",
+                "/System/Volumes/xarts",
+                "/System/Volumes/iSCPreboot",
+            ]
+            .iter()
+            .any(|x| p.starts_with(x));
+            if system_excluded {
+                return true;
+            }
         }
-        let system_excluded = [
-            "/dev",
-            "/Volumes/.timemachine",
-            "/System/Volumes/Data",
-            "/System/Volumes/VM",
-            "/System/Volumes/Preboot",
-            "/System/Volumes/Update",
-            "/System/Volumes/Recovery",
-            "/System/Volumes/FieldService",
-            "/System/Volumes/Hardware",
-            "/System/Volumes/xarts",
-            "/System/Volumes/iSCPreboot",
-        ]
-        .iter()
-        .any(|x| p.starts_with(x));
-        system_excluded || (!self.full_disk_access && is_tcc_app_data_path(p))
+        if !self.full_disk_access {
+            if permissions::is_media_library_bundle(p)
+                && !self.include_media_libraries
+                && !self.is_approved_media_bundle(p)
+            {
+                return true;
+            }
+            if (is_tcc_app_data_path(p)
+                || permissions::is_protected_user_path(p)
+                || permissions::is_removable_volume_path(p))
+                && !self.is_approved_protected(p)
+            {
+                return true;
+            }
+        }
+        false
     }
     pub fn device(&self, dev: u64) -> F {
         if dev == self.system {
@@ -278,10 +360,46 @@ pub(crate) fn metadata(m: &fs::Metadata, policy: &Policy) -> Metadata {
         ) | policy.device(m.dev()),
     }
 }
-/// # Errors
-/// Propagates canonicalization and Darwin volume UUID lookup errors.
-pub fn volume(id: VolumeId, root: &Path) -> io::Result<Volume> {
+fn format_uuid(bytes: [u8; 16]) -> io::Result<String> {
     use std::fmt::Write;
+    let mut uuid = String::with_capacity(36);
+    for (i, b) in bytes.iter().enumerate() {
+        if [4, 6, 8, 10].contains(&i) {
+            uuid.push('-');
+        }
+        write!(uuid, "{b:02x}").map_err(io::Error::other)?;
+    }
+    Ok(uuid)
+}
+
+fn fallback_volume_uuid(path: &CString, mount: &Path) -> io::Result<String> {
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `statfs` initializes `info` on success.
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `statfs` succeeded and initialized the entire struct.
+    let info = unsafe { info.assume_init() };
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    let mix = |h: &mut u128, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u128::from(b);
+            *h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        }
+    };
+    let fs_raw = info.f_fstypename.map(i8::cast_unsigned);
+    let fs_end = fs_raw.iter().position(|&b| b == 0).unwrap_or(fs_raw.len());
+    mix(&mut hash, &fs_raw[..fs_end]);
+    mix(&mut hash, &fs::metadata(mount)?.dev().to_le_bytes());
+    mix(&mut hash, &info.f_blocks.to_le_bytes());
+    mix(&mut hash, &info.f_bsize.to_le_bytes());
+    mix(&mut hash, mount.as_os_str().as_encoded_bytes());
+    format_uuid(hash.to_be_bytes())
+}
+
+/// # Errors
+/// Propagates canonicalization and Darwin volume lookup errors.
+pub fn volume(id: VolumeId, root: &Path) -> io::Result<Volume> {
     let mount = root.canonicalize()?;
     let path = CString::new(mount.as_os_str().as_encoded_bytes())?;
     let mut attrs = libc::attrlist {
@@ -296,7 +414,7 @@ pub fn volume(id: VolumeId, root: &Path) -> io::Result<Volume> {
     let mut bytes = [0u8; 20];
     // SAFETY: The terminated path and Darwin attrlist live through the call. The
     // output holds the length word and the requested 16-byte UUID.
-    if unsafe {
+    let res = unsafe {
         libc::getattrlist(
             path.as_ptr(),
             std::ptr::from_mut(&mut attrs).cast(),
@@ -304,20 +422,23 @@ pub fn volume(id: VolumeId, root: &Path) -> io::Result<Volume> {
             bytes.len(),
             0,
         )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if bytes[..4] != 20u32.to_ne_bytes() {
-        return Err(io::Error::other("missing volume UUID"));
-    }
-    let mut uuid = String::new();
-    for (i, b) in bytes[4..].iter().enumerate() {
-        if [4, 6, 8, 10].contains(&i) {
-            uuid.push('-');
+    };
+    let uuid = if res == 0 && bytes[..4] == 20u32.to_ne_bytes() {
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&bytes[4..20]);
+        format_uuid(raw)?
+    } else if res < 0 {
+        let err = io::Error::last_os_error();
+        // Filesystems without a Darwin volume UUID (e.g. UDF, ISO-9660, FAT/exFAT, SMB)
+        // return EINVAL or ENOTSUP for ATTR_VOL_UUID. Derive a stable mount identity instead.
+        if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+            fallback_volume_uuid(&path, &mount)?
+        } else {
+            return Err(err);
         }
-        write!(uuid, "{b:02x}").map_err(io::Error::other)?;
-    }
+    } else {
+        fallback_volume_uuid(&path, &mount)?
+    };
     let name = mount
         .file_name()
         .map_or_else(|| "/".into(), |x| x.to_string_lossy().into_owned());
@@ -405,6 +526,50 @@ mod tests {
             policy.excluded_children_of(&root),
             Vec::<std::ffi::OsString>::new()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tcc_firewall_blocks_unapproved_user_and_media_paths_without_fda() -> std::io::Result<()> {
+        let mut policy = Policy::with_scope(
+            Path::new("/"),
+            &[],
+            &super::AccessScope {
+                approved: vec![
+                    Path::new("/Users/alice").into(),
+                    Path::new("/Users/alice/Documents").into(),
+                    Path::new("/Users/alice/Pictures").into(),
+                ],
+                include_media_libraries: false,
+            },
+        )?;
+        policy.full_disk_access = false;
+        // Approving `~` must not implicitly unlock unapproved protected subfolders.
+        assert!(policy.excluded(Path::new("/Users/alice/Music")));
+        assert!(policy.excluded(Path::new("/Users/alice/Movies")));
+        assert!(policy.excluded(Path::new("/Users/alice/Desktop")));
+        assert!(policy.excluded(Path::new("/Users/alice/Downloads")));
+        assert!(policy.excluded(Path::new("/Users/alice/Library/Mobile Documents")));
+        assert!(policy.excluded(Path::new("/Volumes/MyUSB")));
+        // Explicitly approved protected folders are allowed.
+        assert!(!policy.excluded(Path::new("/Users/alice/Documents")));
+        assert!(!policy.excluded(Path::new("/Users/alice/Documents/notes.md")));
+        assert!(!policy.excluded(Path::new("/Users/alice/Pictures/trip.jpg")));
+        // Media library bundles remain skipped unless opted in or FDA is granted.
+        assert!(policy.excluded(Path::new(
+            "/Users/alice/Pictures/Photos Library.photoslibrary"
+        )));
+        policy.include_media_libraries = true;
+        assert!(!policy.excluded(Path::new(
+            "/Users/alice/Pictures/Photos Library.photoslibrary"
+        )));
+        // Full Disk Access unlocks everything cleanly.
+        policy.include_media_libraries = false;
+        policy.full_disk_access = true;
+        assert!(!policy.excluded(Path::new("/Users/alice/Music")));
+        assert!(!policy.excluded(Path::new(
+            "/Users/alice/Pictures/Photos Library.photoslibrary"
+        )));
         Ok(())
     }
 

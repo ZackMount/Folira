@@ -287,6 +287,7 @@ impl Merge {
                             .seen
                             .get(&(id.0 / 64))
                             .is_some_and(|bits| bits & (1u64 << (id.0 % 64)) != 0)
+                            || index.flags(id).contains(F::TRASHED)
                             || self.protected.get(&index.parent(id)).is_some_and(|names| {
                                 names.contains(std::ffi::OsStr::from_bytes(index.name(id)))
                             })
@@ -305,6 +306,9 @@ impl Merge {
             Part::Missing(path) => {
                 if *path == c.index.volume.mount {
                     return Err(c.invalidate("watched root unavailable"));
+                }
+                if c.has_live_trashed_at(path) {
+                    return Ok(true);
                 }
                 if let Some(id) = c.lookup(path) {
                     return Ok(remove(&mut c.index, id, &mut budget));

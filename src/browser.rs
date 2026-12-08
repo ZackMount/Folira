@@ -7,10 +7,10 @@ pub use selection::Stamp;
 use crate::{
     commands::Command,
     disk::{ExtSort, Metric, Object, Request, TreeSort},
-    engine::{Filter, Loaded},
+    engine::{Filter, Loaded, VolumeFailure},
     i18n::Strings,
 };
-use egui::{Color32, Vec2};
+use egui::Vec2;
 use fs_index::{
     EntryFlags as F, EntryId as Id, GlobalEntryId as Key, VolumeId, VolumeIndex as Index,
     sort::SortColumn,
@@ -23,11 +23,10 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use ui_kit::theme::Palette;
 pub struct Card {
     pub mount: Mount,
     pub progress: Option<Arc<ScanProgress>>,
-    pub failure: Option<String>,
+    pub failure: Option<VolumeFailure>,
 }
 const MAX_DISK_HISTORY: usize = 64;
 
@@ -106,7 +105,6 @@ pub struct Model {
 
     pub input_focus: InputFocus,
     pub auto_select_pending: bool,
-    pub fda_dismissed: bool,
     pub hover: Option<Key>,
     pub reset_scroll: bool,
 }
@@ -134,7 +132,6 @@ pub enum Op {
     Scrolled,
     SearchScrolled,
     ExtScrolled,
-    HideFda,
     Enable(VolumeId, bool),
     Rescan(VolumeId),
     Choose(VolumeId),
@@ -182,6 +179,23 @@ pub enum Op {
     Confirm,
     Cancel,
 }
+impl Op {
+    /// Read-only live selection and marquee updates that can run directly against the frame's
+    /// already-held catalog read guard with zero lock contention.
+    #[must_use]
+    pub fn is_live_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::Select(..)
+                | Self::SelectTree(..)
+                | Self::SelectSearchRange { .. }
+                | Self::SelectTreeRange { .. }
+                | Self::SelectEntries { .. }
+                | Self::EndMarquee
+                | Self::Extension(_)
+        )
+    }
+}
 pub fn path(v: &Index, id: Id) -> PathBuf {
     let mut buf = vec![];
     v.write_path(id, false, &mut buf);
@@ -191,7 +205,7 @@ pub fn target(loaded: &Loaded, id: Id) -> Target {
     let v = loaded.index();
     let m = v.metadata(id);
     Target {
-        path: path(v, id),
+        path: loaded.disk_path(id),
         inode: m.inode,
         created: m.created,
         device: if m.flags.contains(F::DATA_DEVICE) {
@@ -203,6 +217,102 @@ pub fn target(loaded: &Loaded, id: Id) -> Target {
 }
 pub fn name(v: &Index, id: Id) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(v.name(id))
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let head = bytes.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &bytes[prefix.len()..])
+}
+
+fn mount_is_inside_trash(mount: &[u8]) -> bool {
+    let trimmed = mount.strip_suffix(b"/").unwrap_or(mount);
+    let normalized = strip_prefix_ignore_ascii_case(trimmed, b"/System/Volumes/Data")
+        .filter(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        .unwrap_or(trimmed);
+    if let Some(rest) = strip_prefix_ignore_ascii_case(normalized, b"/.Trashes")
+        && (rest.is_empty() || rest.starts_with(b"/"))
+    {
+        return true;
+    }
+    if let Some(after_users) = strip_prefix_ignore_ascii_case(normalized, b"/Users/")
+        && let Some(slash) = after_users.iter().position(|&b| b == b'/')
+        && slash > 0
+        && let Some(after_trash) = strip_prefix_ignore_ascii_case(&after_users[slash..], b"/.Trash")
+        && (after_trash.is_empty() || after_trash.starts_with(b"/"))
+    {
+        return true;
+    }
+    if let Some(after_vols) = strip_prefix_ignore_ascii_case(normalized, b"/Volumes/")
+        && let Some(slash) = after_vols.iter().position(|&b| b == b'/')
+        && slash > 0
+        && let Some(after_trashes) =
+            strip_prefix_ignore_ascii_case(&after_vols[slash..], b"/.Trashes")
+        && (after_trashes.is_empty() || after_trashes.starts_with(b"/"))
+    {
+        return true;
+    }
+    false
+}
+
+fn mount_is_user_home(mount: &[u8]) -> bool {
+    let trimmed = mount.strip_suffix(b"/").unwrap_or(mount);
+    let normalized = strip_prefix_ignore_ascii_case(trimmed, b"/System/Volumes/Data")
+        .filter(|rest| rest.starts_with(b"/"))
+        .unwrap_or(trimmed);
+    strip_prefix_ignore_ascii_case(normalized, b"/Users/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains(&b'/'))
+}
+
+/// Zero-allocation `O(depth)` check for macOS Trash locations (`~/.Trash`, `<mount>/.Trashes`,
+/// and folder-scoped mounts rooted inside or directly containing Trash).
+#[must_use]
+pub fn is_in_trash(v: &Index, id: Id) -> bool {
+    if v.is_trashed(id) {
+        return true;
+    }
+    let mount = v.volume.mount.as_os_str().as_encoded_bytes();
+    if mount_is_inside_trash(mount) {
+        return true;
+    }
+    let trimmed = mount.strip_suffix(b"/").unwrap_or(mount);
+    let mount_is_root = trimmed.is_empty() || trimmed.eq_ignore_ascii_case(b"/System/Volumes/Data");
+    let mount_is_users = trimmed.eq_ignore_ascii_case(b"/Users")
+        || trimmed.eq_ignore_ascii_case(b"/System/Volumes/Data/Users");
+    let mount_is_home = mount_is_user_home(mount);
+
+    let mut cur = id;
+    while cur != Id::NONE && cur != Id::ROOT {
+        let parent = v.parent(cur);
+        let entry_name = v.name(cur);
+        if entry_name.eq_ignore_ascii_case(b".Trashes") && parent == Id::ROOT {
+            return true;
+        }
+        if entry_name.eq_ignore_ascii_case(b".Trash") {
+            if mount_is_home && parent == Id::ROOT {
+                return true;
+            }
+            if mount_is_users
+                && parent != Id::ROOT
+                && parent != Id::NONE
+                && v.parent(parent) == Id::ROOT
+            {
+                return true;
+            }
+            if mount_is_root && parent != Id::ROOT && parent != Id::NONE {
+                let gp = v.parent(parent);
+                if gp != Id::ROOT
+                    && gp != Id::NONE
+                    && v.name(gp).eq_ignore_ascii_case(b"Users")
+                    && v.parent(gp) == Id::ROOT
+                {
+                    return true;
+                }
+            }
+        }
+        cur = parent;
+    }
+    false
 }
 pub fn ext(v: &Index, id: u16, s: &Strings) -> String {
     if id == 0 {
@@ -261,38 +371,6 @@ pub fn fraction(n: u64, total: u64) -> f32 {
         (n as f32 / total as f32).clamp(0., 1.)
     }
 }
-pub fn color(p: Palette, ext: &[u8]) -> Color32 {
-    // Index extensions are already folded and have no leading dot.
-    match ext {
-        b"" => p.treemap.other,
-        b"qcow2" | b"dmg" | b"iso" | b"img" => p.treemap.disk_image,
-        b"hds" | b"vmdk" | b"vdi" | b"sparseimage" | b"sparsebundle" | b"vhd" | b"vhdx" => {
-            p.treemap.virtual_disk
-        }
-        b"gguf" | b"safetensors" | b"onnx" | b"pt" | b"pth" | b"ckpt" | b"mlmodel"
-        | b"mlpackage" => p.treemap.ai_model,
-        b"mp4" | b"mov" | b"mkv" | b"avi" | b"webm" | b"m4v" | b"mpeg" | b"mts" => p.treemap.video,
-        b"zip" | b"7z" | b"tar" | b"gz" | b"rar" | b"xz" | b"bz2" | b"zst" => p.treemap.archive,
-        b"pak" | b"vpk" | b"ucas" | b"utoc" | b"upk" => p.treemap.game_pack,
-        b"bin" | b"app" | b"pkg" | b"framework" | b"dylib" | b"so" | b"dll" | b"exe" => {
-            p.treemap.app_binary
-        }
-        b"png" | b"jpg" | b"jpeg" | b"heic" | b"webp" | b"gif" | b"psd" | b"tif" | b"tiff"
-        | b"exr" | b"svg" => p.treemap.image,
-        b"mp3" | b"wav" | b"flac" | b"m4a" | b"aac" | b"ogg" | b"aiff" => p.treemap.audio,
-        b"rs" | b"rlib" | b"o" | b"a" | b"d" | b"ts" | b"js" | b"py" | b"swift" | b"cpp" | b"c"
-        | b"h" | b"go" | b"java" => p.treemap.code,
-        b"pdf" | b"md" | b"txt" | b"json" | b"csv" | b"sqlite" | b"db" | b"docx" | b"xlsx"
-        | b"log" => p.treemap.document,
-        _ => {
-            let hash = ext.iter().fold(0x811c_9dc5_u32, |h, b| {
-                (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
-            });
-            let ring = p.treemap.as_array();
-            ring[hash as usize % ring.len()]
-        }
-    }
-}
 pub fn chain(v: &Index, mut id: Id) -> Vec<Id> {
     let mut ids = vec![];
     while id != Id::NONE {
@@ -330,5 +408,94 @@ mod byte_tests {
         assert_eq!(super::signed_bytes(1024), "+1.0 KB");
         assert_eq!(super::signed_bytes(i64::MIN), "-8.0 EB");
         assert_eq!(super::journal_bytes(i128::from(u64::MAX)), "+16.0 EB");
+    }
+
+    #[test]
+    fn detects_macos_trash_on_boot_external_and_scoped_volumes() {
+        use fs_index::{EntryFlags, EntryId, Metadata, Volume, VolumeId, VolumeIndex};
+        let meta = |inode, dir| Metadata {
+            inode,
+            logical: 0,
+            allocated: 0,
+            modified: 0,
+            created: 0,
+            flags: if dir {
+                EntryFlags::IS_DIR
+            } else {
+                EntryFlags::empty()
+            },
+        };
+        let vol = |id, name: &str, mount: &str| Volume {
+            id: VolumeId(id),
+            mount: std::path::PathBuf::from(mount),
+            name: name.into(),
+            uuid: format!("u-{id}"),
+        };
+        let mut boot = VolumeIndex::new(vol(1, "Macintosh HD", "/"), meta(1, true)).expect("boot");
+        let users = boot.insert(EntryId::ROOT, b"Users", meta(2, true)).unwrap();
+        let zack = boot.insert(users, b"zack", meta(3, true)).unwrap();
+        let trash = boot.insert(zack, b".Trash", meta(4, true)).unwrap();
+        let trashed_dir = boot.insert(trash, b"old", meta(5, true)).unwrap();
+        let trashed_file = boot
+            .insert(trashed_dir, b"video.mp4", meta(6, false))
+            .unwrap();
+        let docs = boot.insert(zack, b"Documents", meta(7, true)).unwrap();
+        let fake_trash = boot.insert(docs, b".Trash", meta(8, true)).unwrap();
+        let fake_file = boot
+            .insert(fake_trash, b"keep.txt", meta(9, false))
+            .unwrap();
+        let root_trashes = boot
+            .insert(EntryId::ROOT, b".Trashes", meta(10, true))
+            .unwrap();
+        let uid_trash = boot.insert(root_trashes, b"501", meta(11, true)).unwrap();
+        let uid_file = boot
+            .insert(uid_trash, b"gone.bin", meta(12, false))
+            .unwrap();
+
+        assert!(!super::is_in_trash(&boot, EntryId::ROOT));
+        assert!(!super::is_in_trash(&boot, zack));
+        assert!(!super::is_in_trash(&boot, docs));
+        assert!(!super::is_in_trash(&boot, fake_trash));
+        assert!(!super::is_in_trash(&boot, fake_file));
+        assert!(super::is_in_trash(&boot, trash));
+        assert!(super::is_in_trash(&boot, trashed_dir));
+        assert!(super::is_in_trash(&boot, trashed_file));
+        assert!(super::is_in_trash(&boot, root_trashes));
+        assert!(super::is_in_trash(&boot, uid_file));
+
+        let mut ext =
+            VolumeIndex::new(vol(2, "USB", "/Volumes/USB"), meta(1, true)).expect("ext index");
+        let ext_trashes = ext
+            .insert(EntryId::ROOT, b".Trashes", meta(2, true))
+            .unwrap();
+        let ext_501 = ext.insert(ext_trashes, b"501", meta(3, true)).unwrap();
+        let ext_del = ext.insert(ext_501, b"clip.mov", meta(4, false)).unwrap();
+        let ext_ok = ext
+            .insert(EntryId::ROOT, b"normal.mov", meta(5, false))
+            .unwrap();
+        assert!(super::is_in_trash(&ext, ext_trashes));
+        assert!(super::is_in_trash(&ext, ext_del));
+        assert!(!super::is_in_trash(&ext, ext_ok));
+
+        let mut home =
+            VolumeIndex::new(vol(3, "zack", "/Users/zack"), meta(1, true)).expect("home index");
+        let h_trash = home
+            .insert(EntryId::ROOT, b".Trash", meta(2, true))
+            .unwrap();
+        let h_item = home.insert(h_trash, b"a.zip", meta(3, false)).unwrap();
+        let h_desk = home
+            .insert(EntryId::ROOT, b"Desktop", meta(4, true))
+            .unwrap();
+        assert!(super::is_in_trash(&home, h_trash));
+        assert!(super::is_in_trash(&home, h_item));
+        assert!(!super::is_in_trash(&home, h_desk));
+
+        let mut scoped_trash =
+            VolumeIndex::new(vol(4, ".Trash", "/Users/zack/.Trash"), meta(1, true))
+                .expect("trash root index");
+        let s_item = scoped_trash
+            .insert(EntryId::ROOT, b"direct.dmg", meta(2, false))
+            .unwrap();
+        assert!(super::is_in_trash(&scoped_trash, s_item));
     }
 }

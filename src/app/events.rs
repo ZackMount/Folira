@@ -1,7 +1,7 @@
-use crate::{commands::Command, i18n::Strings, timeline::Timeline};
-use anyhow::{Result, ensure};
+use crate::{commands::Command, timeline::Timeline};
+use anyhow::Result;
 use egui::Context;
-use fs_events::{Filter, Format, Source};
+use fs_events::{Filter, Source};
 use fs_macos::{
     actions,
     deep_io::{Session, Stats},
@@ -75,7 +75,7 @@ impl Monitor {
         self.stats.running.load(Relaxed)
     }
     pub fn tick(&mut self, ctx: &Context, timeline: &mut Timeline) -> Result<Option<usize>> {
-        if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded
+        if ui_kit::macos::presentation() == ui_kit::macos::Presentation::Active
             && (self.active() || timeline.exporting())
         {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -98,7 +98,6 @@ impl Monitor {
         ctx: &Context,
         timeline: &mut Timeline,
         command: Command,
-        s: &Strings,
     ) -> Result<()> {
         match command {
             Command::EventPause => {
@@ -112,22 +111,6 @@ impl Monitor {
                     session.stop();
                 } else {
                     self.confirm = true;
-                }
-            }
-            Command::ExportCsv | Command::ExportJson => {
-                ensure!(self.invalid.is_none(), "{}", s.filter_error);
-                let format = if command == Command::ExportCsv {
-                    Format::Csv
-                } else {
-                    Format::Json
-                };
-                let ext = format.extension();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(ext, &[ext])
-                    .set_file_name(format!("Folira-events.{ext}"))
-                    .save_file()
-                {
-                    timeline.export(path, format, ctx.clone())?;
                 }
             }
             _ => unreachable!("event command"),
@@ -186,7 +169,7 @@ impl Monitor {
         ctx.request_repaint();
         Ok(None)
     }
-    pub fn dialog(&self, ui: &mut egui::Ui, s: &Strings) -> Option<Action> {
+    pub fn dialog(&self, ui: &mut egui::Ui, s: &crate::i18n::Strings) -> Option<Action> {
         if !self.confirm {
             return None;
         }

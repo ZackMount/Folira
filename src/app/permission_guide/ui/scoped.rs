@@ -1,0 +1,454 @@
+use super::super::{
+    AuthTarget, GUIDE_MAX_HEIGHT, GuideAction, PermissionGuideState, protected_label, short_path,
+};
+use crate::{
+    i18n::Strings,
+    preferences::permissions::{FolderDecision, PermissionSettings},
+};
+use egui::{Align, Layout, Ui, vec2};
+use fs_macos::permissions::{self, ProtectedFolder};
+use std::path::{Path, PathBuf};
+use ui_kit::{
+    components as c,
+    theme::{Space, Tone, palette},
+};
+
+pub(super) fn scoped_tab_body(
+    ui: &mut Ui,
+    s: &Strings,
+    home: &Path,
+    perms: &mut PermissionSettings,
+    guide: &mut PermissionGuideState,
+    actions: &mut Vec<GuideAction>,
+) -> f32 {
+    let p = palette(ui.ctx());
+    let footer_h = 36.;
+    let max_body_h = (ui.available_height() - footer_h - Space::SM).max(160.);
+    let mut content_h = 0_f32;
+    let vis = if guide.measured_body_height > GUIDE_MAX_HEIGHT - 110. {
+        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+    } else {
+        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+    };
+
+    egui::ScrollArea::vertical()
+        .id_salt("perm-scoped-scroll")
+        .max_height(max_body_h)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(vis)
+        .show(ui, |ui| {
+            let start_y = ui.cursor().top();
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = Space::MD;
+
+            protected_folders_section(ui, s, home, perms, guide, actions);
+            media_libraries_row(ui, s, perms, actions);
+            if !guide.external_volumes.is_empty() {
+                external_volumes_section(ui, s, perms, guide, actions);
+            }
+            custom_folders_section(ui, s, home, perms, actions);
+            content_h = (ui.min_rect().max.y - start_y).max(0.);
+        });
+
+    let active_count = perms.active_scoped_roots().len();
+    ui.horizontal(|ui| {
+        let summary = if guide.is_busy() {
+            s.perm_waiting_system.to_owned()
+        } else if active_count == 0 {
+            s.perm_no_folders_selected.to_owned()
+        } else {
+            s.perm_selected_count_tpl
+                .replace("{count}", &active_count.to_string())
+        };
+        if guide.is_busy() {
+            c::status_dot(ui, Tone::Info);
+        }
+        c::colored_label(ui, p.subtext, summary);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if c::button(
+                ui,
+                s.perm_apply_scan,
+                c::ButtonSpec {
+                    variant: c::Variant::Primary,
+                    enabled: active_count > 0 && !guide.is_busy(),
+                    ..c::ButtonSpec::default()
+                },
+            )
+            .clicked()
+            {
+                actions.push(GuideAction::ApplyScoped);
+            }
+        });
+    });
+    content_h + Space::MD + footer_h
+}
+
+fn protected_folders_section(
+    ui: &mut Ui,
+    s: &Strings,
+    home: &Path,
+    perms: &mut PermissionSettings,
+    guide: &mut PermissionGuideState,
+    actions: &mut Vec<GuideAction>,
+) {
+    let existing: Vec<(ProtectedFolder, PathBuf)> = ProtectedFolder::ALL
+        .into_iter()
+        .filter_map(|f| {
+            let path = f.path(home);
+            permissions::directory_exists_silent(&path).then_some((f, path))
+        })
+        .collect();
+    if existing.is_empty() {
+        return;
+    }
+
+    let selected_pending: Vec<AuthTarget> = existing
+        .iter()
+        .filter(|(f, _)| {
+            perms.decision(*f) != FolderDecision::Granted
+                && guide.selected_for_batch.contains(f.key())
+        })
+        .map(|(f, path)| AuthTarget::Protected(*f, path.clone()))
+        .collect();
+
+    ui.horizontal(|ui| {
+        c::strong(ui, s.perm_protected_heading);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !selected_pending.is_empty() {
+                let label = s
+                    .perm_start_guided_tpl
+                    .replace("{count}", &selected_pending.len().to_string());
+                if c::button(
+                    ui,
+                    label,
+                    c::ButtonSpec {
+                        size: c::Size::Sm,
+                        enabled: !guide.is_busy(),
+                        ..c::ButtonSpec::variant(c::Variant::Primary)
+                    },
+                )
+                .clicked()
+                {
+                    actions.push(GuideAction::QueueProbes(selected_pending));
+                }
+            }
+        });
+    });
+
+    let checked_count = existing
+        .iter()
+        .filter(|(f, path)| {
+            if perms.decision(*f) == FolderDecision::Granted {
+                perms.is_folder_enabled(path)
+            } else {
+                guide.selected_for_batch.contains(f.key())
+            }
+        })
+        .count();
+    let all_state = if checked_count == 0 {
+        c::CheckState::Unchecked
+    } else if checked_count == existing.len() {
+        c::CheckState::Checked
+    } else {
+        c::CheckState::Indeterminate
+    };
+
+    c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = Space::XS;
+        let select_all_res = ui
+            .horizontal(|ui| c::checkbox_tristate(ui, all_state, s.select_all))
+            .inner;
+        if select_all_res.clicked() {
+            let select_all = all_state != c::CheckState::Checked;
+            let mut synced_any = false;
+            for (folder, path) in &existing {
+                if perms.decision(*folder) == FolderDecision::Granted {
+                    if perms.is_folder_enabled(path) != select_all {
+                        perms.upsert_scoped_folder(path.clone(), select_all);
+                        synced_any = true;
+                    }
+                } else if select_all {
+                    guide.selected_for_batch.insert(folder.key().to_owned());
+                } else {
+                    guide.selected_for_batch.remove(folder.key());
+                }
+            }
+            if synced_any {
+                actions.push(GuideAction::SyncScope);
+            }
+        }
+        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(sep, 0., palette(ui.ctx()).surface0);
+        for (folder, path) in &existing {
+            let row = ProtectedRow {
+                s,
+                home,
+                folder: *folder,
+                path,
+                probing: guide.is_probing_path(path),
+                busy: guide.is_busy(),
+            };
+            protected_folder_row(ui, &row, perms, &mut guide.selected_for_batch, actions);
+        }
+    });
+}
+
+struct ProtectedRow<'a> {
+    s: &'a Strings,
+    home: &'a Path,
+    folder: ProtectedFolder,
+    path: &'a Path,
+    probing: bool,
+    busy: bool,
+}
+
+fn protected_folder_row(
+    ui: &mut Ui,
+    row: &ProtectedRow<'_>,
+    perms: &mut PermissionSettings,
+    selected: &mut std::collections::BTreeSet<String>,
+    actions: &mut Vec<GuideAction>,
+) {
+    let decision = perms.decision(row.folder);
+    let label = protected_label(row.folder, row.s);
+    let tip = short_path(row.path, row.home);
+    ui.horizontal(|ui| {
+        if decision == FolderDecision::Granted {
+            let mut enabled = perms.is_folder_enabled(row.path);
+            let res = c::checkbox(ui, &mut enabled, label);
+            c::tooltip(res.clone(), &tip);
+            if res.changed() {
+                perms.upsert_scoped_folder(row.path.to_path_buf(), enabled);
+                actions.push(GuideAction::SyncScope);
+            }
+        } else {
+            let mut picked = selected.contains(row.folder.key());
+            let res = c::checkbox(ui, &mut picked, label);
+            c::tooltip(res.clone(), &tip);
+            if res.changed() {
+                if picked {
+                    selected.insert(row.folder.key().to_owned());
+                } else {
+                    selected.remove(row.folder.key());
+                }
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = Space::XS;
+            protected_folder_trailing(ui, row, decision, actions);
+        });
+    });
+}
+
+fn protected_folder_trailing(
+    ui: &mut Ui,
+    row: &ProtectedRow<'_>,
+    decision: FolderDecision,
+    actions: &mut Vec<GuideAction>,
+) {
+    let s = row.s;
+    if row.probing {
+        c::status_dot(ui, Tone::Info);
+        c::badge(ui, s.authorizing, Tone::Info);
+        return;
+    }
+    match decision {
+        FolderDecision::Granted => {
+            c::badge(ui, s.granted, Tone::Success);
+        }
+        FolderDecision::Denied => {
+            if c::icon_button(ui, c::Icon::Refresh, s.recheck_access, false).clicked() && !row.busy
+            {
+                actions.push(GuideAction::QueueProbes(vec![AuthTarget::Protected(
+                    row.folder,
+                    row.path.to_path_buf(),
+                )]));
+            }
+            if c::button(
+                ui,
+                s.settings,
+                c::ButtonSpec {
+                    size: c::Size::Sm,
+                    ..c::ButtonSpec::variant(c::Variant::Secondary)
+                },
+            )
+            .clicked()
+            {
+                actions.push(GuideAction::OpenFilesSettings);
+            }
+            c::badge(ui, s.denied, Tone::Danger);
+        }
+        FolderDecision::Unasked | FolderDecision::Skipped => {
+            if c::button(
+                ui,
+                s.perm_authorize,
+                c::ButtonSpec {
+                    size: c::Size::Sm,
+                    enabled: !row.busy,
+                    ..c::ButtonSpec::variant(c::Variant::Secondary)
+                },
+            )
+            .clicked()
+            {
+                actions.push(GuideAction::QueueProbes(vec![AuthTarget::Protected(
+                    row.folder,
+                    row.path.to_path_buf(),
+                )]));
+            }
+            let badge_text = if decision == FolderDecision::Skipped {
+                s.perm_skipped
+            } else {
+                s.perm_not_requested
+            };
+            c::badge(ui, badge_text, Tone::Neutral);
+        }
+    }
+}
+
+fn external_volumes_section(
+    ui: &mut Ui,
+    s: &Strings,
+    perms: &mut PermissionSettings,
+    guide: &PermissionGuideState,
+    actions: &mut Vec<GuideAction>,
+) {
+    c::strong(ui, s.perm_external_heading);
+    c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = Space::XS;
+        for path in &guide.external_volumes {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let added = perms.scoped_folders.iter().any(|e| e.path == *path);
+            let probing = guide.is_probing_path(path);
+            ui.horizontal(|ui| {
+                if added {
+                    let mut enabled = perms.is_folder_enabled(path);
+                    if c::checkbox(ui, &mut enabled, &name).changed() {
+                        perms.upsert_scoped_folder(path.clone(), enabled);
+                        actions.push(GuideAction::SyncScope);
+                    }
+                } else {
+                    c::glyph(ui, c::Icon::HardDrive, palette(ui.ctx()).subtext);
+                    c::label(ui, &name);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if probing {
+                        c::status_dot(ui, Tone::Info);
+                        c::badge(ui, s.authorizing, Tone::Info);
+                    } else if added {
+                        if c::icon_button(ui, c::Icon::Close, s.close, false).clicked() {
+                            perms.remove_scoped_folder(path);
+                            actions.push(GuideAction::SyncScope);
+                        }
+                        c::badge(ui, s.granted, Tone::Success);
+                    } else if c::button(
+                        ui,
+                        s.perm_authorize,
+                        c::ButtonSpec {
+                            size: c::Size::Sm,
+                            enabled: !guide.is_busy(),
+                            ..c::ButtonSpec::variant(c::Variant::Secondary)
+                        },
+                    )
+                    .clicked()
+                    {
+                        actions.push(GuideAction::QueueProbes(vec![AuthTarget::ExternalVolume(
+                            path.clone(),
+                        )]));
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn custom_folders_section(
+    ui: &mut Ui,
+    s: &Strings,
+    home: &Path,
+    perms: &mut PermissionSettings,
+    actions: &mut Vec<GuideAction>,
+) {
+    let p = palette(ui.ctx());
+    let standard_paths: Vec<PathBuf> = ProtectedFolder::ALL
+        .into_iter()
+        .map(|f| f.path(home))
+        .collect();
+    let custom: Vec<(PathBuf, bool)> = perms
+        .scoped_folders
+        .iter()
+        .filter(|e| {
+            !standard_paths.contains(&e.path) && !permissions::is_removable_volume_path(&e.path)
+        })
+        .map(|e| (e.path.clone(), e.enabled))
+        .collect();
+
+    ui.horizontal(|ui| {
+        c::strong(ui, s.perm_custom_heading);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if c::button(
+                ui,
+                s.perm_add_folder,
+                c::ButtonSpec {
+                    size: c::Size::Sm,
+                    icon: Some(c::Icon::Folder),
+                    ..c::ButtonSpec::variant(c::Variant::Secondary)
+                },
+            )
+            .clicked()
+            {
+                actions.push(GuideAction::PickFolders);
+            }
+        });
+    });
+
+    let custom_flow_id = ui.make_persistent_id("perm-custom-flow-h");
+    c::animated_reveal(ui, "perm-custom-list", !custom.is_empty(), |ui| {
+        c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
+            ui.set_width(ui.available_width());
+            c::animated_flow_height(ui, custom_flow_id, true, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = Space::XS;
+                for (path, enabled) in &custom {
+                    let display = short_path(path, home);
+                    ui.horizontal(|ui| {
+                        let mut on = *enabled;
+                        if c::checkbox(ui, &mut on, "").changed() {
+                            perms.upsert_scoped_folder(path.clone(), on);
+                            actions.push(GuideAction::SyncScope);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if c::icon_button(ui, c::Icon::Close, s.close, false).clicked() {
+                                perms.remove_scoped_folder(path);
+                                actions.push(GuideAction::SyncScope);
+                            }
+                            c::tooltip(
+                                c::truncate_label(ui, &display, p.text),
+                                path.display().to_string(),
+                            );
+                        });
+                    });
+                }
+            });
+        });
+    });
+}
+
+fn media_libraries_row(
+    ui: &mut Ui,
+    s: &Strings,
+    perms: &mut PermissionSettings,
+    actions: &mut Vec<GuideAction>,
+) {
+    let mut on = perms.include_media_libraries;
+    let res = c::switch(ui, &mut on, s.perm_media_libs_label);
+    if res.changed() {
+        perms.include_media_libraries = on;
+        actions.push(GuideAction::SyncScope);
+    }
+}

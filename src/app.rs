@@ -1,9 +1,12 @@
 mod actions;
+mod dialogs;
 pub(crate) mod events;
 mod files;
+mod frame;
 mod lifecycle;
 pub(crate) mod navigation;
 mod overlays;
+mod permission_guide;
 pub(crate) mod sharing;
 use crate::{
     commands::{self, Command, Panel},
@@ -11,7 +14,7 @@ use crate::{
     native::Native,
     notifications::{Message, Notices},
     preferences::{Preferences, Settings},
-    shell::{self, Action},
+    shell::Action,
 };
 use anyhow::{Context as _, Result};
 use egui::{Context, ViewportCommand};
@@ -32,7 +35,7 @@ pub(crate) fn frame_read<'a, T>(
     match lock.try_read() {
         Ok(view) => Some(view),
         Err(std::sync::TryLockError::WouldBlock) => {
-            if macos::presentation() != macos::Presentation::Occluded {
+            if macos::presentation() == macos::Presentation::Active {
                 ctx.request_repaint_after(crate::engine::BACKGROUND_REPAINT);
             }
             None
@@ -56,10 +59,12 @@ pub struct App {
     state: Settings,
     path: PathBuf,
     home: PathBuf,
+    cli_roots: Vec<PathBuf>,
     native: Native,
     prefs: Preferences,
     notices: Notices,
     overlays: overlays::Overlays,
+    dialogs: dialogs::DialogQueue,
     updater: crate::updater::Updater,
     access: Access,
     sharing: sharing::Sharing,
@@ -74,6 +79,8 @@ pub struct App {
     alignment_error: bool,
     ime: navigation::ImeState,
     nav: navigation::PanelFocus,
+    clear_rgba: [f32; 4],
+    last_input_at: Instant,
 }
 fn resolve(mode: ThemeMode) -> Result<bool> {
     Ok(match mode {
@@ -106,9 +113,6 @@ impl App {
         let home = resolve_data_home()?;
         let path = home.join("Library/Application Support/Folira/preferences.json");
         let (mut state, recovered_err) = Settings::load_or_recover(&path);
-        state
-            .exclusions
-            .migrate_legacy(&mut state.excluded_paths, &home);
         let launch_mode = if start_hidden {
             macos::mark_hidden(true);
             LaunchMode::Background
@@ -123,13 +127,15 @@ impl App {
             .adapter
             .get_info();
         let renderer = format!("{:?} · {}", info.backend, info.name);
-        eprintln!("Folira · {renderer}");
+        crate::logging::info("boot", &format!("Folira · {renderer}"));
         fonts::install(ctx, state.look.system_font)?;
-        theme::apply(
-            ctx,
-            state.look,
-            Palette::from_scheme(resolve(state.look.mode)?, state.look.accent, &state.colors),
-        );
+        let initial_palette =
+            Palette::from_scheme(resolve(state.look.mode)?, state.look.accent, &state.colors);
+        theme::apply(ctx, state.look, initial_palette);
+        ui_kit::motion::apply_style_timing(ctx, state.look);
+        macos::set_window_background(initial_palette.backdrop_bottom);
+        let clear_rgba = egui::Rgba::from(initial_palette.backdrop_bottom).to_array();
+        theme::sync_treemap_colors(ctx, initial_palette.treemap, &state.colors.treemap);
         let table = commands::table(
             state.locale.resolve(),
             &state.tiles,
@@ -139,39 +145,29 @@ impl App {
         let mut native = Native::new(ctx, state.locale.strings(), &table)?;
         let mut notices = Notices::default();
         if let Some(reason) = recovered_err {
-            eprintln!("Preferences recovery: {reason}");
+            crate::logging::record_error_detail("preferences", &reason);
             notices.push(
                 ctx,
-                Message::Error(state.locale.strings().settings_recovered.into()),
+                Message::Error {
+                    summary: state.locale.strings().settings_recovered.into(),
+                    has_log: true,
+                },
             );
         }
         if let Err(e) = native.bind(&state.hotkey, &table, state.locale.strings()) {
-            notices.push(ctx, Message::Error(format!("{e:#}")));
+            crate::logging::record_error("hotkey", &e);
+            notices.push(
+                ctx,
+                Message::Error {
+                    summary: crate::logging::user_message("hotkey", &e, state.locale.strings()),
+                    has_log: true,
+                },
+            );
         }
         let prefs = Preferences::default();
-        let mut files = files::Files::new(ctx, &home)?;
-        let resolved_exclusions = state.exclusions.resolve(&home);
-        files.engine.set_exclusions(&resolved_exclusions);
-        macos::observe_system(
-            ctx,
-            crate::NAME,
-            files.engine.presentation_notifier(),
-            files.engine.mount_notifier(),
-        );
-        let access = match permissions::probe(&home) {
-            Ok(a) => a,
-            Err(e) => {
-                notices.push(ctx, Message::Error(e.to_string()));
-                Access::Unknown
-            }
-        };
-        let mut overlays = overlays::Overlays::default();
-        let mut save_at = None;
-        if !start_hidden && access != Access::LikelyGranted && !state.fda_guide_shown {
-            overlays.fda_guide_open = true;
-            state.fda_guide_shown = true;
-            save_at = Some(Instant::now());
-        }
+        let (cli_roots, access, files, overlays) =
+            init_files_and_access(ctx, &home, &mut state, &mut notices, start_hidden)?;
+        let save_at = Some(Instant::now());
         let mut updater = crate::updater::Updater::default();
         if state.general.auto_check_updates {
             updater.check(ctx);
@@ -181,10 +177,12 @@ impl App {
             state,
             path,
             home,
+            cli_roots,
             native,
             prefs,
             notices,
             overlays,
+            dialogs: dialogs::DialogQueue::default(),
             updater,
             access,
             sharing: sharing::Sharing::new(),
@@ -199,6 +197,8 @@ impl App {
             alignment_error: false,
             ime: navigation::ImeState::Idle,
             nav: navigation::PanelFocus::default(),
+            clear_rgba,
+            last_input_at: Instant::now(),
         })
     }
     pub(super) fn focus_panel(&mut self, panel: Panel) {
@@ -223,7 +223,7 @@ impl App {
         }
     }
     fn open_fda_guide(&mut self) {
-        if self.overlays.fda_guide_open {
+        if self.overlays.permission_guide.open {
             let title = format!(
                 "{} — {}",
                 self.state.locale.strings().fda_guide_title,
@@ -231,23 +231,81 @@ impl App {
             );
             macos::focus_named(&title);
         } else {
-            self.overlays.fda_guide_open = true;
+            let reason = self.overlays.permission_guide.reason;
+            self.overlays.permission_guide.open_for(
+                reason,
+                self.state.permissions.mode,
+                self.access == Access::LikelyGranted,
+            );
+        }
+    }
+    pub(super) fn sync_index_target(&mut self) -> Result<()> {
+        let target = self
+            .state
+            .permissions
+            .effective_target(&self.cli_roots, self.access);
+        let scope = if self.cli_roots.is_empty() {
+            self.state.permissions.access_scope(&self.home)
+        } else {
+            fs_macos::apfs::AccessScope {
+                approved: self.cli_roots.clone(),
+                include_media_libraries: false,
+            }
+        };
+        self.files.apply_target(target, scope)
+    }
+    fn access_state(&self) -> crate::panels::AccessState {
+        if !self.cli_roots.is_empty() || self.access == Access::LikelyGranted {
+            return crate::panels::AccessState::FullDisk;
+        }
+        if matches!(
+            self.files.engine.target(),
+            crate::engine::IndexTarget::Paused
+        ) {
+            if self.overlays.permission_guide.reason == permission_guide::GuideReason::UpdatedReauth
+            {
+                crate::panels::AccessState::PausedUpdateReauth
+            } else {
+                crate::panels::AccessState::PausedNeedsSetup
+            }
+        } else {
+            crate::panels::AccessState::ScopedActive(
+                self.state.permissions.active_scoped_roots().len(),
+            )
         }
     }
     fn refresh_access(&mut self, ctx: &Context, interactive: bool) -> Result<()> {
         let was_granted = self.access == Access::LikelyGranted;
         self.access = permissions::probe(&self.home)?;
         if self.access == Access::LikelyGranted {
+            self.state.permissions.mode = crate::preferences::permissions::PermissionMode::FullDisk;
+            self.state.permissions.pending_update_reauth = false;
+            self.overlays.permission_guide.reason = permission_guide::GuideReason::Normal;
             if !was_granted || interactive {
                 self.notices.push(ctx, Message::AccessGranted);
             }
+            self.sync_index_target()?;
             if !was_granted && !self.files.model.cards.is_empty() {
-                self.files
+                let _ = self
+                    .files
                     .command(ctx, Command::Rescan, self.state.locale.strings())?;
             }
-        } else if interactive {
-            self.notices.push(ctx, Message::AccessDenied);
-            self.open_fda_guide();
+        } else {
+            if was_granted
+                && self.state.permissions.mode
+                    == crate::preferences::permissions::PermissionMode::FullDisk
+            {
+                self.overlays.permission_guide.open_for(
+                    permission_guide::GuideReason::FdaRevoked,
+                    self.state.permissions.mode,
+                    false,
+                );
+                self.sync_index_target()?;
+            }
+            if interactive {
+                self.notices.push(ctx, Message::AccessDenied);
+                self.open_fda_guide();
+            }
         }
         Ok(())
     }
@@ -259,8 +317,17 @@ impl App {
         }
     }
     fn error(&mut self, ctx: &Context, e: &anyhow::Error) {
-        eprintln!("{e:#}");
-        self.notices.push(ctx, Message::Error(format!("{e:#}")));
+        self.error_with(ctx, "app", e);
+    }
+    pub(super) fn error_with(&mut self, ctx: &Context, scope: &str, e: &anyhow::Error) {
+        let has_log = crate::logging::record_error(scope, e).is_some();
+        let summary = crate::logging::user_message(scope, e, self.state.locale.strings());
+        self.notices.push(ctx, Message::Error { summary, has_log });
+    }
+    pub(super) fn reveal_error_log() {
+        if let Err(e) = crate::logging::reveal_log() {
+            crate::logging::warn("logging", &format!("reveal log failed: {e}"));
+        }
     }
     fn focus_search_if_open(&mut self) {
         if self.state.tiles.is_open(Panel::Search) && self.overlays.host.active().is_none() {
@@ -327,260 +394,69 @@ impl App {
         }
         if old != self.state.look || p != theme::palette(ctx) {
             theme::apply(ctx, self.state.look, p);
+            ui_kit::motion::apply_style_timing(ctx, self.state.look);
+            macos::set_window_background(p.backdrop_bottom);
+            self.clear_rgba = egui::Rgba::from(p.backdrop_bottom).to_array();
         }
+        theme::sync_treemap_colors(ctx, p.treemap, &self.state.colors.treemap);
     }
 }
-impl App {
-    fn event(&mut self, ctx: &Context, action: events::Action) -> Result<()> {
-        if let events::Action::Run(cmd) = action {
-            return self.run(ctx, cmd);
-        }
-        if let Some(path) =
-            self.monitor
-                .apply(ctx, &self.home, &self.files.engine.timeline, action)?
-        {
-            let text = path.to_str().context("Search requires a UTF-8 path")?;
-            self.files.model.filter.text = format!("path:\"{}\"", text.replace('"', "\\\""));
-            self.files.model.filter.options = fs_query::parser::Options::default();
-            self.files.query()?;
-            self.run(ctx, Command::FocusSearch)?;
-        }
-        Ok(())
-    }
-    fn background(&mut self, ctx: &Context) {
-        let hidden = macos::presentation() == macos::Presentation::Occluded;
-        let windows = macos::presented_windows();
-        let root = windows.iter().any(|name| name == crate::NAME);
-        let presented = |panel: Panel| {
-            if !self.state.tiles.is_presented(panel) {
-                return false;
-            }
-            if self.state.tiles.is_detached(panel) {
-                let (title, _) = panel.describe(self.state.locale.strings());
-                windows.contains(&ui_kit::viewport::detached_title(title, crate::NAME))
-            } else {
-                root
-            }
-        };
-        let disk = presented(Panel::Tree) || presented(Panel::Map) || presented(Panel::Extensions);
-        let events = presented(Panel::Events);
-        if let Err(e) =
-            self.files
-                .engine
-                .panels(presented(Panel::Search), disk, presented(Panel::Volumes))
-        {
-            self.error(ctx, &e);
-        }
-        self.files
-            .engine
-            .timeline
-            .set_ui_listening(!hidden && events);
-        match self.updater.poll() {
-            Some(crate::updater::UpdateEvent::Available(info)) => {
-                self.notices.push(
-                    ctx,
-                    Message::UpdateAvailable {
-                        version: info.version,
-                    },
-                );
-            }
-            Some(crate::updater::UpdateEvent::ReadyToRelaunch) => {
-                if let Err(e) = self.state.save(&self.path) {
-                    eprintln!("{e:#}");
-                }
-                self.save_at = None;
-                self.lifecycle = Lifecycle::Quitting;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-            _ => {}
-        }
-        let share_visible = !hidden
-            && (self.state.tiles.is_open(Panel::Server)
-                || self.state.tiles.is_open(Panel::Transfers));
-        if let Err(e) = self.sharing.poll(ctx, share_visible) {
-            self.error(ctx, &e);
-        }
-        match self.monitor.tick(ctx, &mut self.files.engine.timeline) {
-            Ok(Some(n)) => self.notices.push(ctx, Message::Exported(n)),
-            Ok(None) => (),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted) =>
-            {
-                self.notices.push(ctx, Message::Cancelled);
-            }
-            Err(e) => self.error(ctx, &e),
-        }
-        match self
-            .files
-            .tick(ctx, self.state.general.auto_select_first_result)
-        {
-            Ok(errors) => {
-                for error in errors {
-                    self.notices.push(ctx, Message::Error(error));
-                }
-            }
-            Err(e) => self.error(ctx, &e),
-        }
-        let scan = self.scan_activity();
-        if self.notices.track_scan(scan.as_ref())
-            && let Ok(catalog) = self.files.engine.catalog.try_read()
-        {
-            let total: usize = catalog.volumes.values().map(|v| v.index().count()).sum();
-            if total > 0 {
-                self.notices.push(ctx, Message::Indexed(total));
-            }
-        }
-        if !hidden
-            && ((self.probe_on_focus && ctx.input(|i| i.focused))
-                || (self.access != Access::LikelyGranted
-                    && self.last_probe.elapsed() >= Duration::from_secs(30)))
-        {
-            self.last_probe = Instant::now();
-            self.probe_on_focus = false;
-            if let Err(e) = self.refresh_access(ctx, false) {
-                self.error(ctx, &e);
-            }
-        }
-    }
-}
-impl App {
-    fn scan_activity(&self) -> Option<crate::notifications::ScanActivity> {
-        let mut active = None;
-        let mut total = 0usize;
-        for card in self.files.model.cards.values() {
-            if let Some(progress) = &card.progress {
-                if active.is_none() {
-                    let path = card.mount.path.display().to_string();
-                    active = Some(
-                        card.mount
-                            .path
-                            .file_name()
-                            .map_or(path, |n| n.to_string_lossy().into_owned()),
-                    );
-                }
-                total += progress
-                    .files_scanned
-                    .load(std::sync::atomic::Ordering::Relaxed) as usize;
-            }
-        }
-        active.map(|volume| crate::notifications::ScanActivity {
-            volume,
-            scanned: total,
-        })
-    }
-    fn workspace(&mut self, ctx: &Context, frame: &eframe::Frame, table: &[commands::Spec]) {
-        let l = self.state.look;
-        let inset = match macos::align(frame, l.margin + theme::BAR / 2., l.margin + theme::PAD) {
-            Ok(n) => {
-                self.alignment_error = false;
-                n
-            }
-            Err(e) => {
-                if !self.alignment_error {
-                    self.error(ctx, &e.into());
-                    self.alignment_error = true;
-                }
-                theme::MIN_TILE
-            }
-        };
-        let s = self.state.locale.strings();
-        let catalog = self.files.engine.catalog.clone();
-        let read = frame_read(ctx, &catalog);
-        let timeline = &self.files.engine.timeline;
-        let history = frame_read(ctx, &timeline.store);
-        let view = shell::View {
-            s,
-            table,
-            panels: crate::panels::View {
-                sharing: &self.sharing,
-                events: crate::panels::events::View {
-                    monitor: &self.monitor,
-                    store: history.as_deref(),
-                    drops: timeline.journal.dropped() + timeline.deep.dropped(),
-                    exporting: timeline.exporting(),
-                    strings: s,
-                    focused: self.nav.active_panel == Some(Panel::Events),
+
+fn init_files_and_access(
+    ctx: &Context,
+    home: &std::path::Path,
+    state: &mut Settings,
+    notices: &mut Notices,
+    start_hidden: bool,
+) -> Result<(Vec<PathBuf>, Access, files::Files, overlays::Overlays)> {
+    let cli_roots = files::Files::parse_cli_roots()?;
+    let access = match permissions::probe(home) {
+        Ok(a) => a,
+        Err(e) => {
+            let err = anyhow::Error::from(e);
+            crate::logging::record_error("permission", &err);
+            notices.push(
+                ctx,
+                Message::Error {
+                    summary: state.locale.strings().err_permission_probe.into(),
+                    has_log: true,
                 },
-                model: &self.files.model,
-                widths: self.state.widths,
-                catalog: read.as_deref(),
-                strings: s,
-                table,
-                fda: self.access == Access::LikelyGranted,
-                focus: self.nav,
-                drag_behavior: self.state.general.drag_behavior,
-            },
-            unread: self.notices.unread() || self.scan_activity().is_some(),
-            workspace: self.state.tiles.current(),
-            modal_open: self.overlays.host.active().is_some() || self.confirmation().is_some(),
-            split_path_bar: self.state.split_path_bar,
-        };
-        let actions = view.draw(ctx, inset, &mut self.state);
-        drop(read);
-        drop(history);
-        let mut hover = None;
-        for action in actions {
-            if let Action::Browse(crate::browser::Op::Hover(key)) = action {
-                hover = key;
-            } else {
-                self.dispatch(ctx, action);
-            }
+            );
+            Access::Unknown
         }
-        if self.files.model.hover != hover {
-            self.files.model.hover = hover;
-            ctx.request_repaint();
+    };
+    let startup_reason = if cli_roots.is_empty() {
+        state
+            .permissions
+            .resolve_startup(access, crate::updater::CURRENT_VERSION)
+    } else {
+        crate::preferences::permissions::StartupReason::Ready
+    };
+    let initial_target = state.permissions.effective_target(&cli_roots, access);
+    let initial_scope = if cli_roots.is_empty() {
+        state.permissions.access_scope(home)
+    } else {
+        fs_macos::apfs::AccessScope {
+            approved: cli_roots.clone(),
+            include_media_libraries: false,
         }
-    }
-    fn sync_native(
-        &mut self,
-        ctx: &Context,
-        before: &Settings,
-        active: bool,
-        selected: bool,
-        was_recording: bool,
-    ) {
-        if before.general.dock != self.state.general.dock {
-            apply_dock_policy(self.state.general.dock);
-        }
-        let workspaces_changed = before.tiles.len() != self.state.tiles.len()
-            || (0..self.state.tiles.len())
-                .any(|i| before.tiles.space_name(i) != self.state.tiles.space_name(i));
-        let recording_changed = was_recording != self.prefs.is_recording();
-        let menu_needs_sync = active != self.monitor.active()
-            || selected != self.files.model.selected.primary.is_some()
-            || before.locale != self.state.locale
-            || before.shortcuts != self.state.shortcuts
-            || workspaces_changed
-            || before.tiles.has_windows() != self.state.tiles.has_windows()
-            || before.tiles.maximized() != self.state.tiles.maximized()
-            || before.tiles.focused().is_some() != self.state.tiles.focused().is_some();
-        if !menu_needs_sync && !recording_changed {
-            return;
-        }
-        let mut updated = commands::table(
-            self.state.locale.resolve(),
-            &self.state.tiles,
-            &self.state.shortcuts,
-            self.files.model.selected.primary.is_some(),
-        );
-        commands::capture_label(
-            &mut updated,
-            self.state.locale.strings(),
-            self.monitor.active(),
-        );
-        if recording_changed
-            && let Err(e) = self
-                .native
-                .set_shortcuts_suspended(self.prefs.is_recording(), &updated)
-        {
-            self.error(ctx, &e);
-        }
-        if menu_needs_sync {
-            self.native.indicate_capture(self.monitor.active());
-            if let Err(e) = self.native.sync(self.state.locale.strings(), &updated) {
-                self.error(ctx, &e);
-            }
+    };
+    let mut files = files::Files::new(ctx, home, initial_target, initial_scope)?;
+    let resolved_exclusions = state.exclusions.resolve(home);
+    files.engine.set_exclusions(&resolved_exclusions);
+    macos::observe_system(
+        ctx,
+        crate::NAME,
+        files.engine.presentation_notifier(),
+        files.engine.mount_notifier(),
+    );
+    let mut overlays = overlays::Overlays::default();
+    if cli_roots.is_empty() {
+        overlays.permission_guide =
+            permission_guide::PermissionGuideState::from_startup(startup_reason);
+        if start_hidden {
+            overlays.permission_guide.open = false;
         }
     }
+    Ok((cli_roots, access, files, overlays))
 }

@@ -1,65 +1,15 @@
-use super::{
-    Color32, Id, Rect, Response, ScalarTrack, Sense, TextRole, Ui, mix, palette, text, tokens, vec2,
-};
-use egui::{Align, pos2};
+use super::{Id, Rect, ScalarTrack, Ui, mix, palette, tokens, vec2};
+use crate::motion::{SelectionPresence, SelectionPresenceSample, SingleHandoff, Spring};
+use egui::pos2;
 
-pub fn share_bar(ui: &mut Ui, ratio: f32, height: f32, label: Option<&str>) -> Response {
-    let id = ui.next_auto_id();
-    let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    share_at_animated(ui, id, r, ratio, label);
-    res
-}
-pub fn share_at_animated(ui: &Ui, id: Id, r: Rect, ratio: f32, label: Option<&str>) {
-    let animated = ScalarTrack::smooth(ui.ctx(), id.with("ratio"), ratio.clamp(0., 1.));
-    share_at(ui, r, animated, label);
-}
-pub fn share_at(ui: &Ui, r: Rect, ratio: f32, label: Option<&str>) {
-    let p = palette(ui.ctx());
-    let paint = ui.painter_at(r);
-    paint.rect_filled(r, r.height() / 2., p.surface0);
-    let fill = Rect::from_min_size(r.min, vec2(r.width() * ratio.clamp(0., 1.), r.height()));
-    if fill.is_positive() {
-        tokens::rounded_gradient(
-            &paint,
-            fill,
-            fill.height() / 2.,
-            p.accent.map(|c| mix(p.surface0, c, 0.44)),
-        );
-    }
-    if let Some(text_str) = label {
-        table_cell(ui, r, text_str, p.text, true);
-    }
-}
-pub fn progress_bar(ui: &mut Ui, id: Id, ratio: Option<f32>, height: f32) -> Response {
-    let p = palette(ui.ctx());
-    let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let paint = ui.painter_at(r);
-    let radius = r.height() / 2.;
-    paint.rect_filled(r, radius, p.surface0);
-    if let Some(target) = ratio {
-        let val = ScalarTrack::smooth(ui.ctx(), id.with("progress"), target.clamp(0., 1.));
-        let fill = Rect::from_min_size(r.min, vec2(r.width() * val, r.height()));
-        if fill.is_positive() {
-            tokens::rounded_gradient(&paint, fill, radius, p.accent);
-        }
-    } else {
-        let phase = ScalarTrack::phase(ui.ctx(), true, 1.35);
-        let seg_w = (r.width() * 0.34).clamp(28., 110.);
-        let travel = r.width() + seg_w;
-        let left = r.left() - seg_w + travel * phase;
-        let fill = Rect::from_min_size(pos2(left, r.top()), vec2(seg_w, r.height())).intersect(r);
-        if fill.is_positive() {
-            tokens::rounded_gradient(&paint, fill, radius, p.accent);
-        }
-    }
-    res
-}
-pub fn table_header(ui: &Ui, r: Rect) {
-    let p = palette(ui.ctx());
-    ui.painter().rect_filled(r, 0., p.mantle);
-    ui.painter()
-        .line_segment([r.left_bottom(), r.right_bottom()], (1., p.surface0));
-}
+mod cells;
+
+pub use cells::{
+    cell_role, column_edge, compact_cell, heading_cell, highlighted_cell, highlighted_cell_styled,
+    icon_at, marquee_rect, marquee_rect_alpha, progress_bar, share_at, share_at_animated,
+    share_bar, swatch, table_cell, table_cell_strikethrough, table_header,
+};
+
 fn row_pill_rect(r: Rect) -> Rect {
     Rect::from_min_max(
         pos2(r.left() + 3., r.top() + 1.),
@@ -76,11 +26,18 @@ fn paint_selection_chrome(
     p: tokens::Palette,
     active_focus: bool,
     velocity_norm: f32,
+    appear: f32,
 ) {
+    let t = appear.clamp(0., 1.);
+    if t <= 0.002 {
+        return;
+    }
     let base_pill = row_pill_rect(r);
     let v = velocity_norm.clamp(-1., 1.);
     let stretch = v.abs();
-    let pill = if v >= 0. {
+    let inset_x = (1. - t) * 8.0;
+    let inset_y = (1. - t) * 2.5;
+    let stretched = if v >= 0. {
         Rect::from_min_max(
             pos2(base_pill.left(), base_pill.top()),
             pos2(
@@ -94,32 +51,41 @@ fn paint_selection_chrome(
             pos2(base_pill.right(), base_pill.bottom()),
         )
     };
+    let pill = stretched.shrink2(vec2(inset_x, inset_y));
+    if !pill.is_positive() {
+        return;
+    }
     let radius = 5.5_f32;
     // Keep synced selections in inactive panes (e.g. Disk Tree synced from Treemap) clearly
     // highlighted over both `p.base` and `p.mantle` zebra rows, while active focus stays bolder.
-    let (bg, stroke) = if active_focus {
+    let (bg, border_w, border_col) = if active_focus {
         (
             mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 }),
-            egui::Stroke::new(
-                1.5_f32,
-                p.accent[0].gamma_multiply(if p.dark { 0.76 } else { 0.72 }),
-            ),
+            1.5_f32,
+            p.accent[0].gamma_multiply(if p.dark { 0.76 } else { 0.72 }),
         )
     } else {
         (
             mix(p.base, p.accent[0], if p.dark { 0.19 } else { 0.13 }),
-            egui::Stroke::new(
-                1.25_f32,
-                p.accent[0].gamma_multiply(if p.dark { 0.52 } else { 0.48 }),
-            ),
+            1.25_f32,
+            p.accent[0].gamma_multiply(if p.dark { 0.52 } else { 0.48 }),
         )
     };
-    painter.rect(pill, radius, bg, stroke, egui::StrokeKind::Inside);
+    painter.rect(
+        pill,
+        radius,
+        bg.gamma_multiply(t),
+        egui::Stroke::new(border_w, border_col.gamma_multiply(t)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 pub struct ListBackdrop {
     pub left: f32,
-    pub top: f32,
+    /// Exact screen-space Y coordinate (`ui.cursor().top()`) of row `first_row_index`.
+    pub first_row_top: f32,
+    /// Row index rendered at `first_row_top` (`range.start` from `ScrollArea::show_rows`).
+    pub first_row_index: usize,
     pub width: f32,
     pub row_h: f32,
     pub visible: std::ops::Range<usize>,
@@ -127,64 +93,173 @@ pub struct ListBackdrop {
     pub active_focus: bool,
 }
 
+/// Persistent `Id` of the gliding list selection spring owned by [`list_backdrop`].
+#[must_use]
+pub fn list_selection_glide_id(id: Id) -> Id {
+    id.with("sel-glide")
+}
+
 /// Paint zebra stripes for visible rows and a critically-damped gliding macOS selection pill
-/// behind the row text.
+/// behind the row text. Anchors all geometry directly to `first_row_top` with `f64` content
+/// arithmetic so multi-million-row tables never suffer `f32` cancellation drift.
 pub fn list_backdrop(ui: &Ui, id: Id, spec: &ListBackdrop) {
+    list_backdrop_with_offset(ui, id, spec, 0.);
+}
+
+/// Variant of [`list_backdrop`] shifting the primary selection pill target vertically by
+/// `primary_y_offset` so it stays locked to its row while deleted rows above collapse smoothly.
+pub fn list_backdrop_with_offset(ui: &Ui, id: Id, spec: &ListBackdrop, primary_y_offset: f32) {
     let p = palette(ui.ctx());
     let painter = ui.painter();
     for i in spec.visible.clone() {
+        // Odd rows share the tile's opaque `p.base` fill; only paint even zebra stripes.
+        if !i.is_multiple_of(2) {
+            continue;
+        }
+        let rel_rows = i.cast_signed() - spec.first_row_index.cast_signed();
         let r = Rect::from_min_size(
-            pos2(spec.left, spec.top + i as f32 * spec.row_h),
+            pos2(spec.left, spec.first_row_top + rel_rows as f32 * spec.row_h),
             vec2(spec.width, spec.row_h),
         );
-        let base = if i.is_multiple_of(2) {
-            p.mantle
-        } else {
-            p.base
-        };
-        painter.rect_filled(r, 0., base);
+        painter.rect_filled(r, 0., p.mantle);
     }
     let glide_id = id.with("sel-glide");
+    let appear_id = id.with("sel-appear");
     let Some(primary) = spec.primary else {
         ScalarTrack::forget(ui.ctx(), glide_id);
+        ScalarTrack::forget(ui.ctx(), appear_id);
         return;
     };
-    let target_y = primary as f32 * spec.row_h;
-    let viewport_h = if ui.clip_rect().height().is_finite() {
-        ui.clip_rect().height()
-    } else {
-        spec.visible.len() as f32 * spec.row_h
+    let handoff = SelectionPresence::take_single_handoff(ui.ctx(), id);
+    let appear = match handoff {
+        SingleHandoff::FreshEnter => {
+            ScalarTrack::forget(ui.ctx(), appear_id);
+            ScalarTrack::spring_from(ui.ctx(), appear_id, 0.12, 1.0, Spring::Layout).clamp(0., 1.)
+        }
+        SingleHandoff::FocusLock => {
+            // Subtle tactile lock-in settle when collapsing a multi-selection onto one of its rows.
+            ScalarTrack::forget(ui.ctx(), appear_id);
+            ScalarTrack::spring_from(ui.ctx(), appear_id, 0.58, 1.0, Spring::Snappy).clamp(0., 1.)
+        }
+        SingleHandoff::Continuing => {
+            ScalarTrack::spring_from(ui.ctx(), appear_id, 1.0, 1.0, Spring::Layout).clamp(0., 1.)
+        }
     };
-    let max_jump = (viewport_h * 0.85).clamp(spec.row_h * 4., spec.row_h * 14.);
+    let row_h64 = f64::from(spec.row_h);
+    let anchor_y = spec.first_row_index as f64 * row_h64;
+    let target_y = primary as f64 * row_h64 + f64::from(primary_y_offset);
+    let viewport_h = if ui.clip_rect().height().is_finite() {
+        f64::from(ui.clip_rect().height())
+    } else {
+        spec.visible.len() as f64 * row_h64
+    };
+    let max_jump = (viewport_h * 0.85).clamp(row_h64 * 4., row_h64 * 14.);
     let frame = ScalarTrack::glide_list_selection(ui.ctx(), glide_id, target_y, max_jump);
+    let rel_y = (frame.y - anchor_y) as f32;
     let sel_rect = Rect::from_min_size(
-        pos2(spec.left, spec.top + frame.y),
+        pos2(spec.left, spec.first_row_top + rel_y),
         vec2(spec.width, spec.row_h),
     );
     if sel_rect.intersects(ui.clip_rect()) {
-        paint_selection_chrome(painter, sel_rect, p, spec.active_focus, frame.velocity_norm);
+        paint_selection_chrome(
+            painter,
+            sel_rect,
+            p,
+            spec.active_focus,
+            frame.velocity_norm,
+            appear,
+        );
     }
 }
 
 pub fn forget_list_selection(ctx: &egui::Context, id: Id) {
     ScalarTrack::forget(ctx, id.with("sel-glide"));
+    ScalarTrack::forget(ctx, id.with("sel-appear"));
+    SelectionPresence::forget(ctx, id);
+}
+
+fn paint_selection_chrome_presence(
+    painter: &egui::Painter,
+    r: Rect,
+    p: tokens::Palette,
+    active_focus: bool,
+    sample: SelectionPresenceSample,
+) {
+    let t = sample.progress.clamp(0., 1.);
+    if t <= 0.002 {
+        return;
+    }
+    let base_pill = row_pill_rect(r);
+    // Keep enter/exit expansion strictly inside the row's own bounds so adjacent rows never overlap.
+    let inset_x = (1. - t) * if sample.entering { 8.0 } else { 6.0 };
+    let inset_y = (1. - t) * 2.5;
+    let pill = base_pill.shrink2(vec2(inset_x, inset_y));
+    if !pill.is_positive() {
+        return;
+    }
+    let (bg, border_w, border_col) = if active_focus {
+        (
+            mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 }),
+            1.5_f32,
+            p.accent[0].gamma_multiply(if p.dark { 0.76 } else { 0.72 }),
+        )
+    } else {
+        (
+            mix(p.base, p.accent[0], if p.dark { 0.19 } else { 0.13 }),
+            1.25_f32,
+            p.accent[0].gamma_multiply(if p.dark { 0.52 } else { 0.48 }),
+        )
+    };
+    let fill = bg.gamma_multiply(t);
+    let stroke = egui::Stroke::new(border_w, border_col.gamma_multiply(t));
+    painter.rect(pill, 5.5_f32, fill, stroke, egui::StrokeKind::Inside);
+}
+
+/// Paint animated per-row selection enter/exit pills and non-competing hover wash on top of
+/// [`list_backdrop`].
+pub fn table_row_selection_overlay(
+    ui: &Ui,
+    r: Rect,
+    hover: bool,
+    selection: SelectionPresenceSample,
+    active_focus: bool,
+) {
+    let p = palette(ui.ctx());
+    if hover && !selection.entering {
+        let base_alpha = if p.dark { 0.55 } else { 0.65 };
+        let alpha = base_alpha * (1. - selection.progress * 0.6);
+        if alpha > 0.01 {
+            ui.painter()
+                .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
+        }
+    }
+    if selection.visible() {
+        paint_selection_chrome_presence(ui.painter(), r, p, active_focus, selection);
+        if hover && selection.entering {
+            let sheen = if p.dark { 0.07 } else { 0.055 } * selection.progress;
+            ui.painter()
+                .rect_filled(row_pill_rect(r), 5.5, p.accent[0].gamma_multiply(sheen));
+        }
+    }
 }
 
 /// Paint per-row hover tint or additional multi-selection highlight on top of [`list_backdrop`].
 pub fn table_row_overlay(ui: &Ui, r: Rect, hover: bool, extra_selected: bool, active_focus: bool) {
-    let p = palette(ui.ctx());
-    if extra_selected {
-        paint_selection_chrome(ui.painter(), r, p, active_focus, 0.);
-    } else if hover {
-        let alpha = if p.dark { 0.55 } else { 0.65 };
-        ui.painter()
-            .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
-    }
+    let selection = if extra_selected {
+        SelectionPresenceSample {
+            progress: 1.,
+            entering: true,
+        }
+    } else {
+        SelectionPresenceSample::INACTIVE
+    };
+    table_row_selection_overlay(ui, r, hover, selection, active_focus);
 }
 
 pub fn table_row(ui: &Ui, r: Rect, index: usize, hover: bool, selected: bool) {
     table_row_focused(ui, r, index, hover, selected, true);
 }
+
 pub fn table_row_focused(
     ui: &Ui,
     r: Rect,
@@ -201,148 +276,10 @@ pub fn table_row_focused(
     };
     ui.painter().rect_filled(r, 0., base);
     if selected {
-        paint_selection_chrome(ui.painter(), r, p, active_focus, 0.);
+        paint_selection_chrome(ui.painter(), r, p, active_focus, 0., 1.);
     } else if hover {
         let alpha = if p.dark { 0.55 } else { 0.65 };
         ui.painter()
             .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
     }
-}
-pub fn table_cell(ui: &Ui, r: Rect, text_str: impl std::fmt::Display, color: Color32, right: bool) {
-    cell_role(
-        ui,
-        r,
-        text_str,
-        color,
-        right,
-        if right {
-            TextRole::Mono
-        } else {
-            TextRole::Body
-        },
-    );
-}
-pub fn cell_role(
-    ui: &Ui,
-    r: Rect,
-    text_str: impl std::fmt::Display,
-    color: Color32,
-    right: bool,
-    role: TextRole,
-) {
-    fitted(ui, r, 6., &text_str.to_string(), color, right, role);
-}
-pub fn compact_cell(ui: &Ui, r: Rect, text_str: &str, color: Color32, right: bool) {
-    fitted(ui, r, 3., text_str, color, right, TextRole::MonoSmall);
-}
-fn fitted(
-    ui: &Ui,
-    cell: Rect,
-    padding: f32,
-    text_str: &str,
-    color: Color32,
-    right: bool,
-    role: TextRole,
-) {
-    let r = cell.shrink2(vec2(padding, 0.));
-    if !r.is_positive() {
-        return;
-    }
-    let paint = ui.painter_at(cell);
-    text::paint_truncated(
-        &paint,
-        r,
-        if right { Align::Max } else { Align::Min },
-        text_str,
-        role,
-        false,
-        color,
-    );
-}
-pub fn highlighted_cell(ui: &Ui, r: Rect, text_str: &str, ranges: &[std::ops::Range<usize>]) {
-    let p = palette(ui.ctx());
-    let paint = ui.painter_at(r);
-    let inner = r.shrink2(vec2(6., 0.));
-    let metrics = text::measure_line(ui.ctx(), text_str, TextRole::Body, false);
-    let pill_h = (metrics.cap_height_pt + 6.).min(r.height() - 4.);
-    // High-contrast translucent match pill + crisp rim so dark-mode hits stand out immediately.
-    let pill_bg = mix(p.base, p.highlight, if p.dark { 0.34 } else { 0.28 });
-    let pill_border = p.highlight.gamma_multiply(if p.dark { 0.78 } else { 0.58 });
-    for (x0, x1) in text::highlight_spans(ui.ctx(), text_str, TextRole::Body, ranges) {
-        let left = (inner.left() + x0 - 0.5).max(inner.left());
-        let right = (inner.left() + x1 + 0.5).min(inner.right());
-        if right > left {
-            paint.rect(
-                Rect::from_min_max(
-                    pos2(left, r.center().y - pill_h / 2.),
-                    pos2(right, r.center().y + pill_h / 2.),
-                ),
-                3.5,
-                pill_bg,
-                (1., pill_border),
-                egui::StrokeKind::Inside,
-            );
-        }
-    }
-    let ink = if p.dark {
-        mix(p.text, Color32::WHITE, 0.35)
-    } else {
-        p.text
-    };
-    text::paint_truncated(
-        &paint,
-        inner,
-        Align::Min,
-        text_str,
-        TextRole::Body,
-        false,
-        ink,
-    );
-}
-pub fn heading_cell(ui: &Ui, r: Rect, label: &str, right: bool) {
-    cell_role(
-        ui,
-        r,
-        label,
-        palette(ui.ctx()).subtext,
-        right,
-        TextRole::Caption,
-    );
-}
-pub fn icon_at(ui: &Ui, r: Rect, g: super::Icon, color: Color32) {
-    super::icon(
-        &ui.painter_at(r),
-        Rect::from_center_size(r.center(), egui::Vec2::splat(tokens::ICON)),
-        g,
-        color,
-    );
-}
-pub fn column_edge(ui: &Ui, r: Rect, active: bool) {
-    let p = palette(ui.ctx());
-    ui.painter().line_segment(
-        [r.right_top(), r.right_bottom()],
-        if active {
-            (2., p.accent[0])
-        } else {
-            (1., p.surface1)
-        },
-    );
-}
-pub fn swatch(ui: &Ui, r: Rect, color: Color32) {
-    ui.painter().rect_filled(r, 3., color);
-}
-
-/// Paint a macOS-style translucent rubber-band marquee box for area/range selection.
-pub fn marquee_rect(ui: &Ui, rect: Rect) {
-    if rect.width() < 1. && rect.height() < 1. {
-        return;
-    }
-    let p = palette(ui.ctx());
-    let fill = p.accent[0].gamma_multiply(if p.dark { 0.18 } else { 0.10 });
-    let stroke = egui::Stroke::new(
-        1_f32,
-        p.accent[0].gamma_multiply(if p.dark { 0.72 } else { 0.56 }),
-    );
-    ui.painter()
-        .rect(rect, 2., fill, stroke, egui::StrokeKind::Inside);
 }

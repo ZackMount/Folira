@@ -8,9 +8,9 @@ use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex};
 
 const ATLAS_WIDTH: usize = 2048;
-const ATLAS_HEIGHT: usize = 1024;
-const INITIAL_ATLAS_HEIGHT: usize = 256;
-const MAX_ATLAS_PAGES: usize = 4;
+const ATLAS_HEIGHT: usize = 2048;
+const INITIAL_ATLAS_HEIGHT: usize = 2048;
+const MAX_ATLAS_PAGES: usize = 2;
 const RETIRED_GRACE_PASSES: u64 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum WrapMode {
@@ -39,6 +39,7 @@ pub(super) struct Entry {
     pub(super) baseline_from_top_pt: f32,
     pub(super) optical_mid_from_top_pt: f32,
     pub(super) pad_pt: f32,
+    pub(super) lines: u16,
     pub(super) color_bitmap: bool,
 }
 
@@ -88,6 +89,7 @@ impl AtlasPage {
 pub(super) struct Atlas {
     pages: Vec<AtlasPage>,
     retired: Vec<AtlasPage>,
+    replayed: Vec<TextureHandle>,
     retired_until_pass: u64,
     dark: bool,
     scale_bits: u32,
@@ -106,6 +108,7 @@ impl Atlas {
         Self {
             pages: vec![page],
             retired: Vec::new(),
+            replayed: Vec::new(),
             retired_until_pass: 0,
             dark,
             scale_bits: scale.to_bits(),
@@ -143,6 +146,9 @@ impl Atlas {
         let mode_changed = self.dark != dark || self.scale_bits != scale.to_bits();
         let new_pass = pass != self.last_pass;
         self.last_pass = pass;
+        if new_pass {
+            self.replayed.clear();
+        }
         if new_pass && !self.retired.is_empty() && pass >= self.retired_until_pass {
             self.retired.clear();
             ctx.data_mut(|d| d.insert_temp(Id::new(MIN_LIVE_EPOCH_ID), self.epoch));
@@ -213,7 +219,11 @@ impl Atlas {
                     style: key.style,
                     size,
                     system: key.system,
-                    max_width: f32::from_bits(w),
+                    max_width: if w == u32::MAX {
+                        16384.0
+                    } else {
+                        f32::from_bits(w)
+                    },
                     align,
                     color_rgb: key.color_rgb,
                     scale,
@@ -230,6 +240,7 @@ impl Atlas {
                 baseline_from_top_pt: raster.baseline_from_top_pt,
                 optical_mid_from_top_pt: raster.optical_mid_from_top_pt,
                 pad_pt: 0.0,
+                lines: 0,
                 color_bitmap: false,
             };
             self.entries.insert(key, entry);
@@ -269,6 +280,7 @@ impl Atlas {
             baseline_from_top_pt: raster.baseline_from_top_pt,
             optical_mid_from_top_pt: raster.optical_mid_from_top_pt,
             pad_pt: raster.pad_pt,
+            lines: raster.lines.min(u16::MAX as usize) as u16,
             color_bitmap,
         };
         let tex_id = self.pages[page].texture.id();
@@ -321,10 +333,79 @@ fn pack_atlas_pixels(
     (pixels, color_bitmap)
 }
 
+fn collect_mesh_textures(shape: &egui::Shape, out: &mut Vec<egui::TextureId>) {
+    match shape {
+        egui::Shape::Mesh(mesh) => {
+            if mesh.texture_id != egui::TextureId::default() && !out.contains(&mesh.texture_id) {
+                out.push(mesh.texture_id);
+            }
+        }
+        egui::Shape::Vec(children) => {
+            for child in children {
+                collect_mesh_textures(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Record `TextureHandle`s replayed during this pass (e.g. from a retained snapshot) so an
+/// enclosing tile capture can pin them alongside current atlas pages.
+pub(crate) fn note_replayed_textures(ctx: &Context, handles: &[TextureHandle]) {
+    if handles.is_empty() {
+        return;
+    }
+    let id = Id::new("folira-coretext-atlas-state");
+    if let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<Atlas>>>(id)) {
+        let mut atlas = shared.lock().expect("text atlas mutex");
+        for handle in handles {
+            if !atlas.replayed.iter().any(|h| h.id() == handle.id()) {
+                atlas.replayed.push(handle.clone());
+            }
+        }
+    }
+}
+
+/// Retain `TextureHandle` clones for every CoreText atlas texture referenced by `shapes` so
+/// frozen snapshots (tile ghosts, retained panels) never reference a freed GPU texture even if
+/// the text atlas rotates multiple times while the snapshot is still fading out.
+pub(crate) fn snapshot_textures(
+    ctx: &Context,
+    shapes: &[egui::epaint::ClippedShape],
+) -> Arc<[TextureHandle]> {
+    let id = Id::new("folira-coretext-atlas-state");
+    let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<Atlas>>>(id)) else {
+        return Arc::from([]);
+    };
+    let mut used = Vec::new();
+    for item in shapes {
+        collect_mesh_textures(&item.shape, &mut used);
+    }
+    if used.is_empty() {
+        return Arc::from([]);
+    }
+    let atlas = shared.lock().expect("text atlas mutex");
+    let mut kept: Vec<TextureHandle> = Vec::new();
+    for handle in atlas
+        .pages
+        .iter()
+        .chain(atlas.retired.iter())
+        .map(|p| &p.texture)
+        .chain(atlas.replayed.iter())
+    {
+        let tid = handle.id();
+        if used.contains(&tid) && !kept.iter().any(|h| h.id() == tid) {
+            kept.push(handle.clone());
+        }
+    }
+    Arc::from(kept)
+}
+
 pub(crate) fn release_retired(ctx: &Context) {
     let id = Id::new("folira-coretext-atlas-state");
     if let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<Atlas>>>(id)) {
         let mut atlas = shared.lock().expect("text atlas mutex");
+        atlas.replayed.clear();
         if !atlas.retired.is_empty() {
             atlas.retired.clear();
             ctx.data_mut(|data| data.insert_temp(Id::new(MIN_LIVE_EPOCH_ID), atlas.epoch));
@@ -454,5 +535,43 @@ mod tests {
         assert!(atlas.retired.is_empty());
         assert!(!crate::text::atlas_epoch_live(&ctx, initial_epoch));
         assert!(crate::text::atlas_epoch_live(&ctx, rotated));
+    }
+
+    #[test]
+    fn paint_truncated_and_wrapped_reuse_entry_when_text_fits() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::tokens::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for step in 0..50 {
+                    let w = 240.0 + step as f32 * 12.0;
+                    let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, 24.0));
+                    crate::text::paint_truncated(
+                        ui.painter(),
+                        r,
+                        egui::Align::Min,
+                        "磁盘树",
+                        crate::tokens::TextRole::Body,
+                        false,
+                        egui::Color32::BLACK,
+                    );
+                    crate::text::paint_wrapped(
+                        ui.painter(),
+                        r,
+                        egui::Align::Min,
+                        "逻辑大小",
+                        crate::tokens::TextRole::Body,
+                        false,
+                        egui::Color32::BLACK,
+                    );
+                }
+            });
+        });
+        let count = super::with_atlas(&ctx, |atlas, _| atlas.entries.len());
+        assert_eq!(
+            count, 2,
+            "widths wider than text must reuse cached entries instead of thrashing atlas"
+        );
     }
 }

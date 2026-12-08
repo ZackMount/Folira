@@ -1,130 +1,21 @@
-use super::{Loaded, Notice, Refresh, State, Worker, schedule::Schedule};
+mod activity;
+mod mutations;
+
+pub(super) use activity::{Activity, Metrics};
+
+use super::{Notice, Refresh, State, Worker};
+use activity::{Active, CHECKPOINT, Delta, MIN_CHANGES, REPLAY_LIMIT, Volume, joined};
 use anyhow::Result;
 use fs_events::RawFsEvent;
 use fs_index::VolumeId;
-use fs_macos::{
-    coordinator::{IndexCoordinator, Ready, Repair, RepairStream},
-    fsevents::Inbox,
-};
+use fs_macos::coordinator::{IndexCoordinator, Ready, Repair};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, VecDeque},
     io,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    thread::JoinHandle,
+    sync::atomic::Ordering::Relaxed,
     time::{Duration, Instant},
 };
 
-const MAX_SCANS: usize = 2;
-const CHECKPOINT: Duration = Duration::from_secs(600);
-const MIN_CHANGES: u64 = 500;
-const REPLAY_LIMIT: usize = 8192;
-#[derive(Default)]
-pub(super) struct Metrics {
-    pub searches: AtomicU64,
-    pub projects: AtomicU64,
-    pub finished: AtomicU64,
-    pub repairs: AtomicU64,
-    pub max_write_us: AtomicU64,
-    pub max_slice_us: AtomicU64,
-    pub checkpoints: AtomicU64,
-}
-struct Active {
-    path: PathBuf,
-    stream: RepairStream,
-    start: Instant,
-}
-struct Volume {
-    inbox: Inbox,
-    queue: Schedule,
-    active: Option<Active>,
-    replay: VecDeque<RawFsEvent>,
-    cursor: u64,
-    changes: u64,
-    saved: Instant,
-    overflows: u64,
-    failed: bool,
-}
-impl Volume {
-    fn settled(&self) -> bool {
-        self.active.is_none()
-            && self.queue.empty()
-            && self.replay.is_empty()
-            && !self.failed
-            && !self.inbox.pending()
-    }
-}
-#[derive(Default)]
-pub(super) struct Activity {
-    volumes: BTreeMap<VolumeId, Volume>,
-    last_started: Option<VolumeId>,
-    retiring: Vec<(VolumeId, JoinHandle<io::Result<()>>)>,
-}
-impl Activity {
-    pub fn install(&mut self, id: VolumeId, loaded: &Loaded) {
-        self.remove(id);
-        self.volumes.insert(
-            id,
-            Volume {
-                inbox: loaded.coordinator.inbox(),
-                queue: Schedule::default(),
-                active: None,
-                replay: VecDeque::new(),
-                cursor: loaded.index().last_fsevent_id,
-                changes: 0,
-                saved: Instant::now(),
-                overflows: 0,
-                failed: false,
-            },
-        );
-    }
-    pub fn remove(&mut self, id: VolumeId) {
-        if let Some(mut volume) = self.volumes.remove(&id) {
-            self.cancel(id, &mut volume);
-        }
-    }
-    fn cancel(&mut self, id: VolumeId, v: &mut Volume) {
-        if let Some(active) = v.active.take() {
-            self.retiring.push((id, active.stream.cancel()));
-        }
-    }
-    fn available(&self, id: VolumeId) -> bool {
-        self.retiring.len() + self.volumes.values().filter(|v| v.active.is_some()).count()
-            < MAX_SCANS
-            && !self.retiring.iter().any(|(old, _)| *old == id)
-    }
-    pub fn delay(&self, now: Instant) -> Option<Duration> {
-        let mut delay = (!self.retiring.is_empty()).then_some(Duration::from_millis(100));
-        for (&id, v) in &self.volumes {
-            let next = if v.active.is_none() && self.available(id) && !v.queue.empty() {
-                v.queue.delay(now)
-            } else if v.settled() && v.changes >= MIN_CHANGES {
-                Some(CHECKPOINT.saturating_sub(now.duration_since(v.saved)))
-            } else {
-                None
-            };
-            delay = delay.into_iter().chain(next).min();
-        }
-        delay
-    }
-}
-fn joined(job: JoinHandle<io::Result<()>>) -> Result<()> {
-    match job
-        .join()
-        .map_err(|_| anyhow::anyhow!("repair thread panicked"))?
-    {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-struct Delta {
-    search: bool,
-    disk: bool,
-    volumes: bool,
-    changed: u64,
-}
 impl Worker {
     // Do not let the journal cursor pass a pending repair. If shutdown interrupts
     // a walk the last on-disk checkpoint remains the replay boundary.
@@ -160,6 +51,7 @@ impl Worker {
         anyhow::ensure!(failures.is_empty(), "{}", failures.join(", "));
         Ok(())
     }
+
     pub(super) fn checkpoint(&self, id: VolumeId, reason: &str) -> Result<()> {
         let start = Instant::now();
         let cache = {
@@ -185,11 +77,13 @@ impl Worker {
         self.metrics.checkpoints.fetch_add(1, Relaxed);
         Ok(())
     }
+
     pub(super) fn failure(&self, id: VolumeId, e: &dyn std::fmt::Display) {
         self.log
             .info(|| json!({"event":"sync_error","volume":id.0,"error":e.to_string()}));
         self.notify(Notice::Error(format!("volume {}: {e}", id.0)));
     }
+
     fn write<T>(
         &self,
         id: VolumeId,
@@ -206,16 +100,20 @@ impl Worker {
             .coordinator;
         let old = c.index.changes();
         let before_edits = c.index.edits();
+        let before_trash = c.index.trash_epoch();
         let state = c.state;
         let errors = c.local_errors;
         let previous_totals =
             (self.panels & 4 != 0).then(|| c.index.totals(fs_index::EntryId::ROOT));
         let result = edit(c);
-        delta.volumes |=
-            previous_totals.is_some_and(|before| before != c.index.totals(fs_index::EntryId::ROOT));
+        delta.mark(
+            Delta::VOLUMES,
+            previous_totals.is_some_and(|before| before != c.index.totals(fs_index::EntryId::ROOT)),
+        );
         let columns = c.index.changes();
         let edits = c.index.edits() - before_edits;
         let changed = edits != 0;
+        let trash_changed = c.index.trash_epoch() != before_trash;
         let transition = (state != c.state).then_some(c.state);
         let error = (errors != c.local_errors).then(|| (c.local_errors, c.last_denial.clone()));
         let events = c.take_events();
@@ -229,15 +127,22 @@ impl Worker {
         } else {
             self.metrics.max_write_us.fetch_max(elapsed, Relaxed);
         }
+        delta.mark(Delta::TRASH, trash_changed);
         if changed {
             delta.changed += edits;
-            delta.disk |= self.disk.as_ref().is_some_and(|r| r.volume == id);
-            delta.search |= self.filter.enabled.contains(&id)
-                && (columns.affects(old, self.filter.column)
-                    || self
-                        .query
-                        .as_ref()
-                        .is_some_and(|q| q.affected(old, columns)));
+            delta.mark(
+                Delta::DISK,
+                self.disk.as_ref().is_some_and(|r| r.volume == id),
+            );
+            delta.mark(
+                Delta::SEARCH,
+                self.filter.enabled.contains(&id)
+                    && (columns.affects(old, self.filter.column)
+                        || self
+                            .query
+                            .as_ref()
+                            .is_some_and(|q| q.affected(old, columns))),
+            );
         }
         if let Some(state) = transition {
             self.log
@@ -257,6 +162,7 @@ impl Worker {
         self.feed.publish(events.0, events.1);
         result
     }
+
     pub(super) fn pump(&mut self, search: &mut Refresh, disk: &mut Refresh) -> bool {
         let mut more = false;
         let mut i = 0;
@@ -277,12 +183,7 @@ impl Worker {
         }
         for id in ids {
             let mut volume = self.activity.volumes.remove(&id).expect("scheduled volume");
-            let mut delta = Delta {
-                search: false,
-                disk: false,
-                volumes: false,
-                changed: 0,
-            };
+            let mut delta = Delta::default();
             match self.service(id, &mut volume, &mut delta) {
                 Ok(work) => more |= work,
                 Err(e) => {
@@ -341,14 +242,23 @@ impl Worker {
                     drop(old);
                 }
             }
-            self.volumes_refresh.dirty |= delta.volumes;
-            search.dirty |= delta.search;
-            disk.dirty |= delta.disk;
+            if delta.has(Delta::TRASH) {
+                self.persist_trash_state();
+                if self.presentation == ui_kit::macos::Presentation::Active
+                    && self.ui_visible.load(Relaxed)
+                {
+                    self.ctx.request_repaint();
+                }
+            }
+            self.volumes_refresh.dirty |= delta.has(Delta::VOLUMES);
+            search.dirty |= delta.has(Delta::SEARCH);
+            disk.dirty |= delta.has(Delta::DISK);
             volume.changes += delta.changed;
             self.activity.volumes.insert(id, volume);
         }
         more
     }
+
     fn service(&mut self, id: VolumeId, v: &mut Volume, delta: &mut Delta) -> Result<bool> {
         let start = Instant::now();
         let mut received = false;
@@ -441,6 +351,7 @@ impl Worker {
         }
         Ok(more || v.active.is_none() && !v.replay.is_empty())
     }
+
     fn settle(&self, id: VolumeId, v: &mut Volume, delta: &mut Delta) -> Result<bool> {
         let live = {
             let catalog = self.catalog.read().expect("catalog");
@@ -476,6 +387,7 @@ impl Worker {
         }
         Ok(false)
     }
+
     fn ingest(
         &mut self,
         id: VolumeId,
@@ -554,6 +466,7 @@ impl Worker {
         }
         Ok(())
     }
+
     fn enqueue(&mut self, id: VolumeId, v: &mut Volume, repair: Repair) {
         let repair = if v.queue.full() {
             let catalog = self.catalog.read().expect("catalog");
@@ -582,13 +495,5 @@ impl Worker {
             c.repair(c.index.volume.mount.clone(), "gap"),
             Instant::now(),
         );
-    }
-}
-#[cfg(test)]
-impl Activity {
-    pub(super) fn checkpoint_due(&mut self, id: VolumeId) {
-        let v = self.volumes.get_mut(&id).unwrap();
-        v.saved = Instant::now().checked_sub(CHECKPOINT).unwrap();
-        v.changes = MIN_CHANGES;
     }
 }

@@ -122,7 +122,9 @@ fn live_share_reveal(
             / scale;
         side * cell
     };
-    let full_h = Space::SM + theme::BUTTON + Space::SM + qr_side + Space::MD;
+    let url_h =
+        (ui_kit::text::line_height(&ctx, TextRole::Mono, false).ceil() + 6.).max(theme::BUTTON);
+    let full_h = Space::SM + url_h + Space::SM + qr_side + Space::MD;
     let slot_h = (full_h * frame.progress).max(1.);
     let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), slot_h), Sense::hover());
     let mut inner = ui.new_child(
@@ -299,7 +301,8 @@ fn connection(
             (Mode::None, s.anonymous),
         ],
     );
-    let seg_rect = Rect::from_min_size(seg_start, vec2(ui.available_width(), theme::BUTTON));
+    let seg_h = (ui.cursor().top() - seg_start.y - ui.spacing().item_spacing.y).max(theme::BUTTON);
+    let seg_rect = Rect::from_min_size(seg_start, vec2(ui.available_width(), seg_h));
     let seg_act =
         editable && v.control_slot(ui, Panel::Server, slots, seg_rect, theme::Radius::CONTROL);
     if seg_changed {
@@ -483,76 +486,86 @@ fn history(v: &View, ui: &mut Ui, count: usize) {
     const RIGHT_COL: [bool; 6] = [false, false, false, false, true, false];
     let s = v.strings;
     let p = palette(ui.ctx());
-    let width = ui.available_width().max(720.);
-    ScrollArea::horizontal()
+    let avail_w = ui.available_width().floor().max(1.);
+    let width = avail_w.max(720.);
+    let h_scroll = width > avail_w + 1.;
+    let mut h_area = ScrollArea::horizontal()
         .id_salt("log-columns")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_min_width(width);
-            ui.spacing_mut().item_spacing.y = 0.;
-            let (header, _response) =
-                ui.allocate_exact_size(vec2(width, theme::HEADER), Sense::hover());
-            c::table_header(ui, header);
-            for (idx, (r, label)) in columns(header)
-                .into_iter()
-                .zip([
-                    s.time,
-                    s.client,
-                    s.method,
-                    s.response_code,
-                    s.transferred,
-                    s.path,
-                ])
-                .enumerate()
-            {
-                c::heading_cell(ui, r, label, RIGHT_COL[idx]);
-            }
-            ScrollArea::vertical()
-                .id_salt("history")
-                .auto_shrink([false, false])
-                .show_rows(ui, theme::ROW, count, |ui, range| {
-                    for (i, row) in range.clone().zip(v.sharing.log.recent(range)) {
-                        let (r, res) =
-                            ui.allocate_exact_size(vec2(width, theme::ROW), Sense::hover());
-                        c::table_row(ui, r, i, res.hovered(), false);
-                        let cols = columns(r);
-                        let time: chrono::DateTime<chrono::Local> = row.started_at.into();
-                        c::cell_role(
-                            ui,
-                            cols[0],
-                            time.format("%H:%M:%S"),
-                            p.subtext,
-                            false,
-                            TextRole::Mono,
-                        );
-                        c::cell_role(ui, cols[1], row.client_ip, p.text, false, TextRole::Mono);
-                        c::cell_role(
-                            ui,
-                            cols[2],
-                            &row.method,
-                            p.subtext,
-                            false,
-                            TextRole::MonoSmall,
-                        );
-                        let interrupted = row.outcome == fs_http::Outcome::Interrupted;
-                        let tone = if interrupted || row.status >= 400 {
-                            Tone::Danger
-                        } else {
-                            Tone::Success
-                        };
-                        let status = if interrupted {
-                            s.interrupted.to_owned()
-                        } else {
-                            row.status.to_string()
-                        };
-                        c::badge_compact_at(ui, cols[3], &status, tone);
-                        c::table_cell(ui, cols[4], bytes(row.bytes()), p.text, true);
-                        c::table_cell(ui, cols[5], &row.path, p.text, false);
-                        c::tooltip(
-                            res,
-                            format!("{} · {} · {} B", row.path, row.status, row.bytes()),
-                        );
-                    }
-                });
+        .scroll_bar_visibility(if h_scroll {
+            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        } else {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
         });
+    if !h_scroll {
+        h_area = h_area.horizontal_scroll_offset(0.);
+    }
+    h_area.show(ui, |ui| {
+        ui.set_min_width(width);
+        ui.spacing_mut().item_spacing.y = 0.;
+        let header_h = theme::header_height(ui.ctx());
+        let row_h = theme::row_height(ui.ctx());
+        let (header, _response) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
+        c::table_header(ui, header);
+        for (idx, (r, label)) in columns(header)
+            .into_iter()
+            .zip([
+                s.time,
+                s.client,
+                s.method,
+                s.response_code,
+                s.transferred,
+                s.path,
+            ])
+            .enumerate()
+        {
+            c::heading_cell(ui, r, label, RIGHT_COL[idx]);
+        }
+        ScrollArea::vertical()
+            .id_salt("history")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, count, |ui, range| {
+                for (i, row) in range.clone().zip(v.sharing.log.recent(range)) {
+                    let (r, res) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                    c::table_row(ui, r, i, res.hovered(), false);
+                    let cols = columns(r);
+                    let time: chrono::DateTime<chrono::Local> = row.started_at.into();
+                    c::cell_role(
+                        ui,
+                        cols[0],
+                        time.format("%H:%M:%S"),
+                        p.subtext,
+                        false,
+                        TextRole::Mono,
+                    );
+                    c::cell_role(ui, cols[1], row.client_ip, p.text, false, TextRole::Mono);
+                    c::cell_role(
+                        ui,
+                        cols[2],
+                        &row.method,
+                        p.subtext,
+                        false,
+                        TextRole::MonoSmall,
+                    );
+                    let interrupted = row.outcome == fs_http::Outcome::Interrupted;
+                    let tone = if interrupted || row.status >= 400 {
+                        Tone::Danger
+                    } else {
+                        Tone::Success
+                    };
+                    let status = if interrupted {
+                        s.interrupted.to_owned()
+                    } else {
+                        row.status.to_string()
+                    };
+                    c::badge_compact_at(ui, cols[3], &status, tone);
+                    c::table_cell(ui, cols[4], bytes(row.bytes()), p.text, true);
+                    c::table_cell(ui, cols[5], &row.path, p.text, false);
+                    c::tooltip(
+                        res,
+                        format!("{} · {} · {} B", row.path, row.status, row.bytes()),
+                    );
+                }
+            });
+    });
 }

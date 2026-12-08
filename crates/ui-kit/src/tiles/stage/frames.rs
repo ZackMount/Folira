@@ -18,6 +18,9 @@ struct Picture {
     tile: TileId,
     rect: Rect,
     shapes: Arc<[ClippedShape]>,
+    // Pin CoreText atlas textures referenced by `shapes` so rapid tile maximize/restore cycles
+    // cannot free GPU glyph textures while a background ghost is still fading out.
+    _textures: Arc<[egui::TextureHandle]>,
 }
 #[derive(Clone)]
 struct Ghost {
@@ -61,6 +64,7 @@ impl Ghost {
 #[derive(Clone, Default)]
 pub(super) struct Frames {
     stage: Option<Rect>,
+    continuous: bool,
     moving: bool,
     unfinished: bool,
     epoch: u64,
@@ -89,6 +93,7 @@ impl Frames {
             .data_mut(|d| d.remove_temp::<bool>(Id::new("divider-active")))
             .is_some();
         let continuous = dragging || state.stage != Some(bounds);
+        state.continuous = continuous;
         state.moving = !continuous && (topology || state.unfinished);
         state.unfinished = false;
         state.stage = Some(bounds);
@@ -159,16 +164,29 @@ impl Frames {
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
         let mut card = ui.new_child(egui::UiBuilder::new().id(id).max_rect(rect));
         card.set_clip_rect(bounds);
-        card.multiply_opacity(self.opacity * entry.opacity);
+        let card_opacity = self.opacity * entry.opacity;
         if self.arrival.is_some() {
             let opacity = card.opacity();
             card.disable();
             card.set_opacity(opacity);
         }
+        // Render at full opacity so captured `Picture` snapshots always retain crisp full-ink
+        // colors even if the user immediately re-triggers maximize/restore mid-fade.
         draw(&mut card, rect);
+        let capture = !self.continuous;
         let shapes = ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             let end = list.next_idx();
+            let captured: Option<Arc<[ClippedShape]>> = capture.then(|| {
+                list.all_entries()
+                    .skip(start.0)
+                    .cloned()
+                    .map(|mut s| {
+                        s.clip_rect = s.clip_rect.intersect(bounds);
+                        s
+                    })
+                    .collect()
+            });
             if entry.scale < 1. {
                 list.transform_range(
                     start,
@@ -179,9 +197,28 @@ impl Frames {
             for i in start.0..end.0 {
                 list.mutate_shape(ShapeIdx(i), |s| s.clip_rect = s.clip_rect.intersect(bounds));
             }
-            list.all_entries().skip(start.0).cloned().collect()
+            if card_opacity < 1. {
+                for i in start.0..end.0 {
+                    list.mutate_shape(ShapeIdx(i), |s| {
+                        shape_transform::adjust_colors(&mut s.shape, move |c| {
+                            if *c != Color32::PLACEHOLDER {
+                                *c = c.gamma_multiply(card_opacity);
+                            }
+                        });
+                    });
+                }
+            }
+            captured
         });
-        self.pictures.push(Picture { tile, rect, shapes });
+        if let Some(shapes) = shapes {
+            let textures = crate::text::snapshot_textures(&ctx, &shapes);
+            self.pictures.push(Picture {
+                tile,
+                rect,
+                shapes,
+                _textures: textures,
+            });
+        }
     }
     pub fn finish(mut self, ui: &Ui) {
         self.ghosts

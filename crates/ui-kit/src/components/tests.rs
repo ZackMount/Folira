@@ -639,13 +639,13 @@ fn step_nested_list_backdrop(
                             scroll = scroll.vertical_scroll_offset(off);
                         }
                         scroll.show_rows(ui, row_h, total_rows, |ui, range| {
-                            let list_top = ui.cursor().top() - range.start as f32 * row_h;
                             list_backdrop(
                                 ui,
                                 scroll_id,
                                 &ListBackdrop {
                                     left: ui.cursor().left(),
-                                    top: list_top,
+                                    first_row_top: ui.cursor().top(),
+                                    first_row_index: range.start,
                                     width: 540.,
                                     row_h,
                                     visible: range.clone(),
@@ -700,4 +700,1030 @@ fn list_backdrop_paints_selection_pill_after_scroll_jump_in_nested_scroll_area()
         .expect("expected selection pill on row 500");
     assert_ne!(hit.1, p.mantle);
     assert!(hit.2 >= 1.2);
+}
+
+#[test]
+fn list_backdrop_stays_pixel_aligned_at_four_million_rows_across_live_shifts() {
+    let ctx = egui::Context::default();
+    let p = tokens::Palette::new(true, tokens::Accent::Monochrome);
+    tokens::apply(&ctx, tokens::Look::default(), p);
+    let id = egui::Id::new("deep-list-4m-alignment");
+    let row_h = tokens::ROW;
+    let first_idx = 4_099_000usize;
+    let visible = first_idx..(first_idx + 12);
+
+    let step = |t: f64, first: usize, primary: usize| -> (Option<Rect>, Rect) {
+        let mut target_row_rect = Rect::NOTHING;
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 400.))),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        ui.add_space(38.0);
+                        let vis = first..(first + 12);
+                        list_backdrop(
+                            ui,
+                            id,
+                            &ListBackdrop {
+                                left: ui.cursor().left(),
+                                first_row_top: ui.cursor().top(),
+                                first_row_index: first,
+                                width: 560.,
+                                row_h,
+                                visible: vis.clone(),
+                                primary: Some(primary),
+                                active_focus: true,
+                            },
+                        );
+                        for i in vis {
+                            let (r, _) = ui.allocate_exact_size(vec2(560., row_h), Sense::hover());
+                            if i == primary {
+                                target_row_rect = r;
+                            }
+                        }
+                    });
+            },
+        );
+        let pill = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.stroke.width >= 1.2 => Some(r.rect),
+            _ => None,
+        });
+        (pill, target_row_rect)
+    };
+
+    // Initial selection at row 4,099,003.
+    let (pill0, row0) = step(0.0, visible.start, first_idx + 3);
+    let pill0 = pill0.expect("initial selection pill");
+    assert!(
+        (pill0.center().y - row0.center().y).abs() < 0.05,
+        "initial 4M-row drift: pill={pill0:?} row={row0:?}"
+    );
+
+    // Live index update shifts the selected item by +2 rows (4,099,003 -> 4,099,005) while
+    // visible window also shifts by +1 row: pill must glide and settle with < 0.05px error!
+    let mut t = 0.0;
+    let mut last_pill = pill0;
+    let mut last_row = row0;
+    for _ in 0..45 {
+        t += 0.016;
+        let (pill, row) = step(t, first_idx + 1, first_idx + 5);
+        last_pill = pill.expect("gliding selection pill");
+        last_row = row;
+    }
+    assert!(
+        (last_pill.center().y - last_row.center().y).abs() < 0.05,
+        "post-update 4M-row drift: pill={last_pill:?} row={last_row:?}"
+    );
+}
+
+#[test]
+fn animated_reveal_glides_open_and_closed_with_exiting_content() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+
+    let step = |t: f64, visible: bool| -> (f32, bool) {
+        let mut h = 0.0_f32;
+        let mut drew_body = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 400.))),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    h = animated_reveal(ui, "ext-bar-test", visible, |ui| {
+                        drew_body = true;
+                        let _ = ui.allocate_exact_size(vec2(200., 44.), Sense::click());
+                    });
+                });
+            },
+        );
+        (h, drew_body)
+    };
+
+    // Initially hidden: zero height and body skipped.
+    let (h0, drew0) = step(0.0, false);
+    assert_eq!(h0, 0.0);
+    assert!(!drew0);
+
+    // Opening glides monotonically from 0 -> 44 with intermediate frames and zero overshoot.
+    let mut prev = 0.0_f32;
+    let mut saw_open_mid = false;
+    for i in 1..=40 {
+        let (h, drew) = step(f64::from(i) * 0.016, true);
+        assert!(drew);
+        assert!(
+            h >= prev - 0.05 && h <= 44.1,
+            "open i={i} prev={prev} h={h}"
+        );
+        if h > 6. && h < 38. {
+            saw_open_mid = true;
+        }
+        prev = h;
+    }
+    assert!(saw_open_mid, "expected smooth open animation frames");
+    assert!(
+        (prev - 44.).abs() < 0.5,
+        "expected settled open height 44, got {prev}"
+    );
+
+    // Closing keeps body drawn while smoothly collapsing 44 -> 0 monotonically.
+    let mut saw_close_mid = false;
+    for i in 41..=100 {
+        let (h, drew) = step(f64::from(i) * 0.016, false);
+        assert!(h <= prev + 0.05, "close i={i} prev={prev} h={h}");
+        if h > 6. && h < 38. {
+            assert!(drew, "exiting content must remain visible while collapsing");
+            saw_close_mid = true;
+        }
+        prev = h;
+    }
+    assert!(saw_close_mid, "expected smooth close animation frames");
+    assert_eq!(prev, 0.0, "expected collapsed height 0");
+
+    // Reduced motion snaps immediately on both open and close.
+    tokens::apply(
+        &ctx,
+        tokens::Look {
+            reduce_motion: true,
+            ..look
+        },
+        tokens::Palette::new(false, look.accent),
+    );
+    let (snap_open, drew_open) = step(3.0, true);
+    assert!((snap_open - 44.).abs() < 0.5 && drew_open);
+    let (snap_close, drew_close) = step(3.016, false);
+    assert_eq!(snap_close, 0.0);
+    assert!(!drew_close);
+}
+
+#[test]
+fn status_callout_renders_refined_tinted_container_at_narrow_and_wide_widths() {
+    let ctx = egui::Context::default();
+    let p = tokens::Palette::new(false, tokens::Accent::Monochrome);
+    tokens::apply(&ctx, tokens::Look::default(), p);
+    let danger = p.tone(tokens::Tone::Danger);
+
+    for width in [140.0_f32, 260.0_f32] {
+        let mut rect = Rect::NOTHING;
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(0.1),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width + 20., 300.),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.allocate_ui(vec2(width, 300.), |ui| {
+                            rect = status_callout(
+                                ui,
+                                tokens::Tone::Danger,
+                                Icon::AlertTriangle,
+                                "Unsupported filesystem",
+                                "This volume format does not support fast indexing.",
+                            )
+                            .rect;
+                        });
+                    });
+            },
+        );
+        assert!(
+            rect.width() <= width + 0.5 && rect.height() >= 32.,
+            "rect={rect:?} width={width}"
+        );
+        let found_container = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => {
+                (r.rect.width() - rect.width()).abs() < 1.0
+                    && r.fill == danger.bg
+                    && r.stroke.color == danger.border
+            }
+            _ => false,
+        });
+        assert!(
+            found_container,
+            "expected tinted danger container at width={width}"
+        );
+    }
+}
+
+#[test]
+fn max_font_size_keeps_text_inside_containers() {
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx, true).unwrap();
+    let look = tokens::Look {
+        text_size: *tokens::TEXT.end(),
+        reduce_motion: true,
+        ..tokens::Look::default()
+    };
+    let p = tokens::Palette::new(false, tokens::Accent::Monochrome);
+    tokens::apply(&ctx, look, p);
+
+    // 1. Sliders at max font size (18.0 pt): value text must stay strictly inside its pill
+    //    and sibling sliders must align to a consistent pill width.
+    let mut v_text = 18.0_f32;
+    let mut v_border = 2.0_f32;
+    let mut v_dim = 0.0_f32;
+    let mut v_speed = 3.0_f32;
+    let out = ctx.run(screen(460., 2., 0.1), |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                ui.set_width(360.);
+                let _ = setting_slider(ui, &mut v_text, tokens::TEXT, Unit::Points);
+                let _ = setting_slider(ui, &mut v_border, tokens::BORDER, Unit::Points);
+                let _ = setting_slider(ui, &mut v_dim, tokens::DIM, Unit::Percent);
+                let _ = setting_slider(ui, &mut v_speed, tokens::SPEED, Unit::Speed);
+            });
+    });
+    let pills: Vec<Rect> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.fill == p.base && r.stroke.width > 0. && r.rect.width() >= 59. =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    let quads = textured_quads(&out.shapes);
+    assert_eq!(pills.len(), 4, "expected 4 slider value pills: {pills:?}");
+    assert_eq!(quads.len(), 4, "expected 4 slider value quads: {quads:?}");
+    for (pill, (_clip, quad)) in pills.iter().zip(quads.iter()) {
+        assert!(
+            (pill.width() - pills[0].width()).abs() < 0.5,
+            "sibling slider pills should align: {pills:?}"
+        );
+        // CoreText atlas quads carry 1 pt transparent AA padding on all 4 sides.
+        let ink = quad.shrink(1.0);
+        assert!(
+            ink.left() >= pill.left() + 1.0 && ink.right() <= pill.right() - 1.0,
+            "slider value overflowed pill horizontally: ink={ink:?} pill={pill:?}"
+        );
+        assert!(
+            ink.top() >= pill.top() && ink.bottom() <= pill.bottom(),
+            "slider value overflowed pill vertically: ink={ink:?} pill={pill:?}"
+        );
+    }
+
+    // 2. Atomic controls at max font size (18.0 pt): swatch, badge, pill, chip, shortcut recorder,
+    //    status chip, and compact single_line_value must all contain their rendered text.
+    let mut rects = Vec::new();
+    let out = ctx.run(screen(560., 2., 0.2), |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                ui.set_width(480.);
+                rects.push(
+                    color_swatch_button(ui, "sw", Color32::from_rgb(0x33, 0xCC, 0xFF), false).rect,
+                );
+                rects.push(badge(ui, "4,899,118 项目", Tone::Neutral).rect);
+                rects.push(pill(ui, "文件夹", true).rect);
+                rects.push(filter_chip(ui, "大文件 · >100 MB", false).rect);
+                rects.push(
+                    shortcut_recorder(ui, "rec", "⌥⌘Space", false, "按下快捷键…", "未设置").rect,
+                );
+                rects.push(
+                    status_chip(
+                        ui,
+                        Some(Tone::Warning),
+                        "需要完全磁盘访问权限",
+                        Tone::Warning,
+                        false,
+                    )
+                    .rect,
+                );
+                let before = ui.cursor().min;
+                single_line_value(ui, "63.4 GB 可用 / 926.3 GB", "63.4G 可用/926.3G");
+                rects.push(Rect::from_min_max(
+                    before,
+                    egui::pos2(before.x + 480., ui.cursor().top()),
+                ));
+            });
+    });
+    for (clip, quad) in textured_quads(&out.shapes) {
+        let ink = quad.shrink(1.0);
+        let containing = rects.iter().any(|r| {
+            ink.left() >= r.left() - 1.
+                && ink.right() <= r.right() + 1.
+                && ink.top() >= r.top() - 2.
+                && ink.bottom() <= r.bottom() + 2.
+        });
+        assert!(
+            containing && clip.intersect(ink).is_positive(),
+            "text quad escaped its container at 18pt font: ink={ink:?} clip={clip:?} rects={rects:?}"
+        );
+    }
+}
+
+fn step_multi_select_rows(
+    ctx: &egui::Context,
+    list_id: egui::Id,
+    t: f64,
+    rev: u64,
+    selected: &[usize],
+    marquee: bool,
+) -> (Vec<(Rect, u8)>, Vec<Rect>) {
+    use crate::motion::{SelectionPresence, SelectionPresenceSample};
+    let row_h = tokens::ROW;
+    let mut row_rects = Vec::new();
+    let out = ctx.run(screen(480., 2., t), |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                let per_row = marquee || selected.len() > 1;
+                let single_idx = (!per_row).then(|| selected.first().copied()).flatten();
+                let single_key = single_idx.map(|i| i as u64);
+                let mut presence = SelectionPresence::begin(ctx, list_id, rev, single_key);
+                list_backdrop(
+                    ui,
+                    list_id,
+                    &ListBackdrop {
+                        left: ui.cursor().left(),
+                        first_row_top: ui.cursor().top(),
+                        first_row_index: 0,
+                        width: 440.,
+                        row_h,
+                        visible: 0..6,
+                        primary: single_idx,
+                        active_focus: true,
+                    },
+                );
+                for i in 0..6 {
+                    let (r, _) = ui.allocate_exact_size(vec2(440., row_h), Sense::hover());
+                    row_rects.push(r);
+                    let is_single = single_idx == Some(i);
+                    let sample = if is_single {
+                        SelectionPresenceSample::INACTIVE
+                    } else {
+                        presence.sample(i as u64, selected.contains(&i))
+                    };
+                    table_row_selection_overlay(ui, r, false, sample, true);
+                }
+                presence.finish();
+            });
+    });
+    let pills = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.stroke.width >= 1.2 => Some((r.rect, r.fill.a())),
+            _ => None,
+        })
+        .collect();
+    (pills, row_rects)
+}
+
+#[test]
+fn multi_select_rows_animate_enter_and_exit_strictly_inside_row_bounds_without_collision() {
+    let ctx = egui::Context::default();
+    let p = tokens::Palette::new(false, tokens::Accent::Monochrome);
+    tokens::apply(&ctx, tokens::Look::default(), p);
+    let list_id = egui::Id::new("marquee-rows-test");
+    let run = |t, rev, sel: &[usize], m| step_multi_select_rows(&ctx, list_id, t, rev, sel, m);
+
+    // Frame 0: Single selection on row 1.
+    let (p0, rows) = run(0.0, 1, &[1], false);
+    assert_eq!(p0.len(), 1);
+
+    // Frame 1: Marquee sweeps rows 1, 2, 3 (rev 2). Row 1 stays full; rows 2 & 3 bloom in softly.
+    // Crucially: zero pills ever cross a row boundary or overlap each other!
+    let (p1, _) = run(0.016, 2, &[1, 2, 3], true);
+    assert_eq!(p1.len(), 3, "expected 3 non-colliding row pills: {p1:?}");
+    for (idx, &(pill, alpha)) in p1.iter().enumerate() {
+        let host = rows[idx + 1];
+        assert!(
+            pill.top() >= host.top() && pill.bottom() <= host.bottom(),
+            "pill {idx} crossed row bounds: pill={pill:?}, host={host:?}"
+        );
+        if idx == 0 {
+            assert_eq!(alpha, 255, "handed-off row 1 should stay solid");
+        } else {
+            assert!(
+                alpha > 10 && alpha < 250,
+                "newly entered row {} should animate in, got alpha={alpha}",
+                idx + 1
+            );
+        }
+    }
+
+    // Frame 2: Settle, then pull marquee back off row 3 (rev 3) -> row 3 fades out smoothly across
+    // multiple frames (still clearly visible after 60 ms).
+    let (p_settled, _) = run(0.45, 2, &[1, 2, 3], true);
+    assert!(p_settled.iter().all(|&(_, a)| a == 255));
+    let (p_exit1, _) = run(0.49, 3, &[1, 2], true);
+    assert_eq!(p_exit1.len(), 3, "exiting row 3 should still animate out");
+    assert!(
+        p_exit1[2].1 > 80 && p_exit1[2].1 < 250,
+        "exit1 alpha={}",
+        p_exit1[2].1
+    );
+    let (p_exit2, _) = run(0.55, 3, &[1, 2], true);
+    assert_eq!(
+        p_exit2.len(),
+        3,
+        "row 3 should still be fading smoothly at +60ms"
+    );
+    assert!(p_exit2[2].1 > 20 && p_exit2[2].1 < p_exit1[2].1);
+
+    // Frame 3: After exit finishes (~0.9s), row 3 disappears cleanly.
+    let (p_done, _) = run(1.10, 3, &[1, 2], false);
+    assert_eq!(p_done.len(), 2);
+
+    // Multi -> Single click on an ALREADY-selected row (row 1): row 2 visibly animates out AND
+    // row 1 performs a subtle tactile focus lock-in settle!
+    let (p_collapse, _) = run(1.15, 4, &[1], false);
+    assert_eq!(
+        p_collapse.len(),
+        2,
+        "departed row 2 must visibly animate out on single-click"
+    );
+    assert!(
+        p_collapse
+            .iter()
+            .any(|&(r, a)| r.center().y > rows[2].top() && a > 80 && a < 250),
+        "departed row 2 should visibly fade: {p_collapse:?}"
+    );
+    assert!(
+        p_collapse
+            .iter()
+            .any(|&(r, a)| r.center().y < rows[2].top() && a > 120 && a < 250),
+        "kept row 1 should perform tactile focus lock-in: {p_collapse:?}"
+    );
+
+    // Wait for collapse to finish, re-select multi [1, 2, 3], then single-click an UNSELECTED row 5:
+    // rows 1, 2, 3 all animate out AND row 5 smoothly blooms in!
+    let _ = run(1.80, 4, &[1], false);
+    let _ = run(1.85, 5, &[1, 2, 3], false);
+    let _ = run(2.40, 5, &[1, 2, 3], false);
+    let (p_fresh, _) = run(2.45, 6, &[5], false);
+    assert_eq!(
+        p_fresh.len(),
+        4,
+        "all 3 departed rows fade out while row 5 blooms in"
+    );
+    let row5_alpha = p_fresh
+        .iter()
+        .find(|&&(r, _)| r.center().y >= rows[5].top())
+        .expect("row 5 pill")
+        .1;
+    assert!(
+        row5_alpha > 15 && row5_alpha < 200,
+        "fresh single row 5 alpha={row5_alpha}"
+    );
+}
+
+#[test]
+fn checkbox_tristate_and_drag_app_card_center_icon_and_text() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+
+    for state in [
+        CheckState::Unchecked,
+        CheckState::Indeterminate,
+        CheckState::Checked,
+    ] {
+        let out = ctx.run(screen(320., 2., 0.2), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let res = checkbox_tristate(ui, state, "Select all");
+                assert!(res.rect.height() >= 20.);
+            });
+        });
+        assert_ne!(out.shapes.len(), 0);
+    }
+
+    let app_tex = ctx.load_texture(
+        "test-app-icon",
+        egui::ColorImage::filled([4, 4], Color32::WHITE),
+        egui::TextureOptions::LINEAR,
+    );
+    let mut card_rect = Rect::NOTHING;
+    let out = ctx.run(screen(480., 2., 0.3), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.set_width(420.);
+            let res = drag_app_card(
+                ui,
+                Some(&app_tex),
+                "Folira.app",
+                "Drag directly into System Settings → Full Disk Access",
+            );
+            card_rect = res.rect;
+        });
+    });
+    assert!(card_rect.height() >= 70., "card_rect={card_rect:?}");
+    let icon_rect = textured_quads(&out.shapes)
+        .into_iter()
+        .map(|(_, r)| r)
+        .find(|r| (r.width() - 48.).abs() < 1.0 && (r.height() - 48.).abs() < 1.0)
+        .expect("48x48 app icon quad");
+    assert!(
+        (icon_rect.center().y - card_rect.center().y).abs() <= 1.0,
+        "icon not vertically centered in drag card: icon={icon_rect:?} card={card_rect:?}"
+    );
+}
+
+#[test]
+fn highlighted_text_input_handles_spans_and_multibyte_utf8() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+    let mut query = "1file: 中文 size:>mb".to_owned();
+    let highlights = vec![
+        InputHighlight {
+            range: 0..6,
+            kind: InputSpanKind::Error,
+        },
+        InputHighlight {
+            range: 14..19,
+            kind: InputSpanKind::Accent,
+        },
+        InputHighlight {
+            range: 19..22,
+            kind: InputSpanKind::Warning,
+        },
+        // Intentionally out-of-bounds / mid-UTF-8 span must be ignored cleanly without panicking.
+        InputHighlight {
+            range: 8..10,
+            kind: InputSpanKind::Error,
+        },
+    ];
+    let out = ctx.run(screen(480., 2., 0.1), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = text_input(
+                ui,
+                &mut query,
+                TextInputSpec {
+                    width: 360.,
+                    leading_icon: Some(Icon::Search),
+                    clearable: true,
+                    border_tone: Some(Tone::Danger),
+                    highlights: &highlights,
+                    ..TextInputSpec::new("linted-query")
+                },
+            );
+        });
+    });
+    assert_ne!(out.shapes.len(), 0);
+}
+
+#[test]
+fn list_scroll_spring_stays_synced_to_gliding_selection_during_fast_hold() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+    let list_id = egui::Id::new("fast-hold-synced-list");
+    let scroll_id = egui::Id::new("fast-hold-synced-scroll");
+    let glide_id = list_selection_glide_id(list_id);
+    let row_h = tokens::row_height(&ctx);
+    let viewport = row_h * 10.;
+    let total_rows = 400usize;
+    let max_scroll = (total_rows as f32 * row_h - viewport).max(0.);
+    let mut scroll_y = 0.0_f32;
+    let mut primary = 9usize;
+    let mut saw_smooth_glide = false;
+
+    for frame in 0..24 {
+        let t = f64::from(frame) * 0.016;
+        if frame > 0 {
+            primary = (primary + 4).min(total_rows - 1);
+            let target_scroll = ((primary + 1) as f32 * row_h - viewport).clamp(0., max_scroll);
+            ScalarTrack::chase_scroll_matched(
+                &ctx,
+                scroll_id,
+                glide_id,
+                scroll_y,
+                target_scroll,
+                viewport * 2.5,
+            );
+        }
+        let mut pill_rect = None;
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(600., viewport + 24.),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                if let Some(next) = ScalarTrack::step_scroll_spring_synced(
+                    ctx,
+                    scroll_id,
+                    glide_id,
+                    Some(primary),
+                    row_h,
+                    viewport,
+                    max_scroll,
+                ) {
+                    scroll_y = next;
+                }
+                let first = (scroll_y / row_h).floor() as usize;
+                let last = (first + 12).min(total_rows);
+                let top_offset = first as f32 * row_h - scroll_y;
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(560., viewport));
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                        child.set_clip_rect(clip);
+                        list_backdrop(
+                            &child,
+                            list_id,
+                            &ListBackdrop {
+                                left: 0.,
+                                first_row_top: top_offset,
+                                first_row_index: first,
+                                width: 560.,
+                                row_h,
+                                visible: first..last,
+                                primary: Some(primary),
+                                active_focus: true,
+                            },
+                        );
+                    });
+            },
+        );
+        for s in &out.shapes {
+            if let egui::Shape::Rect(r) = &s.shape
+                && r.stroke.width >= 1.2
+            {
+                pill_rect = Some(r.rect);
+            }
+        }
+        let pill = pill_rect.expect("gliding selection pill must stay visible inside viewport");
+        assert!(
+            pill.top() >= -1.0 && pill.bottom() <= viewport + 1.0,
+            "frame {frame}: gliding pill escaped viewport [0, {viewport}]: {pill:?} (scroll_y={scroll_y})"
+        );
+        let row_screen_y = primary as f32 * row_h - scroll_y;
+        if (row_screen_y - pill.top()).abs() > 1.5 {
+            saw_smooth_glide = true;
+        }
+    }
+    assert!(
+        saw_smooth_glide,
+        "expected smooth velocity-preserving glide motion instead of instant teleport"
+    );
+}
+
+fn step_edge_steady_list(
+    ctx: &egui::Context,
+    ids: (egui::Id, egui::Id, egui::Id),
+    row_h: f32,
+    viewport: f32,
+    t: f64,
+    scroll_y: &mut f32,
+    primary: usize,
+) -> Rect {
+    let (list_id, scroll_id, glide_id) = ids;
+    let total_rows = 200_000usize;
+    let max_scroll = (total_rows as f32 * row_h - viewport).max(0.);
+    let mut pill_rect = None;
+    let out = ctx.run(
+        egui::RawInput {
+            time: Some(t),
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(600., viewport + 24.),
+            )),
+            ..egui::RawInput::default()
+        },
+        |ctx| {
+            if let Some(next) = ScalarTrack::step_scroll_spring_synced(
+                ctx,
+                scroll_id,
+                glide_id,
+                Some(primary),
+                row_h,
+                viewport,
+                max_scroll,
+            ) {
+                *scroll_y = next;
+            }
+            let first = (*scroll_y / row_h).floor() as usize;
+            let last = (first + 16).min(total_rows);
+            let top_offset = first as f32 * row_h - *scroll_y;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(560., viewport));
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                    child.set_clip_rect(clip);
+                    list_backdrop(
+                        &child,
+                        list_id,
+                        &ListBackdrop {
+                            left: 0.,
+                            first_row_top: top_offset,
+                            first_row_index: first,
+                            width: 560.,
+                            row_h,
+                            visible: first..last,
+                            primary: Some(primary),
+                            active_focus: true,
+                        },
+                    );
+                });
+        },
+    );
+    for s in &out.shapes {
+        if let egui::Shape::Rect(r) = &s.shape
+            && r.stroke.width >= 1.2
+        {
+            pill_rect = Some(r.rect);
+        }
+    }
+    pill_rect.expect("selection pill must be rendered inside viewport")
+}
+
+fn span_f32(vals: &[f32]) -> f32 {
+    vals.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+        - vals.iter().copied().fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn fast_accelerated_arrow_hold_keeps_selection_pill_steady_at_top_and_bottom_edges() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+    let list_id = egui::Id::new("edge-steady-list");
+    let scroll_id = egui::Id::new("edge-steady-scroll");
+    let glide_id = list_selection_glide_id(list_id);
+    let ids = (list_id, scroll_id, glide_id);
+    let row_h = tokens::row_height(&ctx);
+    // Deliberately non-integer multiple of row_h to catch edge rounding/phase jitter.
+    let viewport = row_h * 11.35;
+    let total_rows = 200_000usize;
+    let max_scroll = (total_rows as f32 * row_h - viewport).max(0.);
+    let max_travel = (viewport * 0.85).clamp(row_h * 4., row_h * 14.);
+    let mut scroll_y = 0.0_f32;
+    let mut primary = 11usize;
+    let mut t = 0.0_f64;
+
+    let _ = step_edge_steady_list(&ctx, ids, row_h, viewport, t, &mut scroll_y, primary);
+
+    // Phase 1: 120 Hz rendering while 30 Hz key-repeats ramp from 1 to 140 rows per repeat.
+    let (mut bottom_tops, mut bottom_bottoms) = (Vec::new(), Vec::new());
+    let mut prev_scroll = scroll_y;
+    for frame in 1..=120usize {
+        t += 1.0 / 120.0;
+        if frame.is_multiple_of(4) {
+            primary = (primary + (1 + (frame / 4) * 5).min(140)).min(total_rows - 1);
+            let target = ((primary + 1) as f32 * row_h - viewport).clamp(0., max_scroll);
+            ScalarTrack::chase_scroll_matched(
+                &ctx, scroll_id, glide_id, scroll_y, target, max_travel,
+            );
+        }
+        let pill = step_edge_steady_list(&ctx, ids, row_h, viewport, t, &mut scroll_y, primary);
+        if frame >= 12 {
+            assert!(scroll_y > prev_scroll, "frame {frame}: must stream down");
+            bottom_tops.push(pill.top());
+            bottom_bottoms.push(pill.bottom());
+        }
+        prev_scroll = scroll_y;
+    }
+    assert!(
+        span_f32(&bottom_tops) <= 0.05 && span_f32(&bottom_bottoms) <= 0.05,
+        "bottom-edge pill jittered: top_span={:.4}, bot_span={:.4}",
+        span_f32(&bottom_tops),
+        span_f32(&bottom_bottoms)
+    );
+
+    // Let settle, then hold ArrowUp at accelerating speed and verify rock-steady top-edge lock.
+    for _ in 0..45 {
+        t += 1.0 / 120.0;
+        let _ = step_edge_steady_list(&ctx, ids, row_h, viewport, t, &mut scroll_y, primary);
+    }
+    let (mut top_tops, mut top_bottoms) = (Vec::new(), Vec::new());
+    let mut prev_up = scroll_y;
+    for frame in 1..=120usize {
+        t += 1.0 / 120.0;
+        if frame.is_multiple_of(4) {
+            primary = primary.saturating_sub((2 + (frame / 4) * 5).min(140));
+            let target = (primary as f32 * row_h).clamp(0., max_scroll);
+            ScalarTrack::chase_scroll_matched(
+                &ctx, scroll_id, glide_id, scroll_y, target, max_travel,
+            );
+        }
+        let pill = step_edge_steady_list(&ctx, ids, row_h, viewport, t, &mut scroll_y, primary);
+        if frame >= 24 && scroll_y > 1.0 {
+            assert!(scroll_y < prev_up, "frame {frame}: must stream up");
+            top_tops.push(pill.top());
+            top_bottoms.push(pill.bottom());
+        }
+        prev_up = scroll_y;
+    }
+    assert!(top_tops.len() > 30, "expected sustained top-edge streaming");
+    assert!(
+        span_f32(&top_tops) <= 0.05 && span_f32(&top_bottoms) <= 0.05,
+        "top-edge pill jittered: top_span={:.4}, bot_span={:.4}",
+        span_f32(&top_tops),
+        span_f32(&top_bottoms)
+    );
+}
+
+#[test]
+fn menu_item_shortcuts_share_consistent_baseline_across_mixed_glyphs() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+    let shortcuts = ["⌘O / ↩", "Space", "⌘↩", "⌘C", "⇧⌘C", "⌘⌫"];
+    let mut row_rects = Vec::new();
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 320.))),
+            ..egui::RawInput::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(240.);
+                for (i, sc) in shortcuts.iter().enumerate() {
+                    if i == 3 {
+                        menu_divider(ui);
+                    }
+                    let res = menu_item(
+                        ui,
+                        format!("操作 {i}"),
+                        MenuItemSpec {
+                            icon: Some(Icon::Copy),
+                            shortcut: Some(sc),
+                            ..MenuItemSpec::default()
+                        },
+                    );
+                    row_rects.push(res.rect);
+                }
+            });
+        },
+    );
+    assert_eq!(row_rects.len(), shortcuts.len());
+    // Every shortcut mesh sits on the right side of its row; verify its vertical quad top/bottom
+    // relative to its row center stays consistent across uppercase, lowercase, and key symbols.
+    let mut shortcut_mids = Vec::new();
+    for rect in &row_rects {
+        let mut right_mesh_rect: Option<Rect> = None;
+        for clipped in &out.shapes {
+            if let egui::Shape::Mesh(m) = &clipped.shape {
+                let bounds = m.calc_bounds();
+                if bounds.center().y >= rect.top()
+                    && bounds.center().y <= rect.bottom()
+                    && bounds.left() > rect.center().x
+                {
+                    right_mesh_rect = Some(bounds);
+                }
+            }
+        }
+        let bounds = right_mesh_rect.expect("shortcut text quad");
+        shortcut_mids.push((
+            bounds.top() - rect.center().y,
+            bounds.bottom() - rect.center().y,
+        ));
+    }
+    let min_top = shortcut_mids
+        .iter()
+        .map(|(t, _)| *t)
+        .fold(f32::INFINITY, f32::min);
+    let max_top = shortcut_mids
+        .iter()
+        .map(|(t, _)| *t)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (max_top - min_top) <= 1.0,
+        "shortcut quads drifted vertically across mixed glyphs: {shortcut_mids:?}"
+    );
+}
+
+#[test]
+fn floating_scrollbar_fades_in_and_out_smoothly_and_respects_reduced_motion() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+    crate::motion::apply_style_timing(&ctx, look);
+
+    let step = |t: f64, hover: Option<egui::Pos2>| -> Option<u8> {
+        let events = match hover {
+            Some(pos) => vec![egui::Event::PointerMoved(pos)],
+            None => vec![egui::Event::PointerGone],
+        };
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260., 160.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("fade-scroll-test")
+                            .max_height(160.)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.allocate_space(vec2(240., 1200.));
+                            });
+                    });
+            },
+        );
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() <= 12. && r.rect.height() >= 20. => {
+                    Some(r.fill.a())
+                }
+                _ => None,
+            })
+            .max()
+    };
+
+    // Dormant idle: completely hidden.
+    let _ = step(0.0, None);
+    let _ = step(0.5, None);
+    assert_eq!(step(1.0, None).unwrap_or(0), 0);
+
+    // Hovering list fades scrollbar in smoothly instead of snapping straight to full opacity.
+    let _ = step(1.01, Some(egui::pos2(80., 80.)));
+    let mid_in = step(1.05, Some(egui::pos2(80., 80.))).unwrap_or(0);
+    let settled_in = step(1.40, Some(egui::pos2(80., 80.))).unwrap_or(0);
+    assert!(
+        mid_in > 0 && mid_in < settled_in,
+        "expected gradual fade-in, got mid={mid_in} settled={settled_in}"
+    );
+
+    // Leaving list fades scrollbar out smoothly rather than vanishing instantaneously.
+    let _ = step(1.41, None);
+    let mid_out = step(1.50, None).unwrap_or(0);
+    let settled_out = step(2.00, None).unwrap_or(0);
+    assert!(
+        mid_out > 0 && mid_out < settled_in,
+        "expected gradual fade-out, got mid={mid_out} peak={settled_in}"
+    );
+    assert_eq!(
+        settled_out, 0,
+        "expected scrollbar to settle to transparent"
+    );
+
+    // Reduced motion disables scrollbar fade timing immediately.
+    let reduced = tokens::Look {
+        reduce_motion: true,
+        ..look
+    };
+    crate::motion::apply_style_timing(&ctx, reduced);
+    assert_eq!(ctx.style().animation_time, 0.);
+}
+
+#[test]
+fn table_cell_strikethrough_draws_horizontal_line_over_text() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    let p = tokens::Palette::new(false, look.accent);
+    tokens::apply(&ctx, look, p);
+    let cell = Rect::from_min_size(egui::pos2(12., 20.), vec2(220., 26.));
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 80.))),
+            ..egui::RawInput::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                table_cell_strikethrough(ui, cell, "deleted-video.mp4", p.red, false);
+            });
+        },
+    );
+    let strike = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::LineSegment { points, stroke }
+            if (points[0].y - points[1].y).abs() < 0.01 && stroke.color == p.red =>
+        {
+            Some((*points, *stroke))
+        }
+        _ => None,
+    });
+    let (pts, line_stroke) =
+        strike.expect("strikethrough cell should emit a red horizontal strike line");
+    assert!(
+        pts[1].x - pts[0].x > 40.0,
+        "strike line should span label width: {pts:?}"
+    );
+    assert!(
+        pts[0].y > cell.top() + 4. && pts[0].y < cell.bottom() - 4.,
+        "strike line should cross vertical optical middle of cell: {pts:?}"
+    );
+    assert!(line_stroke.width >= 1.0 && line_stroke.width <= 1.5);
 }

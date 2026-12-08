@@ -1,9 +1,11 @@
+mod commands;
 mod index_actions;
+mod trash;
 use crate::{
     browser::{Card, Model, Op, bytes, chain, target},
     commands::Command,
     disk::Object,
-    engine::{Catalog, Engine, Notice},
+    engine::{Catalog, Engine, IndexTarget, Notice},
     i18n::Strings,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -13,29 +15,27 @@ use fs_index::{
     sort::{SortColumn as Col, SortOrder as Order},
 };
 use fs_macos::{
-    actions::{self, QuickLook, Target},
-    volumes::Mount,
+    actions,
+    volumes::{Mount, VolumeErrorKind},
 };
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
-pub struct Confirmation {
-    pub targets: Vec<Target>,
-    pub allocated: u64,
-}
+pub use trash::{Confirmation, DeleteMode};
 pub struct Files {
     pub model: Model,
     pub engine: Engine,
     pub confirmation: Option<Confirmation>,
-    quick: QuickLook,
+    pub(super) pending_notices: Vec<crate::notifications::Message>,
 
     next_id: u16,
 
     epoch: u64,
 }
 impl Files {
-    pub fn new(ctx: &Context, home: &Path) -> Result<Self> {
+    pub fn parse_cli_roots() -> Result<Vec<PathBuf>> {
         let mut args = std::env::args_os().skip(1);
         let mut roots = vec![];
         while let Some(arg) = args.next() {
@@ -46,17 +46,82 @@ impl Files {
                 roots.push(root);
             }
         }
-        let engine = Engine::new(ctx, home, roots)?;
+        Ok(roots)
+    }
+    pub fn new(
+        ctx: &Context,
+        home: &Path,
+        target: IndexTarget,
+        scope: fs_macos::apfs::AccessScope,
+    ) -> Result<Self> {
+        let mut engine = Engine::with_target(ctx, home, target)?;
+        engine.set_access_scope(scope);
         Ok(Self {
             model: Model::default(),
             engine,
             confirmation: None,
-            quick: QuickLook::default(),
+            pending_notices: Vec::new(),
 
             next_id: 0,
 
             epoch: 0,
         })
+    }
+    pub fn apply_target(
+        &mut self,
+        target: IndexTarget,
+        scope: fs_macos::apfs::AccessScope,
+    ) -> Result<()> {
+        let target_changed = self.engine.target() != &target;
+        let scope_changed = self.engine.access_scope() != &scope;
+        if !target_changed && !scope_changed {
+            return Ok(());
+        }
+        self.engine.set_access_scope(scope);
+        if matches!(target, IndexTarget::Paused) {
+            let ids: Vec<VolumeId> = self.model.cards.keys().copied().collect();
+            for id in ids {
+                self.engine.remove(id)?;
+            }
+            self.model.cards.clear();
+            self.model.filter.enabled.clear();
+            self.model.disk = None;
+            self.model.extension = None;
+            self.model.selected.clear();
+            self.engine.disk(None)?;
+            self.engine.set_target(target)?;
+            self.query()?;
+            return Ok(());
+        }
+        if target_changed {
+            self.engine.set_target(target.clone())?;
+        }
+        if scope_changed {
+            let mut ids: Vec<VolumeId> = self
+                .model
+                .filter
+                .enabled
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.model.cards.get(id).is_some_and(|card| match &target {
+                        IndexTarget::Paused => false,
+                        IndexTarget::FullDisk => true,
+                        IndexTarget::Scoped(roots) => roots.contains(&card.mount.path),
+                    })
+                })
+                .collect();
+            ids.sort_by_key(|id| id.0);
+            for id in ids {
+                self.engine.cancel_scan(id);
+                if let Some(card) = self.model.cards.get_mut(&id) {
+                    card.progress = None;
+                    card.failure = None;
+                }
+                self.scan(id, false)?;
+            }
+        }
+        Ok(())
     }
     fn discover(&mut self, mounts: Vec<Mount>) -> Result<()> {
         let previous = self.model.filter.enabled.clone();
@@ -116,16 +181,35 @@ impl Files {
         Ok(())
     }
     pub fn apply_exclusions(&mut self, paths: &[PathBuf]) -> Result<()> {
-        self.engine.set_exclusions(paths);
+        self.engine.update_exclusions(paths)?;
+        let loaded_ids: HashSet<VolumeId> = self
+            .engine
+            .catalog
+            .read()
+            .expect("catalog lock")
+            .volumes
+            .keys()
+            .copied()
+            .collect();
         let mut ids: Vec<VolumeId> = self.model.filter.enabled.iter().copied().collect();
         ids.sort_by_key(|id| id.0);
         for id in ids {
-            self.engine.cancel_scan(id);
-            if let Some(card) = self.model.cards.get_mut(&id) {
-                card.progress = None;
-                card.failure = None;
+            let needs_reload = self.model.cards.get(&id).is_some_and(|card| {
+                card.progress.is_some()
+                    || (!loaded_ids.contains(&id)
+                        && card
+                            .failure
+                            .as_ref()
+                            .is_some_and(|f| f.kind == VolumeErrorKind::ExcludedRoot))
+            });
+            if needs_reload {
+                self.engine.cancel_scan(id);
+                if let Some(card) = self.model.cards.get_mut(&id) {
+                    card.progress = None;
+                    card.failure = None;
+                }
+                self.scan(id, false)?;
             }
-            self.scan(id, false)?;
         }
         Ok(())
     }
@@ -136,9 +220,13 @@ impl Files {
         self.model.auto_select_pending = true;
         Ok(())
     }
-    pub fn tick(&mut self, ctx: &Context, auto_select_first: bool) -> Result<Vec<String>> {
-        self.quick.reap()?;
-        let mut errors = vec![];
+    pub fn tick(
+        &mut self,
+        ctx: &Context,
+        auto_select_first: bool,
+        s: &Strings,
+    ) -> Result<Vec<crate::notifications::Message>> {
+        let mut messages = std::mem::take(&mut self.pending_notices);
 
         while let Ok(event) = self.engine.notices.try_recv() {
             match event {
@@ -147,28 +235,48 @@ impl Files {
                     if let Some(card) = self.model.cards.get_mut(&id) {
                         card.progress = None;
                         if let Some(reason) = reason {
-                            eprintln!("{}: {reason}", card.mount.path.display());
+                            crate::logging::warn(
+                                "volume_load",
+                                &format!("{}: {reason}", card.mount.path.display()),
+                            );
                         }
                     }
                 }
-                Notice::Failed(id, error) => {
+                Notice::Failed(id, failure) => {
                     if let Some(card) = self.model.cards.get_mut(&id) {
                         card.progress = None;
-                        card.failure = Some(error.clone());
-                        errors.push(error);
+                        crate::logging::record_error_detail(
+                            "volume_scan",
+                            &format!("{}: {}", card.mount.path.display(), failure.detail),
+                        );
+                        let path = card.mount.path.display().to_string();
+                        let volume = card
+                            .mount
+                            .path
+                            .file_name()
+                            .map_or(path, |n| n.to_string_lossy().into_owned());
+                        card.failure = Some(failure.clone());
+                        messages
+                            .push(crate::notifications::Message::VolumeFailed { volume, failure });
                     }
                 }
-                Notice::Error(e) => errors.push(e),
+                Notice::Error(raw) => {
+                    let has_log = crate::logging::record_error_detail("engine", &raw).is_some();
+                    messages.push(crate::notifications::Message::Error {
+                        summary: s.err_index_sync.into(),
+                        has_log,
+                    });
+                }
             }
         }
         let catalog = self.engine.catalog.clone();
         let c = match catalog.try_read() {
             Ok(c) => c,
             Err(std::sync::TryLockError::WouldBlock) => {
-                if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded {
+                if ui_kit::macos::presentation() == ui_kit::macos::Presentation::Active {
                     ctx.request_repaint_after(crate::engine::BACKGROUND_REPAINT);
                 }
-                return Ok(errors);
+                return Ok(messages);
             }
             Err(std::sync::TryLockError::Poisoned(e)) => {
                 return Err(anyhow::anyhow!(e.to_string()));
@@ -212,14 +320,12 @@ impl Files {
                 }
             }
         }
-        if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded {
-            if self.model.cards.values().any(|c| c.progress.is_some()) {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            } else if self.quick.is_active() {
-                ctx.request_repaint_after(Duration::from_secs(1));
-            }
+        if ui_kit::macos::presentation() == ui_kit::macos::Presentation::Active
+            && self.model.cards.values().any(|c| c.progress.is_some())
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
-        Ok(errors)
+        Ok(messages)
     }
     fn choose(&mut self, c: &Catalog, id: VolumeId) -> Result<()> {
         if let Some(prev) = &self.model.disk
@@ -232,38 +338,6 @@ impl Files {
         self.model.extension = None;
         Ok(())
     }
-    pub(super) fn sync_quick_look(&mut self, c: &Catalog) -> Result<()> {
-        if !self.quick.is_active() {
-            return Ok(());
-        }
-        if let Some(primary) = self.model.selected.primary
-            && c.live(primary)
-            && let Some(loaded) = c.volumes.get(&primary.volume)
-        {
-            let target = target(loaded, primary.entry);
-            if target.verify().is_ok() {
-                self.quick.quick_look(&target.path)?;
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn drag_paths(&self, fallback: Key) -> Vec<PathBuf> {
-        let Ok(c) = self.engine.catalog.try_read() else {
-            return Vec::new();
-        };
-        let keys: Vec<Key> = if self.model.selected.contains(fallback) {
-            self.model.selected.collect_keys_limit(&c, 64)
-        } else {
-            vec![fallback]
-        };
-        keys.into_iter()
-            .filter_map(|k| {
-                let loaded = c.volumes.get(&k.volume)?;
-                c.live(k)
-                    .then(|| crate::browser::path(loaded.index(), k.entry))
-            })
-            .collect()
-    }
     pub(super) fn select(
         &mut self,
         c: &Catalog,
@@ -271,8 +345,9 @@ impl Files {
         row: Option<usize>,
         mods: egui::Modifiers,
         reveal_in_tree: bool,
+        strings: &Strings,
     ) -> Result<()> {
-        ensure!(c.live(k), "entry removed");
+        ensure!(c.live(k), strings.changed);
         self.model.selected.select(c, k, row, mods);
         if reveal_in_tree {
             if self
@@ -372,7 +447,6 @@ impl Files {
                 self.model.selected.search_horiz_delta = 0.;
             }
             Op::ExtScrolled => self.model.selected.scroll_ext = None,
-            Op::HideFda => self.model.fda_dismissed = true,
             Op::Hover(key) => self.model.hover = key,
             Op::TreeScrolled => {
                 self.model.selected.scroll_tree = false;
@@ -389,141 +463,5 @@ impl Files {
         }
         ctx.request_repaint();
         Ok(None)
-    }
-    pub fn command(&mut self, ctx: &Context, cmd: Command, s: &Strings) -> Result<()> {
-        if cmd == Command::Rescan {
-            let id = self
-                .model
-                .disk
-                .as_ref()
-                .map(|d| d.volume)
-                .or_else(|| self.model.cards.keys().next().copied())
-                .context(s.no_volume)?;
-            return self.scan(id, true);
-        }
-        let catalog = self.engine.catalog.clone();
-        let c = catalog
-            .try_read()
-            .map_err(|_| anyhow::anyhow!(s.updating))?;
-        let primary = self.model.selected.primary.context(s.selection)?;
-        if cmd == Command::Analyze {
-            ensure!(self.model.selected.primary_current(&c).is_some(), s.changed);
-            let v = c.volumes[&primary.volume].index();
-            let target_dir = if v.is_dir(primary.entry) {
-                primary.entry
-            } else {
-                v.parent(primary.entry)
-            };
-            if let Some(prev) = &self.model.disk
-                && (prev.volume != primary.volume || prev.root.id != target_dir)
-            {
-                self.model.history.push((prev.volume, prev.root));
-            }
-            let next_v = c.volumes[&primary.volume].index();
-            let mut next = self.model.request_for(next_v);
-            next.root = Object::new(next_v, target_dir);
-            self.model.disk = Some(next);
-            self.model.extension = None;
-            self.model.selected.scroll_tree = true;
-            self.engine.disk(self.model.disk.clone())?;
-            return Ok(());
-        }
-        if cmd == Command::QuickLook {
-            ensure!(self.model.selected.primary_current(&c).is_some(), s.changed);
-            let loaded = c.volumes.get(&primary.volume).context(s.changed)?;
-            let primary_target = target(loaded, primary.entry);
-            drop(c);
-            primary_target.verify()?;
-            self.quick.quick_look(&primary_target.path)?;
-            return Ok(());
-        }
-        if cmd == Command::Trash {
-            let entries =
-                self.model
-                    .selected
-                    .collect_top_level_trash(&c, s.changed, s.protected)?;
-            let mut targets = Vec::with_capacity(entries.len());
-            let mut allocated = 0u64;
-            for (k, bytes) in entries {
-                let loaded = c.volumes.get(&k.volume).context(s.changed)?;
-                allocated = allocated
-                    .checked_add(bytes)
-                    .context("allocation overflow")?;
-                targets.push(target(loaded, k.entry));
-            }
-            self.confirmation = Some(Confirmation { targets, allocated });
-            return Ok(());
-        }
-        let keys = self.model.selected.collect_keys(&c, s.changed)?;
-        let mut selected = Vec::with_capacity(keys.len());
-        for k in keys {
-            let loaded = c.volumes.get(&k.volume).context(s.changed)?;
-            selected.push((k, target(loaded, k.entry)));
-        }
-        drop(c);
-        let mut paths = vec![];
-        for (_, t) in &selected {
-            t.verify()?;
-            paths.push(t.path.clone());
-        }
-        match cmd {
-            Command::OpenItem => {
-                for p in paths {
-                    actions::open_path(&p)?;
-                }
-            }
-            Command::Reveal => actions::reveal_in_finder(&paths)?,
-            Command::CopyFiles => actions::copy_files_to_pasteboard(&paths)?,
-            Command::CopyPaths => ctx.copy_text(
-                paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            _ => unreachable!("file action"),
-        }
-        Ok(())
-    }
-    pub fn confirm(&mut self, ui: &mut egui::Ui, s: &Strings) -> Option<Op> {
-        let pending = self.confirmation.as_ref()?;
-        let p = ui_kit::tokens::palette(ui.ctx());
-        ui.set_width(420.);
-        ui.set_max_width(420.);
-
-        ui_kit::components::label(
-            ui,
-            format!(
-                "{} {} · {} {}",
-                crate::browser::grouped(pending.targets.len()),
-                s.items,
-                s.allocated,
-                bytes(pending.allocated)
-            ),
-        );
-        ui_kit::components::surface(
-            ui,
-            ui_kit::components::SurfaceKind::Inset,
-            ui_kit::tokens::Space::MD,
-            |ui| {
-                egui::ScrollArea::vertical().max_height(180.).show_rows(
-                    ui,
-                    ui_kit::theme::ROW,
-                    pending.targets.len(),
-                    |ui, range| {
-                        for i in range {
-                            let text = pending.targets[i].path.display().to_string();
-                            ui_kit::components::tooltip(
-                                ui_kit::components::truncate_label(ui, &text, p.text),
-                                text,
-                            );
-                        }
-                    },
-                );
-            },
-        );
-        ui_kit::components::wrap_caption(ui, s.trash_note, p.subtext);
-        ui_kit::components::confirm_buttons(ui, s.cancel, s.trash, true)
-            .map(|yes| if yes { Op::Confirm } else { Op::Cancel })
     }
 }

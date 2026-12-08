@@ -1,4 +1,4 @@
-//! Ultra-compact parallel chunked `AEFS0003` v3 snapshot container.
+//! Compact parallel chunked `AEFS0003` snapshot container.
 //!
 //! Eliminates redundant on-disk columns (`names.lower`, `names.originals`/`exceptions` duplicates,
 //! `span.offset`, `span.ext`, directory rollup sizes, and dead tombstone bytes), applies APFS

@@ -1,14 +1,34 @@
-use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_app_kit::{NSPasteboard, NSPasteboardWriting, NSWorkspace};
-use objc2_foundation::{NSArray, NSFileManager, NSURL};
-use std::{
-    io,
-    path::{Path, PathBuf},
-    process::{Child, Command},
+mod clipboard;
+mod ds_store;
+mod trash;
+
+pub use clipboard::{
+    ClipboardFiles, clear_cut_marker, copy_files_to_pasteboard, cut_files_to_pasteboard,
+    has_pasteboard_files, paste_files_into_dir, read_files_from_pasteboard,
 };
+pub use ds_store::ds_store_put_back_path;
+pub use trash::{
+    TrashedItem, delete_permanently, is_trash_dir_path, is_trash_entry_path, restore_from_trash,
+    trash_items,
+};
+
+use objc2::rc::Retained;
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSArray, NSURL};
+use std::{
+    ffi::OsStr,
+    fs, io,
+    os::{
+        macos::fs::MetadataExt as MacMetadata,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+
 fn url(path: &Path) -> io::Result<Retained<NSURL>> {
     NSURL::from_file_path(path).ok_or_else(|| io::Error::other("invalid file URL"))
 }
+
 pub(crate) fn open(url: &NSURL) -> io::Result<()> {
     let ws = NSWorkspace::sharedWorkspace();
     if ws.openURL(url) {
@@ -21,11 +41,13 @@ pub(crate) fn open(url: &NSURL) -> io::Result<()> {
     }
     Err(io::Error::other("Launch Services rejected URL"))
 }
+
 /// # Errors
 /// Reports invalid paths and Launch Services refusal.
 pub fn open_path(path: &Path) -> io::Result<()> {
     open(&*url(path)?)
 }
+
 /// # Errors
 /// Reports invalid file URLs.
 pub fn reveal_in_finder(paths: &[PathBuf]) -> io::Result<()> {
@@ -37,93 +59,45 @@ pub fn reveal_in_finder(paths: &[PathBuf]) -> io::Result<()> {
         .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
     Ok(())
 }
-/// # Errors
-/// Reports invalid paths or a rejected pasteboard write.
-pub fn copy_files_to_pasteboard(paths: &[PathBuf]) -> io::Result<()> {
-    let urls = paths
-        .iter()
-        .map(|p| url(p).map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained))
-        .collect::<io::Result<Vec<_>>>()?;
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    if board.writeObjects(&NSArray::from_retained_slice(&urls)) {
-        Ok(())
-    } else {
-        Err(io::Error::other("pasteboard write failed"))
+
+fn split_copy_name(file_name: &str, is_dir: bool) -> (&str, Option<&str>) {
+    if is_dir {
+        return (file_name, None);
     }
-}
-#[derive(Default)]
-pub struct QuickLook(Option<(Child, PathBuf)>);
-impl QuickLook {
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.0.is_some()
-    }
-    /// # Errors
-    /// Reports launch or previous preview shutdown failures.
-    pub fn quick_look(&mut self, path: &Path) -> io::Result<()> {
-        self.reap()?;
-        let same = self.0.as_ref().is_some_and(|(_, p)| p == path);
-        self.close()?;
-        if same {
-            return Ok(());
+    match file_name.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < file_name.len() => {
+            (&file_name[..idx], Some(&file_name[idx..]))
         }
-        self.0 = Some((
-            Command::new("/usr/bin/qlmanage")
-                .arg("-p")
-                .arg(path)
-                .spawn()?,
-            path.to_owned(),
-        ));
-        Ok(())
-    }
-    /// # Errors
-    /// Collects a completed preview and reports abnormal exit.
-    pub fn reap(&mut self) -> io::Result<()> {
-        if let Some((child, _)) = self.0.as_mut()
-            && let Some(status) = child.try_wait()?
-        {
-            self.0 = None;
-            if !status.success() {
-                return Err(io::Error::other(format!("Quick Look exited {status}")));
-            }
-        }
-        Ok(())
-    }
-    /// # Errors
-    /// Reports process control and abnormal exit errors.
-    pub fn close(&mut self) -> io::Result<()> {
-        if let Some((child, _path)) = self.0.as_mut() {
-            let status = child.try_wait()?;
-            if status.is_none() {
-                child.kill()?;
-                child.wait()?;
-            }
-            self.0 = None;
-            if let Some(code) = status
-                && !code.success()
-            {
-                return Err(io::Error::other(format!("Quick Look exited {code}")));
-            }
-        }
-        Ok(())
-    }
-}
-impl Drop for QuickLook {
-    fn drop(&mut self) {
-        if let Err(e) = self.close() {
-            eprintln!("Quick Look: {e}");
-        }
+        _ => (file_name, None),
     }
 }
 
-use std::{
-    fs,
-    os::{
-        macos::fs::MetadataExt as MacMetadata,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
-};
+fn unique_dest_path(dest_dir: &Path, file_name: &OsStr, is_dir: bool) -> PathBuf {
+    let initial = dest_dir.join(file_name);
+    if fs::symlink_metadata(&initial).is_err() {
+        return initial;
+    }
+    let name_str = file_name.to_string_lossy();
+    let (stem, ext) = split_copy_name(&name_str, is_dir);
+    let ext_suffix = ext.unwrap_or("");
+    for index in 1..10_000_u32 {
+        let candidate_name = if index == 1 {
+            format!("{stem} copy{ext_suffix}")
+        } else {
+            format!("{stem} copy {index}{ext_suffix}")
+        };
+        let candidate = dest_dir.join(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    dest_dir.join(format!(
+        "{stem} copy {}{ext_suffix}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    ))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -132,6 +106,7 @@ pub struct Target {
     pub created: i64,
     pub device: u64,
 }
+
 impl Target {
     /// # Errors
     /// Rejects paths that no longer refer to the indexed object.
@@ -145,6 +120,7 @@ impl Target {
         }
         Ok(m)
     }
+
     /// # Errors
     /// Never follow a symlink, open a special file or hydrate a cloud placeholder for preview.
     pub fn preview(&self) -> io::Result<Option<fs::File>> {
@@ -167,6 +143,18 @@ impl Target {
         Ok(Some(f))
     }
 }
+
+fn protected_for_move(path: &Path) -> bool {
+    if path.starts_with("/private/tmp/")
+        || path.starts_with("/tmp/")
+        || path.starts_with("/private/var/folders/")
+        || path.starts_with("/var/folders/")
+    {
+        return false;
+    }
+    protected(path)
+}
+
 fn protected(path: &Path) -> bool {
     let mut components = path.components().skip(1);
     let Some(first) = components.next() else {
@@ -191,59 +179,23 @@ fn protected(path: &Path) -> bool {
             .any(|n| name.eq_ignore_ascii_case(n))
             && components.next().is_none())
 }
-/// # Errors
-/// Checks identity, mount boundaries and protected components at confirmation.
-/// The final symlink, if any, is itself the item moved to Trash.
-pub fn trash_items(items: &[Target]) -> io::Result<()> {
-    for item in items {
-        let path = &item.path;
-        let parent = path.parent().ok_or(io::ErrorKind::PermissionDenied)?;
-        let canonical = parent
-            .canonicalize()?
-            .join(path.file_name().ok_or(io::ErrorKind::PermissionDenied)?);
-        if !path.is_absolute()
-            || protected(path)
-            || protected(&canonical)
-            || canonical != *path
-            || fs::metadata(parent)?.dev() != item.device
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                path.display().to_string(),
-            ));
-        }
-    }
-    let manager = NSFileManager::defaultManager();
-    for item in items {
-        let path = &item.path;
-        item.verify()?;
-        manager
-            .trashItemAtURL_resultingItemURL_error(&*url(path)?, None)
-            .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
-    }
-    Ok(())
+
+#[cfg(test)]
+fn test_target(path: &Path) -> io::Result<Target> {
+    let m = fs::symlink_metadata(path)?;
+    Ok(Target {
+        path: path.into(),
+        inode: m.ino(),
+        device: m.dev(),
+        created: m.st_birthtime(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, protected};
-    use std::{
-        fs, io,
-        os::{
-            macos::fs::MetadataExt as MacMetadata,
-            unix::fs::{MetadataExt, symlink},
-        },
-        path::Path,
-    };
-    fn target(path: &Path) -> io::Result<Target> {
-        let m = fs::symlink_metadata(path)?;
-        Ok(Target {
-            path: path.into(),
-            inode: m.ino(),
-            device: m.dev(),
-            created: m.st_birthtime(),
-        })
-    }
+    use super::{protected, test_target};
+    use std::{fs, io, os::unix::fs::symlink, path::Path};
+
     #[test]
     fn protected_components_are_case_insensitive() {
         for p in [
@@ -262,13 +214,14 @@ mod tests {
         assert!(!protected(Path::new("/Users/example/Documents/System.txt")));
         assert!(!protected(Path::new("/Systematic/report")));
     }
+
     #[test]
     fn replacement_and_link_do_not_preview_the_wrong_object() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let file = root.join("item");
         fs::write(&file, b"old")?;
-        let old = target(&file)?;
+        let old = test_target(&file)?;
         assert!(old.preview()?.is_some());
         fs::rename(&file, root.join("previous"))?;
         fs::write(&file, b"new")?;
@@ -276,7 +229,7 @@ mod tests {
         assert!(old.preview().is_err());
         let link = root.join("link");
         symlink(&file, &link)?;
-        assert!(target(&link)?.preview()?.is_none());
+        assert!(test_target(&link)?.preview()?.is_none());
         Ok(())
     }
 }

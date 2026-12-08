@@ -43,7 +43,7 @@ bitflags::bitflags! {
 pub struct EntryFlags:u16{
 const IS_DIR=1;const IS_SYMLINK=2;const IS_HIDDEN=4;const IS_DATALESS=8;
 const IS_HARDLINK_DUP=16;const IS_PACKAGE=32;const TOMBSTONE=64;
-const DATA_DEVICE=128;const MULTILINK=256;
+const DATA_DEVICE=128;const MULTILINK=256;const TRASHED=512;
 }}
 use EntryFlags as F;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +97,7 @@ pub struct VolumeIndex {
     pub volume: Volume,
     pub last_fsevent_id: u64,
     generation: u64,
+    trash_epoch: u64,
     edits: u64,
     identity: u64,
     c: Columns,
@@ -118,6 +119,7 @@ impl VolumeIndex {
             volume,
             last_fsevent_id: 0,
             generation: 0,
+            trash_epoch: 0,
             edits: 0,
             identity: NEXT.fetch_add(1, Ordering::Relaxed),
             c: Columns::default(),
@@ -150,6 +152,87 @@ impl VolumeIndex {
     #[must_use]
     pub fn revision(&self) -> (u64, u64) {
         (self.identity, self.generation)
+    }
+    /// Monotonic counter incremented when in-place `TRASHED` flags change without altering
+    /// tree structure, entry sizes, or Treemap block layout.
+    #[must_use]
+    pub fn trash_epoch(&self) -> u64 {
+        self.trash_epoch
+    }
+    #[must_use]
+    pub fn is_trashed(&self, id: EntryId) -> bool {
+        self.flags(id).contains(F::TRASHED)
+    }
+    /// Toggle `EntryFlags::TRASHED` across `root` and all live descendants in place without
+    /// modifying entry sizes, ancestor rollups, sort views, or `generation`.
+    pub fn set_trashed_subtree(&mut self, root: EntryId, trashed: bool) -> usize {
+        if (root.0 as usize) >= self.slots() || !self.live(root) {
+            return 0;
+        }
+        let bit = F::TRASHED.bits();
+        let mut stack = vec![root];
+        let mut changed = 0usize;
+        while let Some(id) = stack.pop() {
+            let slot = &mut self.c.flags[id.i()];
+            let had = *slot & bit != 0;
+            if had != trashed {
+                if trashed {
+                    *slot |= bit;
+                } else {
+                    *slot &= !bit;
+                }
+                changed += 1;
+            }
+            if self.is_dir(id) {
+                for child in self.children(id) {
+                    if self.live(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        if changed > 0 {
+            self.trash_epoch = self.trash_epoch.wrapping_add(1);
+        }
+        changed
+    }
+    /// Clear `EntryFlags::TRASHED` on a single entry (e.g. when restoring a child inside a
+    /// trashed directory recreates live ancestor directories).
+    pub fn set_trashed_single(&mut self, id: EntryId, trashed: bool) -> bool {
+        if (id.0 as usize) >= self.slots() || !self.live(id) {
+            return false;
+        }
+        let bit = F::TRASHED.bits();
+        let slot = &mut self.c.flags[id.i()];
+        let had = *slot & bit != 0;
+        if had == trashed {
+            return false;
+        }
+        if trashed {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+        self.trash_epoch = self.trash_epoch.wrapping_add(1);
+        true
+    }
+    /// Return all top-level live entries currently marked `TRASHED` (whose parent is not marked).
+    #[must_use]
+    pub fn trashed_roots(&self) -> Vec<EntryId> {
+        let bit = F::TRASHED.bits();
+        let tomb = F::TOMBSTONE.bits();
+        let mut out = Vec::new();
+        for (i, &flags) in self.c.flags.iter().enumerate() {
+            if flags & bit == 0 || flags & tomb != 0 {
+                continue;
+            }
+            let id = EntryId(i as u32);
+            let parent = self.parent(id);
+            if parent == EntryId::NONE || self.c.flags[parent.i()] & bit == 0 {
+                out.push(id);
+            }
+        }
+        out
     }
     #[must_use]
     pub fn slots(&self) -> usize {

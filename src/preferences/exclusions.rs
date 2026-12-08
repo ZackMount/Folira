@@ -75,23 +75,6 @@ impl ExclusionSettings {
         out.dedup();
         out
     }
-
-    /// Migrate legacy `excluded_paths` entries into lines in `text`.
-    pub fn migrate_legacy(&mut self, legacy: &mut Vec<PathBuf>, home: &Path) {
-        if legacy.is_empty() {
-            return;
-        }
-        let mut added = false;
-        for path in legacy.drain(..) {
-            if let Some(raw) = path.to_str() {
-                self.append_path(raw, home);
-                added = true;
-            }
-        }
-        if added {
-            self.enabled = true;
-        }
-    }
 }
 
 pub(crate) fn expand_exclusion_path(raw: &str, home: &Path) -> Option<PathBuf> {
@@ -164,7 +147,7 @@ pub(super) fn show(
         });
     });
 
-    if pending {
+    c::animated_reveal(ui, "exclusions-pending-banner", pending, |ui| {
         ui.add_space(Space::XS);
         c::surface(ui, c::SurfaceKind::Tinted(Tone::Info), Space::SM, |ui| {
             let inner_w = ui.available_width().max(120.);
@@ -182,12 +165,21 @@ pub(super) fn show(
                             ..c::ButtonSpec::variant(c::Variant::Primary)
                         },
                     );
-                    if nav.click_res(ui, &apply_btn, Radius::CONTROL) {
+                    if pending && nav.click_res(ui, &apply_btn, Radius::CONTROL) {
                         edits.push(Edit::ApplyExclusions);
                     }
                     let text_w = ui.available_width().max(80.);
+                    let wrap_h = ui_kit::text::measure_wrap(
+                        ui.ctx(),
+                        s.exclusions_pending,
+                        ui_kit::tokens::TextRole::Caption,
+                        false,
+                        text_w,
+                    )
+                    .height_pt
+                    .ceil();
                     ui.allocate_ui_with_layout(
-                        egui::vec2(text_w, apply_btn.rect.height()),
+                        egui::vec2(text_w, wrap_h.max(apply_btn.rect.height())),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             c::wrap_caption(ui, s.exclusions_pending, p.tone(Tone::Info).fg);
@@ -196,7 +188,7 @@ pub(super) fn show(
                 });
             });
         });
-    }
+    });
 
     ui.add_space(Space::SM);
     let edit = c::text_area(

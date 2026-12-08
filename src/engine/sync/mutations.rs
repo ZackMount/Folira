@@ -1,0 +1,184 @@
+use super::super::{Notice, VolumeFailure, Worker, snapshot_cache_path, trash_store};
+use super::activity::MIN_CHANGES;
+use fs_index::VolumeId;
+use std::{path::PathBuf, time::Instant};
+
+impl Worker {
+    pub(in crate::engine) fn persist_trash_state(&self) {
+        let items: Vec<fs_macos::actions::TrashedItem> = {
+            let c = self.catalog.read().expect("catalog");
+            c.volumes
+                .values()
+                .flat_map(|loaded| loaded.coordinator.tracked_trashed())
+                .collect()
+        };
+        trash_store::save(&self.home, &items);
+    }
+
+    pub(in crate::engine) fn apply_mark_trashed(
+        &self,
+        items: Vec<(VolumeId, fs_macos::actions::TrashedItem)>,
+    ) {
+        let mut any = false;
+        {
+            let mut c = self.catalog.write().expect("catalog");
+            for (vol, item) in items {
+                if let Some(loaded) = c.volumes.get_mut(&vol)
+                    && loaded.coordinator.mark_trashed(item)
+                {
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.persist_trash_state();
+            self.ctx.request_repaint();
+        }
+    }
+
+    pub(in crate::engine) fn apply_restore_trashed(
+        &mut self,
+        items: Vec<(VolumeId, PathBuf, PathBuf)>,
+    ) -> bool {
+        let mut any_flag = false;
+        let mut structural = false;
+        {
+            let mut c = self.catalog.write().expect("catalog");
+            for (vol, orig, restored) in items {
+                if let Some(loaded) = c.volumes.get_mut(&vol) {
+                    let before = loaded.index().edits();
+                    match loaded
+                        .coordinator
+                        .restore_trashed_in_place(&orig, &restored)
+                    {
+                        Ok(true) => {
+                            any_flag = true;
+                            if loaded.index().edits() != before {
+                                structural = true;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => crate::logging::warn(
+                            "trash_restore",
+                            &format!("{}: {e}", orig.display()),
+                        ),
+                    }
+                }
+            }
+            if structural {
+                c.epoch += 1;
+            }
+        }
+        if any_flag || structural {
+            self.persist_trash_state();
+            self.ctx.request_repaint();
+        }
+        if structural {
+            self.volumes_refresh.dirty = true;
+        }
+        structural
+    }
+
+    pub(in crate::engine) fn apply_remove_trashed(
+        &mut self,
+        items: Vec<(VolumeId, PathBuf)>,
+    ) -> bool {
+        let mut removed = false;
+        {
+            let mut c = self.catalog.write().expect("catalog");
+            for (vol, orig) in items {
+                if let Some(loaded) = c.volumes.get_mut(&vol)
+                    && loaded.coordinator.remove_trashed_in_place(&orig)
+                {
+                    removed = true;
+                }
+            }
+            if removed {
+                c.epoch += 1;
+            }
+        }
+        if removed {
+            self.persist_trash_state();
+            self.volumes_refresh.dirty = true;
+        }
+        removed
+    }
+
+    /// Update exclusions across all loaded volumes in memory without triggering any full rescan.
+    /// Newly excluded subtrees/files are pruned directly in `O(subtree + depth)`; un-excluded
+    /// directories enqueue only targeted incremental repairs.
+    pub(in crate::engine) fn apply_exclusions_incremental(
+        &mut self,
+        excluded: &[PathBuf],
+        scope: &fs_macos::apfs::AccessScope,
+        home: &std::path::Path,
+        scoped: bool,
+    ) -> bool {
+        let ids: Vec<VolumeId> = {
+            let c = self.catalog.read().expect("catalog");
+            c.volumes.keys().copied().collect()
+        };
+        let now = Instant::now();
+        let mut any_changed = false;
+        let mut excluded_roots = Vec::new();
+        for id in ids {
+            let mut c = self.catalog.write().expect("catalog");
+            let Some(loaded) = c.volumes.get_mut(&id) else {
+                continue;
+            };
+            let uuid = loaded.index().volume.uuid.clone();
+            let mount = loaded.index().volume.mount.clone();
+            match loaded.coordinator.update_exclusions(excluded, scope) {
+                Ok(delta) => {
+                    loaded.cache =
+                        snapshot_cache_path(home, &uuid, &mount, scoped, excluded, scope);
+                    let touched = delta.pruned > 0 || delta.restored_files > 0;
+                    if touched {
+                        c.epoch += 1;
+                        c.rows_pending = true;
+                        any_changed = true;
+                    }
+                    let has_repairs = !delta.repairs.is_empty();
+                    drop(c);
+                    if let Some(vol) = self.activity.volumes.get_mut(&id) {
+                        if let Some(active) = &vol.active
+                            && excluded.iter().any(|p| active.path.starts_with(p))
+                        {
+                            let old = vol.active.take().expect("active");
+                            self.activity.retiring.push((id, old.stream.cancel()));
+                        }
+                        for repair in delta.repairs {
+                            vol.queue.enqueue(repair, now);
+                        }
+                        if touched {
+                            vol.changes = vol.changes.saturating_add(MIN_CHANGES);
+                        }
+                    }
+                    if has_repairs {
+                        any_changed = true;
+                    }
+                }
+                Err(e) => {
+                    let removed = c.volumes.remove(&id);
+                    c.epoch += 1;
+                    c.rows_pending = true;
+                    drop(c);
+                    drop(removed);
+                    self.activity.remove(id);
+                    excluded_roots.push((id, e));
+                    any_changed = true;
+                }
+            }
+        }
+        for (id, err) in excluded_roots {
+            self.notify(Notice::Failed(
+                id,
+                VolumeFailure::from_error(&anyhow::Error::from(err)),
+            ));
+        }
+        if any_changed {
+            self.volumes_refresh.dirty = true;
+        }
+        any_changed
+    }
+}

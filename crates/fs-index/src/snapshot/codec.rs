@@ -1,5 +1,5 @@
 //! Pure lossless integer transforms (`ZigZag`, Byte-Shuffle, APFS 4 KiB allocation residual)
-//! and chunked `zstd` block codecs used by `AEFS0003` v3 snapshots without unsafe code.
+//! and chunked `zstd` block codecs used by `AEFS0003` snapshots without unsafe code.
 
 use super::{Corrupted, Id, Result, Span, VolumeIndex};
 use crate::{F, FxHashMap, Packed, names::fold_into};

@@ -5,11 +5,55 @@ use anyhow::{Context as _, Result, ensure};
 use std::collections::HashSet;
 
 impl Files {
+    /// Apply a read-only live selection or marquee op directly against the frame's already-held
+    /// catalog guard so high-frequency drags never contend with background writer locks.
+    pub(crate) fn apply_live_selection(
+        &mut self,
+        ctx: &egui::Context,
+        c: &Catalog,
+        op: Op,
+        s: &Strings,
+    ) -> Result<()> {
+        match op {
+            Op::EndMarquee => self.model.selected.end_marquee_with_catalog(c),
+            Op::Extension(id) => {
+                if c.epoch == self.epoch {
+                    self.model.extension = id;
+                }
+            }
+            Op::SelectSearchRange { .. }
+            | Op::SelectTreeRange { .. }
+            | Op::SelectEntries { .. } => {
+                if c.epoch == self.epoch {
+                    self.selection_action(c, op, s)?;
+                }
+            }
+            Op::Select(..) | Op::SelectTree(..) => self.selection_action(c, op, s)?,
+            _ => unreachable!("live selection ops only"),
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
+
     pub(super) fn index_action(&mut self, op: Op, s: &Strings) -> Result<Option<Command>> {
         let catalog = self.engine.catalog.clone();
-        let c = catalog
-            .try_read()
-            .map_err(|_| anyhow::anyhow!(s.updating))?;
+        let Ok(c) = catalog.try_read() else {
+            // Live marquee range drags fire every frame; silently skip a contended frame
+            // instead of raising a spurious error toast and backtrace.
+            if matches!(
+                op,
+                Op::SelectSearchRange { .. }
+                    | Op::SelectTreeRange { .. }
+                    | Op::SelectEntries { .. }
+                    | Op::EndMarquee
+            ) {
+                if matches!(op, Op::EndMarquee) {
+                    self.model.selected.end_marquee();
+                }
+                return Ok(None);
+            }
+            return Err(anyhow::anyhow!(s.updating));
+        };
         match op {
             Op::Enable(id, on) => {
                 if on {
@@ -38,7 +82,7 @@ impl Files {
             Op::Context(key, cmd) => {
                 ensure!(c.epoch == self.epoch, s.changed);
                 if !self.model.selected.contains(key) {
-                    self.select(&c, key, None, egui::Modifiers::NONE, false)?;
+                    self.select(&c, key, None, egui::Modifiers::NONE, false, s)?;
                 }
                 return Ok(Some(cmd));
             }
@@ -72,10 +116,8 @@ impl Files {
                 return Ok(Some(Command::FocusSearch));
             }
             Op::Confirm => {
-                let pending = self.confirmation.take().context(s.changed)?;
                 drop(c);
-                actions::trash_items(&pending.targets)?;
-                self.model.selected = crate::browser::Selection::default();
+                self.confirm_delete(s)?;
             }
 
             Op::Choose(id) => {
@@ -88,15 +130,48 @@ impl Files {
         Ok(None)
     }
 
+    fn confirm_delete(&mut self, s: &Strings) -> Result<()> {
+        let pending = self.confirmation.take().context(s.changed)?;
+        match pending.mode {
+            super::DeleteMode::MoveToTrash => {
+                let targets: Vec<_> = pending.items.iter().map(|i| i.target.clone()).collect();
+                let moved = actions::trash_items(&targets)?;
+                let marked: Vec<_> = pending
+                    .items
+                    .iter()
+                    .zip(moved)
+                    .map(|(entry, item)| (entry.volume, item))
+                    .collect();
+                self.engine.mark_trashed(marked)?;
+                self.model.selected.clear();
+            }
+            super::DeleteMode::DeletePermanently => {
+                let targets: Vec<_> = pending.items.iter().map(|i| i.target.clone()).collect();
+                actions::delete_permanently(&targets)?;
+                let count = pending.items.len();
+                let removed: Vec<_> = pending
+                    .items
+                    .into_iter()
+                    .map(|entry| (entry.volume, entry.original_path))
+                    .collect();
+                self.engine.remove_trashed(removed)?;
+                self.model.selected.clear();
+                self.pending_notices
+                    .push(crate::notifications::Message::DeletedPermanently(count));
+            }
+        }
+        Ok(())
+    }
+
     fn selection_action(&mut self, c: &Catalog, op: Op, s: &Strings) -> Result<()> {
         ensure!(c.epoch == self.epoch, s.changed);
         match op {
             Op::Select(key, row, mods, reveal_in_tree) => {
-                self.select(c, key, row, mods, reveal_in_tree)?;
+                self.select(c, key, row, mods, reveal_in_tree, s)?;
                 self.sync_quick_look(c)?;
             }
             Op::SelectTree(key, row, mods) => {
-                ensure!(c.live(key), "entry removed");
+                ensure!(c.live(key), s.changed);
                 self.model.selected.select_tree(c, key, row, mods);
                 self.sync_quick_look(c)?;
             }
@@ -163,7 +238,12 @@ impl Files {
             } else {
                 format!("path:\"{}\"", text.replace('"', "\\\""))
             };
-            self.model.filter.options = fs_query::parser::Options::default();
+            let keep_hide_folders =
+                (self.model.filter.options.directories == Some(false)).then_some(false);
+            self.model.filter.options = fs_query::parser::Options {
+                directories: keep_hide_folders,
+                ..fs_query::parser::Options::default()
+            };
             self.model.filter.enabled = HashSet::from([vol]);
             self.query()?;
         }

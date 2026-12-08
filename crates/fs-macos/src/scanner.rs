@@ -210,6 +210,7 @@ struct Pool<'a> {
     policy: &'a Policy,
     peers: Vec<Stealer<Job>>,
     aborted: AtomicBool,
+    root_error: Mutex<Option<io::Error>>,
     pending: AtomicUsize,
     next: AtomicUsize,
     waiting: AtomicUsize,
@@ -297,7 +298,11 @@ impl Pool<'_> {
                     },
                 )
             {
-                issues.record(job.path, e, self.progress);
+                if job.dir == 0 {
+                    *self.root_error.lock().expect("root error") = Some(e);
+                } else {
+                    issues.record(job.path, e, self.progress);
+                }
             }
             if self.pending.fetch_sub(1, SeqCst) == 1 {
                 self.wake_workers();
@@ -334,6 +339,7 @@ pub(crate) fn scan_with(
         policy,
         peers: workers.iter().map(Worker::stealer).collect(),
         aborted: AtomicBool::new(false),
+        root_error: Mutex::new(None),
         pending: AtomicUsize::new(1),
         next: AtomicUsize::new(1),
         waiting: AtomicUsize::new(0),
@@ -393,6 +399,9 @@ pub(crate) fn scan_with(
     })?;
     if progress.cancelled.load(Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
+    }
+    if let Some(err) = pool.root_error.into_inner().expect("root error") {
+        return Err(err);
     }
     index.finish_build();
     Ok(Scan {

@@ -13,7 +13,8 @@ impl View<'_> {
         const RIGHT_COL: [bool; 8] = [false, false, false, false, true, false, true, true];
         let s = self.strings;
         let deep = self.deep_controls();
-        let width = ui.available_width().max(if deep { 1120. } else { 690. });
+        let avail_w = ui.available_width().floor().max(1.);
+        let width = avail_w.max(if deep { 1120. } else { 690. });
         let max_seq = if store.is_empty() {
             0
         } else {
@@ -39,26 +40,35 @@ impl View<'_> {
             }
         }
 
-        let avail_w = ui.available_width();
         let avail_h = ui.available_height();
         let h_scroll = width > avail_w + 1.;
-        let v_height = (avail_h - theme::HEADER - if h_scroll { 12. } else { 0. }).max(theme::ROW);
+        let row_h = theme::row_height(ui.ctx());
+        let header_h = theme::header_height(ui.ctx());
+        let v_height = (avail_h - header_h - if h_scroll { 12. } else { 0. }).max(row_h);
         let h_id = ui.id().with("event-columns");
         let h_rect_key = h_id.with("rect");
         let prev_h_rect = ui.ctx().data(|d| d.get_temp::<Rect>(h_rect_key));
         let shift_dx = super::super::shift_horiz_delta(ui.ctx(), prev_h_rect);
         let mut h_area = ScrollArea::horizontal()
             .id_salt(h_id)
-            .auto_shrink([false, false]);
-        if shift_dx.abs() > 0.1
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(if h_scroll {
+                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+            } else {
+                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+            });
+        if !h_scroll {
+            h_area = h_area.horizontal_scroll_offset(0.);
+        } else if shift_dx.abs() > 0.1
             && let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id))
         {
-            h_area = h_area.horizontal_scroll_offset((st.offset.x + shift_dx).max(0.));
+            h_area = h_area
+                .horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., width - avail_w));
         }
         let h_out = h_area.show(ui, |ui| {
             ui.set_min_width(width);
             ui.spacing_mut().item_spacing.y = 0.;
-            let (r, _response) = ui.allocate_exact_size(vec2(width, theme::HEADER), Sense::hover());
+            let (r, _response) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
             c::table_header(ui, r);
             for (idx, (rect, label)) in columns(r, deep)
                 .into_iter()
@@ -91,8 +101,9 @@ impl View<'_> {
         animate_from: u64,
         out: &mut Vec<Op>,
     ) {
+        let row_h = theme::row_height(ui.ctx());
         let total = store.len();
-        let pad_rows = usize::from((total as f32 * theme::ROW) > v_height - theme::ROW);
+        let pad_rows = usize::from((total as f32 * row_h) > v_height - row_h);
         let follow = self.monitor.follow && !store.paused() && !egui::Popup::is_any_open(ui.ctx());
         let v_id = ui.id().with("event-rows");
         let spring_id = v_id.with("scroll-spring");
@@ -108,8 +119,9 @@ impl View<'_> {
                 self.monitor.scroll_row.is_some(),
             );
         }
+        let selected_idx = find_seq_index(store, self.monitor.selected_seq);
         if let Some(target_row) = self.monitor.scroll_row {
-            super::super::chase_row_scroll(ui.ctx(), spring_id, metrics, target_row, theme::ROW);
+            super::super::chase_row_scroll(ui.ctx(), v_id, spring_id, metrics, target_row, row_h);
             send(out, Action::Scrolled);
         }
         let mut v_area = ScrollArea::vertical()
@@ -117,22 +129,33 @@ impl View<'_> {
             .max_height(v_height)
             .auto_shrink([false, false])
             .stick_to_bottom(follow);
-        if !follow && let Some(off) = ScalarTrack::step_scroll_spring(ui.ctx(), spring_id) {
+        let max_scroll = ((total + pad_rows) as f32 * row_h - metrics.viewport).max(0.);
+        if !follow
+            && let Some(off) = super::super::step_row_scroll(
+                ui.ctx(),
+                v_id,
+                spring_id,
+                self.monitor.scroll_row.or(selected_idx),
+                row_h,
+                metrics.viewport,
+                max_scroll,
+            )
+        {
             v_area = v_area.vertical_scroll_offset(off);
         }
-        let selected_idx = find_seq_index(store, self.monitor.selected_seq);
-        let v_out = v_area.show_rows(ui, theme::ROW, total + pad_rows, |ui, range| {
+        let v_out = v_area.show_rows(ui, row_h, total + pad_rows, |ui, range| {
             let real_end = range.end.min(total);
-            let list_top = ui.cursor().top() - range.start as f32 * theme::ROW;
+            let visible = range.start.min(real_end)..real_end;
             c::list_backdrop(
                 ui,
                 v_id,
                 &c::ListBackdrop {
                     left: ui.cursor().left(),
-                    top: list_top,
+                    first_row_top: ui.cursor().top(),
+                    first_row_index: range.start,
                     width,
-                    row_h: theme::ROW,
-                    visible: range.start..real_end,
+                    row_h,
+                    visible,
                     primary: selected_idx,
                     active_focus: self.focused,
                 },
@@ -140,7 +163,7 @@ impl View<'_> {
             for index in range {
                 if index >= total {
                     if ui
-                        .allocate_exact_size(vec2(width, theme::ROW), Sense::click())
+                        .allocate_exact_size(vec2(width, row_h), Sense::click())
                         .1
                         .clicked()
                     {
@@ -169,7 +192,7 @@ impl View<'_> {
                 ui.push_id(seq, |ui| row(ui, spec, out));
             }
         });
-        let page_rows = ((v_out.inner_rect.height() / theme::ROW).floor() as usize).max(1);
+        let page_rows = ((v_out.inner_rect.height() / row_h).floor() as usize).max(1);
         super::super::ScrollMetrics {
             offset: v_out.state.offset.y,
             viewport: v_out.inner_rect.height(),
@@ -305,7 +328,8 @@ fn paint_origin_cells(
 
 fn row(ui: &mut Ui, spec: RowSpec<'_>, out: &mut Vec<Op>) {
     let pal = palette(ui.ctx());
-    let (rect, res) = ui.allocate_exact_size(vec2(spec.width, theme::ROW), Sense::click());
+    let row_h = theme::row_height(ui.ctx());
+    let (rect, res) = ui.allocate_exact_size(vec2(spec.width, row_h), Sense::click());
     let enter = Presence::item_enter(
         ui.ctx(),
         Id::new(("event-enter", spec.seq)),
@@ -381,7 +405,17 @@ pub(in crate::panels) fn menu_body(
     path: &std::path::Path,
     out: &mut Vec<Op>,
 ) {
-    ui.set_width(196.);
+    let menu_w = [s.reveal, s.search_path, s.copy_event]
+        .into_iter()
+        .map(|lbl| {
+            ui_kit::text::measure_line(ui.ctx(), lbl, TextRole::Body, false)
+                .width_pt
+                .ceil()
+                + 48.
+        })
+        .fold(196_f32, f32::max)
+        .min(320.);
+    ui.set_width(menu_w);
     ui.spacing_mut().item_spacing.y = 2.;
     for (icon, label, enabled, action) in [
         (

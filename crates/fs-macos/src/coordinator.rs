@@ -1,6 +1,8 @@
 mod journal;
 mod merge;
+mod trash;
 use crate::{
+    actions::TrashedItem,
     apfs::{self, Policy},
     fsevents::{WakeCallback, Watch, current_id},
     scanner::{ScanProgress, scan_with},
@@ -39,6 +41,8 @@ pub struct IndexCoordinator {
     pub last_denial: Option<PathBuf>,
     policy: Arc<Policy>,
     watch: Watch,
+    trashed_by_original: std::collections::HashMap<PathBuf, TrashedItem>,
+    trashed_by_trash: std::collections::HashMap<PathBuf, PathBuf>,
 }
 fn kind(flags: u32, before: Option<u64>, after: Option<u64>) -> EventKind {
     if flags & GAP != 0 {
@@ -67,6 +71,16 @@ fn kind(flags: u32, before: Option<u64>, after: Option<u64>) -> EventKind {
         EventKind::Metadata
     }
 }
+/// Summary of an in-place exclusion policy update without full volume rescanning.
+pub struct ExclusionDelta {
+    /// Number of excluded subtrees or files pruned directly from the in-memory index.
+    pub pruned: usize,
+    /// Single files or symlinks restored inline after being removed from exclusions.
+    pub restored_files: usize,
+    /// Un-excluded directory subtrees queued for targeted background repair.
+    pub repairs: Vec<Repair>,
+}
+
 impl IndexCoordinator {
     #[must_use]
     pub fn events(&self) -> &std::collections::VecDeque<LiveEvent> {
@@ -131,7 +145,27 @@ impl IndexCoordinator {
         wake: Option<WakeCallback>,
         excluded: &[PathBuf],
     ) -> io::Result<Self> {
-        let policy = Arc::new(Policy::with_exclusions(&volume.mount, excluded)?);
+        let scope = if volume.mount == Path::new("/") {
+            apfs::AccessScope::default()
+        } else {
+            apfs::AccessScope {
+                approved: vec![volume.mount.clone()],
+                include_media_libraries: false,
+            }
+        };
+        Self::configured_with_scope(volume, path, progress, wake, excluded, &scope)
+    }
+    /// # Errors
+    /// Reports invalid exclusion settings, volume and journal failures.
+    pub fn configured_with_scope(
+        volume: Volume,
+        path: Option<&Path>,
+        progress: &ScanProgress,
+        wake: Option<WakeCallback>,
+        excluded: &[PathBuf],
+        scope: &apfs::AccessScope,
+    ) -> io::Result<Self> {
+        let policy = Arc::new(Policy::with_scope(&volume.mount, excluded, scope)?);
         let root_inode = fs::metadata(&volume.mount)?.ino();
         let cursor = current_id();
         let loaded = match path.map(|path| VolumeIndex::load(volume.clone(), path)) {
@@ -174,11 +208,104 @@ impl IndexCoordinator {
             pending_events: std::collections::VecDeque::new(),
             lost_events: 0,
             deferred: std::collections::VecDeque::new(),
+            trashed_by_original: std::collections::HashMap::new(),
+            trashed_by_trash: std::collections::HashMap::new(),
         })
     }
     #[must_use]
     pub fn complete(&self) -> bool {
         self.scan_errors.is_empty() && self.denied_events == 0 && self.state != State::NeedsRescan
+    }
+    /// Update exclusion policy in-place without rescanning the volume:
+    /// - newly excluded files/directories are pruned directly in memory in `O(subtree + depth)`
+    /// - un-excluded files are reconciled inline, and un-excluded directories return targeted
+    ///   [`Repair`] jobs covering only those subtrees.
+    ///
+    /// # Errors
+    /// Reports invalid exclusion settings or if the indexed root itself is now excluded.
+    pub fn update_exclusions(
+        &mut self,
+        excluded: &[PathBuf],
+        scope: &apfs::AccessScope,
+    ) -> io::Result<ExclusionDelta> {
+        let old_policy = self.policy.clone();
+        let new_policy = Arc::new(Policy::with_scope(
+            &self.index.volume.mount,
+            excluded,
+            scope,
+        )?);
+        let added: Vec<PathBuf> = new_policy
+            .excluded_paths()
+            .iter()
+            .filter(|p| !old_policy.excluded(p))
+            .cloned()
+            .collect();
+        let removed: Vec<PathBuf> = old_policy
+            .excluded_paths()
+            .iter()
+            .filter(|p| !new_policy.excluded(p))
+            .cloned()
+            .collect();
+        self.policy = new_policy;
+
+        let mut pruned = 0usize;
+        for path in &added {
+            self.drop_trashed_under(path);
+            if let Some(id) = self.lookup(path)
+                && id != Id::ROOT
+            {
+                self.index.remove(id);
+                pruned += 1;
+            }
+        }
+
+        let mut repairs = Vec::new();
+        let mut restore_events = Vec::new();
+        let root = self.index.volume.mount.clone();
+        for path in removed {
+            let mut target = path;
+            while target != root {
+                let Some(parent) = target.parent() else {
+                    break;
+                };
+                if self.lookup(parent).is_some_and(|id| self.index.is_dir(id)) {
+                    break;
+                }
+                target.pop();
+            }
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_dir() => {
+                    repairs.push(self.repair(target, "unexclude"));
+                }
+                Ok(_) => {
+                    restore_events.push(RawFsEvent {
+                        path: target,
+                        flags: 0,
+                        id: self.index.last_fsevent_id,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        let mut restored_files = 0usize;
+        if !restore_events.is_empty() {
+            let before = self.index.edits();
+            let probes = self.plan(&restore_events);
+            let observations = probes
+                .into_iter()
+                .map(Probe::inspect)
+                .collect::<io::Result<Vec<_>>>()?;
+            let extra = self.commit(observations)?;
+            repairs.extend(extra);
+            if self.index.edits() != before {
+                restored_files = restore_events.len();
+            }
+        }
+        Ok(ExclusionDelta {
+            pruned,
+            restored_files,
+            repairs,
+        })
     }
     /// Persist only a complete scan and a successfully applied journal cursor.
     /// # Errors

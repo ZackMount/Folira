@@ -2,8 +2,8 @@ use super::{CURRENT_VERSION, InstallStage, ReleaseInfo, UpdateStatus};
 use crate::{browser::bytes, i18n::Strings};
 use egui::{Align, Layout, Ui, vec2};
 use ui_kit::{
-    components as c, text as ui_text,
-    theme::{Space, TextRole, Tone, palette},
+    components as c,
+    theme::{Space, Tone, palette},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +11,7 @@ pub enum UpdateAction {
     Install,
     Cancel,
     OpenUrl(String),
+    RevealLog,
     Dismiss,
 }
 
@@ -30,24 +31,20 @@ fn stage_label(s: &Strings, stage: InstallStage, downloaded: u64, total: u64) ->
     }
 }
 
-fn notes_list(ui: &mut Ui, info: &ReleaseInfo, p: ui_kit::theme::Palette) {
+fn notes_list(ui: &mut Ui, info: &ReleaseInfo) -> Option<String> {
     ui.set_width(ui.available_width());
-    ui.spacing_mut().item_spacing.y = 6.;
-    let line_h = ui_text::line_height(ui.ctx(), TextRole::Body, false).max(16.);
-    for item in &info.notes {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = Space::SM;
-            let (dot_r, _) = ui.allocate_exact_size(vec2(8., line_h), egui::Sense::hover());
-            ui.painter().circle_filled(dot_r.center(), 2.5, p.accent[0]);
-            c::wrap_label(ui, item, p.text);
-        });
-    }
+    c::markdown_blocks(ui, &info.notes)
 }
 
-/// Renders the bulleted release notes card (`What's New`).
+/// Renders the formatted release notes card (`What's New`), returning any clicked `https://` link.
 /// Pass `Some(max_height)` inside fixed modals to bound card height with a scroll area,
 /// or `None` when already hosted inside an outer scroll container (e.g. Preferences → About).
-pub fn notes_card(ui: &mut Ui, s: &Strings, info: &ReleaseInfo, max_height: Option<f32>) {
+pub fn notes_card(
+    ui: &mut Ui,
+    s: &Strings,
+    info: &ReleaseInfo,
+    max_height: Option<f32>,
+) -> Option<String> {
     let p = palette(ui.ctx());
     c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
         ui.set_width(ui.available_width());
@@ -55,22 +52,25 @@ pub fn notes_card(ui: &mut Ui, s: &Strings, info: &ReleaseInfo, max_height: Opti
         c::strong(ui, s.update_whats_new);
         if info.notes.is_empty() {
             c::wrap_caption(ui, s.update_no_notes, p.subtext);
-            return;
+            return None;
         }
         if let Some(limit) = max_height {
             egui::ScrollArea::vertical()
                 .id_salt(("update-notes-scroll", &info.version))
                 .max_height(limit)
                 .auto_shrink([false, true])
-                .show(ui, |ui| notes_list(ui, info, p));
+                .show(ui, |ui| notes_list(ui, info))
+                .inner
         } else {
-            notes_list(ui, info, p);
+            notes_list(ui, info)
         }
-    });
+    })
+    .inner
 }
 
 /// Renders live download/verify/install progress or failure banner inside the update flow.
-pub fn progress_block(ui: &mut Ui, s: &Strings, status: &UpdateStatus) {
+/// Returns `true` when the user clicked the "View Log" action on a failure banner.
+pub fn progress_block(ui: &mut Ui, s: &Strings, status: &UpdateStatus) -> bool {
     match status {
         UpdateStatus::Updating {
             stage,
@@ -89,11 +89,19 @@ pub fn progress_block(ui: &mut Ui, s: &Strings, status: &UpdateStatus) {
                 c::caption(ui, stage_label(s, *stage, *downloaded, *total), true);
                 c::progress_bar(ui, ui.id().with("update-install-progress"), fraction, 6.);
             });
+            false
         }
-        UpdateStatus::Failed { reason, .. } => {
-            c::banner(ui, Tone::Warning, reason, None, false);
+        UpdateStatus::Failed { kind, .. } => {
+            let (clicked, _) = c::banner(
+                ui,
+                Tone::Warning,
+                kind.message(s),
+                kind.has_log().then_some(s.view_log),
+                false,
+            );
+            clicked
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -209,18 +217,25 @@ pub fn dialog_body(ui: &mut Ui, s: &Strings, status: &UpdateStatus) -> Option<Up
         });
     });
 
-    notes_card(ui, s, info, Some(200.));
+    let note_link = notes_card(ui, s, info, Some(200.));
+    let mut reveal_log = false;
     c::animated_height(ui, "modal-update-progress", |ui| {
-        progress_block(ui, s, status);
+        reveal_log = progress_block(ui, s, status);
     });
 
     let updating = matches!(status, UpdateStatus::Updating { .. });
     let failed = matches!(status, UpdateStatus::Failed { .. });
     let can_install = info.dmg.is_some() && info.checksums_url.is_some();
-    if !updating && !failed && !can_install {
-        c::wrap_caption(ui, s.update_no_asset, p.subtext);
+    if !updating && !failed {
+        if can_install {
+            c::wrap_caption(ui, s.update_fda_reauth_note, p.subtext);
+        } else {
+            c::wrap_caption(ui, s.update_no_asset, p.subtext);
+        }
     }
     dialog_footer(ui, s, status, info, can_install)
+        .or_else(|| reveal_log.then_some(UpdateAction::RevealLog))
+        .or_else(|| note_link.map(UpdateAction::OpenUrl))
 }
 
 #[cfg(test)]
@@ -232,10 +247,9 @@ mod tests {
         ReleaseInfo {
             version: "0.1.2".into(),
             html_url: "https://github.com/ZackMount/Folira/releases/tag/v0.1.2".into(),
-            notes: vec![
-                "应用内显示版本更新日志，支持一键下载校验并重启更新".into(),
-                "加固跨平台字体与实时事件测试，消除 CI 环境波动".into(),
-            ],
+            notes: super::super::parse_release_notes(
+                "- 应用内显示版本更新日志，支持一键下载校验并重启更新\n- 加固跨平台字体与实时事件测试，消除 CI 环境波动",
+            ),
             dmg: Some(ReleaseAsset {
                 name: "Folira-0.1.2-arm64.dmg".into(),
                 download_url:
@@ -280,7 +294,7 @@ mod tests {
                 total: 10_048_576,
             },
             UpdateStatus::Failed {
-                reason: "SHA-256 checksum mismatch".into(),
+                kind: super::super::UpdateFailureKind::Install,
                 available: Some(info.clone()),
             },
         ];

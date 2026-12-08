@@ -1,7 +1,5 @@
 mod codec;
-mod legacy;
-mod v2;
-mod v3;
+mod format;
 
 use super::{Dir, EntryId as Id, F, Span, Volume, VolumeIndex};
 use std::{
@@ -88,7 +86,7 @@ impl VolumeIndex {
     /// # Errors
     /// Propagates encoding and write failures. Durability is a separate phase.
     pub fn encode_snapshot(&self, snapshot: &SnapshotFile) -> Result<()> {
-        v3::encode(self, &snapshot.file)?;
+        format::encode(self, &snapshot.file)?;
         Ok(())
     }
 
@@ -99,21 +97,14 @@ impl VolumeIndex {
         let remaining = file.metadata()?.len().checked_sub(64).ok_or(Corrupted)?;
         let mut header = [0; 64];
         file.read_exact(&mut header)?;
-        if header[12..16] != [0; 4] || header[28..32] != [0; 4] {
+        if header[12..16] != [0; 4] || header[28..32] != [0; 4] || &header[..8] != format::MAGIC {
             return Err(Corrupted);
         }
         let version: u32 = bytemuck::pod_read_unaligned(&header[8..12]);
-        match (&header[..8], version) {
-            (b"AEFS0001", 1) | (b"AEFS0002", 2) => {
-                legacy::load_uncompressed(volume, file, &header, version, remaining)
-            }
-            (b"AEFS0001", 2) => v2::load(volume, file, &header, remaining),
-            (b"AEFS0003", v3::VERSION) => v3::load(volume, file, &header, remaining),
-            (b"AEFS0001" | b"AEFS0002" | b"AEFS0003", other) => {
-                Err(SnapshotError::VersionMismatch(other))
-            }
-            _ => Err(Corrupted),
+        if version != format::VERSION {
+            return Err(SnapshotError::VersionMismatch(version));
         }
+        format::load(volume, file, &header, remaining)
     }
 
     pub(super) fn restore_tree(&mut self) -> Result<()> {

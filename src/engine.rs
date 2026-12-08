@@ -1,30 +1,30 @@
 mod diag;
+mod loader;
 mod schedule;
 mod sync;
+mod trash_store;
+mod types;
 mod worker;
+
+pub use types::{Catalog, Filter, IndexTarget, Loaded, Notice, VolumeFailure};
+
 use crate::disk::{Ordering, Projection, Request};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use diag::Log;
-use fs_index::{
-    GlobalEntryId as Key, VolumeId, VolumeIndex as Index,
-    sort::{SortColumn as Col, SortOrder as Order},
-};
+use fs_index::VolumeId;
 use fs_macos::{
-    apfs,
-    coordinator::{IndexCoordinator, State},
-    fsevents::WakeCallback,
-    scanner::ScanProgress,
+    actions::TrashedItem, apfs, coordinator::State, fsevents::WakeCallback, scanner::ScanProgress,
     volumes::Mount,
 };
 use fs_query::{
     executor::Generation,
-    parser::{self, ParseError},
+    parser,
     volumes::{MergedRows as Rows, VolumeSearch},
 };
+use loader::{LoadOptions, load, snapshot_cache_path};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
@@ -34,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use sync::{Activity, Metrics};
+
 // egui subtracts one predicted frame from delayed requests.
 pub(crate) const BACKGROUND_REPAINT: Duration = Duration::from_millis(125);
 
@@ -41,71 +42,6 @@ const REFRESH_COALESCE: Duration = Duration::from_millis(1500);
 const MOUNT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const MOUNT_FREE_DELTA_BYTES: u64 = 32 * 1024 * 1024;
 
-pub struct Loaded {
-    cold: bool,
-    pub coordinator: IndexCoordinator,
-    pub cache: PathBuf,
-    pub device: u64,
-    pub data_device: u64,
-}
-impl Loaded {
-    pub fn index(&self) -> &Index {
-        &self.coordinator.index
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Filter {
-    pub options: parser::Options,
-    pub text: String,
-    pub column: Col,
-    pub order: Order,
-    pub enabled: HashSet<VolumeId>,
-}
-impl Default for Filter {
-    fn default() -> Self {
-        Self {
-            options: parser::Options::default(),
-            text: String::new(),
-            column: Col::AllocSize,
-            order: Order::Desc,
-            enabled: HashSet::new(),
-        }
-    }
-}
-#[derive(Default)]
-pub struct Catalog {
-    pub volumes: BTreeMap<VolumeId, Loaded>,
-    pub rows: Rows,
-    pub highlights: parser::Highlights,
-    pub query_error: Option<ParseError>,
-    pub elapsed: Duration,
-    pub ticket: u64,
-    pub disk: Arc<Projection>,
-    pub rows_pending: bool,
-    pub epoch: u64,
-}
-impl Catalog {
-    pub fn page(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = Key> + '_ {
-        self.rows.page(range, |id| self.volumes[&id].index())
-    }
-    pub fn at(&self, i: usize) -> Key {
-        self.page(i..i + 1).next().expect("visible row")
-    }
-
-    pub fn index(&self, id: VolumeId) -> Option<&Index> {
-        self.volumes.get(&id).map(Loaded::index)
-    }
-    pub fn live(&self, key: Key) -> bool {
-        self.index(key.volume)
-            .is_some_and(|v| (key.entry.0 as usize) < v.slots() && v.live(key.entry))
-    }
-}
-pub enum Notice {
-    Mounts(std::io::Result<Vec<Mount>>),
-    Loaded(VolumeId, Option<String>),
-    Failed(VolumeId, String),
-    Error(String),
-}
 enum Task {
     #[cfg(test)]
     Gap(VolumeId, Sender<()>),
@@ -113,6 +49,16 @@ enum Task {
     CheckpointDue(VolumeId),
     Load(VolumeId, Arc<ScanProgress>, Result<Box<Loaded>>),
     Remove(VolumeId),
+    SetTarget(IndexTarget),
+    UpdateExclusions {
+        excluded: Vec<PathBuf>,
+        scope: apfs::AccessScope,
+        home: PathBuf,
+        scoped: bool,
+    },
+    MarkTrashed(Vec<(VolumeId, TrashedItem)>),
+    RestoreTrashed(Vec<(VolumeId, PathBuf, PathBuf)>),
+    RemoveTrashed(Vec<(VolumeId, PathBuf)>),
     Query(Filter, u64),
     Disk(Option<Request>),
     Wake,
@@ -121,6 +67,7 @@ enum Task {
     Panels(u8),
     Stop,
 }
+
 pub struct Engine {
     pub timeline: crate::timeline::Timeline,
     pub catalog: Arc<RwLock<Catalog>>,
@@ -130,6 +77,8 @@ pub struct Engine {
     wake: WakeCallback,
     log: Log,
     excluded: Vec<PathBuf>,
+    access_scope: apfs::AccessScope,
+    target: IndexTarget,
     ui_visible: Arc<AtomicBool>,
     panels: u8,
     worker: Option<thread::JoinHandle<Result<()>>>,
@@ -137,17 +86,26 @@ pub struct Engine {
     metrics: Arc<Metrics>,
     scans: Vec<(VolumeId, Arc<ScanProgress>, thread::JoinHandle<()>)>,
     home: PathBuf,
-    scoped: bool,
 }
+
 impl Engine {
+    #[cfg(test)]
     pub fn new(ctx: &egui::Context, home: &Path, roots: Vec<PathBuf>) -> Result<Self> {
+        let target = if roots.is_empty() {
+            IndexTarget::FullDisk
+        } else {
+            IndexTarget::Scoped(roots)
+        };
+        Self::with_target(ctx, home, target)
+    }
+
+    pub fn with_target(ctx: &egui::Context, home: &Path, target: IndexTarget) -> Result<Self> {
         let catalog = Arc::new(RwLock::new(Catalog::default()));
         let generation = Arc::new(Generation::default());
         let wake_pending = Arc::new(AtomicBool::new(false));
         let ui_visible = Arc::new(AtomicBool::new(!ui_kit::macos::is_hidden()));
         let (tx, rx) = unbounded();
         let (send, notices) = unbounded();
-        let scoped = !roots.is_empty();
         let timeline = crate::timeline::Timeline::new(ctx.clone())?;
         let log = Log::new(home);
         let metrics = Arc::new(Metrics::default());
@@ -170,7 +128,7 @@ impl Engine {
             panels: 7,
             volumes_refresh: Refresh::default(),
             feed: timeline.journal.clone(),
-            roots,
+            target: target.clone(),
             ctx: ctx.clone(),
             catalog: catalog.clone(),
             generation: generation.clone(),
@@ -183,10 +141,18 @@ impl Engine {
             last_mounts: None,
             multi: VolumeSearch::default(),
             order: Ordering::default(),
+            home: home.to_path_buf(),
         };
         let worker = thread::Builder::new()
             .name("Folira index".into())
             .spawn(move || worker.run(&rx))?;
+        let access_scope = match &target {
+            IndexTarget::Scoped(roots) => apfs::AccessScope {
+                approved: roots.clone(),
+                include_media_libraries: false,
+            },
+            IndexTarget::Paused | IndexTarget::FullDisk => apfs::AccessScope::default(),
+        };
         Ok(Self {
             timeline,
             catalog,
@@ -196,6 +162,8 @@ impl Engine {
             wake,
             log,
             excluded: vec![],
+            access_scope,
+            target,
             #[cfg(test)]
             metrics,
             ui_visible,
@@ -203,9 +171,9 @@ impl Engine {
             worker: Some(worker),
             scans: vec![],
             home: home.into(),
-            scoped,
         })
     }
+
     #[cfg(test)]
     pub fn visibility_notifier(&self) -> impl Fn(bool) + Send + Sync + 'static {
         let notify = self.presentation_notifier();
@@ -217,6 +185,7 @@ impl Engine {
             });
         }
     }
+
     pub fn presentation_notifier(
         &self,
     ) -> impl Fn(ui_kit::macos::Presentation) + Send + Sync + 'static {
@@ -232,6 +201,7 @@ impl Engine {
             }
         }
     }
+
     pub fn panels(&mut self, search: bool, disk: bool, volumes: bool) -> Result<()> {
         let mask = u8::from(search) | u8::from(disk) << 1 | u8::from(volumes) << 2;
         if mask != self.panels {
@@ -240,6 +210,7 @@ impl Engine {
         }
         Ok(())
     }
+
     pub fn mount_notifier(&self) -> impl Fn() + Send + Sync + 'static {
         let tx = self.tx.clone();
         move || {
@@ -248,15 +219,87 @@ impl Engine {
             }
         }
     }
+
     pub fn set_exclusions(&mut self, paths: &[PathBuf]) {
         let mut next = paths.to_vec();
         next.sort();
         next.dedup();
         self.excluded = next;
     }
+
+    /// Update exclusions live in memory (`O(subtree)` prune for added exclusions and targeted
+    /// subtree repair for removed exclusions) without triggering a full volume rescan.
+    pub fn update_exclusions(&mut self, paths: &[PathBuf]) -> Result<()> {
+        self.set_exclusions(paths);
+        let excluded = self.effective_excluded();
+        self.send(Task::UpdateExclusions {
+            excluded,
+            scope: self.access_scope.clone(),
+            home: self.home.clone(),
+            scoped: self.scoped(),
+        })
+    }
+
+    /// Mark items `TRASHED` in place without altering sizes or triggering a Treemap relayout.
+    pub fn mark_trashed(&self, items: Vec<(VolumeId, TrashedItem)>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.send(Task::MarkTrashed(items))
+    }
+
+    /// Clear `TRASHED` in place after restoring items back from macOS Trash.
+    pub fn restore_trashed(&self, items: Vec<(VolumeId, PathBuf, PathBuf)>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.send(Task::RestoreTrashed(items))
+    }
+
+    /// Permanently remove trashed entries from the index after confirmed deletion on disk.
+    pub fn remove_trashed(&self, items: Vec<(VolumeId, PathBuf)>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.send(Task::RemoveTrashed(items))
+    }
+
+    fn effective_excluded(&self) -> Vec<PathBuf> {
+        let mut excluded = self.excluded.clone();
+        if self.log.enabled() {
+            excluded.push(self.home.join("Library/Logs/Folira"));
+        }
+        excluded.sort();
+        excluded.dedup();
+        excluded
+    }
+
     pub fn exclusions(&self) -> &[PathBuf] {
         &self.excluded
     }
+
+    pub fn access_scope(&self) -> &apfs::AccessScope {
+        &self.access_scope
+    }
+
+    pub fn set_access_scope(&mut self, mut scope: apfs::AccessScope) {
+        scope.approved.sort();
+        scope.approved.dedup();
+        self.access_scope = scope;
+    }
+
+    pub fn target(&self) -> &IndexTarget {
+        &self.target
+    }
+
+    pub fn set_target(&mut self, target: IndexTarget) -> Result<()> {
+        if self.target == target {
+            return Ok(());
+        }
+        self.target = target.clone();
+        self.send(Task::SetTarget(target))
+    }
+
     pub fn cancel_scan(&mut self, id: VolumeId) {
         for (v, p, _) in &self.scans {
             if *v == id {
@@ -264,22 +307,27 @@ impl Engine {
             }
         }
     }
+
     fn send(&self, task: Task) -> Result<()> {
         self.tx
             .send(task)
             .map_err(|_| anyhow::anyhow!("index worker disconnected"))
     }
+
     pub fn scoped(&self) -> bool {
-        self.scoped
+        matches!(self.target, IndexTarget::Scoped(_))
     }
+
     pub fn query(&self, filter: Filter) -> Result<u64> {
         let ticket = self.generation.next();
         self.send(Task::Query(filter, ticket))?;
         Ok(ticket)
     }
+
     pub fn disk(&self, request: Option<Request>) -> Result<()> {
         self.send(Task::Disk(request))
     }
+
     pub fn remove(&self, id: VolumeId) -> Result<()> {
         for (v, p, _) in &self.scans {
             if *v == id {
@@ -288,6 +336,7 @@ impl Engine {
         }
         self.send(Task::Remove(id))
     }
+
     pub fn load(&mut self, id: VolumeId, mount: Mount, fresh: bool) -> Result<Arc<ScanProgress>> {
         let mut i = 0;
         while i < self.scans.len() {
@@ -305,15 +354,11 @@ impl Engine {
         let p = progress.clone();
         let tx = self.tx.clone();
         let home = self.home.clone();
-        let scoped = self.scoped;
+        let scoped = self.scoped();
         let wake = self.wake.clone();
         let log = self.log.clone();
-        let mut excluded = self.excluded.clone();
-        if log.enabled() {
-            excluded.push(home.join("Library/Logs/Folira"));
-        }
-        excluded.sort();
-        excluded.dedup();
+        let excluded = self.effective_excluded();
+        let scope = self.access_scope.clone();
         let job = thread::Builder::new()
             .name("Folira scan".into())
             .spawn(move || {
@@ -327,6 +372,7 @@ impl Engine {
                         progress: &p,
                         wake,
                         excluded: &excluded,
+                        scope: &scope,
                         log: &log,
                     },
                 )
@@ -345,6 +391,7 @@ impl Engine {
         self.scans.push((id, progress.clone(), job));
         Ok(progress)
     }
+
     pub fn shutdown(&mut self) -> Result<()> {
         let Some(worker) = self.worker.take() else {
             return Ok(());
@@ -369,6 +416,7 @@ impl Engine {
         result
     }
 }
+
 impl Drop for Engine {
     fn drop(&mut self) {
         if let Err(e) = self.shutdown() {
@@ -376,95 +424,23 @@ impl Drop for Engine {
         }
     }
 }
-struct LoadOptions<'a> {
-    home: &'a Path,
-    scoped: bool,
-    fresh: bool,
-    progress: &'a ScanProgress,
-    wake: WakeCallback,
-    excluded: &'a [PathBuf],
-    log: &'a Log,
-}
-fn load(id: VolumeId, mount: &Mount, options: LoadOptions<'_>) -> Result<Loaded> {
-    use std::{
-        hash::{DefaultHasher, Hash, Hasher},
-        os::unix::fs::MetadataExt,
-    };
-    let LoadOptions {
-        home,
-        scoped,
-        fresh,
-        progress,
-        wake,
-        excluded,
-        log,
-    } = options;
-    let start = Instant::now();
-    let volume = apfs::volume(id, &mount.path)?;
-    let mut name = volume.uuid.clone();
-    if scoped {
-        let mut h = DefaultHasher::new();
-        volume.mount.hash(&mut h);
-        name = format!("{name}-{:016x}", h.finish());
-    }
-    // Distinct coverage policies cannot safely share a replay cursor.
-    if !excluded.is_empty() {
-        let mut hash = DefaultHasher::new();
-        excluded.hash(&mut hash);
-        name = format!("{name}-exclude-{:016x}", hash.finish());
-    }
-    let cache = fs_index::snapshot::cache_path(home, &name);
-    let data_device = if volume.mount == Path::new("/") {
-        std::fs::metadata("/System/Volumes/Data")?.dev()
-    } else {
-        mount.device
-    };
-    let had_cache = !fresh && cache.try_exists()?;
-    let coordinator = IndexCoordinator::configured(
-        volume,
-        (!fresh).then_some(cache.as_path()),
-        progress,
-        Some(wake),
-        excluded,
-    )?;
-    let cold = !had_cache || coordinator.discarded.is_some();
-    log.info(|| {
-        let profile = if fresh {
-            "manual"
-        } else if cold {
-            "initial"
-        } else {
-            "snapshot"
-        };
-        json!({
-            "event":"load", "volume":id.0, "path":mount.path.display().to_string(),
-            "profile":profile, "entries":coordinator.index.count(),
-            "errors":coordinator.scan_errors.len(), "vanished":coordinator.vanished,
-            "sample":coordinator.scan_errors.first().map(|(p,e)|format!("{}: {e}",p.display())),
-            "discarded":coordinator.discarded, "elapsed_ms":start.elapsed().as_millis()
-        })
-    });
-    Ok(Loaded {
-        cold,
-        coordinator,
-        cache,
-        device: mount.device,
-        data_device,
-    })
-}
+
 #[derive(Default)]
 struct Refresh {
     dirty: bool,
     last: Option<Instant>,
 }
+
 impl Refresh {
     #[cfg(test)]
     fn due(&self, now: Instant, explicit: bool) -> bool {
         self.due_after(now, explicit, REFRESH_COALESCE)
     }
+
     fn due_after(&self, now: Instant, explicit: bool, interval: Duration) -> bool {
         explicit || self.dirty && self.last.is_none_or(|t| now.duration_since(t) >= interval)
     }
+
     fn remaining(&self, now: Instant, interval: Duration) -> Option<Duration> {
         if !self.dirty {
             return None;
@@ -473,20 +449,25 @@ impl Refresh {
             interval.saturating_sub(now.duration_since(t))
         }))
     }
+
     fn published(&mut self, now: Instant) {
         self.last = Some(now);
         self.dirty = false;
     }
 }
+
 fn mounts_changed(prev: &[Mount], next: &[Mount]) -> bool {
     prev.len() != next.len()
         || prev.iter().zip(next).any(|(a, b)| {
             a.path != b.path
                 || a.device != b.device
+                || a.fs_type != b.fs_type
+                || a.read_only != b.read_only
                 || a.total != b.total
                 || a.available.abs_diff(b.available) >= MOUNT_FREE_DELTA_BYTES
         })
 }
+
 struct Worker {
     volumes_refresh: Refresh,
     presentation: ui_kit::macos::Presentation,
@@ -497,7 +478,7 @@ struct Worker {
     metrics: Arc<Metrics>,
     query: Option<parser::Query>,
     feed: crate::timeline::Feed,
-    roots: Vec<PathBuf>,
+    target: IndexTarget,
     ctx: egui::Context,
     catalog: Arc<RwLock<Catalog>>,
     generation: Arc<Generation>,
@@ -510,6 +491,8 @@ struct Worker {
     last_mounts: Option<Vec<Mount>>,
     multi: VolumeSearch,
     order: Ordering,
+    home: PathBuf,
 }
+
 #[cfg(test)]
 mod tests;

@@ -315,27 +315,69 @@ fn custom_exclusions_cover_non_boot_scan_journal_and_gap() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
     let excluded = root.join("cache");
+    let excluded_file = root.join("secret.bin");
+    let kept_file = root.join("visible.bin");
     fs::create_dir(&excluded)?;
     fs::write(excluded.join("old"), b"hidden")?;
+    fs::write(&excluded_file, b"secret")?;
+    fs::write(&kept_file, b"visible")?;
     fs::create_dir(root.join("cache-other"))?;
     let mut c = IndexCoordinator::configured(
         apfs::volume(VolumeId(0), &root)?,
         None,
         &ScanProgress::default(),
         None,
-        std::slice::from_ref(&excluded),
+        &[excluded.clone(), excluded_file.clone()],
     )?;
     assert!(c.index.child(Id::ROOT, b"cache").is_none());
+    assert!(c.index.child(Id::ROOT, b"secret.bin").is_none());
+    assert!(c.index.child(Id::ROOT, b"visible.bin").is_some());
     fs::write(excluded.join("new"), b"hidden")?;
-    for (path, flags) in [(excluded.join("new"), 0x10100), (root.clone(), 1)] {
+    fs::write(&excluded_file, b"secret-updated")?;
+    for (path, flags) in [
+        (excluded.join("new"), 0x10100),
+        (excluded_file.clone(), 0x10100),
+        (root.clone(), 1),
+    ] {
         c.apply(&[RawFsEvent {
             path,
             flags,
             id: c.index.last_fsevent_id,
         }])?;
         assert!(c.index.child(Id::ROOT, b"cache").is_none());
+        assert!(c.index.child(Id::ROOT, b"secret.bin").is_none());
+        assert!(c.index.child(Id::ROOT, b"visible.bin").is_some());
         assert!(c.index.child(Id::ROOT, b"cache-other").is_some());
     }
+
+    // Incremental in-place exclusion update: prune newly excluded dir+file without rescan,
+    // then un-exclude them and restore only the removed paths cleanly.
+    let instance_before = c.index.revision().0;
+    let scope = apfs::AccessScope {
+        approved: vec![root.clone()],
+        include_media_libraries: false,
+    };
+    let delta_add = c.update_exclusions(
+        &[
+            excluded.clone(),
+            excluded_file.clone(),
+            root.join("cache-other"),
+            kept_file.clone(),
+        ],
+        &scope,
+    )?;
+    assert_eq!(c.index.revision().0, instance_before);
+    assert_eq!(delta_add.pruned, 2);
+    assert!(c.index.child(Id::ROOT, b"cache-other").is_none());
+    assert!(c.index.child(Id::ROOT, b"visible.bin").is_none());
+
+    let delta_rm = c.update_exclusions(std::slice::from_ref(&excluded), &scope)?;
+    assert_eq!(c.index.revision().0, instance_before);
+    assert_eq!(delta_rm.restored_files, 2);
+    assert!(c.index.child(Id::ROOT, b"visible.bin").is_some());
+    assert!(c.index.child(Id::ROOT, b"secret.bin").is_some());
+    assert_eq!(delta_rm.repairs.len(), 1);
+    assert_eq!(delta_rm.repairs[0].path, root.join("cache-other"));
     Ok(())
 }
 
@@ -493,5 +535,99 @@ fn boot_firmlinks_match_lstat_identity_on_snapshot_load() -> Result<()> {
         "firmlink event must not trigger destructive subtree repair"
     );
     assert_eq!(c.index.child(users_id, b"marker.bin"), Some(keep));
+    Ok(())
+}
+
+#[test]
+fn in_place_trash_preserves_entry_across_fsevents_restores_and_removes_on_empty() -> Result<()> {
+    use std::os::macos::fs::MetadataExt as MacMetadata;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let docs = root.join("docs");
+    let fake_trash = root.join("trash_staging");
+    fs::create_dir_all(&docs)?;
+    fs::create_dir_all(&fake_trash)?;
+    let orig = docs.join("movie.mp4");
+    let keep = docs.join("keep.txt");
+    fs::write(&orig, vec![7u8; 8192])?;
+    fs::write(&keep, b"stay")?;
+
+    let mut c = IndexCoordinator::rescan_volume(
+        apfs::volume(VolumeId(2), &root)?,
+        &ScanProgress::default(),
+    )?;
+    let docs_id = c.index.child(Id::ROOT, b"docs").unwrap();
+    let movie_id = c.index.child(docs_id, b"movie.mp4").unwrap();
+    let rev_before = c.index.revision();
+    let logical_before = c.index.logical(Id::ROOT);
+    let trash_epoch_0 = c.index.trash_epoch();
+
+    // Move movie.mp4 out to trash_staging and mark it TRASHED in place.
+    let trash_path = fake_trash.join("movie.mp4");
+    fs::rename(&orig, &trash_path)?;
+    let m = fs::symlink_metadata(&trash_path)?;
+    assert!(c.mark_trashed(fs_macos::actions::TrashedItem {
+        original_path: orig.clone(),
+        trash_path: trash_path.clone(),
+        inode: m.ino(),
+        device: m.dev(),
+        created: m.st_birthtime(),
+    }));
+    assert_eq!(
+        c.index.revision(),
+        rev_before,
+        "marking trashed in place must not bump index revision or trigger relayout"
+    );
+    assert_eq!(c.index.logical(Id::ROOT), logical_before);
+    assert!(c.index.is_trashed(movie_id));
+    assert!(c.index.trash_epoch() > trash_epoch_0);
+    assert_eq!(c.resolve_disk_path(&orig), trash_path);
+    assert_eq!(
+        c.resolve_restore_target(&orig),
+        Some((trash_path.clone(), orig.clone()))
+    );
+
+    // An FSEvents removal on the original path keeps movie.mp4 frozen in place while Trash holds it.
+    let fid = c.index.last_fsevent_id;
+    c.apply(&[RawFsEvent {
+        id: fid,
+        flags: 0x200,
+        path: orig.clone(),
+    }])?;
+    assert_eq!(c.index.child(docs_id, b"movie.mp4"), Some(movie_id));
+    assert!(c.index.is_trashed(movie_id));
+    assert_eq!(c.index.revision(), rev_before);
+
+    // Put Back restores the file on disk and clears TRASHED in place without changing revision.
+    fs::rename(&trash_path, &orig)?;
+    assert!(c.restore_trashed_in_place(&orig, &orig)?);
+    assert!(!c.index.is_trashed(movie_id));
+    assert_eq!(c.index.revision(), rev_before);
+    assert_eq!(c.resolve_disk_path(&orig), orig);
+
+    // Trash again, then delete permanently from staging: FSEvents on trash_path removes it from index.
+    fs::rename(&orig, &trash_path)?;
+    let m2 = fs::symlink_metadata(&trash_path)?;
+    assert!(c.mark_trashed(fs_macos::actions::TrashedItem {
+        original_path: orig.clone(),
+        trash_path: trash_path.clone(),
+        inode: m2.ino(),
+        device: m2.dev(),
+        created: m2.st_birthtime(),
+    }));
+    assert_eq!(c.index.revision(), rev_before);
+    fs::remove_file(&trash_path)?;
+    c.apply(&[RawFsEvent {
+        id: fid,
+        flags: 0x200,
+        path: trash_path,
+    }])?;
+    assert_eq!(c.index.child(docs_id, b"movie.mp4"), None);
+    assert_ne!(
+        c.index.revision(),
+        rev_before,
+        "emptying Trash must remove the entry and bump revision so exit animations run"
+    );
+    assert_eq!(c.index.logical(Id::ROOT), 4);
     Ok(())
 }

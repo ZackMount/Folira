@@ -31,6 +31,7 @@ fn time(s: &mut &[u8]) -> io::Result<i64> {
     Ok(seconds)
 }
 type Record<'a> = (&'a [u8], io::Result<(u64, Metadata)>);
+const REQUIRED_COMMON: u32 = libc::ATTR_CMN_NAME | libc::ATTR_CMN_DEVID | libc::ATTR_CMN_OBJTYPE;
 fn decode(record: &[u8]) -> io::Result<Record<'_>> {
     let mut s = &record[4..];
     let common = word(&mut s)?;
@@ -59,26 +60,53 @@ fn decode(record: &[u8]) -> io::Result<Record<'_>> {
     if error != 0 {
         return Ok((name, Err(io::Error::from_raw_os_error(error.cast_signed()))));
     }
-    if common & COMMON != COMMON {
+    if common & REQUIRED_COMMON != REQUIRED_COMMON {
         return Err(bad());
     }
+    // Non-APFS filesystems (e.g. UDF, FAT, exFAT, SMB) may omit optional attributes from
+    // `ATTR_CMN_RETURNED_ATTRS`; decode each field in Darwin bitmap order when present.
     let dev = u64::from(word(&mut s)?);
     let kind = word(&mut s)?;
-    let created = time(&mut s)?;
-    let modified = time(&mut s)?;
-    let raw = word(&mut s)?;
-    let inode = u64::from_ne_bytes(bytes(&mut s)?);
+    let created_opt = if common & libc::ATTR_CMN_CRTIME != 0 {
+        Some(time(&mut s)?)
+    } else {
+        None
+    };
+    let modified = if common & libc::ATTR_CMN_MODTIME != 0 {
+        time(&mut s)?
+    } else {
+        0
+    };
+    let created = created_opt.unwrap_or(modified);
+    let raw = if common & libc::ATTR_CMN_FLAGS != 0 {
+        word(&mut s)?
+    } else {
+        0
+    };
+    let inode = if common & libc::ATTR_CMN_FILEID != 0 {
+        u64::from_ne_bytes(bytes(&mut s)?)
+    } else {
+        0
+    };
     let (links, allocated, logical) = if kind == 2 {
         (1, 0, 0)
     } else {
-        if file & FILE != FILE {
-            return Err(bad());
-        }
-        (
-            word(&mut s)?,
-            u64::from_ne_bytes(bytes(&mut s)?),
-            u64::from_ne_bytes(bytes(&mut s)?),
-        )
+        let links = if file & libc::ATTR_FILE_LINKCOUNT != 0 {
+            word(&mut s)?
+        } else {
+            1
+        };
+        let alloc_opt = if file & libc::ATTR_FILE_ALLOCSIZE != 0 {
+            Some(u64::from_ne_bytes(bytes(&mut s)?))
+        } else {
+            None
+        };
+        let logical = if file & libc::ATTR_FILE_DATALENGTH != 0 {
+            u64::from_ne_bytes(bytes(&mut s)?)
+        } else {
+            0
+        };
+        (links, alloc_opt.unwrap_or(logical), logical)
     };
     Ok((
         name,
@@ -142,5 +170,48 @@ pub fn read(
             visit(name, result)?;
             rest = tail;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{REQUIRED_COMMON, decode};
+
+    #[test]
+    fn decode_handles_minimal_non_apfs_returned_attribute_subset() {
+        let mut rec = Vec::new();
+        let name = b"setup.exe\0";
+        // Placeholder total length (filled at end).
+        rec.extend_from_slice(&0u32.to_ne_bytes());
+        // attribute_set_t: common, vol, dir, file, fork.
+        let common = REQUIRED_COMMON | libc::ATTR_CMN_MODTIME;
+        let file = libc::ATTR_FILE_DATALENGTH;
+        rec.extend_from_slice(&common.to_ne_bytes());
+        rec.extend_from_slice(&0u32.to_ne_bytes());
+        rec.extend_from_slice(&0u32.to_ne_bytes());
+        rec.extend_from_slice(&file.to_ne_bytes());
+        rec.extend_from_slice(&0u32.to_ne_bytes());
+        // ATTR_CMN_NAME attrreference: offset from here past fixed fields, length.
+        // Fixed fields after attrreference: dev(4) + kind(4) + modtime(16) + datalength(8) = 32 bytes.
+        rec.extend_from_slice(&(8u32 + 32).to_ne_bytes());
+        rec.extend_from_slice(&(name.len() as u32).to_ne_bytes());
+        // DEVID = 7, OBJTYPE = VREG(1), MODTIME = 1_700_000_000s, DATALENGTH = 4096.
+        rec.extend_from_slice(&7u32.to_ne_bytes());
+        rec.extend_from_slice(&1u32.to_ne_bytes());
+        rec.extend_from_slice(&1_700_000_000i64.to_ne_bytes());
+        rec.extend_from_slice(&0i64.to_ne_bytes());
+        rec.extend_from_slice(&4096u64.to_ne_bytes());
+        rec.extend_from_slice(name);
+        let len = rec.len() as u32;
+        rec[..4].copy_from_slice(&len.to_ne_bytes());
+
+        let (decoded_name, res) = decode(&rec).expect("minimal record decodes");
+        assert_eq!(decoded_name, b"setup.exe");
+        let (dev, meta) = res.expect("metadata ok");
+        assert_eq!(dev, 7);
+        assert_eq!(meta.logical, 4096);
+        assert_eq!(meta.allocated, 4096);
+        assert_eq!(meta.modified, 1_700_000_000);
+        assert_eq!(meta.created, 1_700_000_000);
     }
 }

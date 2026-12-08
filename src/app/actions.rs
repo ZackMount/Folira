@@ -8,31 +8,31 @@ use crate::{
 use anyhow::Result;
 use egui::{Context, ViewportCommand};
 use fs_macos::permissions;
-use ui_kit::{
-    macos,
-    theme::{self, ThemeMode},
-    tiles::{Intent, LayoutBundle},
-};
+use ui_kit::{macos, theme::ThemeMode, tiles::Intent};
 
 impl App {
     pub(super) fn run(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
         match cmd {
             Command::ToggleHttpServer | Command::ShareFolder => self.share_command(cmd)?,
-            Command::EventPause
-            | Command::EventFollow
-            | Command::EventClear
-            | Command::ExportCsv
-            | Command::ExportJson
-            | Command::Deep => {
+            Command::ExportCsv | Command::ExportJson => {
+                anyhow::ensure!(
+                    self.monitor.invalid.is_none(),
+                    "{}",
+                    self.state.locale.strings().filter_error
+                );
+                let format = if cmd == Command::ExportCsv {
+                    fs_events::Format::Csv
+                } else {
+                    fs_events::Format::Json
+                };
+                self.export_events_dialog(ctx, format);
+            }
+            Command::EventPause | Command::EventFollow | Command::EventClear | Command::Deep => {
                 if cmd == Command::Deep && !self.monitor.active() {
                     self.focus_panel(Panel::Events);
                 }
-                self.monitor.command(
-                    ctx,
-                    &mut self.files.engine.timeline,
-                    cmd,
-                    self.state.locale.strings(),
-                )?;
+                self.monitor
+                    .command(ctx, &mut self.files.engine.timeline, cmd)?;
             }
             Command::FocusEventFilter
             | Command::FocusSearch
@@ -60,19 +60,18 @@ impl App {
             | Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomReset => self.run_nav_command(ctx, cmd),
-            Command::Rescan
+            Command::PasteFiles
+            | Command::Rescan
             | Command::OpenItem
             | Command::QuickLook
             | Command::Reveal
             | Command::CopyFiles
+            | Command::CutFiles
             | Command::CopyPaths
+            | Command::Exclude
+            | Command::RestoreFromTrash
             | Command::Trash
-            | Command::Analyze => {
-                self.files.command(ctx, cmd, self.state.locale.strings())?;
-                if cmd == Command::Analyze {
-                    self.focus_panel(Panel::Tree);
-                }
-            }
+            | Command::Analyze => self.run_file_command(ctx, cmd)?,
             Command::Summon => self.toggle_summon(),
             Command::Hide => self.hide_key_window(ctx),
             Command::Quit => {
@@ -114,6 +113,36 @@ impl App {
         ctx.request_repaint();
         Ok(())
     }
+    fn run_file_command(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
+        if cmd == Command::PasteFiles {
+            return self.start_paste_files(ctx);
+        }
+        if cmd == Command::Exclude {
+            return self.exclude_selected(ctx);
+        }
+        if let Some(notice) = self.files.command(ctx, cmd, self.state.locale.strings())? {
+            self.notices.push(ctx, notice);
+        }
+        if cmd == Command::Analyze {
+            self.focus_panel(Panel::Tree);
+        }
+        Ok(())
+    }
+    fn exclude_selected(&mut self, ctx: &Context) -> Result<()> {
+        let s = self.state.locale.strings();
+        let paths = self.files.selected_exclude_paths(s)?;
+        let count = paths.len();
+        self.state.exclusions.enabled = true;
+        for path in &paths {
+            self.state
+                .exclusions
+                .append_path(&path.to_string_lossy(), &self.home);
+        }
+        self.files.model.selected.clear();
+        self.apply_exclusions(ctx);
+        self.notices.push(ctx, Message::Excluded(count));
+        Ok(())
+    }
     fn hide_key_window(&mut self, ctx: &Context) {
         let s = self.state.locale.strings();
         let prefs_title = format!("{} — {}", s.prefs, crate::NAME);
@@ -124,10 +153,11 @@ impl App {
             return;
         }
         let fda_title = format!("{} — {}", s.fda_guide_title, crate::NAME);
-        if self.overlays.fda_guide_open && macos::is_key_window(&fda_title) {
-            self.overlays.fda_guide_open = false;
+        if self.overlays.permission_guide.open && macos::is_key_window(&fda_title) {
+            self.overlays.permission_guide.open = false;
             return;
         }
+        macos::quicklook::close();
         macos::hide();
     }
     fn run_tile_command(&mut self, ctx: &Context, cmd: Command) {
@@ -189,53 +219,68 @@ impl App {
             }
         }
     }
-    pub(super) fn dispatch(&mut self, ctx: &Context, action: Action) {
-        let command = match action {
-            Action::Browse(crate::browser::Op::Share(a)) => {
-                if let Err(e) = self.sharing.apply(ctx, a, self.state.locale.strings()) {
-                    self.error(ctx, &e);
+    fn dispatch_browse(&mut self, ctx: &Context, op: crate::browser::Op) -> Option<Command> {
+        match op {
+            crate::browser::Op::Share(super::sharing::Action::Pick) => {
+                if self.sharing.server.is_some() {
+                    let msg = anyhow::anyhow!(self.state.locale.strings().stop_first);
+                    self.error_with(ctx, "share", &msg);
+                } else {
+                    self.pick_share_folder_dialog(ctx);
                 }
                 ctx.request_repaint();
-                return;
             }
-            Action::Browse(crate::browser::Op::Event(event)) => {
-                if let Err(e) = self.event(ctx, event) {
-                    self.error(ctx, &e);
+            crate::browser::Op::Share(a) => {
+                if let Err(e) = self.sharing.apply(ctx, a, self.state.locale.strings()) {
+                    self.error_with(ctx, "share", &e);
                 }
-                return;
+                ctx.request_repaint();
             }
-            Action::Browse(crate::browser::Op::Width(i, w)) => {
+            crate::browser::Op::Event(event) => {
+                if let Err(e) = self.event(ctx, event) {
+                    self.error_with(ctx, "events", &e);
+                }
+            }
+            crate::browser::Op::Width(i, w) => {
                 self.state.widths[i] = w;
                 ctx.request_repaint();
-                return;
             }
-            Action::Browse(crate::browser::Op::MiddleClickFile(key)) => {
+            crate::browser::Op::MiddleClickFile(key) => {
                 let cmd = match self.state.general.middle_click_file {
                     crate::preferences::MiddleClickFileAction::QuickLook => Command::QuickLook,
                     crate::preferences::MiddleClickFileAction::Reveal => Command::Reveal,
                 };
                 self.dispatch(ctx, Action::Browse(crate::browser::Op::Context(key, cmd)));
-                return;
             }
-            Action::Browse(crate::browser::Op::DragFiles(key)) => {
+            crate::browser::Op::DragFiles(key) => {
                 let paths = self.files.drag_paths(key);
                 if !paths.is_empty() {
-                    let _started = ui_kit::macos::drag::begin_files_drag(crate::NAME, &paths);
+                    let _started = ui_kit::macos::drag::begin_files_drag(
+                        crate::NAME,
+                        &paths,
+                        self.state.general.drag_transfer,
+                    );
                 }
-                return;
             }
-            Action::Browse(op) => {
+            op => {
                 if matches!(op, crate::browser::Op::SelectTree(..)) {
                     self.nav.tree = super::navigation::TreeFocus::List;
                 }
                 match self.files.apply(ctx, op, self.state.locale.strings()) {
-                    Ok(Some(cmd)) => cmd,
-                    Ok(None) => return,
-                    Err(e) => {
-                        self.error(ctx, &e);
-                        return;
-                    }
+                    Ok(cmd) => return cmd,
+                    Err(e) => self.error(ctx, &e),
                 }
+            }
+        }
+        None
+    }
+    pub(super) fn dispatch(&mut self, ctx: &Context, action: Action) {
+        let command = match action {
+            Action::Browse(op) => {
+                let Some(cmd) = self.dispatch_browse(ctx, op) else {
+                    return;
+                };
+                cmd
             }
             Action::Run(cmd) => cmd,
             Action::FocusPanel(panel) => {
@@ -270,7 +315,15 @@ impl App {
             }
         };
         if let Err(e) = self.run(ctx, command) {
-            self.error(ctx, &e);
+            let scope = match command {
+                Command::QuickLook => "quicklook",
+                Command::PasteFiles => "paste",
+                Command::ToggleHttpServer | Command::ShareFolder => "share",
+                Command::Probe | Command::Privacy => "permission",
+                Command::ExportCsv | Command::ExportJson | Command::Deep => "events",
+                _ => "app",
+            };
+            self.error_with(ctx, scope, &e);
         }
     }
     pub(super) fn edit(&mut self, ctx: &Context, edit: Edit, table: &[commands::Spec]) {
@@ -281,7 +334,7 @@ impl App {
                     self.state.hotkey = text;
                     self.notices.push(ctx, Message::Saved);
                 }
-                Err(e) => self.error(ctx, &e),
+                Err(e) => self.error_with(ctx, "hotkey", &e),
             },
             Edit::Shortcut(cmd, binding) => {
                 if let Some(id) = cmd.shortcut_id() {
@@ -309,20 +362,11 @@ impl App {
             }
             Edit::Layout(op) => self.layout_edit(ctx, op),
             Edit::Color(op) => self.color_edit(ctx, op),
-            Edit::PickExclusionFolder => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder()
-                    && let Some(raw) = dir.to_str()
-                {
-                    self.state.exclusions.append_path(raw, &self.home);
-                    ctx.request_repaint();
-                }
-            }
+            Edit::PickExclusionFolder => self.pick_exclusion_folder(ctx),
             Edit::ApplyExclusions => self.apply_exclusions(ctx),
             Edit::CheckUpdates => self.updater.check(ctx),
             Edit::InstallUpdate => {
-                let s = self.state.locale.strings();
-                self.updater
-                    .start_install(ctx, s.update_no_asset, s.update_move_to_apps);
+                self.updater.start_install(ctx);
             }
             Edit::CancelUpdate => self.updater.cancel_install(),
             Edit::LaunchAtLogin(enabled) => {
@@ -331,75 +375,23 @@ impl App {
                         self.launch_at_login = enabled;
                         self.notices.push(ctx, Message::Saved);
                     }
-                    Err(e) => self.error(ctx, &e),
+                    Err(e) => self.error_with(ctx, "autostart", &e),
                 }
             }
             Edit::OpenUrl(url) => {
                 if let Err(e) = crate::updater::open_url(&url) {
-                    self.error(ctx, &e);
+                    self.error_with(ctx, "updater", &e);
                 }
             }
+            Edit::RevealLog => Self::reveal_error_log(),
         }
     }
 
     fn color_edit(&mut self, ctx: &Context, op: crate::preferences::ColorAction) {
         use crate::preferences::ColorAction;
         match op {
-            ColorAction::Export => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("Folira-Colors.json")
-                    .add_filter("JSON", &["json"])
-                    .save_file()
-                {
-                    let preset = theme::ColorPresetFile::new(
-                        self.state.look.mode,
-                        self.state.look.accent,
-                        self.state.colors.clone(),
-                    );
-                    match serde_json::to_vec_pretty(&preset)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|bytes| std::fs::write(&path, bytes).map_err(anyhow::Error::from))
-                    {
-                        Ok(()) => self.notices.push(ctx, Message::ColorsExported),
-                        Err(e) => self.error(ctx, &e),
-                    }
-                }
-            }
-            ColorAction::Import => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("JSON", &["json"])
-                    .pick_file()
-                {
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(ToOwned::to_owned);
-                    let res = std::fs::read(&path)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|bytes| {
-                            serde_json::from_slice::<theme::ColorPresetFile>(&bytes)
-                                .map_err(anyhow::Error::from)
-                        })
-                        .and_then(|preset| {
-                            anyhow::ensure!(preset.valid(), "Unsupported color preset version");
-                            self.state.look.mode = preset.mode;
-                            if preset.colors.is_empty() {
-                                self.state.select_builtin_accent(preset.accent);
-                            } else {
-                                self.state.add_imported_color_preset(
-                                    stem,
-                                    preset.accent,
-                                    preset.colors,
-                                );
-                            }
-                            Ok(())
-                        });
-                    match res {
-                        Ok(()) => self.notices.push(ctx, Message::ColorsImported),
-                        Err(e) => self.error(ctx, &e),
-                    }
-                }
-            }
+            ColorAction::Export => self.export_colors_dialog(ctx),
+            ColorAction::Import => self.import_colors_dialog(ctx),
         }
     }
     fn layout_edit(&mut self, ctx: &Context, op: LayoutEdit) {
@@ -431,46 +423,8 @@ impl App {
             LayoutEdit::Move(from, to) => {
                 self.state.tiles.move_space(from, to);
             }
-            LayoutEdit::Export(indices) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("Folira-Layouts.json")
-                    .add_filter("JSON", &["json"])
-                    .save_file()
-                {
-                    let bundle = self.state.tiles.export_bundle(&indices);
-                    let count = bundle.layouts.len();
-                    match serde_json::to_vec_pretty(&bundle)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|bytes| std::fs::write(&path, bytes).map_err(anyhow::Error::from))
-                    {
-                        Ok(()) => self.notices.push(ctx, Message::LayoutsExported(count)),
-                        Err(e) => self.error(ctx, &e),
-                    }
-                }
-            }
-            LayoutEdit::Import { replace } => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("JSON", &["json"])
-                    .pick_file()
-                {
-                    let res = std::fs::read(&path)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|bytes| {
-                            serde_json::from_slice::<LayoutBundle<Panel>>(&bytes)
-                                .map_err(anyhow::Error::from)
-                        })
-                        .and_then(|bundle| {
-                            self.state
-                                .tiles
-                                .import_bundle(bundle, replace)
-                                .map_err(|msg| anyhow::anyhow!(msg))
-                        });
-                    match res {
-                        Ok(count) => self.notices.push(ctx, Message::LayoutsImported(count)),
-                        Err(e) => self.error(ctx, &e),
-                    }
-                }
-            }
+            LayoutEdit::Export(indices) => self.export_layouts_dialog(ctx, indices),
+            LayoutEdit::Import { replace } => self.import_layouts_dialog(ctx, replace),
         }
         ctx.request_repaint();
     }

@@ -1,12 +1,14 @@
 use super::{
     GAP, HISTORY, INVALIDATED, IndexCoordinator, Policy, Repair, State, apfs, kind, same_object,
+    trash::{path_exists_same_object, trash_entry_live_on_disk},
 };
+use crate::actions::{self, TrashedItem};
 use fs_events::{EventKind, RawFsEvent};
 use fs_index::{EntryFlags as F, EntryId, Metadata};
 use std::{
     collections::HashMap,
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::{macos::fs::MetadataExt as MacMetadata, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -82,15 +84,23 @@ impl IndexCoordinator {
             event.path = self.policy.visible(&raw.path);
             let mut target = event.path.clone();
             if event.flags & (HISTORY | INVALIDATED) == 0 {
-                if !self.covers(&target) {
+                let trash_watch = (event.flags & 0x800 != 0
+                    && actions::is_trash_entry_path(&target))
+                    || (!self.trashed_by_trash.is_empty()
+                        && (self.trashed_by_trash.contains_key(&target)
+                            || actions::is_trash_dir_path(&target)));
+                let covered = self.covers(&target);
+                if !covered && !trash_watch {
                     continue;
                 }
-                while target != *root {
-                    let parent = target.parent().expect("descendant");
-                    if self.lookup(parent).is_some_and(|id| self.index.is_dir(id)) {
-                        break;
+                if covered {
+                    while target != *root {
+                        let parent = target.parent().expect("descendant");
+                        if self.lookup(parent).is_some_and(|id| self.index.is_dir(id)) {
+                            break;
+                        }
+                        target.pop();
                     }
-                    target.pop();
                 }
                 // A missing ancestor is reconciled as a directory, never by following a symlink.
                 if event.flags & 0x800 == 0 {
@@ -171,6 +181,12 @@ impl IndexCoordinator {
                     continue;
                 }
             };
+            if self.handle_trashed_observation(target, meta) {
+                continue;
+            }
+            if !self.covers(target) {
+                continue;
+            }
             let old = self.lookup(target);
             let same = old
                 .zip(meta)
@@ -240,6 +256,70 @@ impl IndexCoordinator {
         }
         Ok(repairs)
     }
+    fn handle_trashed_observation(&mut self, target: &Path, meta: Option<Metadata>) -> bool {
+        if let Some(orig) = self.trashed_by_trash.get(target).cloned() {
+            if meta.is_none() {
+                let item = self.unregister_trashed_original(&orig);
+                if let Some(id) = self.lookup(&orig) {
+                    if item
+                        .as_ref()
+                        .is_some_and(|tracked| path_exists_same_object(&orig, tracked))
+                    {
+                        self.index.set_trashed_subtree(id, false);
+                    } else if self.index.is_trashed(id) {
+                        self.index.remove(id);
+                    }
+                }
+            }
+            // Never insert a duplicate copy under `.Trash` while represented in place at `orig`.
+            return true;
+        }
+        if !self.trashed_by_trash.is_empty() && actions::is_trash_dir_path(target) {
+            self.sweep_trashed_under(target);
+            if !self.covers(target) {
+                return true;
+            }
+        }
+        if let Some((anc, item)) = self.find_trashed_ancestor(target) {
+            if anc == target {
+                if let Some(m) = meta {
+                    let same = self
+                        .lookup(target)
+                        .is_some_and(|id| same_object(self.index.metadata(id), m));
+                    self.unregister_trashed_original(&anc);
+                    if same && let Some(id) = self.lookup(target) {
+                        self.index.set_trashed_subtree(id, false);
+                        if self.index.metadata(id) != m {
+                            self.index.update(id, m);
+                        }
+                        return true;
+                    }
+                    // Replaced by a brand-new live object at the same path; let normal commit run.
+                    return false;
+                }
+                if trash_entry_live_on_disk(&item) {
+                    return true;
+                }
+                self.unregister_trashed_original(&anc);
+                return false;
+            }
+            // Descendant of a tracked trashed folder.
+            if meta.is_none() && trash_entry_live_on_disk(&item) {
+                return true;
+            }
+            if let Some(m) = meta
+                && let Some(id) = self.lookup(target)
+                && same_object(self.index.metadata(id), m)
+            {
+                self.index.set_trashed_subtree(id, false);
+                if self.index.metadata(id) != m {
+                    self.index.update(id, m);
+                }
+                return true;
+            }
+        }
+        false
+    }
     fn paired_move(&mut self, old: &Observation, new: &Observation) -> io::Result<bool> {
         let rename = |o: &Observation| {
             o.event.flags & (0x800 | INVALIDATED | HISTORY | GAP) == 0x800
@@ -248,16 +328,55 @@ impl IndexCoordinator {
         if !rename(old) || !rename(new) {
             return Ok(false);
         }
-        let Some(id) = self.lookup(&old.target) else {
-            return Ok(false);
-        };
         let Ok(Some(meta)) = new.meta else {
             return Ok(false);
         };
-        if self.lookup(&new.target).is_some()
-            || !same_object(self.index.metadata(id), meta)
-            || meta.flags.contains(F::MULTILINK)
+        // External/Finder Put Back: Trash -> original path clears `TRASHED` in place.
+        if actions::is_trash_entry_path(&old.target)
+            && !actions::is_trash_entry_path(&new.target)
+            && self.trashed_by_trash.get(&old.target) == Some(&new.target)
+            && let Some(id) = self.lookup(&new.target)
+            && same_object(self.index.metadata(id), meta)
         {
+            self.unregister_trashed_original(&new.target);
+            self.index.set_trashed_subtree(id, false);
+            if self.index.metadata(id) != meta {
+                self.index.update(id, meta);
+            }
+            return Ok(true);
+        }
+        let Some(id) = self.lookup(&old.target) else {
+            return Ok(false);
+        };
+        if !same_object(self.index.metadata(id), meta) || meta.flags.contains(F::MULTILINK) {
+            return Ok(false);
+        }
+        // Moving into macOS Trash (from Folira or Finder): keep the entry frozen in its original
+        // folder with `EntryFlags::TRASHED` so Treemap never jumps or re-layouts.
+        if !actions::is_trash_entry_path(&old.target) && actions::is_trash_entry_path(&new.target) {
+            if let Ok(fs_meta) = fs::symlink_metadata(&new.target) {
+                self.mark_trashed(TrashedItem {
+                    original_path: old.target.clone(),
+                    trash_path: new.target.clone(),
+                    inode: fs_meta.ino(),
+                    device: fs_meta.dev(),
+                    created: fs_meta.st_birthtime(),
+                });
+                let before = self.index.observed_logical(id);
+                let ext = self.index.ext(id);
+                self.publish(self.journal_event(
+                    old.time,
+                    &old.event,
+                    ext,
+                    Some(before),
+                    Some(before),
+                    EventKind::Renamed,
+                ));
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if !self.covers(&new.target) || self.lookup(&new.target).is_some() {
             return Ok(false);
         }
         let (parent, name) = self.destination(&new.target)?;

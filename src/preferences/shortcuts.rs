@@ -94,8 +94,11 @@ impl Preferences {
         ui.add_space(theme::Space::XS);
         let global_rec = self.recording == Some(RecordTarget::Global);
         let global_hint = commands::format_global_hotkey(&state.hotkey);
+        let row_h = (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Caption, false).ceil()
+            + 14.)
+            .max(30.);
         ui.horizontal(|ui| {
-            ui.set_min_height(30.);
+            ui.set_min_height(row_h);
             c::label(ui, s.summon);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = theme::Space::XS;
@@ -183,8 +186,12 @@ impl Preferences {
             for (idx, spec) in group_specs.iter().enumerate() {
                 let is_rec = self.recording == Some(RecordTarget::Local(spec.command));
                 let hint = spec.hint(&state.hotkey);
+                let row_h = (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Caption, false)
+                    .ceil()
+                    + 16.)
+                    .max(32.);
                 let row_resp = ui.horizontal(|ui| {
-                    ui.set_min_height(32.);
+                    ui.set_min_height(row_h);
                     c::label(ui, &spec.label);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = theme::Space::XS;

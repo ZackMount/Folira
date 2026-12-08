@@ -1,5 +1,8 @@
 use super::nav::PrefsNav;
-use super::{DragBehavior, Edit, MiddleClickFileAction, SearchEnterMode, Settings};
+use super::{
+    DragBehavior, DragModifier, DragTransferMode, Edit, MiddleClickFileAction, SearchEnterMode,
+    Settings,
+};
 use crate::i18n::{Language, Locale};
 use egui::{Key, Modifiers, Ui};
 use ui_kit::{components as c, theme, tokens::Radius};
@@ -23,15 +26,21 @@ pub(super) fn show(
     c::key_value_row(ui, s.show_in_dock, |ui| {
         let _ = nav.switch_slot(ui, &mut state.general.dock.show_in_dock, s.show_in_dock);
     });
-    if state.general.dock.show_in_dock {
+    let dock_visible = state.general.dock.show_in_dock;
+    c::animated_reveal(ui, "general-hide-dock-row", dock_visible, |ui| {
         c::key_value_row(ui, s.hide_dock_on_close, |ui| {
-            let _ = nav.switch_slot(
-                ui,
-                &mut state.general.dock.hide_dock_on_close,
-                s.hide_dock_on_close,
-            );
+            if dock_visible {
+                let _ = nav.switch_slot(
+                    ui,
+                    &mut state.general.dock.hide_dock_on_close,
+                    s.hide_dock_on_close,
+                );
+            } else {
+                let mut v = state.general.dock.hide_dock_on_close;
+                c::switch(ui, &mut v, "");
+            }
         });
-    }
+    });
 
     ui.separator();
     c::small(ui, s.general_language_updates);
@@ -68,13 +77,31 @@ pub(super) fn show(
             ],
         );
     });
+    let key_symbol = state.general.drag_modifier.symbol();
+    let marquee_lbl = s.drag_marquee_select.replace("{key}", key_symbol);
+    let files_lbl = s.drag_files.replace("{key}", key_symbol);
     c::key_value_row(ui, s.drag_behavior, |ui| {
         nav.segmented_slot(
             ui,
             &mut state.general.drag_behavior,
             &[
-                (DragBehavior::MarqueeSelect, s.drag_marquee_select),
-                (DragBehavior::DragFiles, s.drag_files),
+                (DragBehavior::MarqueeSelect, marquee_lbl.as_str()),
+                (DragBehavior::DragFiles, files_lbl.as_str()),
+            ],
+        );
+    });
+    c::key_value_row(ui, s.drag_modifier, |ui| {
+        let options = DragModifier::ALL.map(|m| (m, m.symbol()));
+        nav.segmented_slot(ui, &mut state.general.drag_modifier, &options);
+    });
+    c::key_value_row(ui, s.drag_transfer, |ui| {
+        nav.segmented_slot(
+            ui,
+            &mut state.general.drag_transfer,
+            &[
+                (DragTransferMode::Copy, s.drag_transfer_copy),
+                (DragTransferMode::Move, s.drag_transfer_move),
+                (DragTransferMode::Reference, s.drag_transfer_reference),
             ],
         );
     });
@@ -172,7 +199,7 @@ fn language_popup_menu(
                 .ceil()
         })
         .fold(0.0_f32, f32::max);
-    let menu_w = (max_label_w + 46.).clamp(156., 240.);
+    let menu_w = (max_label_w + 46.).clamp(156., 320.);
     ui.set_width(menu_w);
     ui.set_max_width(menu_w);
     ui.spacing_mut().item_spacing.y = 2.;
@@ -231,6 +258,7 @@ mod tests {
             };
             let mut edits = Vec::new();
             let mut used_w = 0.0_f32;
+            ui_kit::text::begin_capture(&ctx);
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -251,6 +279,20 @@ mod tests {
             assert!(
                 used_w <= 520.0,
                 "general page overflowed for {}: {used_w}",
+                locale.code()
+            );
+            let texts = ui_kit::text::take_captured(&ctx).join(" ");
+            assert!(
+                texts.contains('⌃')
+                    && texts.contains('⌥')
+                    && texts.contains('⇧')
+                    && texts.contains('⌘'),
+                "expected native modifier symbols in {}: {texts}",
+                locale.code()
+            );
+            assert!(
+                !texts.contains("Ctrl"),
+                "literal Ctrl leaked in {}: {texts}",
                 locale.code()
             );
         }

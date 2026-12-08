@@ -131,17 +131,6 @@ impl<P> TryFrom<Saved<P>> for Tiles<P> {
         if duplicate || max > u64::MAX / 2 {
             return Err("invalid saved tile identities");
         }
-        // Upgrade legacy 4-workspace saves that predate custom workspace names/presets.
-        if saved.spaces.len() == 4
-            && saved
-                .spaces
-                .iter()
-                .all(|s| s.name.is_none() && s.preset.is_none())
-        {
-            for (idx, space) in saved.spaces.iter_mut().enumerate() {
-                space.preset = Some(idx as u8);
-            }
-        }
         let mut tiles = Self {
             spaces: saved.spaces,
             current: saved.current,

@@ -1,0 +1,392 @@
+use super::atlas::{Key, WrapMode, with_atlas};
+use super::{CAPTURE_ID, resolve_role};
+use crate::{
+    macos::text::{self as native, AlignX, FontStyle},
+    tokens::{TextRole, look},
+};
+use egui::{Align, Color32, Id, Mesh, Painter, Rect, Shape, pos2, vec2};
+use std::sync::{Arc, Mutex};
+
+fn emit_quad(paint: &Painter, texture_id: egui::TextureId, quad: Rect, uv: Rect, color: Color32) {
+    let mut mesh = Mesh::with_texture(texture_id);
+    mesh.add_rect_with_uv(quad, uv, color);
+    paint.add(Shape::mesh(mesh));
+}
+
+fn snap(v: f32, scale: f32) -> f32 {
+    (v * scale).round() / scale
+}
+
+#[derive(Clone, Copy)]
+struct DrawReq<'a> {
+    rect: Rect,
+    align: Align,
+    text: &'a str,
+    style: FontStyle,
+    size: f32,
+    system: bool,
+    mode: WrapMode,
+    color: Color32,
+    baseline_y: Option<f32>,
+    strikethrough: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct BaselineSpec {
+    pub baseline_y: f32,
+    pub role: TextRole,
+    pub strong: bool,
+    pub color: Color32,
+    pub truncate: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct SizedSpec {
+    pub size: f32,
+    pub mono: bool,
+    pub strong: bool,
+    pub truncate_width: Option<f32>,
+}
+
+pub fn paint_line(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    role: TextRole,
+    strong: bool,
+    color: Color32,
+) {
+    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size,
+            system,
+            mode: WrapMode::Line,
+            color,
+            baseline_y: None,
+            strikethrough: false,
+        },
+    );
+}
+
+pub fn paint_on_baseline(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    spec: BaselineSpec,
+) {
+    let (style, size, system) = resolve_role(paint.ctx(), spec.role, spec.strong);
+    let mode = if spec.truncate {
+        WrapMode::Truncate(rect.width().max(1.0).floor().to_bits())
+    } else {
+        WrapMode::Line
+    };
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size,
+            system,
+            mode,
+            color: spec.color,
+            baseline_y: Some(spec.baseline_y),
+            strikethrough: false,
+        },
+    );
+}
+
+pub fn paint_line_sized(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    spec: SizedSpec,
+    color: Color32,
+) {
+    paint_line_sized_inner(paint, rect, align, text, spec, color, false);
+}
+
+pub fn paint_line_sized_strikethrough(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    spec: SizedSpec,
+    color: Color32,
+) {
+    paint_line_sized_inner(paint, rect, align, text, spec, color, true);
+}
+
+fn paint_line_sized_inner(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    spec: SizedSpec,
+    color: Color32,
+    strikethrough: bool,
+) {
+    let system = look(paint.ctx()).system_font;
+    let style = match (spec.mono, spec.strong) {
+        (false, false) => FontStyle::Regular,
+        (false, true) => FontStyle::Semibold,
+        (true, false) => FontStyle::Mono,
+        (true, true) => FontStyle::MonoBold,
+    };
+    let mode = match spec.truncate_width {
+        Some(w) => WrapMode::Truncate(w.max(1.0).ceil().to_bits()),
+        None => WrapMode::Line,
+    };
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size: spec.size,
+            system,
+            mode,
+            color,
+            baseline_y: None,
+            strikethrough,
+        },
+    );
+}
+
+pub fn paint_truncated(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    role: TextRole,
+    strong: bool,
+    color: Color32,
+) {
+    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
+    let limit = rect.width().max(1.0).floor();
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size,
+            system,
+            mode: WrapMode::Truncate(limit.to_bits()),
+            color,
+            baseline_y: None,
+            strikethrough: false,
+        },
+    );
+}
+
+pub fn paint_truncated_strikethrough(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    role: TextRole,
+    strong: bool,
+    color: Color32,
+) {
+    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
+    let limit = rect.width().max(1.0).floor();
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size,
+            system,
+            mode: WrapMode::Truncate(limit.to_bits()),
+            color,
+            baseline_y: None,
+            strikethrough: true,
+        },
+    );
+}
+
+pub fn paint_wrapped(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    role: TextRole,
+    strong: bool,
+    color: Color32,
+) {
+    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
+    let align_x = match align {
+        Align::Min => AlignX::Left,
+        Align::Center => AlignX::Center,
+        Align::Max => AlignX::Right,
+    };
+    let limit = rect.width().max(1.0).floor();
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size,
+            system,
+            mode: WrapMode::Wrap(limit.to_bits(), align_x),
+            color,
+            baseline_y: None,
+            strikethrough: false,
+        },
+    );
+}
+
+pub fn paint_wrapped_strikethrough(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    role: TextRole,
+    strong: bool,
+    color: Color32,
+) {
+    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
+    let align_x = match align {
+        Align::Min => AlignX::Left,
+        Align::Center => AlignX::Center,
+        Align::Max => AlignX::Right,
+    };
+    let limit = rect.width().max(1.0).floor();
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size,
+            system,
+            mode: WrapMode::Wrap(limit.to_bits(), align_x),
+            color,
+            baseline_y: None,
+            strikethrough: true,
+        },
+    );
+}
+
+fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
+    let size_tenths = (req.size.clamp(4.0, 200.0) * 10.0).round() as u16;
+    let color_rgb = native::may_contain_color_emoji(req.text).then(|| {
+        let [r, g, b, _] = req.color.to_srgba_unmultiplied();
+        [r, g, b]
+    });
+    // Canonicalize widths that do not actually clip or wrap the text so animating container
+    // widths (e.g. tile maximize/restore) reuse one cached glyph run instead of thrashing the atlas.
+    let mode = match req.mode {
+        WrapMode::Truncate(w) => {
+            let limit = f32::from_bits(w);
+            let natural = native::measure_line(req.text, req.style, req.size, req.system).width_pt;
+            if natural <= limit {
+                WrapMode::Line
+            } else {
+                WrapMode::Truncate(w)
+            }
+        }
+        WrapMode::Wrap(w, AlignX::Left) if !req.text.contains('\n') => {
+            let limit = f32::from_bits(w);
+            let natural = native::measure_line(req.text, req.style, req.size, req.system).width_pt;
+            if natural <= limit {
+                WrapMode::Wrap(u32::MAX, AlignX::Left)
+            } else {
+                WrapMode::Wrap(w, AlignX::Left)
+            }
+        }
+        other => other,
+    };
+    let key = Key {
+        text: req.text.to_owned(),
+        style: req.style,
+        size_tenths,
+        system: req.system,
+        mode,
+        color_rgb,
+    };
+    let (found, scale) = with_atlas(paint.ctx(), |atlas, scale| {
+        (
+            atlas.get_or_insert(paint.ctx(), key, req.size, scale),
+            scale,
+        )
+    });
+    let Some((entry, tex_id)) = found else {
+        return;
+    };
+    if entry.width_pt <= 0.0 || entry.height_pt <= 0.0 {
+        return;
+    }
+
+    let (x, y) = match req.mode {
+        WrapMode::Wrap(_, _) => (
+            req.rect.left() - entry.pad_pt,
+            req.rect.top() - entry.pad_pt,
+        ),
+        WrapMode::Line | WrapMode::Truncate(_) => {
+            let x = match req.align {
+                Align::Min => req.rect.left() - entry.pad_pt,
+                Align::Center => req.rect.center().x - entry.content_width_pt * 0.5 - entry.pad_pt,
+                Align::Max => req.rect.right() - entry.content_width_pt - entry.pad_pt,
+            };
+            let y = match req.baseline_y {
+                Some(baseline_y) => baseline_y - entry.baseline_from_top_pt,
+                // Align the line's script-aware optical vertical midpoint directly to `req.rect.center().y`.
+                None => req.rect.center().y - entry.optical_mid_from_top_pt,
+            };
+            (x, y)
+        }
+    };
+    let quad = Rect::from_min_size(
+        pos2(snap(x, scale), snap(y, scale)),
+        vec2(entry.width_pt, entry.height_pt),
+    );
+    if let Some(buf) = paint
+        .ctx()
+        .data(|d| d.get_temp::<Arc<Mutex<Vec<String>>>>(Id::new(CAPTURE_ID)))
+    {
+        buf.lock().expect("capture lock").push(req.text.to_owned());
+    }
+    let tint = if entry.color_bitmap {
+        Color32::from_white_alpha(req.color.a())
+    } else {
+        req.color
+    };
+    emit_quad(paint, tex_id, quad, entry.uv, tint);
+    if req.strikethrough && entry.content_width_pt > 0.0 {
+        let x0 = snap(quad.left() + entry.pad_pt, scale);
+        let x1 = snap(quad.left() + entry.pad_pt + entry.content_width_pt, scale);
+        let stroke_w = (req.size * 0.085).clamp(1.0, 1.5);
+        let lines = entry.lines.max(1);
+        let step_y = if lines > 1 {
+            (entry.height_pt - 2.0 * entry.pad_pt).max(req.size) / f32::from(lines)
+        } else {
+            0.0
+        };
+        for row in 0..lines {
+            let y_mid = snap(
+                quad.top() + entry.optical_mid_from_top_pt + f32::from(row) * step_y,
+                scale,
+            );
+            paint.line_segment([pos2(x0, y_mid), pos2(x1, y_mid)], (stroke_w, req.color));
+        }
+    }
+}

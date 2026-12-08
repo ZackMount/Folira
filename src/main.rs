@@ -6,6 +6,7 @@ mod commands;
 mod disk;
 mod engine;
 mod i18n;
+mod logging;
 mod map;
 mod native;
 mod notifications;
@@ -34,6 +35,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let start_hidden = args.any(|arg| arg == "--background");
+    if let Some(home) = std::env::var_os("HOME") {
+        logging::init(std::path::Path::new(&home));
+    }
 
     let mut viewport = ui_kit::macos::window()
         .with_inner_size([1680., 860.])
@@ -50,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
+        dithering: false,
         ..Default::default()
     };
     options.wgpu_options.desired_maximum_frame_latency = Some(2);
@@ -66,10 +71,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         });
     }
-    eframe::run_native(
+    if let Err(e) = eframe::run_native(
         NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, start_hidden)?))),
-    )?;
+        Box::new(move |cc| {
+            app::App::new(cc, start_hidden)
+                .map(|a| Box::new(a) as Box<dyn eframe::App>)
+                .map_err(|err| {
+                    logging::record_error("startup", &err);
+                    Box::<dyn std::error::Error + Send + Sync>::from(err)
+                })
+        }),
+    ) {
+        logging::record_error_detail("fatal", &format!("eframe exited with error: {e}"));
+        return Err(e.into());
+    }
     Ok(())
 }

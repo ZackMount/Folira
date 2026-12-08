@@ -489,3 +489,91 @@ fn list_arrow_hold_accelerates_smoothly_and_resets_on_release_or_reversal() {
     );
     assert_eq!(rev_step, 1);
 }
+
+#[test]
+fn fast_repeat_scroll_locks_viewport_to_selection_row() {
+    let ctx = egui::Context::default();
+    let look = ui_kit::theme::Look::default();
+    ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(false, look.accent));
+    let table = crate::commands::table(
+        crate::i18n::Locale::EN,
+        &crate::commands::defaults(),
+        &crate::commands::ShortcutMap::new(),
+        true,
+    );
+    let key_ev = |key: Key, pressed: bool, repeat: bool| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+
+    let list_id = egui::Id::new("fast-repeat-list");
+    let spring_id = list_id.with("scroll-spring");
+    let glide_id = ui_kit::components::list_selection_glide_id(list_id);
+    let row_h = 28.0_f32;
+    let viewport = 280.0_f32;
+    let max_scroll = 500.0 * row_h - viewport;
+    let mut offset = 0.0_f32;
+    let mut row = 8_usize;
+    let mut saw_smooth_glide = false;
+
+    for step in 0..24_usize {
+        let t = step as f64 * (1.0 / 60.0);
+        let repeat = step > 0;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(t),
+                events: vec![key_ev(Key::ArrowDown, true, repeat)],
+                ..Default::default()
+            },
+            |ctx| {
+                let nav = super::consume_list_key(ctx, &table, crate::app::Panel::Search, true, true);
+                if let Some(super::ListNav::Down(vm)) = nav {
+                    row = (row + vm.step(10, 500)).min(499);
+                }
+                let metrics = crate::panels::ScrollMetrics {
+                    offset,
+                    viewport,
+                    rect: Rect::from_min_size(pos2(0., 0.), vec2(500., viewport)),
+                };
+                crate::panels::chase_row_scroll(ctx, list_id, spring_id, metrics, row, row_h);
+                if let Some(next_off) = crate::panels::step_row_scroll(
+                    ctx,
+                    list_id,
+                    spring_id,
+                    Some(row),
+                    row_h,
+                    viewport,
+                    max_scroll,
+                ) {
+                    offset = next_off;
+                }
+                let max_jump = (f64::from(viewport) * 0.85)
+                    .clamp(f64::from(row_h) * 4., f64::from(row_h) * 14.);
+                let frame = ui_kit::motion::ScalarTrack::glide_list_selection(
+                    ctx,
+                    glide_id,
+                    row as f64 * f64::from(row_h),
+                    max_jump,
+                );
+                let sel_y = frame.y as f32;
+                let target_y = row as f32 * row_h;
+                if step >= 2 && (target_y - sel_y).abs() > 1.0 {
+                    saw_smooth_glide = true;
+                }
+                assert!(
+                    sel_y >= offset - 0.5 && sel_y + row_h <= offset + viewport + 0.5,
+                    "step {step}: gliding selection [{sel_y}..{}] drifted outside viewport [{offset}..{}]",
+                    sel_y + row_h,
+                    offset + viewport
+                );
+            },
+        );
+    }
+    assert!(
+        saw_smooth_glide,
+        "held arrow repeat should glide smoothly instead of teleporting"
+    );
+}

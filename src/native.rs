@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
-use muda::{Menu, MenuEvent, MenuId, MenuItem, Submenu, accelerator::Accelerator};
+use muda::{Menu, MenuEvent, MenuId, MenuItem, Submenu};
 use std::{
     collections::HashMap,
     sync::{
@@ -64,12 +64,20 @@ fn tray_icon() -> Result<tray_icon::Icon> {
     Ok(tray_icon::Icon::from_rgba(rgba, 32, 32)?)
 }
 
-fn menu_accelerator(spec: &Spec) -> Option<Accelerator> {
-    if spec.command.yields_to_text_input() {
-        None
-    } else {
-        spec.binding.map(super::commands::Binding::accelerator)
-    }
+fn build_menu_hints(table: &[Spec]) -> Vec<Vec<Option<macos::menu::MenuKeyHint>>> {
+    Group::ALL
+        .iter()
+        .map(|group| {
+            table
+                .iter()
+                .filter(|spec| spec.group == *group)
+                .map(|spec| {
+                    spec.binding
+                        .map(|b| b.menu_key_hint(spec.command.yields_to_text_input()))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 struct Populated {
@@ -83,7 +91,6 @@ fn populate_groups(
     s: &Strings,
     table: &[Spec],
     tray_ids: &HashMap<MenuId, Command>,
-    suspended: bool,
 ) -> Result<Populated> {
     let mut items = HashMap::new();
     let mut order = Vec::with_capacity(table.len());
@@ -92,12 +99,9 @@ fn populate_groups(
         sub.set_text(group.title(s));
         while sub.remove_at(0).is_some() {}
         for spec in table.iter().filter(|x| x.group == *group) {
-            let accel = if suspended {
-                None
-            } else {
-                menu_accelerator(spec)
-            };
-            let item = MenuItem::new(menu_label(spec), spec.enabled, accel);
+            // Accelerators are applied directly via `macos::menu::sync_menu_shortcuts` so
+            // text-editing shortcuts render right-aligned on open without stealing keys.
+            let item = MenuItem::new(&spec.label, spec.enabled, None);
             sub.append(&item)?;
             ids.insert(item.id().clone(), spec.command);
             items.insert(spec.command, item);
@@ -134,7 +138,7 @@ impl Native {
             tray_ids.insert(item.id().clone(), command);
             tray_items.insert(command, item);
         }
-        let populated = populate_groups(&groups, s, table, &tray_ids, false)?;
+        let populated = populate_groups(&groups, s, table, &tray_ids)?;
         let ids = Arc::new(Mutex::new(populated.ids));
         let tray = TrayIconBuilder::new()
             .with_icon(tray_icon()?)
@@ -185,6 +189,7 @@ impl Native {
             }
         }));
         menu.init_for_nsapp();
+        macos::menu::sync_menu_shortcuts(build_menu_hints(table), false);
         Ok(Self {
             menu,
             groups,
@@ -222,23 +227,17 @@ impl Native {
             }
             for spec in table {
                 if let Some(item) = self.items.get(&spec.command) {
-                    item.set_text(menu_label(spec));
+                    item.set_text(&spec.label);
                     item.set_enabled(spec.enabled);
-                    let accel = if self.suspended {
-                        None
-                    } else {
-                        menu_accelerator(spec)
-                    };
-                    item.set_accelerator(accel)?;
                 }
             }
         } else {
-            let populated =
-                populate_groups(&self.groups, s, table, &self.tray_ids, self.suspended)?;
+            let populated = populate_groups(&self.groups, s, table, &self.tray_ids)?;
             self.items = populated.items;
             self.order = populated.order;
             *self.ids.lock().expect("menu ids") = populated.ids;
         }
+        macos::menu::sync_menu_shortcuts(build_menu_hints(table), self.suspended);
         for spec in table {
             if let Some(tray) = self.tray_items.get(&spec.command) {
                 tray.set_text(&spec.label);
@@ -262,27 +261,18 @@ impl Native {
             return Ok(());
         }
         self.suspended = suspend;
+        macos::menu::sync_menu_shortcuts(build_menu_hints(table), suspend);
         if suspend {
-            for item in self.items.values() {
-                item.set_accelerator(None)?;
-            }
             if let Some(key) = self.registered {
                 self.manager
                     .unregister(key)
                     .context("Suspend global shortcut")?;
             }
-        } else {
-            for spec in table {
-                if let Some(item) = self.items.get(&spec.command) {
-                    item.set_accelerator(menu_accelerator(spec))?;
-                }
-            }
-            if let Some(key) = self.registered
-                && let Err(error) = self.manager.register(key)
-            {
-                self.registered = None;
-                return Err(anyhow::Error::from(error).context("Resume global shortcut"));
-            }
+        } else if let Some(key) = self.registered
+            && let Err(error) = self.manager.register(key)
+        {
+            self.registered = None;
+            return Err(anyhow::Error::from(error).context("Resume global shortcut"));
         }
         Ok(())
     }
@@ -316,7 +306,7 @@ impl Drop for Native {
             && let Some(key) = self.registered
             && let Err(error) = self.manager.unregister(key)
         {
-            eprintln!("UnregisterEventHotKey: {error}");
+            crate::logging::warn("hotkey", &format!("UnregisterEventHotKey failed: {error}"));
         }
         self.menu.remove_for_nsapp();
     }
@@ -352,14 +342,6 @@ fn shortcut(text: &str, table: &[Spec], s: &Strings) -> Result<HotKey> {
     Ok(key)
 }
 
-fn menu_label(spec: &Spec) -> String {
-    if spec.command.file() && spec.binding.is_some() {
-        format!("{}    {}", spec.label, spec.hint(""))
-    } else {
-        spec.label.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -375,5 +357,34 @@ mod tests {
         assert!(parse("Space").is_err());
         assert!(parse("Super+R").is_err());
         assert!(parse("invalid+").is_err());
+    }
+
+    #[test]
+    fn menu_hints_cover_file_view_panels_window_with_safe_display_only_flags() {
+        let table = crate::commands::table(
+            crate::i18n::Locale::EN,
+            &crate::commands::defaults(),
+            &BTreeMap::new(),
+            true,
+        );
+        let hints = super::build_menu_hints(&table);
+        assert_eq!(hints.len(), crate::commands::Group::ALL.len());
+        // Group::File (index 1): every item has a native shortcut and stays display_only so
+        // AppKit renders it right-aligned on open without stealing TextEdit / list keys.
+        assert!(hints[1].iter().all(|h| h.is_some_and(|x| x.display_only)));
+        // Reveal uses standard macOS Return (`\r`) rather than Numpad Enter (`\u{0003}`).
+        assert!(hints[1].iter().flatten().any(|h| h.key == "\r"));
+        // Group::View (index 2): every item has a shortcut; DiskUp (`\u{F700}`) is display_only.
+        assert!(hints[2].iter().all(Option::is_some));
+        assert!(
+            hints[2]
+                .iter()
+                .flatten()
+                .any(|h| h.key == "\u{F700}" && h.display_only)
+        );
+        // Group::Panels (index 3) and Group::Window (index 4): all native shortcuts active.
+        assert_eq!(hints[3].len(), crate::commands::Panel::ALL.len());
+        assert!(hints[3].iter().all(|h| h.is_some_and(|x| !x.display_only)));
+        assert!(hints[4].iter().all(|h| h.is_some_and(|x| !x.display_only)));
     }
 }

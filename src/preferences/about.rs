@@ -15,8 +15,11 @@ use ui_kit::{
 
 fn meta_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
     let p = palette(ui.ctx());
+    let row_h = (ui_kit::text::line_height(ui.ctx(), ui_kit::tokens::TextRole::Body, false).ceil()
+        + 8.)
+        .max(28.);
     ui.horizontal(|ui| {
-        ui.set_min_height(28.);
+        ui.set_min_height(row_h);
         c::colored_label(ui, p.subtext, label);
         ui.with_layout(Layout::right_to_left(Align::Center), right);
     });
@@ -53,8 +56,12 @@ fn release_card(
             }
         });
 
-        ui::notes_card(ui, s, info, None);
-        ui::progress_block(ui, s, update);
+        if let Some(url) = ui::notes_card(ui, s, info, None) {
+            edits.push(Edit::OpenUrl(url));
+        }
+        if ui::progress_block(ui, s, update) {
+            edits.push(Edit::RevealLog);
+        }
 
         if !updating && !failed && !can_install {
             c::wrap_caption(ui, s.update_no_asset, p.subtext);
@@ -163,12 +170,17 @@ fn update_section(
         UpdateStatus::NotPublished => {
             c::colored_label(ui, p.subtext, s.update_not_published);
         }
-        UpdateStatus::Failed { reason, .. } => {
-            c::status_indicator(
+        UpdateStatus::Failed { kind, .. } => {
+            let (clicked, _) = c::banner(
                 ui,
                 Tone::Warning,
-                &format!("{} · {reason}", s.update_failed),
+                kind.message(s),
+                kind.has_log().then_some(s.view_log),
+                false,
             );
+            if clicked {
+                edits.push(Edit::RevealLog);
+            }
         }
         UpdateStatus::Idle
         | UpdateStatus::Checking
@@ -186,7 +198,7 @@ pub(super) fn show(
 ) -> f32 {
     let version = format!("v{CURRENT_VERSION}");
     let icon_tex = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 76.);
-    let card_w = ui.available_width().min(392.);
+    let card_w = ui.available_width().min(440.);
     let start_y = ui.cursor().min.y;
     let mut natural_height = 0_f32;
 
@@ -268,7 +280,9 @@ mod tests {
         let info = ReleaseInfo {
             version: "0.1.2".into(),
             html_url: "https://github.com/ZackMount/Folira/releases/tag/v0.1.2".into(),
-            notes: vec!["In-app release notes and one-click updater".into()],
+            notes: crate::updater::parse_release_notes(
+                "- In-app release notes and one-click updater",
+            ),
             dmg: Some(ReleaseAsset {
                 name: "Folira-0.1.2-arm64.dmg".into(),
                 download_url:
@@ -290,7 +304,7 @@ mod tests {
                 total: 10_048_576,
             },
             UpdateStatus::Failed {
-                reason: "network timeout".into(),
+                kind: crate::updater::UpdateFailureKind::Install,
                 available: Some(info),
             },
         ];
@@ -335,12 +349,9 @@ mod tests {
         let info = ReleaseInfo {
             version: "0.1.2".into(),
             html_url: "https://github.com/ZackMount/Folira/releases/tag/v0.1.2".into(),
-            notes: vec![
-                "更新内容第一条，展示版本核心变化".into(),
-                "更新内容第二条，支持后台校验与自动重启".into(),
-                "更新内容第三条，平滑高度过渡动画".into(),
-                "更新内容第四条，加固跨平台集成测试".into(),
-            ],
+            notes: crate::updater::parse_release_notes(
+                "- 更新内容第一条，展示版本核心变化\n- 更新内容第二条，支持后台校验与自动重启\n- 更新内容第三条，平滑高度过渡动画\n- 更新内容第四条，加固跨平台集成测试",
+            ),
             dmg: Some(ReleaseAsset {
                 name: "Folira-0.1.2-arm64.dmg".into(),
                 download_url:

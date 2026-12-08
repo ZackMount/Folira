@@ -1,15 +1,21 @@
 mod colors;
+mod paint;
+mod schemes;
 
 pub use colors::{
-    ColorPresetFile, ColorScheme, HexColor, SavedColorPreset, ThemeColorSlot, ThemeColors,
-    TreemapCategory, TreemapColors, TreemapPalette,
+    CUSTOM_CATEGORY_DEFAULTS, ColorPresetFile, ColorScheme, CustomTreemapCategory, HexColor,
+    SavedColorPreset, ThemeColorSlot, ThemeColors, TreemapCategory, TreemapColorTable,
+    TreemapColors, TreemapPalette, format_extensions, parse_extensions, preview_extension_tokens,
 };
+pub use paint::{backdrop, gradient_border, rounded_gradient, shadow};
+pub use schemes::{Palette, Tone, ToneStyle, contrast_danger_ink, contrast_ink, mix};
 
 pub const QR_PAPER: Color32 = Color32::WHITE;
 pub const QR_INK: Color32 = Color32::BLACK;
 
-use egui::{Color32, Context, Mesh, Painter, Pos2, Rect, Shape, Vec2};
+use egui::{Color32, Context};
 use serde::{Deserialize, Serialize};
+
 pub const GAP: std::ops::RangeInclusive<f32> = 2.0..=24.;
 pub const MARGIN: std::ops::RangeInclusive<f32> = 2.0..=24.;
 pub const ROUND: std::ops::RangeInclusive<f32> = 0.0..=20.;
@@ -29,6 +35,65 @@ pub const ICON: f32 = 16.;
 pub const BUTTON: f32 = 26.;
 pub const TITLE: f32 = 22.;
 pub const LINE: f32 = 1.;
+pub const ROW: f32 = 26.;
+pub const INDENT: f32 = 15.;
+pub const SWATCH: f32 = 10.;
+pub const COLUMN_MAX: f32 = 1200.;
+pub const COLUMN_MIN: f32 = 72.;
+pub const COLUMNS: [f32; 6] = [210., 234., 92., 92., 140., 82.];
+
+pub struct Space;
+impl Space {
+    pub const XS: f32 = 4.;
+    pub const SM: f32 = 6.;
+    pub const MD: f32 = 10.;
+    pub const LG: f32 = 14.;
+    pub const XL: f32 = 20.;
+}
+
+pub struct Radius;
+impl Radius {
+    pub const WINDOW: f32 = 12.;
+    pub const CONTROL: f32 = 7.;
+    pub const CARD: f32 = 10.;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TilePadding {
+    Flush,
+    Panel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextRole {
+    Heading,
+    Title,
+    Body,
+    Caption,
+    Mono,
+    MonoSmall,
+}
+
+impl TextRole {
+    #[must_use]
+    pub fn font(self, base: f32) -> egui::FontId {
+        use egui::FontId as F;
+        match self {
+            Self::Heading => F::proportional(base + 4.),
+            Self::Title => F::proportional(base + 1.),
+            Self::Body => F::proportional(base),
+            Self::Caption => F::proportional(base - 1.5),
+            Self::Mono => F::monospace(base - 0.5),
+            Self::MonoSmall => F::monospace(base - 2.),
+        }
+    }
+
+    #[must_use]
+    pub fn id(self, ctx: &Context) -> egui::FontId {
+        self.font(look(ctx).text_size)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
@@ -36,6 +101,7 @@ pub enum ThemeMode {
     Dark,
     Light,
 }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
@@ -46,6 +112,7 @@ pub enum Accent {
     Ocean,
     Ember,
 }
+
 impl Accent {
     pub const ALL: [Self; 6] = [
         Self::Monochrome,
@@ -56,277 +123,7 @@ impl Accent {
         Self::Ember,
     ];
 }
-fn rgb(n: u32) -> Color32 {
-    Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Palette {
-    pub dark: bool,
-    pub scrim: Color32,
-    pub accent: [Color32; 2],
-    pub shadow: Color32,
-    pub crust: Color32,
-    pub mantle: Color32,
-    pub base: Color32,
-    pub surface0: Color32,
-    pub surface1: Color32,
-    pub surface2: Color32,
-    pub dim: Color32,
-    pub overlay: Color32,
-    pub subtext: Color32,
-    pub text: Color32,
-    pub on_accent: Color32,
-    pub red: Color32,
-    pub peach: Color32,
-    pub yellow: Color32,
-    pub green: Color32,
-    pub teal: Color32,
-    pub blue: Color32,
-    pub mauve: Color32,
-    pub pink: Color32,
-    pub sapphire: Color32,
-    pub sky: Color32,
-    pub lavender: Color32,
-    pub flamingo: Color32,
-    pub maroon: Color32,
-    pub no_extension: Color32,
-    pub highlight: Color32,
-    pub treemap: TreemapPalette,
-    pub elevated_control: Color32,
-    pub switch_knob: Color32,
-    pub backdrop_top: Color32,
-    pub backdrop_bottom: Color32,
-    pub backdrop_glow: Color32,
-}
-impl Palette {
-    #[must_use]
-    pub fn new(dark: bool, accent: Accent) -> Self {
-        Self::from_scheme(dark, accent, &ColorScheme::default())
-    }
 
-    #[must_use]
-    pub fn from_scheme(dark: bool, accent: Accent, scheme: &ColorScheme) -> Self {
-        let mut p = if accent == Accent::Monochrome {
-            Self::monochrome(dark)
-        } else {
-            Self::catppuccin(dark, accent)
-        };
-        p.apply_theme_overrides(dark, scheme.theme(dark));
-        p.apply_treemap_overrides(&scheme.treemap);
-        p
-    }
-
-    fn monochrome(dark: bool) -> Self {
-        let pair = |a, b| rgb(if dark { a } else { b });
-        let mut p = Self::catppuccin(dark, Accent::Aurora);
-        p.accent = [
-            pair(0x00ff_ffff, 0x0000_0000),
-            pair(0x00b8_b8c2, 0x0040_4048),
-        ];
-        p.crust = pair(0x0000_0000, 0x00e6_e6eb);
-        p.mantle = pair(0x000a_0a0c, 0x00f4_f4f7);
-        p.base = pair(0x0000_0000, 0x00ff_ffff);
-        p.surface0 = pair(0x001c_1c20, 0x00e2_e2e8);
-        p.surface1 = pair(0x002f_2f36, 0x00c6_c6ce);
-        p.surface2 = pair(0x004c_4c56, 0x0090_909a);
-        p.dim = pair(0x007c_7c86, 0x006c_6c76);
-        p.overlay = pair(0x00a4_a4b0, 0x004a_4a54);
-        p.subtext = pair(0x00dc_dce4, 0x0024_242a);
-        p.text = pair(0x00ff_ffff, 0x0000_0000);
-        p.on_accent = pair(0x0000_0000, 0x00ff_ffff);
-        p.highlight = pair(0x00ff_ffff, 0x0000_0000);
-        p.elevated_control = pair(0x0024_242a, 0x00ff_ffff);
-        p.switch_knob = pair(0x00ff_ffff, 0x00ff_ffff);
-        p.backdrop_top = pair(0x0000_0000, 0x00f2_f2f6);
-        p.backdrop_bottom = pair(0x0000_0000, 0x00e4_e4ea);
-        p.backdrop_glow = pair(0x0014_1418, 0x00ff_ffff);
-        p
-    }
-
-    fn catppuccin(dark: bool, accent: Accent) -> Self {
-        let pair = |a, b| rgb(if dark { a } else { b });
-        let default_accent = match accent {
-            Accent::Aurora => [
-                pair(0x0033_ccff, 0x0004_a5e5),
-                pair(0x0000_ff99, 0x0017_9299),
-            ],
-            Accent::Mauve => [
-                pair(0x00cb_a6f7, 0x0088_39ef),
-                pair(0x0089_b4fa, 0x001e_66f5),
-            ],
-            Accent::Sunset => [
-                pair(0x00f5_c2e7, 0x00ea_76cb),
-                pair(0x00fa_b387, 0x00fe_640b),
-            ],
-            Accent::Ocean => [
-                pair(0x0089_b4fa, 0x001e_66f5),
-                pair(0x0094_e2d5, 0x0004_a5e5),
-            ],
-            Accent::Ember => [
-                pair(0x00fa_b387, 0x00fe_640b),
-                pair(0x00f3_8ba8, 0x00d2_0f39),
-            ],
-            Accent::Monochrome => [
-                pair(0x00ff_ffff, 0x0000_0000),
-                pair(0x00b8_b8c2, 0x0040_4048),
-            ],
-        };
-        Self {
-            dark,
-            scrim: if dark {
-                Color32::from_rgba_unmultiplied(8, 8, 14, 130)
-            } else {
-                Color32::from_rgba_unmultiplied(30, 32, 48, 72)
-            },
-            accent: default_accent,
-            shadow: if dark {
-                Color32::from_black_alpha(72)
-            } else {
-                Color32::from_rgba_unmultiplied(45, 50, 72, 22)
-            },
-            crust: pair(0x0011_111b, 0x00dc_e0e8),
-            mantle: pair(0x0018_1825, 0x00e6_e9ef),
-            base: pair(0x001e_1e2e, 0x00ef_f1f5),
-            surface0: pair(0x0031_3244, 0x00cc_d0da),
-            surface1: pair(0x0045_475a, 0x00bc_c0cc),
-            surface2: pair(0x0058_5b70, 0x00ac_b0be),
-            dim: pair(0x006c_7086, 0x008c_8fa1),
-            overlay: pair(0x0093_99b2, 0x006c_6f85),
-            subtext: pair(0x00ba_c2de, 0x005c_5f77),
-            text: pair(0x00cd_d6f4, 0x004c_4f69),
-            on_accent: pair(0x0011_111b, 0x00ef_f1f5),
-            red: pair(0x00f3_8ba8, 0x00d2_0f39),
-            peach: pair(0x00fa_b387, 0x00fe_640b),
-            yellow: pair(0x00f9_e2af, 0x00df_8e1d),
-            green: pair(0x00a6_e3a1, 0x0040_a02b),
-            teal: pair(0x0094_e2d5, 0x0017_9299),
-            blue: pair(0x0089_b4fa, 0x001e_66f5),
-            mauve: pair(0x00cb_a6f7, 0x0088_39ef),
-            sapphire: pair(0x0074_c7ec, 0x0020_9fb5),
-            sky: pair(0x0089_dceb, 0x0004_a5e5),
-            lavender: pair(0x00b4_befe, 0x0072_87fd),
-            flamingo: pair(0x00f2_cdcd, 0x00dd_7878),
-            maroon: pair(0x00eb_a0ac, 0x00e6_4561),
-            no_extension: pair(0x0096_aac6, 0x0059_7998),
-            highlight: pair(0x00ff_c857, 0x00df_8e1d),
-            treemap: TreemapPalette {
-                video: pair(0x0089_b4fa, 0x001e_66f5),
-                audio: pair(0x00f2_cdcd, 0x00dd_7878),
-                image: pair(0x00f5_c2e7, 0x00ea_76cb),
-                archive: pair(0x00fa_b387, 0x00fe_640b),
-                code: pair(0x0094_e2d5, 0x0017_9299),
-                document: pair(0x00a6_e3a1, 0x0040_a02b),
-                disk_image: pair(0x00f9_e2af, 0x00df_8e1d),
-                virtual_disk: pair(0x0074_c7ec, 0x0020_9fb5),
-                ai_model: pair(0x00b4_befe, 0x0072_87fd),
-                app_binary: pair(0x00cb_a6f7, 0x0088_39ef),
-                game_pack: mix(
-                    pair(0x00fa_b387, 0x00fe_640b),
-                    pair(0x00f9_e2af, 0x00df_8e1d),
-                    0.64,
-                ),
-                other: pair(0x0096_aac6, 0x0059_7998),
-            },
-            elevated_control: pair(0x0045_475a, 0x00ff_ffff),
-            switch_knob: pair(0x00ef_f1f5, 0x00ff_ffff),
-            pink: pair(0x00f5_c2e7, 0x00ea_76cb),
-            backdrop_top: pair(0x0014_131f, 0x00df_e4ee),
-            backdrop_bottom: pair(0x000d_0e16, 0x00cf_d6e4),
-            backdrop_glow: pair(0x001b_1a33, 0x00e8_eefc),
-        }
-    }
-
-    fn apply_theme_overrides(&mut self, dark: bool, overrides: &ThemeColors) {
-        if let Some(c) = overrides.accent_primary {
-            self.accent[0] = c.to_color32();
-            self.on_accent = contrast_ink(self.accent[0]);
-        }
-        if let Some(c) = overrides.accent_secondary {
-            self.accent[1] = c.to_color32();
-        }
-        if let Some(c) = overrides.highlight {
-            self.highlight = c.to_color32();
-        }
-        if let Some(c) = overrides.window_bg {
-            let base = c.to_color32();
-            self.base = base;
-            let lift = if dark { Color32::WHITE } else { Color32::BLACK };
-            let sink = if dark { Color32::BLACK } else { Color32::WHITE };
-            self.surface0 = mix(base, lift, if dark { 0.10 } else { 0.12 });
-            self.surface1 = mix(base, lift, if dark { 0.18 } else { 0.20 });
-            self.surface2 = mix(base, lift, if dark { 0.26 } else { 0.28 });
-            self.elevated_control = if dark { self.surface1 } else { Color32::WHITE };
-            self.backdrop_top = mix(base, sink, 0.22);
-            self.backdrop_bottom = mix(base, sink, 0.36);
-            self.backdrop_glow = mix(base, self.accent[0], 0.08);
-        }
-        if let Some(c) = overrides.surface_bg {
-            let mantle = c.to_color32();
-            self.mantle = mantle;
-            let sink = if dark { Color32::BLACK } else { Color32::WHITE };
-            self.crust = mix(mantle, sink, 0.20);
-        }
-        if let Some(c) = overrides.text {
-            let text = c.to_color32();
-            self.text = text;
-            self.subtext = mix(text, self.base, 0.22);
-            self.overlay = mix(text, self.base, 0.44);
-            self.dim = mix(text, self.base, 0.60);
-        }
-    }
-
-    fn apply_treemap_overrides(&mut self, tm: &TreemapColors) {
-        if let Some(c) = tm.video {
-            self.treemap.video = c.to_color32();
-        }
-        if let Some(c) = tm.audio {
-            self.treemap.audio = c.to_color32();
-        }
-        if let Some(c) = tm.image {
-            self.treemap.image = c.to_color32();
-        }
-        if let Some(c) = tm.archive {
-            self.treemap.archive = c.to_color32();
-        }
-        if let Some(c) = tm.code {
-            self.treemap.code = c.to_color32();
-        }
-        if let Some(c) = tm.document {
-            self.treemap.document = c.to_color32();
-        }
-        if let Some(c) = tm.disk_image {
-            self.treemap.disk_image = c.to_color32();
-        }
-        if let Some(c) = tm.virtual_disk {
-            self.treemap.virtual_disk = c.to_color32();
-        }
-        if let Some(c) = tm.ai_model {
-            self.treemap.ai_model = c.to_color32();
-        }
-        if let Some(c) = tm.app_binary {
-            self.treemap.app_binary = c.to_color32();
-        }
-        if let Some(c) = tm.game_pack {
-            self.treemap.game_pack = c.to_color32();
-        }
-        if let Some(c) = tm.other {
-            self.treemap.other = c.to_color32();
-            self.no_extension = c.to_color32();
-        }
-    }
-
-    #[must_use]
-    pub const fn theme_slot(self, slot: ThemeColorSlot) -> Color32 {
-        match slot {
-            ThemeColorSlot::AccentPrimary => self.accent[0],
-            ThemeColorSlot::AccentSecondary => self.accent[1],
-            ThemeColorSlot::Highlight => self.highlight,
-            ThemeColorSlot::WindowBg => self.base,
-            ThemeColorSlot::SurfaceBg => self.mantle,
-            ThemeColorSlot::Text => self.text,
-        }
-    }
-}
 const fn default_enter_scale() -> f32 {
     0.95
 }
@@ -348,6 +145,7 @@ pub struct Look {
     pub reduce_motion: bool,
     pub system_font: bool,
 }
+
 impl Default for Look {
     fn default() -> Self {
         Self {
@@ -367,6 +165,29 @@ impl Default for Look {
         }
     }
 }
+
+impl Look {
+    #[must_use]
+    pub fn row_height(self) -> f32 {
+        (self.text_size * 1.35 + 6.).ceil().max(ROW)
+    }
+
+    #[must_use]
+    pub fn header_height(self) -> f32 {
+        (self.text_size * 1.35 + 9.).ceil().max(HEADER)
+    }
+
+    #[must_use]
+    pub fn bar_height(self) -> f32 {
+        (self.text_size * 1.35 + 16.).ceil().max(BAR)
+    }
+
+    #[must_use]
+    pub fn status_height(self) -> f32 {
+        ((self.text_size - 1.5) * 1.35 + 7.).ceil().max(STATUS)
+    }
+}
+
 /// # Panics
 /// Call after installing the theme in this context.
 #[must_use]
@@ -374,6 +195,80 @@ pub fn look(ctx: &Context) -> Look {
     ctx.data(|d| d.get_temp(egui::Id::new("look")))
         .expect("theme installed before drawing")
 }
+
+#[must_use]
+pub fn row_height(ctx: &Context) -> f32 {
+    look(ctx).row_height()
+}
+
+#[must_use]
+pub fn header_height(ctx: &Context) -> f32 {
+    look(ctx).header_height()
+}
+
+#[must_use]
+pub fn bar_height(ctx: &Context) -> f32 {
+    look(ctx).bar_height()
+}
+
+#[must_use]
+pub fn status_height(ctx: &Context) -> f32 {
+    look(ctx).status_height()
+}
+
+#[derive(Clone)]
+struct CachedTreemapTable {
+    palette: TreemapPalette,
+    rules: TreemapColors,
+    table: std::sync::Arc<TreemapColorTable>,
+}
+
+/// Synchronize the precompiled Treemap extension lookup table in `ctx` only when the resolved
+/// palette or extension rules actually change, preserving `Arc::ptr_eq` across steady frames.
+pub fn sync_treemap_colors(ctx: &Context, palette: TreemapPalette, rules: &TreemapColors) {
+    let key = egui::Id::new("treemap-color-table");
+    let unchanged = ctx.data(|d| {
+        d.get_temp::<CachedTreemapTable>(key)
+            .is_some_and(|hit| hit.palette == palette && hit.rules == *rules)
+    });
+    if unchanged {
+        return;
+    }
+    let table = std::sync::Arc::new(TreemapColorTable::from_palette(palette, rules));
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            key,
+            CachedTreemapTable {
+                palette,
+                rules: rules.clone(),
+                table,
+            },
+        );
+    });
+}
+
+#[must_use]
+pub fn treemap_color_table(ctx: &Context) -> std::sync::Arc<TreemapColorTable> {
+    let key = egui::Id::new("treemap-color-table");
+    if let Some(hit) = ctx.data(|d| d.get_temp::<CachedTreemapTable>(key)) {
+        return hit.table;
+    }
+    let pal = palette(ctx).treemap;
+    let rules = TreemapColors::default();
+    let table = std::sync::Arc::new(TreemapColorTable::from_palette(pal, &rules));
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            key,
+            CachedTreemapTable {
+                palette: pal,
+                rules,
+                table: table.clone(),
+            },
+        );
+    });
+    table
+}
+
 /// # Panics
 /// Call after installing the theme in this context.
 #[must_use]
@@ -381,6 +276,7 @@ pub fn palette(ctx: &Context) -> Palette {
     ctx.data(|d| d.get_temp(egui::Id::new("palette")))
         .expect("theme installed before drawing")
 }
+
 pub fn apply(ctx: &Context, l: Look, p: Palette) {
     crate::macos::set_window_motion(l);
     ctx.data_mut(|d| {
@@ -447,315 +343,31 @@ pub fn apply(ctx: &Context, l: Look, p: Palette) {
             }
             .font(l.text_size);
         }
-        s.spacing.scroll = egui::style::ScrollStyle::floating();
+        s.spacing.scroll = egui::style::ScrollStyle {
+            floating: true,
+            bar_width: 8.5,
+            handle_min_length: 24.0,
+            bar_inner_margin: 3.0,
+            bar_outer_margin: 2.0,
+            floating_width: 4.5,
+            floating_allocated_width: 0.0,
+            foreground_color: true,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.0,
+            interact_background_opacity: 0.22,
+            dormant_handle_opacity: 0.0,
+            active_handle_opacity: 0.48,
+            interact_handle_opacity: 0.80,
+        };
         s.spacing.item_spacing = egui::vec2(8., Space::SM);
         s.spacing.button_padding = egui::vec2(9., 5.);
-        s.animation_time = 0.;
     });
 }
-pub fn backdrop(ui: &egui::Ui) {
-    let p = palette(ui.ctx());
-    let r = ui.max_rect();
-    if !r.is_positive() {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    let shade = |pos: Pos2| {
-        let uv = (pos - r.min) / r.size();
-        let glow = (-3. * uv.length_sq()).exp();
-        mix(
-            mix(p.backdrop_top, p.backdrop_bottom, uv.y),
-            p.backdrop_glow,
-            glow * 0.72,
-        )
-    };
-    mesh.colored_vertex(r.center(), shade(r.center()));
-    let points = outline(r, Radius::WINDOW);
-    let count = points.len() as u32;
-    for ring in 1..=8 {
-        let start = 1 + (ring - 1) * count;
-        for (i, point) in points.iter().enumerate() {
-            let pos = r.center() + (*point - r.center()) * (ring as f32 / 8.);
-            mesh.colored_vertex(pos, shade(pos));
-            let first = start + i as u32;
-            let next = start + (i as u32 + 1) % count;
-            if ring == 1 {
-                mesh.add_triangle(0, first, next);
-            } else {
-                mesh.add_triangle(first - count, first, next);
-                mesh.add_triangle(first - count, next, next - count);
-            }
-        }
-    }
-    ui.painter().add(mesh);
-}
-pub fn shadow(painter: &Painter, r: Rect) {
-    let l = look(painter.ctx());
-    painter.add(
-        egui::epaint::Shadow {
-            offset: [0, 2],
-            blur: 9,
-            spread: 0,
-            color: palette(painter.ctx()).shadow,
-        }
-        .as_shape(r, l.rounding),
-    );
-}
 
-#[must_use]
-pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-    Color32::from_rgba_premultiplied(
-        channel(a.r(), b.r()),
-        channel(a.g(), b.g()),
-        channel(a.b(), b.b()),
-        channel(a.a(), b.a()),
-    )
-}
-
-/// Points around a rounded rectangle, clockwise from the top left corner's start. Every call returns the same number
-/// of points in the same order, so two outlines can be joined into a band.
-fn outline(rect: Rect, radius: f32) -> Vec<Pos2> {
-    const STEPS: usize = 8;
-    let radius = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
-    let corners = [
-        (rect.left_top() + Vec2::splat(radius), std::f32::consts::PI),
-        (
-            rect.right_top() + Vec2::new(-radius, radius),
-            1.5 * std::f32::consts::PI,
-        ),
-        (rect.right_bottom() - Vec2::splat(radius), 0.0),
-        (
-            rect.left_bottom() + Vec2::new(radius, -radius),
-            0.5 * std::f32::consts::PI,
-        ),
-    ];
-    let mut points = Vec::with_capacity(4 * (STEPS + 1));
-    for (center, start) in corners {
-        for step in 0..=STEPS {
-            let angle = start + step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
-            points.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
-        }
-    }
-    points
-}
-
-/// A border inside the edge of `rect` whose colour runs from `colors[0]` to `colors[1]` along `angle`, like a CSS
-/// linear gradient. Its edges fade over one pixel.
-pub fn gradient_border(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    width: f32,
-    colors: [Color32; 2],
-    angle: f32,
-) {
-    if rect.width().min(rect.height()) <= 2.0 * (width + 1.0) {
-        return;
-    }
-    let feather = 1.0 / painter.ctx().pixels_per_point();
-    let direction = Vec2::new(angle.cos(), angle.sin());
-    let extent = rect.width() * direction.x.abs() + rect.height() * direction.y.abs();
-    let color = |point: Pos2| {
-        let along = (point - rect.center()).dot(direction) / extent.max(1.0) + 0.5;
-        mix(colors[0], colors[1], along)
-    };
-    // From outside in: transparent, solid, solid, transparent.
-    let insets = [0.0, feather.min(width * 0.5), width, width + feather];
-    let mut mesh = Mesh::default();
-    let loops: Vec<Vec<Pos2>> = insets
-        .iter()
-        .map(|inset| outline(rect.shrink(*inset), radius - inset))
-        .collect();
-    let count = loops[0].len() as u32;
-    for (index, points) in loops.iter().enumerate() {
-        let solid = index == 1 || index == 2;
-        for point in points {
-            let color = color(*point);
-            mesh.colored_vertex(*point, if solid { color } else { Color32::TRANSPARENT });
-        }
-    }
-    for band in 0..3 {
-        for point in 0..count {
-            let next = (point + 1) % count;
-            let (a, b) = (band * count + point, band * count + next);
-            let (c, d) = ((band + 1) * count + point, (band + 1) * count + next);
-            mesh.add_triangle(a, b, c);
-            mesh.add_triangle(b, d, c);
-        }
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-pub const ROW: f32 = 26.;
-pub const INDENT: f32 = 15.;
-pub const SWATCH: f32 = 10.;
-pub const COLUMN_MAX: f32 = 1200.;
-pub const COLUMN_MIN: f32 = 72.;
-pub const COLUMNS: [f32; 6] = [210., 234., 92., 92., 140., 82.];
-pub struct Space;
-impl Space {
-    pub const XS: f32 = 4.;
-    pub const SM: f32 = 6.;
-    pub const MD: f32 = 10.;
-    pub const LG: f32 = 14.;
-    pub const XL: f32 = 20.;
-}
-pub struct Radius;
-impl Radius {
-    pub const WINDOW: f32 = 12.;
-    pub const CONTROL: f32 = 7.;
-    pub const CARD: f32 = 10.;
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TilePadding {
-    Flush,
-    Panel,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TextRole {
-    Heading,
-    Title,
-    Body,
-    Caption,
-    Mono,
-    MonoSmall,
-}
-impl TextRole {
-    #[must_use]
-    pub fn font(self, base: f32) -> egui::FontId {
-        use egui::FontId as F;
-        match self {
-            Self::Heading => F::proportional(base + 4.),
-            Self::Title => F::proportional(base + 1.),
-            Self::Body => F::proportional(base),
-            Self::Caption => F::proportional(base - 1.5),
-            Self::Mono => F::monospace(base - 0.5),
-            Self::MonoSmall => F::monospace(base - 2.),
-        }
-    }
-    #[must_use]
-    pub fn id(self, ctx: &Context) -> egui::FontId {
-        self.font(look(ctx).text_size)
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tone {
-    Neutral,
-    Accent,
-    Info,
-    Success,
-    Warning,
-    Danger,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct ToneStyle {
-    pub bg: Color32,
-    pub border: Color32,
-    pub fg: Color32,
-}
-impl Palette {
-    #[must_use]
-    pub fn extension_ring(self) -> [Color32; 12] {
-        [
-            self.blue,
-            self.peach,
-            self.teal,
-            self.mauve,
-            self.green,
-            self.pink,
-            self.sapphire,
-            self.yellow,
-            self.lavender,
-            self.maroon,
-            self.sky,
-            self.flamingo,
-        ]
-    }
-    #[must_use]
-    pub fn cushion(self, category: Color32, muted: bool) -> [Color32; 4] {
-        let fill = mix(
-            self.base,
-            category,
-            if muted {
-                0.14
-            } else if self.dark {
-                0.80
-            } else {
-                0.86
-            },
-        );
-        let top_lit = if self.dark { 0.20 } else { 0.24 };
-        let bot_shade = if self.dark { 0.34 } else { 0.26 };
-        [
-            mix(fill, Color32::WHITE, top_lit),
-            fill,
-            mix(fill, Color32::BLACK, bot_shade),
-            fill,
-        ]
-    }
-    #[must_use]
-    pub fn gutter(self) -> Color32 {
-        if self.dark {
-            self.crust
-        } else {
-            mix(self.mantle, self.surface2, 0.40)
-        }
-    }
-    #[must_use]
-    pub fn tone(self, t: Tone) -> ToneStyle {
-        let raw = match t {
-            Tone::Neutral => self.subtext,
-            Tone::Accent => self.accent[0],
-            Tone::Info => self.blue,
-            Tone::Success => self.green,
-            Tone::Warning => self.yellow,
-            Tone::Danger => self.red,
-        };
-        let bg = mix(self.base, raw, if self.dark { 0.16 } else { 0.12 });
-        let fg = if self.dark || t == Tone::Neutral {
-            raw
-        } else {
-            mix(raw, rgb(0x0011_111b), 0.48)
-        };
-        ToneStyle {
-            bg,
-            border: mix(self.surface1, raw, 0.36),
-            fg,
-        }
-    }
-}
-pub fn rounded_gradient(painter: &Painter, r: Rect, radius: f32, colors: [Color32; 2]) {
-    if !r.is_positive() {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    let points = outline(r, radius);
-    let n = points.len() as u32;
-    mesh.colored_vertex(r.center(), mix(colors[0], colors[1], 0.5));
-    for (i, point) in points.into_iter().enumerate() {
-        mesh.colored_vertex(
-            point,
-            mix(colors[0], colors[1], (point.x - r.left()) / r.width()),
-        );
-        mesh.add_triangle(0, i as u32 + 1, (i as u32 + 1) % n + 1);
-    }
-    painter.add(mesh);
-}
-#[must_use]
-pub fn contrast_ink(fill: Color32) -> Color32 {
-    let linear = egui::Rgba::from(fill);
-    let luminance = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
-    if luminance > 0.179 {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn both_palettes_define_five_distinct_gradients() {
         assert_eq!(Look::default().mode, ThemeMode::System);
@@ -770,6 +382,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn contrast_and_visuals() {
         let ctx = Context::default();
@@ -827,5 +440,58 @@ mod tests {
         assert_eq!(p.highlight, Color32::from_rgb(0x2E, 0xC4, 0xB6));
         assert_eq!(p.treemap.video, Color32::from_rgb(0xE6, 0x39, 0x46));
         assert_eq!(p.no_extension, Color32::from_rgb(0x45, 0x7B, 0x9D));
+    }
+
+    #[test]
+    fn built_in_treemap_extensions_are_rich_valid_and_disjoint() {
+        let mut seen = std::collections::HashMap::new();
+        let mut total = 0usize;
+        for cat in TreemapCategory::ALL {
+            for &ext in cat.default_extensions() {
+                assert!(!ext.is_empty() && !ext.starts_with('.'), "bad ext: {ext}");
+                assert_eq!(ext, ext.to_ascii_lowercase(), "non-lowercase ext: {ext}");
+                let prev = seen.insert(ext, cat);
+                assert!(
+                    prev.is_none(),
+                    "duplicate built-in extension `{ext}` in both {prev:?} and {cat:?}"
+                );
+                total += 1;
+            }
+        }
+        assert!(total >= 300, "expected rich extension set, got {total}");
+    }
+
+    #[test]
+    fn custom_treemap_categories_and_extensions_respect_priority_and_round_trip() {
+        let mut scheme = ColorScheme::default();
+        scheme
+            .treemap
+            .category_extensions
+            .insert(TreemapCategory::Video, ".mp4 .customvid # comment".into());
+        scheme
+            .treemap
+            .custom_categories
+            .push(CustomTreemapCategory {
+                name: "3D".into(),
+                color: HexColor(0x12, 0x34, 0x56),
+                extensions: "blend, .mp4; // override built-in\n.fbx".into(),
+            });
+
+        let json = serde_json::to_string(&scheme).expect("serialize");
+        let decoded: ColorScheme = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, scheme);
+
+        let pal = Palette::from_scheme(true, Accent::Aurora, &decoded);
+        let table = TreemapColorTable::from_palette(pal.treemap, &decoded.treemap);
+        // Custom category wins over built-in Video even for `.mp4`.
+        assert_eq!(table.color_for(b"mp4"), Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(
+            table.color_for(b"blend"),
+            Color32::from_rgb(0x12, 0x34, 0x56)
+        );
+        // Edited built-in category picks up added extension.
+        assert_eq!(table.color_for(b"customvid"), pal.treemap.video);
+        // Strip includes all 12 built-ins + 1 custom category.
+        assert_eq!(table.strip_colors().len(), 13);
     }
 }

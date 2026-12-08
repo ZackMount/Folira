@@ -415,6 +415,7 @@ impl VolumeIndex {
             let before = self.metadata(x);
             let i = x.i();
             let dup = self.flags(x) & F::IS_HARDLINK_DUP;
+            let trashed = self.flags(x) & F::TRASHED;
             let bytes = if dup.is_empty() && !m.flags.contains(F::IS_DATALESS) {
                 m.allocated
             } else {
@@ -433,7 +434,7 @@ impl VolumeIndex {
             modified |= self.modified(x) != m.modified;
             self.c.modified.set(x, m.modified.cast_unsigned());
             self.c.created.set(x, m.created.cast_unsigned());
-            self.c.flags[i] = ((m.flags - F::IS_HARDLINK_DUP) | dup).bits();
+            self.c.flags[i] = ((m.flags - F::IS_HARDLINK_DUP) | dup | trashed).bits();
             if multi {
                 self.c.flags[i] |= F::MULTILINK.bits();
             }

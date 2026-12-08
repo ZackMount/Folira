@@ -27,7 +27,8 @@ fn until_step(engine: &Engine, step: &str, done: impl Fn(&Catalog) -> bool) -> R
             .notices
             .recv_timeout(left.min(Duration::from_millis(30)))
         {
-            Ok(Notice::Failed(_, e) | Notice::Error(e)) => bail!("{e}"),
+            Ok(Notice::Failed(_, e)) => bail!("{}", e.detail),
+            Ok(Notice::Error(e)) => bail!("{e}"),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => bail!("worker stopped"),
             Ok(Notice::Loaded(..) | Notice::Mounts(_))
             | Err(crossbeam_channel::RecvTimeoutError::Timeout) => (),
@@ -269,9 +270,10 @@ fn rendered(
         catalog,
         strings: &EN,
         table: &[],
-        fda: true,
+        access: crate::panels::AccessState::FullDisk,
         focus: crate::app::navigation::PanelFocus::default(),
-        drag_behavior: crate::preferences::DragBehavior::default(),
+        drag: crate::preferences::DragConfig::default(),
+        can_paste_files: false,
     };
     let output = ctx.run(
         egui::RawInput {
@@ -466,6 +468,8 @@ fn scanning_shows_progress_instead_of_empty_volume_or_no_files() {
                 device: 1,
                 total: 1000,
                 available: 500,
+                fs_type: "apfs".into(),
+                read_only: false,
             },
             progress: Some(progress),
             failure: None,
@@ -517,6 +521,8 @@ fn mounts_diff_ignores_tiny_free_space_jitter_but_detects_real_changes() {
         total: 500_000_000_000,
         available: 200_000_000_000,
         device: 1,
+        fs_type: "apfs".into(),
+        read_only: false,
     }];
     let mut jitter = base.clone();
     jitter[0].available -= 4 * 1024 * 1024;
@@ -532,6 +538,8 @@ fn mounts_diff_ignores_tiny_free_space_jitter_but_detects_real_changes() {
         total: 64_000_000_000,
         available: 32_000_000_000,
         device: 2,
+        fs_type: "exfat".into(),
+        read_only: false,
     });
     assert!(super::mounts_changed(&base, &added));
 }
@@ -687,9 +695,10 @@ impl TreemapMenuFixture {
             catalog,
             strings: &crate::i18n::EN,
             table: &self.table,
-            fda: true,
+            access: crate::panels::AccessState::FullDisk,
             focus: crate::app::navigation::PanelFocus::default(),
-            drag_behavior: crate::preferences::DragBehavior::default(),
+            drag: crate::preferences::DragConfig::default(),
+            can_paste_files: false,
         };
         let _ = self.ctx.run(
             egui::RawInput {

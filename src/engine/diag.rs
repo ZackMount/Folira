@@ -51,7 +51,7 @@ impl Log {
             .spawn(move || {
                 let result = (|| -> io::Result<()> {
                     fs::create_dir_all(&directory)?;
-                    let path = directory.join("folira.log");
+                    let path = directory.join("folira-diag.jsonl");
                     let mut file = open(&path)?;
                     let mut size = file.metadata()?.len();
                     for mut entry in rx {
@@ -73,7 +73,7 @@ impl Log {
                             ));
                         }
                         if size + bytes.len() as u64 > LIMIT {
-                            fs::rename(&path, directory.join("folira.log.1"))?;
+                            fs::rename(&path, directory.join("folira-diag.jsonl.1"))?;
                             file = open(&path)?;
                             size = 0;
                         }

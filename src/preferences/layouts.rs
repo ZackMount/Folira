@@ -139,8 +139,12 @@ impl LayoutManager {
         let s = state.locale.strings();
         let name = workspace_name(&state.tiles, i, s);
         let active = state.tiles.current() == i;
+        let row_h = (ui_kit::text::line_height(ui.ctx(), ui_kit::tokens::TextRole::Body, false)
+            .ceil()
+            + 12.)
+            .max(34.);
         ui.horizontal(|ui| {
-            ui.set_min_height(34.);
+            ui.set_min_height(row_h);
             ui.spacing_mut().item_spacing.x = Space::SM;
             let mut checked = self.selected.contains(&i);
             if nav.checkbox_slot(ui, &mut checked, "") {
@@ -245,7 +249,17 @@ impl LayoutManager {
             // Use `horizontal_top` so the left text block starts flush with the card's top padding
             // (avoiding `horizontal`'s 0-height center offset), then vertically center the right CTA.
             ui.horizontal_top(|ui| {
-                let text_w = (ui.available_width() - 136.).max(160.);
+                let btn_w = (ui_kit::text::measure_line(
+                    ui.ctx(),
+                    s.reset,
+                    ui_kit::tokens::TextRole::Body,
+                    false,
+                )
+                .width_pt
+                .ceil()
+                    + 28.)
+                    .max(110.);
+                let text_w = (ui.available_width() - btn_w - Space::MD).max(120.);
                 let left = ui.allocate_ui_with_layout(
                     egui::vec2(text_w, 0.),
                     Layout::top_down(Align::Min),

@@ -1,0 +1,223 @@
+mod scoped;
+
+use super::{
+    GUIDE_MAX_HEIGHT, GuideAction, GuideContext, GuideReason, PermissionGuideState, PermissionTab,
+};
+use crate::{commands::Command, i18n::Strings, preferences::permissions::PermissionSettings};
+use egui::{Align, Id, Layout, Rect, Ui, pos2, vec2};
+use ui_kit::{
+    components::{self as c, PageAxis},
+    theme::{Space, Tone, palette},
+};
+
+pub(super) fn body(
+    ui: &mut Ui,
+    gctx: &GuideContext<'_>,
+    perms: &mut PermissionSettings,
+    guide: &mut PermissionGuideState,
+) -> (Vec<GuideAction>, f32) {
+    let mut actions = Vec::new();
+    let l = ui_kit::theme::look(ui.ctx());
+    let p = palette(ui.ctx());
+    let card_rect = ui.available_rect_before_wrap();
+    ui_kit::theme::shadow(ui.painter(), card_rect);
+    ui.painter().rect(
+        card_rect,
+        l.rounding,
+        p.base,
+        (1_f32, p.surface0),
+        egui::StrokeKind::Inside,
+    );
+    let inner_rect = card_rect.shrink(Space::LG);
+    let mut inner = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("permission-guide-card")
+            .max_rect(inner_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    inner.set_clip_rect(card_rect.shrink(1.));
+    let w = inner_rect.width().max(240.);
+    inner.set_width(w);
+    inner.set_max_width(w);
+    inner.spacing_mut().item_spacing.y = Space::MD;
+
+    if gctx.granted {
+        let top = inner.cursor().top();
+        granted_view(&mut inner, gctx.s, &mut actions);
+        let natural_h = (inner.min_rect().max.y - top).max(0.);
+        return (actions, natural_h);
+    }
+
+    let top = inner.cursor().top();
+    inner.add_enabled_ui(!guide.is_busy(), |ui| {
+        let mut tab = guide.tab;
+        c::segmented(
+            ui,
+            &mut tab,
+            &[
+                (PermissionTab::FullDisk, gctx.s.perm_mode_full),
+                (PermissionTab::Scoped, gctx.s.perm_mode_scoped),
+            ],
+        );
+        if tab != guide.tab {
+            guide.tab = tab;
+        }
+    });
+    let header_h = (inner.cursor().top() - top).max(0.);
+
+    let stage_rect = Rect::from_min_max(
+        pos2(inner_rect.left(), inner.cursor().top()),
+        inner_rect.max,
+    );
+    let page_index = match guide.tab {
+        PermissionTab::FullDisk => 0,
+        PermissionTab::Scoped => 1,
+    };
+    let page_natural_h = c::animated_page_switch(
+        &mut inner,
+        Id::new("permission-guide-stage"),
+        page_index,
+        PageAxis::Horizontal,
+        stage_rect,
+        |ui| {
+            ui.set_width(w);
+            ui.set_max_width(w);
+            ui.spacing_mut().item_spacing.y = Space::MD;
+            match guide.tab {
+                PermissionTab::FullDisk => fda_tab_body(ui, gctx, guide, &mut actions),
+                PermissionTab::Scoped => {
+                    scoped::scoped_tab_body(ui, gctx.s, gctx.home, perms, guide, &mut actions)
+                }
+            }
+        },
+    );
+
+    (actions, header_h + page_natural_h)
+}
+
+fn granted_view(ui: &mut Ui, s: &Strings, actions: &mut Vec<GuideAction>) {
+    let p = palette(ui.ctx());
+    c::surface(ui, c::SurfaceKind::Tinted(Tone::Success), Space::LG, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = Space::SM;
+        let row_h = ui_kit::text::line_height(ui.ctx(), ui_kit::tokens::TextRole::Body, true)
+            .ceil()
+            .max(20.);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                c::glyph(ui, c::Icon::Check, p.tone(Tone::Success).fg);
+                c::strong(ui, s.fda_granted_notice);
+            },
+        );
+        c::wrap_label(ui, s.fda_granted_body, p.text);
+    });
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if c::button(ui, s.done, c::ButtonSpec::variant(c::Variant::Primary)).clicked() {
+                actions.push(GuideAction::Close);
+            }
+            if c::secondary(ui, s.recheck_access).clicked() {
+                actions.push(GuideAction::Run(Command::Probe));
+            }
+        });
+    });
+}
+
+fn fda_tab_body(
+    ui: &mut Ui,
+    gctx: &GuideContext<'_>,
+    guide: &mut PermissionGuideState,
+    actions: &mut Vec<GuideAction>,
+) -> f32 {
+    let s = gctx.s;
+    let p = palette(ui.ctx());
+    let icon_tex = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 48.)
+        .or_else(|| {
+            gctx.bundle
+                .and_then(|path| c::file_icon_texture(ui.ctx(), path, 48.))
+        });
+
+    let footer_h = 34.;
+    let max_body_h = (ui.available_height() - footer_h - Space::SM).max(160.);
+    let mut content_h = 0_f32;
+    let vis = if guide.measured_body_height > GUIDE_MAX_HEIGHT - 110. {
+        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+    } else {
+        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("perm-fda-scroll")
+        .max_height(max_body_h)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(vis)
+        .show(ui, |ui| {
+            let start_y = ui.cursor().top();
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = Space::MD;
+            match guide.reason {
+                GuideReason::UpdatedReauth => {
+                    c::status_callout(
+                        ui,
+                        Tone::Warning,
+                        c::Icon::Refresh,
+                        s.perm_updated_title,
+                        s.perm_updated_body,
+                    );
+                }
+                GuideReason::FdaRevoked => {
+                    c::status_callout(
+                        ui,
+                        Tone::Warning,
+                        c::Icon::AlertTriangle,
+                        s.perm_revoked_title,
+                        s.perm_revoked_body,
+                    );
+                }
+                GuideReason::Normal | GuideReason::FirstLaunch => {}
+            }
+            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = Space::SM;
+                ui.horizontal(|ui| {
+                    c::badge(ui, s.fda_step1_title, Tone::Info);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if c::button(
+                            ui,
+                            s.settings,
+                            c::ButtonSpec {
+                                size: c::Size::Sm,
+                                ..c::ButtonSpec::variant(c::Variant::Primary)
+                            },
+                        )
+                        .clicked()
+                        {
+                            actions.push(GuideAction::Run(Command::Privacy));
+                        }
+                    });
+                });
+                c::wrap_label(ui, s.fda_step1_desc, p.text);
+            });
+            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = Space::SM;
+                c::badge(ui, s.fda_step2_title, Tone::Info);
+                c::wrap_label(ui, s.fda_step2_desc, p.text);
+                let drag = c::drag_app_card(ui, icon_tex.as_ref(), gctx.app_name, s.fda_drag_hint);
+                if drag.drag_started() {
+                    actions.push(GuideAction::DragApp);
+                }
+            });
+            content_h = (ui.min_rect().max.y - start_y).max(0.);
+        });
+
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if c::secondary(ui, s.recheck_access).clicked() {
+                actions.push(GuideAction::Run(Command::Probe));
+            }
+        });
+    });
+    content_h + Space::MD + footer_h
+}

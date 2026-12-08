@@ -1,0 +1,281 @@
+//! Non-blocking native macOS open/save dialog orchestration.
+//!
+//! Dispatches `NSOpenPanel` / `NSSavePanel` sheets asynchronously via `ui_kit::macos::panel`
+//! and drains completed paths back into `App` during `App::background`, completely avoiding
+//! synchronous `runModal` event-loop nesting inside `winit::EventHandler::handle_event`.
+
+use super::{App, Context, Panel};
+use crate::notifications::Message;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use fs_events::Format;
+use std::path::PathBuf;
+use ui_kit::{macos::panel, theme, tiles::LayoutBundle};
+
+pub(super) enum DialogResult {
+    ExclusionFolder(PathBuf),
+    ColorExport(PathBuf),
+    ColorImport(PathBuf),
+    LayoutExport {
+        indices: Vec<usize>,
+        path: PathBuf,
+    },
+    LayoutImport {
+        replace: bool,
+        path: PathBuf,
+    },
+    ShareFolder(PathBuf),
+    EventsExport {
+        format: Format,
+        path: PathBuf,
+    },
+    PasteDone {
+        moved: bool,
+        result: std::io::Result<Vec<PathBuf>>,
+    },
+}
+
+pub(super) struct DialogQueue {
+    tx: Sender<DialogResult>,
+    rx: Receiver<DialogResult>,
+}
+
+impl Default for DialogQueue {
+    fn default() -> Self {
+        let (tx, rx) = unbounded();
+        Self { tx, rx }
+    }
+}
+
+impl App {
+    pub(super) fn pick_exclusion_folder(&self, ctx: &Context) {
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        let _ = panel::pick_directory("", move |chosen| {
+            if let Some(dir) = chosen {
+                let _ = tx.send(DialogResult::ExclusionFolder(dir));
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn export_colors_dialog(&self, ctx: &Context) {
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        let _ = panel::save_file("", "Folira-Colors.json", &["json"], move |chosen| {
+            if let Some(path) = chosen {
+                let _ = tx.send(DialogResult::ColorExport(path));
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn import_colors_dialog(&self, ctx: &Context) {
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        let _ = panel::pick_file("", &["json"], move |chosen| {
+            if let Some(path) = chosen {
+                let _ = tx.send(DialogResult::ColorImport(path));
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn export_layouts_dialog(&self, ctx: &Context, indices: Vec<usize>) {
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        let _ = panel::save_file("", "Folira-Layouts.json", &["json"], move |chosen| {
+            if let Some(path) = chosen {
+                let _ = tx.send(DialogResult::LayoutExport { indices, path });
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn import_layouts_dialog(&self, ctx: &Context, replace: bool) {
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        let _ = panel::pick_file("", &["json"], move |chosen| {
+            if let Some(path) = chosen {
+                let _ = tx.send(DialogResult::LayoutImport { replace, path });
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn pick_share_folder_dialog(&self, ctx: &Context) {
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        let _ = panel::pick_directory("", move |chosen| {
+            if let Some(path) = chosen {
+                let _ = tx.send(DialogResult::ShareFolder(path));
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn export_events_dialog(&self, ctx: &Context, format: Format) {
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        let ext = format.extension();
+        let default_name = format!("Folira-events.{ext}");
+        let _ = panel::save_file("", &default_name, &[ext], move |chosen| {
+            if let Some(path) = chosen {
+                let _ = tx.send(DialogResult::EventsExport { format, path });
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn start_paste_files(&self, ctx: &Context) -> anyhow::Result<()> {
+        let s = self.state.locale.strings();
+        let dest_dir = self.files.paste_destination(s)?;
+        let clip = fs_macos::actions::read_files_from_pasteboard();
+        anyhow::ensure!(!clip.paths.is_empty(), "{}", s.clipboard_empty);
+        let tx = self.dialogs.tx.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("folira-paste".into())
+            .spawn(move || {
+                let result =
+                    fs_macos::actions::paste_files_into_dir(&clip.paths, &dest_dir, clip.is_cut);
+                let _ = tx.send(DialogResult::PasteDone {
+                    moved: clip.is_cut,
+                    result,
+                });
+                repaint.request_repaint();
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn poll_dialogs(&mut self, ctx: &Context) {
+        let results: Vec<DialogResult> = self.dialogs.rx.try_iter().collect();
+        if results.is_empty() {
+            return;
+        }
+        for result in results {
+            self.handle_dialog_result(ctx, result);
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_dialog_result(&mut self, ctx: &Context, result: DialogResult) {
+        match result {
+            DialogResult::ExclusionFolder(dir) => {
+                if let Some(raw) = dir.to_str() {
+                    self.state.exclusions.append_path(raw, &self.home);
+                }
+            }
+            DialogResult::ColorExport(path) => self.finish_color_export(ctx, &path),
+            DialogResult::ColorImport(path) => self.finish_color_import(ctx, &path),
+            DialogResult::LayoutExport { indices, path } => {
+                self.finish_layout_export(ctx, &indices, &path);
+            }
+            DialogResult::LayoutImport { replace, path } => {
+                self.finish_layout_import(ctx, replace, &path);
+            }
+            DialogResult::ShareFolder(path) => {
+                if self.sharing.server.is_some() {
+                    let msg = anyhow::anyhow!(self.state.locale.strings().stop_first);
+                    self.error_with(ctx, "share", &msg);
+                } else if let Err(e) = self.sharing.propose(&path) {
+                    self.error_with(ctx, "share", &e);
+                }
+            }
+            DialogResult::EventsExport { format, path } => {
+                if let Err(e) = self.files.engine.timeline.export(path, format, ctx.clone()) {
+                    self.error_with(ctx, "events", &e);
+                }
+            }
+            DialogResult::PasteDone { moved, result } => match result {
+                Ok(created) => {
+                    if moved {
+                        fs_macos::actions::clear_cut_marker();
+                    }
+                    if !created.is_empty() {
+                        self.notices.push(
+                            ctx,
+                            Message::Pasted {
+                                count: created.len(),
+                                moved,
+                            },
+                        );
+                    }
+                }
+                Err(e) => self.error_with(ctx, "paste", &e.into()),
+            },
+        }
+    }
+
+    fn finish_color_export(&mut self, ctx: &Context, path: &std::path::Path) {
+        let preset = theme::ColorPresetFile::new(
+            self.state.look.mode,
+            self.state.look.accent,
+            self.state.colors.clone(),
+        );
+        match serde_json::to_vec_pretty(&preset)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| std::fs::write(path, bytes).map_err(anyhow::Error::from))
+        {
+            Ok(()) => self.notices.push(ctx, Message::ColorsExported),
+            Err(e) => self.error_with(ctx, "import_export", &e),
+        }
+    }
+
+    fn finish_color_import(&mut self, ctx: &Context, path: &std::path::Path) {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned);
+        let res = std::fs::read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| {
+                serde_json::from_slice::<theme::ColorPresetFile>(&bytes)
+                    .map_err(anyhow::Error::from)
+            })
+            .and_then(|preset| {
+                anyhow::ensure!(preset.valid(), "Unsupported color preset version");
+                self.state.look.mode = preset.mode;
+                if preset.colors.is_empty() {
+                    self.state.select_builtin_accent(preset.accent);
+                } else {
+                    self.state
+                        .add_imported_color_preset(stem, preset.accent, preset.colors);
+                }
+                Ok(())
+            });
+        match res {
+            Ok(()) => self.notices.push(ctx, Message::ColorsImported),
+            Err(e) => self.error_with(ctx, "import_export", &e),
+        }
+    }
+
+    fn finish_layout_export(&mut self, ctx: &Context, indices: &[usize], path: &std::path::Path) {
+        let bundle = self.state.tiles.export_bundle(indices);
+        let count = bundle.layouts.len();
+        match serde_json::to_vec_pretty(&bundle)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| std::fs::write(path, bytes).map_err(anyhow::Error::from))
+        {
+            Ok(()) => self.notices.push(ctx, Message::LayoutsExported(count)),
+            Err(e) => self.error_with(ctx, "import_export", &e),
+        }
+    }
+
+    fn finish_layout_import(&mut self, ctx: &Context, replace: bool, path: &std::path::Path) {
+        let res = std::fs::read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| {
+                serde_json::from_slice::<LayoutBundle<Panel>>(&bytes).map_err(anyhow::Error::from)
+            })
+            .and_then(|bundle| {
+                self.state
+                    .tiles
+                    .import_bundle(bundle, replace)
+                    .map_err(|msg| anyhow::anyhow!(msg))
+            });
+        match res {
+            Ok(count) => self.notices.push(ctx, Message::LayoutsImported(count)),
+            Err(e) => self.error_with(ctx, "import_export", &e),
+        }
+    }
+}

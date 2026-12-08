@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.1.6 - 2026-12-08
+
+### New
+
+- Add a guided disk access setup supporting Full Disk Access, per-folder authorization with select-all, and automatic re-authorization prompts after updates
+- Add Copy, Cut, and Paste for files via right-click menus, the menu bar, and keyboard shortcuts (`Cmd+C`, `Cmd+X`, `Cmd+V`)
+- Add an Exclude action (`Shift+Cmd+X`) to right-click menus for individual files, folders, and multi-item selections
+- Add a Hide Folders toggle in Search to display files only
+- Highlight trashed items in place with red strikethrough names and merged red Treemap outlines, add Put Back (`Shift+Cmd+R`) across all views, and prompt for confirmation before permanent deletion
+- Add a Drag Transfer Mode option in General preferences, defaulting to dragging actual files so dropping into other apps works directly
+- Add customizable Treemap file-type categories and extension lists in Color preferences
+- Add inline search syntax diagnostics with one-click quick fixes
+- Add automatic error logging with a View Log action on error notifications
+
+### Improved
+
+- Rebuild Quick Look integration using native macOS panels with built-in media playback and arrow-key switching
+- Significantly lower GPU and power usage during active browsing and idle background states for smoother performance
+- Apply exclusion changes incrementally in place so updates take effect right away
+- Speed up folder and path searches and reduce on-disk index snapshot size
+- Refine Treemap transitions with pure scale and fade animations, keep small files visible alongside very large ones, and enlarge the app icon for clearer Dock visibility
+- Smooth out rapid arrow-key scrolling, scrollbar fade animations, window transitions, and right-click menu alignment
+
+### Fixed
+
+- Fix crashes when launching Quick Look or system file pickers from the main window
+- Fix `Cmd+C`, `Cmd+X`, `Cmd+V`, and `Cmd+A` handling while editing text inputs and Preferences
+- Fix drag-selection auto-scrolling stalling on long lists during live index updates
+- Fix dragging files to external apps sending file references instead of the actual files
+- Fix missing text in background panels when repeatedly maximizing and restoring tiles
+- Fix empty Treemap state centering, Volumes panel folder icons, and localized error messages
+
 ## v0.1.5 - 2026-12-07
 
 - Remove the 10,000-item Select All (`Cmd+A`) cap with a compact `O(1)` full-volume and `1-bit/slot` bitset selection architecture, supporting multi-million-item selection, bulk `Shift+Click` ranges, O(1) `Cmd+Click` toggles, deduplicated status-bar byte totals, and top-level Trash pruning

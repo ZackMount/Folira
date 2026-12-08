@@ -59,7 +59,10 @@ pub fn color_swatch_button(
     let ctx = ui.ctx().clone();
     let p = palette(&ctx);
     let hex = HexColor::from_color32(color).to_hex();
-    let (r, res) = ui.allocate_exact_size(vec2(96., 24.), Sense::click());
+    let hex_m = text::measure_line(&ctx, "#FFFFFF", TextRole::MonoSmall, false);
+    let w = (24. + hex_m.width_pt.ceil() + 8.).max(96.);
+    let h = (hex_m.height_pt.ceil() + 6.).max(24.);
+    let (r, res) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let res = res.on_hover_cursor(CursorIcon::PointingHand);
     let id = ui.id().with(id_salt);
     let hover = ScalarTrack::hover(&ctx, id.with("hot"), res.hovered());
@@ -197,7 +200,7 @@ fn picker_sidebar(
     let p = palette(&ctx);
     let hex_id = id.with("hex");
     let side_w = ui.available_width().max(180.);
-    ui.allocate_ui_with_layout(vec2(side_w, 116.), Layout::top_down(Align::Min), |ui| {
+    ui.allocate_ui_with_layout(vec2(side_w, 0.), Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = Space::SM;
         let preview_color = match *result {
             ColorEdit::Changed(c) => c.to_color32(),
@@ -220,11 +223,16 @@ fn picker_sidebar(
                 (1., p.surface1),
                 StrokeKind::Inside,
             );
+            let hex_w = (text::measure_line(&ctx, "#FFFFFF", TextRole::Mono, false)
+                .width_pt
+                .ceil()
+                + 22.)
+                .max(92.);
             let edit = text_input(
                 ui,
                 &mut draft,
                 TextInputSpec {
-                    width: 92.,
+                    width: hex_w,
                     monospace: true,
                     placeholder: "#RRGGBB",
                     ..TextInputSpec::new(id.with("hex-input"))
@@ -256,38 +264,49 @@ fn picker_sidebar(
         });
 
         ui.add_space(Space::XS);
-        let ring = p.extension_ring();
-        for row in 0..2 {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = Space::SM;
-                for col in 0..6 {
-                    let swatch = ring[row * 6 + col];
-                    let (r, res) = ui.allocate_exact_size(Vec2::splat(26.), Sense::click());
-                    let res = res.on_hover_cursor(CursorIcon::PointingHand);
-                    let active =
-                        HexColor::from_color32(swatch) == HexColor::from_color32(preview_color);
-                    ui.painter().rect(
-                        r.shrink(0.5),
-                        6.,
-                        swatch,
-                        (
-                            if active { 1.5 } else { 1. },
-                            if active {
-                                p.text
-                            } else {
-                                p.text.gamma_multiply(0.22)
-                            },
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    if res.clicked() || on_slot(ui, &res, false) {
-                        *hsv = color32_to_hsv(swatch);
-                        *result = ColorEdit::Changed(HexColor::from_color32(swatch));
-                    }
-                }
-            });
-        }
+        picker_quick_swatches(ui, p, preview_color, hsv, result, on_slot);
     });
+}
+
+fn picker_quick_swatches(
+    ui: &mut Ui,
+    p: crate::tokens::Palette,
+    preview_color: Color32,
+    hsv: &mut [f32; 3],
+    result: &mut ColorEdit,
+    on_slot: &mut dyn FnMut(&Ui, &Response, bool) -> bool,
+) {
+    let ring = p.extension_ring();
+    for row in 0..2 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = Space::SM;
+            for col in 0..6 {
+                let swatch = ring[row * 6 + col];
+                let (r, res) = ui.allocate_exact_size(Vec2::splat(26.), Sense::click());
+                let res = res.on_hover_cursor(CursorIcon::PointingHand);
+                let active =
+                    HexColor::from_color32(swatch) == HexColor::from_color32(preview_color);
+                ui.painter().rect(
+                    r.shrink(0.5),
+                    6.,
+                    swatch,
+                    (
+                        if active { 1.5 } else { 1. },
+                        if active {
+                            p.text
+                        } else {
+                            p.text.gamma_multiply(0.22)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                if res.clicked() || on_slot(ui, &res, false) {
+                    *hsv = color32_to_hsv(swatch);
+                    *result = ColorEdit::Changed(HexColor::from_color32(swatch));
+                }
+            }
+        });
+    }
 }
 
 fn sv_square(ui: &mut Ui, hsv: &mut [f32; 3]) -> bool {

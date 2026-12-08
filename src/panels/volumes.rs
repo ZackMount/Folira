@@ -31,6 +31,7 @@ fn volume_card(
             ui.set_max_width(inner_w);
             let mut enabled = view.model.filter.enabled.contains(&id);
             let path = card.mount.path.display().to_string();
+            let tip = mount_tooltip(&card.mount, &path, s);
             let name = card
                 .mount
                 .path
@@ -38,7 +39,7 @@ fn volume_card(
                 .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
             let narrow = inner_w < 156.;
             let mut controls = |ui: &mut Ui| {
-                let sw = c::tooltip(c::switch(ui, &mut enabled, ""), &path);
+                let sw = c::tooltip(c::switch(ui, &mut enabled, ""), &tip);
                 let sw_act =
                     view.control_slot(ui, Panel::Volumes, slots, sw.rect, sw.rect.height() * 0.5);
                 if sw.changed() {
@@ -62,12 +63,19 @@ fn volume_card(
                     out.push(Op::Rescan(id));
                 }
             };
-            let row_h = theme::BUTTON;
+            let row_h = (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Body, false).ceil()
+                + 6.)
+                .max(theme::BUTTON);
             ui.allocate_ui_with_layout(
                 egui::vec2(inner_w, row_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    c::glyph(ui, c::Icon::HardDrive, p.subtext);
+                    let glyph = if super::is_disk_mount(&card.mount.path) {
+                        c::Icon::HardDrive
+                    } else {
+                        c::Icon::Folder
+                    };
+                    c::glyph(ui, glyph, p.subtext);
                     // Reserve exact space for switch (34) + rescan icon button + two item gaps so
                     // the row never stretches the Inset card past the ScrollArea clip rect.
                     let controls_w = 34. + theme::BUTTON + ui.spacing().item_spacing.x * 2.;
@@ -80,7 +88,7 @@ fn volume_card(
                         egui::vec2(width, row_h),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            c::tooltip(c::truncate_label(ui, &name, p.text), &path);
+                            c::tooltip(c::truncate_label(ui, &name, p.text), &tip);
                         },
                     );
                     if !narrow {
@@ -92,29 +100,47 @@ fn volume_card(
                 ui.horizontal(controls);
             }
             capacity(ui, id, &card.mount, s);
-            if let Some(progress) = &card.progress {
-                ui.horizontal(|ui| {
-                    c::status_dot(ui, Tone::Info);
-                    c::caption(
-                        ui,
-                        format!(
-                            "{} · {} {}",
-                            s.scanning,
-                            grouped(progress.files_scanned.load(Ordering::Relaxed) as usize),
-                            s.files
-                        ),
-                        true,
-                    );
-                });
-            }
-            if let Some(error) = &card.failure {
-                c::wrap_label(ui, error, p.red);
-            }
-            if let Some(v) = view.catalog.and_then(|c| c.volumes.get(&id)) {
-                status(ui, s, &v.coordinator);
-            }
+            volume_card_footer(view, ui, id, card, &tip);
         });
     });
+}
+
+fn volume_card_footer(
+    view: &View<'_>,
+    ui: &mut Ui,
+    id: fs_index::VolumeId,
+    card: &crate::browser::Card,
+    tip: &str,
+) {
+    let s = view.strings;
+    if let Some(progress) = &card.progress {
+        ui.horizontal(|ui| {
+            c::status_dot(ui, Tone::Info);
+            c::caption(
+                ui,
+                format!(
+                    "{} · {} {}",
+                    s.scanning,
+                    grouped(progress.files_scanned.load(Ordering::Relaxed) as usize),
+                    s.files
+                ),
+                true,
+            );
+        });
+    }
+    if let Some(error) = &card.failure {
+        let callout = c::status_callout(
+            ui,
+            Tone::Danger,
+            c::Icon::AlertTriangle,
+            error.title(s),
+            error.description(s),
+        );
+        c::tooltip(callout, format!("{tip}\n{}", error.detail));
+    }
+    if let Some(v) = view.catalog.and_then(|c| c.volumes.get(&id)) {
+        status(ui, s, &v.coordinator);
+    }
 }
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
@@ -129,6 +155,27 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                 .show(ui, |ui| {
                     ui.set_width(content_w);
                     ui.set_max_width(content_w);
+                    if view.access.is_paused() {
+                        view.show_paused_permission(ui, out);
+                        return;
+                    }
+                    if matches!(view.access, super::AccessState::ScopedActive(_)) {
+                        ui.horizontal(|ui| {
+                            if c::button(
+                                ui,
+                                s.perm_manage_folders,
+                                c::ButtonSpec {
+                                    size: c::Size::Sm,
+                                    icon: Some(c::Icon::Shield),
+                                    ..c::ButtonSpec::variant(c::Variant::Secondary)
+                                },
+                            )
+                            .clicked()
+                            {
+                                out.push(Op::Run(crate::commands::Command::PermissionGuide));
+                            }
+                        });
+                    }
                     let recovery = |path: &std::path::Path| {
                         path == std::path::Path::new("/System/Volumes/Recovery")
                             || path == std::path::Path::new("/Volumes/Recovery")
@@ -246,6 +293,27 @@ fn status(ui: &mut Ui, s: &crate::i18n::Strings, c: &fs_macos::coordinator::Inde
     }
 }
 
+fn mount_tooltip(mount: &fs_macos::volumes::Mount, path: &str, s: &crate::i18n::Strings) -> String {
+    let fs = match mount.fs_type.as_str() {
+        "" => None,
+        "apfs" => Some("APFS".to_owned()),
+        "hfs" => Some("HFS+".to_owned()),
+        "exfat" => Some("exFAT".to_owned()),
+        "msdos" => Some("FAT".to_owned()),
+        "udf" => Some("UDF".to_owned()),
+        "cd9660" => Some("ISO-9660".to_owned()),
+        "smbfs" => Some("SMB".to_owned()),
+        "ntfs" => Some("NTFS".to_owned()),
+        other => Some(other.to_ascii_uppercase()),
+    };
+    match (fs, mount.read_only) {
+        (Some(fs), true) => format!("{path} · {fs} · {}", s.read_only),
+        (Some(fs), false) => format!("{path} · {fs}"),
+        (None, true) => format!("{path} · {}", s.read_only),
+        (None, false) => path.to_owned(),
+    }
+}
+
 fn capacity(
     ui: &mut Ui,
     id: fs_index::VolumeId,
@@ -270,4 +338,101 @@ fn capacity(
     };
     let short = format!("{} {}/{}", compact(&free), s.available, compact(&total));
     c::single_line_value(ui, &full, &short);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mount_tooltip;
+    use crate::{
+        browser::{Card, Model},
+        engine::VolumeFailure,
+        i18n::Locale,
+        panels::View,
+    };
+    use fs_index::VolumeId;
+    use fs_macos::volumes::Mount;
+
+    #[test]
+    fn volume_error_card_renders_localized_callout_never_raw_os_error() {
+        let ctx = egui::Context::default();
+        let look = ui_kit::theme::Look::default();
+        ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(false, look.accent));
+        let raw = anyhow::Error::new(std::io::Error::from_raw_os_error(22));
+        let failure = VolumeFailure::from_error(&raw);
+        let mut model = Model::default();
+        model.cards.insert(
+            VolumeId(0),
+            Card {
+                mount: Mount {
+                    path: "/Volumes/esd2iso.BF302DE0".into(),
+                    total: 6_668_324_864,
+                    available: 0,
+                    device: 5,
+                    fs_type: "udf".into(),
+                    read_only: true,
+                },
+                progress: None,
+                failure: Some(failure),
+            },
+        );
+        let sharing = crate::app::sharing::Sharing::new();
+        let monitor = crate::app::events::Monitor::default();
+        for locale in Locale::ALL {
+            let s = locale.strings();
+            let tip = mount_tooltip(
+                &model.cards[&VolumeId(0)].mount,
+                "/Volumes/esd2iso.BF302DE0",
+                s,
+            );
+            assert!(tip.contains("UDF") && tip.contains(s.read_only), "{tip}");
+
+            ui_kit::text::begin_capture(&ctx);
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(0.2),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(260., 400.),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let view = View {
+                            sharing: &sharing,
+                            events: crate::panels::events::View {
+                                monitor: &monitor,
+                                store: None,
+                                drops: 0,
+                                exporting: false,
+                                strings: s,
+                                focused: false,
+                            },
+                            model: &model,
+                            widths: ui_kit::tokens::COLUMNS,
+                            catalog: None,
+                            strings: s,
+                            table: &[],
+                            access: crate::panels::AccessState::FullDisk,
+                            focus: crate::app::navigation::PanelFocus::default(),
+                            drag: crate::preferences::DragConfig::default(),
+                            can_paste_files: false,
+                        };
+                        let mut out = vec![];
+                        super::show(&view, ui, &mut out);
+                    });
+                },
+            );
+            let captured = ui_kit::text::take_captured(&ctx).join(" ");
+            assert!(
+                captured.contains(s.vol_err_unsupported)
+                    && captured.contains(s.vol_err_unsupported_desc),
+                "{locale:?}: {captured}"
+            );
+            assert!(
+                !captured.contains("os error 22") && !captured.contains("Invalid argument"),
+                "{locale:?}: raw OS error leaked into card UI: {captured}"
+            );
+        }
+    }
 }

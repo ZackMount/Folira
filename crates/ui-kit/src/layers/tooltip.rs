@@ -96,6 +96,12 @@ pub fn suppress_tooltips(ctx: &Context) {
     });
 }
 
+fn card_row_height(ctx: &Context) -> f32 {
+    let cap_h = text::line_height(ctx, TextRole::Caption, false);
+    let mono_h = text::line_height(ctx, TextRole::MonoSmall, false);
+    (cap_h.max(mono_h).ceil() + 4.).max(20.)
+}
+
 fn measure_card(ctx: &Context, content: &TooltipContent, max_w: f32) -> (Vec2, f32) {
     let pad = Space::MD;
     let inner_w = (max_w - 2. * pad).max(80.);
@@ -130,14 +136,17 @@ fn measure_card(ctx: &Context, content: &TooltipContent, max_w: f32) -> (Vec2, f
             } else {
                 max_left + 18. + max_right
             };
-            let w = row_w.clamp(260., inner_w.min(380.));
+            let w = row_w.clamp(260., inner_w.min(400.));
             let title_m = text::measure_wrap(ctx, title, TextRole::Body, true, w);
-            let mut h = title_m.height_pt.ceil() + 6.;
+            let mut h = title_m.height_pt.ceil();
             if let Some(sub) = subtitle {
                 let sub_m = text::measure_wrap(ctx, sub, TextRole::MonoSmall, false, w);
-                h += sub_m.height_pt.ceil() + 6.;
+                h += 4. + sub_m.height_pt.ceil();
             }
-            h += rows.len() as f32 * 20.;
+            if !rows.is_empty() {
+                let row_h = card_row_height(ctx);
+                h += 12. + rows.len() as f32 * row_h;
+            }
             (vec2(w + 2. * pad, h + 2. * pad), w)
         }
     }
@@ -227,8 +236,9 @@ fn paint_tooltip_body(
                 true,
                 p.text,
             );
-            y += title_rect.height() + 6.;
+            y += title_rect.height();
             if let Some(sub) = subtitle {
+                y += 4.;
                 let sub_m = text::measure_wrap(ctx, sub, TextRole::MonoSmall, false, inner_w);
                 let sub_rect = Rect::from_min_size(
                     pos2(rect.left() + pad, y),
@@ -243,41 +253,80 @@ fn paint_tooltip_body(
                     false,
                     p.subtext,
                 );
-                y += sub_rect.height() + 6.;
+                y += sub_rect.height();
             }
-            let max_left = rows
-                .iter()
-                .map(|(l, _)| {
-                    text::measure_line(ctx, l, TextRole::Caption, false)
-                        .width_pt
-                        .ceil()
-                })
-                .fold(0_f32, f32::max);
-            let left_w = (max_left + 10.).clamp(68., inner_w * 0.52);
-            for (label, value) in rows {
-                let row_rect = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(inner_w, 20.));
-                let (left_r, right_r) = row_rect.split_left_right_at_x(row_rect.left() + left_w);
-                text::paint_truncated(
-                    paint,
-                    left_r,
-                    Align::Min,
-                    label,
-                    TextRole::Caption,
-                    false,
-                    p.subtext,
-                );
-                text::paint_truncated(
-                    paint,
-                    right_r,
-                    Align::Max,
-                    value,
-                    TextRole::MonoSmall,
-                    false,
-                    p.text,
-                );
-                y += 20.;
+            if rows.is_empty() {
+                return;
             }
+            paint_tooltip_card_rows(ctx, paint, rect, pad, inner_w, y, rows);
         }
+    }
+}
+
+fn paint_tooltip_card_rows(
+    ctx: &Context,
+    paint: &egui::Painter,
+    rect: Rect,
+    pad: f32,
+    inner_w: f32,
+    mut y: f32,
+    rows: &[(String, String)],
+) {
+    let p = palette(ctx);
+    let div_y = (y + 6.).round();
+    paint.line_segment(
+        [
+            pos2(rect.left() + pad, div_y),
+            pos2(rect.right() - pad, div_y),
+        ],
+        (1_f32, p.surface0),
+    );
+    y += 12.;
+    let max_left = rows
+        .iter()
+        .map(|(l, _)| {
+            text::measure_line(ctx, l, TextRole::Caption, false)
+                .width_pt
+                .ceil()
+        })
+        .fold(0_f32, f32::max);
+    let max_right = rows
+        .iter()
+        .map(|(_, v)| {
+            text::measure_line(ctx, v, TextRole::MonoSmall, false)
+                .width_pt
+                .ceil()
+        })
+        .fold(0_f32, f32::max);
+    let gap = 12.;
+    let left_w = if max_left + gap + max_right <= inner_w {
+        max_left + gap
+    } else {
+        (max_left + gap).clamp(64., (inner_w - 64.).max(64.))
+    };
+    let row_h = card_row_height(ctx);
+    for (label, value) in rows {
+        let row_rect = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(inner_w, row_h));
+        let (left_r, right_r) = row_rect.split_left_right_at_x(row_rect.left() + left_w);
+        text::paint_truncated(
+            paint,
+            left_r,
+            Align::Min,
+            label,
+            TextRole::Caption,
+            false,
+            p.subtext,
+        );
+        text::paint_truncated(
+            paint,
+            right_r,
+            Align::Max,
+            value,
+            TextRole::MonoSmall,
+            false,
+            p.text,
+        );
+        y += row_h;
     }
 }
 
@@ -330,7 +379,7 @@ pub fn show_tooltip(ctx: &Context) {
         ctx.set_transform_layer(layer_id, egui::emath::TSTransform::IDENTITY);
     } else if let Some(shown) = state.shown.as_ref() {
         let screen = ctx.content_rect();
-        let max_w = (screen.width() - 32.).clamp(120., 360.);
+        let max_w = (screen.width() - 32.).clamp(120., 420.);
         let (size, inner_w) = measure_card(ctx, &shown.content, max_w);
         let pos = place_tooltip(screen, shown, size) + vec2(0., frame.slide_y);
         let rect = Rect::from_min_size(pos, size);
@@ -558,5 +607,42 @@ mod tests {
             &mut clicked,
         );
         assert!(clicked && !open_after);
+    }
+
+    #[test]
+    fn tooltip_card_scales_rows_cleanly_at_max_font_size() {
+        let ctx = Context::default();
+        crate::fonts::install(&ctx, true).unwrap();
+        apply(
+            &ctx,
+            Look {
+                text_size: *tokens::TEXT.end(),
+                reduce_motion: true,
+                ..Look::default()
+            },
+            Palette::new(false, Accent::Monochrome),
+        );
+        let content = TooltipContent::Card {
+            title: "Parallels".into(),
+            subtitle: Some("/Users/zack/Parallels".into()),
+            rows: vec![
+                ("逻辑大小".into(), "244.2 GB".into()),
+                ("物理占用".into(), "178.9 GB".into()),
+                ("占卷比例".into(), "22.16%".into()),
+                ("文件".into(), "1,284".into()),
+                ("文件夹".into(), "96".into()),
+                ("创建时间".into(), "2024-06-15 09:12".into()),
+                ("修改时间".into(), "2026-12-07 21:36".into()),
+            ],
+        };
+        let (size, inner_w) = measure_card(&ctx, &content, 420.);
+        assert!(
+            size.y > 7. * 22. + 40.,
+            "card height should expand for 18pt rows: {size:?}"
+        );
+        assert!(
+            inner_w >= 260. && size.x <= 420.5,
+            "card width out of range at 18pt: size={size:?} inner_w={inner_w}"
+        );
     }
 }

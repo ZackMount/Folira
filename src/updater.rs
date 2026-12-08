@@ -33,7 +33,7 @@ pub struct ReleaseAsset {
 pub struct ReleaseInfo {
     pub version: String,
     pub html_url: String,
-    pub notes: Vec<String>,
+    pub notes: Vec<ui_kit::components::MarkdownBlock>,
     pub dmg: Option<ReleaseAsset>,
     pub checksums_url: Option<String>,
 }
@@ -43,6 +43,31 @@ pub enum InstallStage {
     Downloading,
     Verifying,
     Installing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateFailureKind {
+    Check,
+    Install,
+    NoAsset,
+    MoveToApps,
+}
+
+impl UpdateFailureKind {
+    #[must_use]
+    pub const fn message(self, s: &crate::i18n::Strings) -> &'static str {
+        match self {
+            Self::Check => s.update_check_failed,
+            Self::Install => s.update_install_failed,
+            Self::NoAsset => s.update_no_asset,
+            Self::MoveToApps => s.update_move_to_apps,
+        }
+    }
+
+    #[must_use]
+    pub const fn has_log(self) -> bool {
+        matches!(self, Self::Check | Self::Install)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,7 +85,7 @@ pub enum UpdateStatus {
     },
     NotPublished,
     Failed {
-        reason: String,
+        kind: UpdateFailureKind,
         available: Option<ReleaseInfo>,
     },
 }
@@ -128,12 +153,7 @@ impl Updater {
         });
     }
 
-    pub fn start_install(
-        &mut self,
-        ctx: &egui::Context,
-        no_asset_msg: &str,
-        move_to_apps_msg: &str,
-    ) {
+    pub fn start_install(&mut self, ctx: &egui::Context) {
         if self.is_updating() {
             return;
         }
@@ -142,7 +162,7 @@ impl Updater {
         };
         let Some(dmg) = info.dmg.clone() else {
             self.status = UpdateStatus::Failed {
-                reason: no_asset_msg.to_owned(),
+                kind: UpdateFailureKind::NoAsset,
                 available: Some(info),
             };
             ctx.request_repaint();
@@ -150,7 +170,7 @@ impl Updater {
         };
         let Some(checksums_url) = info.checksums_url.clone() else {
             self.status = UpdateStatus::Failed {
-                reason: no_asset_msg.to_owned(),
+                kind: UpdateFailureKind::NoAsset,
                 available: Some(info),
             };
             ctx.request_repaint();
@@ -158,7 +178,7 @@ impl Updater {
         };
         let Ok(target_app) = install::current_writable_bundle() else {
             self.status = UpdateStatus::Failed {
-                reason: move_to_apps_msg.to_owned(),
+                kind: UpdateFailureKind::MoveToApps,
                 available: Some(info),
             };
             ctx.request_repaint();
@@ -209,12 +229,15 @@ impl Updater {
                     self.cancel = None;
                     keep_rx = false;
                     if self.is_checking() || self.is_updating() {
-                        let available = self.status.release().cloned();
-                        let reason = "worker disconnected".to_owned();
-                        self.status = UpdateStatus::Failed {
-                            reason: reason.clone(),
-                            available,
+                        let kind = if self.is_updating() {
+                            UpdateFailureKind::Install
+                        } else {
+                            UpdateFailureKind::Check
                         };
+                        let available = self.status.release().cloned();
+                        let reason = "update worker disconnected unexpectedly".to_owned();
+                        crate::logging::record_error_detail("updater", &reason);
+                        self.status = UpdateStatus::Failed { kind, available };
                         latest = Some(UpdateEvent::Failed(reason));
                     }
                     break;
@@ -242,8 +265,9 @@ impl Updater {
                 true
             }
             UpdateEvent::Failed(reason) => {
+                crate::logging::record_error_detail("updater", reason);
                 self.status = UpdateStatus::Failed {
-                    reason: reason.clone(),
+                    kind: UpdateFailureKind::Check,
                     available: None,
                 };
                 true
@@ -278,9 +302,10 @@ impl Updater {
                 true
             }
             UpdateEvent::InstallFailed(reason) => {
+                crate::logging::record_error_detail("updater", reason);
                 let available = self.status.release().cloned();
                 self.status = UpdateStatus::Failed {
-                    reason: reason.clone(),
+                    kind: UpdateFailureKind::Install,
                     available,
                 };
                 true
@@ -415,29 +440,8 @@ pub fn current_arch_suffix() -> &'static str {
 }
 
 #[must_use]
-pub fn parse_release_notes(raw: &str) -> Vec<String> {
-    raw.lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with("**Full Changelog**")
-                || trimmed.starts_with("Full Changelog:")
-                || trimmed.starts_with("<!--")
-            {
-                return None;
-            }
-            let stripped = trimmed
-                .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("* "))
-                .or_else(|| trimmed.strip_prefix("• "))
-                .or_else(|| trimmed.strip_prefix("### "))
-                .or_else(|| trimmed.strip_prefix("## "))
-                .or_else(|| trimmed.strip_prefix("# "))
-                .unwrap_or(trimmed)
-                .trim();
-            (!stripped.is_empty()).then(|| stripped.to_owned())
-        })
-        .collect()
+pub fn parse_release_notes(raw: &str) -> Vec<ui_kit::components::MarkdownBlock> {
+    ui_kit::components::parse_markdown(raw)
 }
 
 #[must_use]
@@ -602,9 +606,15 @@ mod tests {
         assert_eq!(
             notes,
             vec![
-                "Fix context menu overlap",
-                "Reduce idle CPU",
-                "Improve layout"
+                ui_kit::components::MarkdownBlock::Bullet(vec![
+                    ui_kit::components::MarkdownSpan::Text("Fix context menu overlap".into())
+                ]),
+                ui_kit::components::MarkdownBlock::Bullet(vec![
+                    ui_kit::components::MarkdownSpan::Text("Reduce idle CPU".into())
+                ]),
+                ui_kit::components::MarkdownBlock::Bullet(vec![
+                    ui_kit::components::MarkdownSpan::Text("Improve layout".into())
+                ]),
             ]
         );
     }
@@ -655,7 +665,7 @@ mod tests {
             UpdateEvent::Available(ReleaseInfo {
                 version: "0.2.0".into(),
                 html_url: "https://github.com/ZackMount/Folira/releases/tag/v0.2.0".into(),
-                notes: vec!["One-click update".into(), "Show release notes".into()],
+                notes: parse_release_notes("- One-click update\n- Show release notes"),
                 dmg: Some(ReleaseAsset {
                     name: "Folira-0.2.0-arm64.dmg".into(),
                     download_url: "https://github.com/ZackMount/Folira/releases/download/v0.2.0/Folira-0.2.0-arm64.dmg".into(),

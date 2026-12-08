@@ -309,7 +309,7 @@ impl ToastStack {
         mut body: impl FnMut(&mut Ui, u64) -> bool,
     ) -> bool {
         let l = look(ctx);
-        let mut top = tokens::BAR + 2. * l.margin;
+        let mut top = l.bar_height() + 2. * l.margin;
         let mut live_dismissed = false;
 
         let live_id = Id::new("toast-live-slot");
@@ -566,19 +566,23 @@ mod interaction {
 #[derive(Clone)]
 struct LastPaint {
     origin: egui::Pos2,
-    atlas_epoch: u64,
+    dark: bool,
+    scale_bits: u32,
     shapes: std::sync::Arc<[egui::epaint::ClippedShape]>,
+    textures: std::sync::Arc<[egui::TextureHandle]>,
 }
 pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut Ui)) {
     let ctx = ui.ctx().clone();
     let key = Id::new(("last-visible", ctx.viewport_id(), key));
     let origin = ui.available_rect_before_wrap().min;
-    let epoch = crate::text::atlas_epoch(&ctx);
+    let dark = palette(&ctx).dark;
+    let scale_bits = ctx.pixels_per_point().max(1.0).to_bits();
     if !ready {
         if let Some(last) = ctx
             .data(|d| d.get_temp::<LastPaint>(key))
-            .filter(|saved| crate::text::atlas_epoch_live(&ctx, saved.atlas_epoch))
+            .filter(|saved| saved.dark == dark && saved.scale_bits == scale_bits)
         {
+            crate::text::note_replayed_textures(&ctx, &last.textures);
             let shift = TSTransform::from_translation(origin - last.origin);
             let clip = ui.clip_rect();
             let opacity = ui.opacity();
@@ -607,7 +611,7 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
     if opacity < 1.
         && ctx
             .data(|d| d.get_temp::<LastPaint>(key))
-            .is_some_and(|saved| saved.atlas_epoch == epoch)
+            .is_some_and(|saved| saved.dark == dark && saved.scale_bits == scale_bits)
     {
         // Do not replace a complete picture with the clipped edge of a sliding card.
         draw(ui);
@@ -619,8 +623,7 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
     ui.set_opacity(1.);
     draw(ui);
     ui.set_opacity(opacity);
-    let post_epoch = crate::text::atlas_epoch(&ctx);
-    let shapes = ctx.graphics_mut(|g| {
+    let shapes: std::sync::Arc<[egui::epaint::ClippedShape]> = ctx.graphics_mut(|g| {
         let list = g.entry(layer);
         let shapes = list.all_entries().skip(start).cloned().collect();
         if opacity < 1. {
@@ -636,13 +639,16 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
         }
         shapes
     });
+    let textures = crate::text::snapshot_textures(&ctx, &shapes);
     ctx.data_mut(|d| {
         d.insert_temp(
             key,
             LastPaint {
                 origin,
-                atlas_epoch: post_epoch,
+                dark,
+                scale_bits,
                 shapes,
+                textures,
             },
         );
     });

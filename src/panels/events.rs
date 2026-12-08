@@ -212,8 +212,7 @@ impl View<'_> {
             }
             return;
         };
-        let p = palette(ui.ctx());
-        if ui_kit::macos::presentation() != ui_kit::macos::Presentation::Occluded
+        if ui_kit::macos::presentation() == ui_kit::macos::Presentation::Active
             && store.rates().iter().any(|&r| r > 0)
         {
             ui.ctx()
@@ -247,10 +246,14 @@ impl View<'_> {
             }
         });
         ui.separator();
-        if let Some(error) = &self.monitor.invalid {
-            c::surface(ui, c::SurfaceKind::Canvas, Space::MD, |ui| {
-                c::colored_label(ui, p.red, error);
-            });
+        if self.monitor.invalid.is_some() {
+            c::empty_state(
+                ui,
+                c::Icon::Pulse,
+                s.filter_error,
+                s.lint_invalid_regex,
+                None,
+            );
             return;
         }
         if store.is_empty() {
@@ -320,11 +323,14 @@ impl View<'_> {
                 if store.paused() { s.resume } else { s.pause },
                 store.paused(),
             );
-            if pause_res.clicked() || slot(ui, slots, pause_res.rect, theme::BUTTON / 2.) {
+            if pause_res.clicked() || slot(ui, slots, pause_res.rect, pause_res.rect.height() * 0.5)
+            {
                 send(out, Action::Run(Command::EventPause));
             }
             let follow_res = pill(ui, s.follow, m.follow);
-            if follow_res.clicked() || slot(ui, slots, follow_res.rect, theme::BUTTON / 2.) {
+            if follow_res.clicked()
+                || slot(ui, slots, follow_res.rect, follow_res.rect.height() * 0.5)
+            {
                 send(out, Action::Run(Command::EventFollow));
             }
             let clear_res = c::tooltip(c::secondary(ui, s.clear), s.clear_events);
@@ -394,11 +400,13 @@ impl View<'_> {
             let shown = &options[..if self.deep_controls() { 3 } else { 2 }];
             let seg_start = ui.cursor().min;
             c::segmented(ui, &mut f.source, shown);
+            let seg_h =
+                (text::line_height(ui.ctx(), TextRole::Body, true).ceil() + 8.).max(theme::BUTTON);
             let seg_rect = Rect::from_min_max(
                 seg_start,
                 pos2(
                     ui.cursor().left() - ui.spacing().item_spacing.x,
-                    seg_start.y + theme::BUTTON,
+                    seg_start.y + seg_h,
                 ),
             );
             if control_slot_with(
@@ -423,6 +431,7 @@ impl View<'_> {
                     placeholder: s.event_path,
                     leading_icon: Some(c::Icon::Search),
                     clearable: true,
+                    border_tone: self.monitor.invalid.is_some().then_some(Tone::Danger),
                     ..c::TextInputSpec::new("path-filter")
                 },
             );
@@ -433,7 +442,14 @@ impl View<'_> {
             }
             let rx = c::tooltip(c::mono_pill(ui, ".*", f.regex), s.regex);
             if rx.clicked()
-                || control_slot_with(ui, focus, Panel::Events, slots, rx.rect, theme::BUTTON / 2.)
+                || control_slot_with(
+                    ui,
+                    focus,
+                    Panel::Events,
+                    slots,
+                    rx.rect,
+                    rx.rect.height() * 0.5,
+                )
             {
                 f.regex = !f.regex;
             }

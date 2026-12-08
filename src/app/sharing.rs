@@ -50,7 +50,7 @@ impl Sharing {
             log: TransferLog::default(),
             address: fs_http::lan_address().map_or_else(
                 |e| {
-                    eprintln!("LAN: {e}");
+                    crate::logging::warn("share", &format!("LAN address detect failed: {e}"));
                     String::new()
                 },
                 |ip| ip.to_string(),
@@ -90,7 +90,7 @@ impl Sharing {
         }
         Ok(())
     }
-    fn propose(&mut self, path: &std::path::Path) -> Result<()> {
+    pub(super) fn propose(&mut self, path: &std::path::Path) -> Result<()> {
         let path = path.canonicalize()?;
         let volume = SharedRoot::volume_root(&path)?;
         let alias = path.file_name().map_or_else(
@@ -127,15 +127,11 @@ impl Sharing {
             Action::Password(v) => self.password = v,
             Action::Upload(v) => self.upload = v,
             Action::Cap(v) => self.cap = v,
-            Action::Pick => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.propose(&path)?;
-                }
-            }
             Action::Confirm => {
-                let (root, _volume) = self.pending.take().expect("confirmed folder");
-                self.roots.push(root);
-                self.next += 1;
+                if let Some((root, _volume)) = self.pending.take() {
+                    self.roots.push(root);
+                    self.next += 1;
+                }
             }
             Action::Cancel => self.pending = None,
             Action::Remove(i) => {
@@ -143,7 +139,7 @@ impl Sharing {
             }
             Action::Write(i, v) => self.roots[i].allow_upload = v,
             Action::Alias(i, v) => self.roots[i].alias = v,
-            Action::Clear | Action::Copy => unreachable!(),
+            Action::Clear | Action::Copy | Action::Pick => unreachable!(),
         }
         Ok(())
     }

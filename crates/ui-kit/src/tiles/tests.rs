@@ -223,7 +223,7 @@ fn coalesced_press_and_release_still_move_the_tab() {
 }
 
 #[test]
-fn legacy_layout_gets_unique_persistent_ids_and_tab_switch_preserves_identity() {
+fn deserialized_layout_gets_unique_persistent_ids_and_tab_switch_preserves_identity() {
     let mut data = serde_json::to_value(pair()).unwrap();
     for side in ["first", "second"] {
         data["spaces"][0]["root"]["Split"][side]["Tabs"]
@@ -555,4 +555,242 @@ fn keyboard_resize_animates_smoothly_and_preserves_gap() {
     assert!(tr.resize_focused(super::NavDir::Right, 0.10));
     let (ra1, _) = rects(&geometry(&reduced, &mut tr, 800., vec![], 0.016));
     assert!((ra1.right() - (ra0.right() + split_room * 0.10)).abs() < 0.5);
+}
+
+#[test]
+fn split_divider_transitions_smoothly_on_hover_enter_and_exit() {
+    let ctx = Context::default();
+    let l = Look::default();
+    let p = Palette::new(false, l.accent);
+    theme::apply(&ctx, l, p);
+    let mut t = pair();
+
+    let step = |t: &mut Tiles<u8>, time: f64, pointer: Pos2| -> Option<(Rect, u8)> {
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 420.))),
+                events: vec![Event::PointerMoved(pointer)],
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let labels = Labels {
+                            application: "test",
+                            maximize: "max",
+                            restore: "restore",
+                            detach: "detach",
+                            dock: "dock",
+                            close: "close",
+                            empty: "empty",
+                        };
+                        let _ = t.show(
+                            ui,
+                            labels,
+                            |_| ("title", Icon::Grid),
+                            |_| crate::tokens::TilePadding::Flush,
+                            |_, _| {},
+                        );
+                    });
+            },
+        );
+        // Divider pill sits centered in the vertical split gap around x = 400.
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.stroke.width == 0.
+                    && (r.rect.center().x - 400.).abs() < 4.
+                    && r.rect.width() <= l.gap
+                    && r.rect.height() >= 20.
+                    && r.fill.a() > 0 =>
+            {
+                Some((r.rect, r.fill.a()))
+            }
+            _ => None,
+        })
+    };
+
+    // Idle frame outside the split gap emits no divider bar.
+    assert!(step(&mut t, 0.0, pos2(100., 210.)).is_none());
+
+    // Hovering the split gap expands span and fades in smoothly across multiple frames.
+    let mut prev_h = 0.0_f32;
+    let mut saw_enter_mid = false;
+    for i in 1..=35 {
+        if let Some((bar, alpha)) = step(&mut t, f64::from(i) * 0.016, pos2(400., 210.)) {
+            assert!(
+                bar.height() >= prev_h - 0.1,
+                "enter i={i} prev={prev_h} h={}",
+                bar.height()
+            );
+            if bar.height() > 180. && bar.height() < 395. && alpha > 20 && alpha < 200 {
+                saw_enter_mid = true;
+            }
+            prev_h = bar.height();
+        }
+    }
+    assert!(
+        saw_enter_mid,
+        "expected smooth intermediate enter transition on divider"
+    );
+    assert!(
+        prev_h > 400.,
+        "expected divider to reach near full span, got {prev_h}"
+    );
+
+    // Moving away smoothly contracts and fades out before vanishing.
+    let mut saw_exit_mid = false;
+    for i in 36..=95 {
+        if let Some((bar, alpha)) = step(&mut t, f64::from(i) * 0.016, pos2(100., 210.)) {
+            assert!(
+                bar.height() <= prev_h + 0.1,
+                "exit i={i} prev={prev_h} h={}",
+                bar.height()
+            );
+            if bar.height() > 180. && bar.height() < 395. && alpha > 15 && alpha < 190 {
+                saw_exit_mid = true;
+            }
+            prev_h = bar.height();
+        }
+    }
+    assert!(
+        saw_exit_mid,
+        "expected smooth intermediate exit transition on divider"
+    );
+    assert!(
+        step(&mut t, 3.0, pos2(100., 210.)).is_none(),
+        "expected divider to fully vanish after exit settles"
+    );
+}
+
+fn run_maximize_atlas_frame(
+    ctx: &Context,
+    tiles: &mut Tiles<u8>,
+    time: f64,
+    spam_atlas: bool,
+) -> egui::FullOutput {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 540.));
+    let labels = Labels {
+        application: "test",
+        maximize: "max",
+        restore: "restore",
+        detach: "detach",
+        dock: "dock",
+        close: "close",
+        empty: "empty",
+    };
+    ctx.run(
+        RawInput {
+            time: Some(time),
+            screen_rect: Some(screen),
+            ..RawInput::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let _ = tiles.show(
+                        ui,
+                        labels,
+                        |p| (if p == 1 { "检查器" } else { "磁盘树" }, Icon::Folder),
+                        |_| crate::tokens::TilePadding::Panel,
+                        |p, ui| {
+                            let rect = Rect::from_min_size(ui.cursor().min, vec2(260., 24.));
+                            crate::text::paint_truncated(
+                                ui.painter(),
+                                rect,
+                                egui::Align::Min,
+                                if p == 1 {
+                                    "inspector-target.bin"
+                                } else {
+                                    "background-row-label.txt"
+                                },
+                                theme::TextRole::Body,
+                                false,
+                                theme::palette(ctx).text,
+                            );
+                            if spam_atlas && p == 1 {
+                                for i in 0..420 {
+                                    let r = Rect::from_min_size(
+                                        ui.cursor().min,
+                                        vec2(120. + (i % 17) as f32, 80.),
+                                    );
+                                    crate::text::paint_wrapped(
+                                        ui.painter(),
+                                        r,
+                                        egui::Align::Min,
+                                        &format!(
+                                            "overflow-atlas-text-{time:.3}-{i}-aaaaaaaaaaaa-bbbbbbbbbbbb"
+                                        ),
+                                        theme::TextRole::Title,
+                                        true,
+                                        theme::palette(ctx).text,
+                                    );
+                                }
+                            }
+                        },
+                    );
+                });
+        },
+    )
+}
+
+#[test]
+fn maximize_ghosts_pin_coretext_atlas_textures_across_rotations() {
+    let ctx = Context::default();
+    let look = Look::default();
+    theme::apply(&ctx, look, Palette::new(false, look.accent));
+    let mut t = pair();
+
+    let _ = run_maximize_atlas_frame(&ctx, &mut t, 0.0, false);
+    let _ = run_maximize_atlas_frame(&ctx, &mut t, 0.5, false);
+    let epoch_before = crate::text::atlas_epoch(&ctx);
+
+    t.toggle_max(1);
+    let mut freed_while_ghost_alive = std::collections::HashSet::new();
+    let mut ghost_mesh_textures = Vec::new();
+    let mut rotated_times = 0_u64;
+    for step in 1..=12 {
+        let time = 0.5 + f64::from(step) * 0.016;
+        let out = run_maximize_atlas_frame(&ctx, &mut t, time, step <= 3);
+        freed_while_ghost_alive.extend(out.textures_delta.free.iter().copied());
+        rotated_times = crate::text::atlas_epoch(&ctx).saturating_sub(epoch_before);
+        if step == 10 {
+            for s in &out.shapes {
+                if let egui::Shape::Mesh(m) = &s.shape
+                    && m.texture_id != egui::TextureId::default()
+                    && m.vertices.iter().any(|v| v.pos.x > 520.)
+                {
+                    ghost_mesh_textures.push(m.texture_id);
+                }
+            }
+        }
+    }
+    assert!(
+        rotated_times >= 1,
+        "expected >=1 atlas rotation, got {rotated_times}"
+    );
+    assert_ne!(ghost_mesh_textures.len(), 0);
+    let mgr = ctx.tex_manager();
+    let mgr_read = mgr.read();
+    for tid in &ghost_mesh_textures {
+        assert!(
+            !freed_while_ghost_alive.contains(tid) && mgr_read.meta(*tid).is_some(),
+            "Ghost referenced freed CoreText texture {tid:?}!"
+        );
+    }
+    drop(mgr_read);
+
+    let mut freed_after_settle = false;
+    for step in 1..=10 {
+        let out = run_maximize_atlas_frame(&ctx, &mut t, 2.0 + f64::from(step) * 0.05, false);
+        if !out.textures_delta.free.is_empty() {
+            freed_after_settle = true;
+        }
+    }
+    assert!(
+        freed_after_settle,
+        "pinned textures must free after Ghost settles"
+    );
 }

@@ -1,0 +1,273 @@
+use super::{exclusions, permissions};
+use crate::{
+    commands::{self, Panel},
+    i18n::Language,
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{fs, io, path::Path};
+use ui_kit::{
+    theme::{self, BORDER, DIM, ENTER_SCALE, GAP, Look, MARGIN, ROUND, SPEED, TEXT},
+    tiles::Tiles,
+};
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchEnterMode {
+    #[default]
+    FocusResults,
+    OpenFirst,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MiddleClickFileAction {
+    #[default]
+    QuickLook,
+    Reveal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DragBehavior {
+    /// Normal left drag marquee-selects a region; hold modifier + drag to drag files.
+    #[default]
+    MarqueeSelect,
+    /// Normal left drag drags files to other apps; hold modifier + drag to marquee-select.
+    DragFiles,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DragModifier {
+    #[default]
+    Control,
+    Option,
+    Shift,
+    Command,
+}
+
+impl DragModifier {
+    pub const ALL: [Self; 4] = [Self::Control, Self::Option, Self::Shift, Self::Command];
+
+    #[must_use]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Control => "⌃",
+            Self::Option => "⌥",
+            Self::Shift => "⇧",
+            Self::Command => "⌘",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches(self, mods: egui::Modifiers) -> bool {
+        match self {
+            Self::Control => mods.ctrl,
+            Self::Option => mods.alt,
+            Self::Shift => mods.shift,
+            Self::Command => mods.command,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DragConfig {
+    pub behavior: DragBehavior,
+    pub modifier: DragModifier,
+}
+
+impl DragConfig {
+    #[must_use]
+    pub const fn wants_file_drag(self, mods: egui::Modifiers) -> bool {
+        let held = self.modifier.matches(mods);
+        match self.behavior {
+            DragBehavior::MarqueeSelect => held,
+            DragBehavior::DragFiles => !held,
+        }
+    }
+
+    /// Additive marquee modifier: `⌘` by default, or `⌥` when the user assigns `⌘` as the drag
+    /// toggle modifier so marquee selection never becomes stuck in additive mode.
+    #[must_use]
+    pub const fn additive_marquee(self, mods: egui::Modifiers) -> bool {
+        if matches!(self.modifier, DragModifier::Command) {
+            mods.alt
+        } else {
+            mods.command
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockSettings {
+    #[serde(default = "default_true")]
+    pub show_in_dock: bool,
+    #[serde(default)]
+    pub hide_dock_on_close: bool,
+}
+
+impl Default for DockSettings {
+    fn default() -> Self {
+        Self {
+            show_in_dock: true,
+            hide_dock_on_close: false,
+        }
+    }
+}
+
+pub use ui_kit::macos::drag::DragTransferMode;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneralSettings {
+    #[serde(flatten)]
+    pub dock: DockSettings,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub search_enter: SearchEnterMode,
+    #[serde(default)]
+    pub middle_click_file: MiddleClickFileAction,
+    #[serde(default)]
+    pub drag_behavior: DragBehavior,
+    #[serde(default)]
+    pub drag_modifier: DragModifier,
+    #[serde(default)]
+    pub drag_transfer: DragTransferMode,
+    #[serde(default)]
+    pub auto_select_first_result: bool,
+}
+
+impl GeneralSettings {
+    #[must_use]
+    pub const fn drag_config(&self) -> DragConfig {
+        DragConfig {
+            behavior: self.drag_behavior,
+            modifier: self.drag_modifier,
+        }
+    }
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            dock: DockSettings::default(),
+            auto_check_updates: true,
+            search_enter: SearchEnterMode::FocusResults,
+            middle_click_file: MiddleClickFileAction::QuickLook,
+            drag_behavior: DragBehavior::MarqueeSelect,
+            drag_modifier: DragModifier::Control,
+            drag_transfer: DragTransferMode::Copy,
+            auto_select_first_result: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub exclusions: exclusions::ExclusionSettings,
+    #[serde(default)]
+    pub locale: Language,
+    pub look: Look,
+    pub hotkey: String,
+    pub tiles: Tiles<Panel>,
+    #[serde(default = "default_widths")]
+    pub widths: [f32; 6],
+    #[serde(default)]
+    pub permissions: permissions::PermissionSettings,
+    #[serde(default = "default_true")]
+    pub split_path_bar: bool,
+    #[serde(default)]
+    pub shortcuts: commands::ShortcutMap,
+    #[serde(default)]
+    pub colors: theme::ColorScheme,
+    #[serde(default)]
+    pub custom_colors: Vec<theme::SavedColorPreset>,
+    #[serde(default)]
+    pub active_color_preset: Option<usize>,
+    #[serde(default)]
+    pub general: GeneralSettings,
+}
+
+fn default_widths() -> [f32; 6] {
+    theme::COLUMNS
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            exclusions: exclusions::ExclusionSettings::default(),
+            locale: Language::System,
+            look: Look::default(),
+            hotkey: commands::DEFAULT_HOTKEY.into(),
+            tiles: commands::defaults(),
+            widths: default_widths(),
+            permissions: permissions::PermissionSettings::default(),
+            split_path_bar: true,
+            shortcuts: commands::ShortcutMap::new(),
+            colors: theme::ColorScheme::default(),
+            custom_colors: Vec::new(),
+            active_color_preset: None,
+            general: GeneralSettings::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut state: Self = serde_json::from_slice(&bytes)?;
+        ensure!(
+            state
+                .widths
+                .iter()
+                .all(|v| (theme::COLUMN_MIN..=theme::COLUMN_MAX).contains(v)),
+            "Invalid column widths"
+        );
+        let l = state.look;
+        ensure!(state.tiles.valid(), "Invalid workspace tree");
+        ensure!(
+            GAP.contains(&l.gap)
+                && MARGIN.contains(&l.margin)
+                && ROUND.contains(&l.rounding)
+                && BORDER.contains(&l.border)
+                && TEXT.contains(&l.text_size)
+                && DIM.contains(&l.dim)
+                && SPEED.contains(&l.motion_speed)
+                && ENTER_SCALE.contains(&l.enter_scale),
+            "Invalid appearance settings"
+        );
+        state.shortcuts.remove("hide");
+        state.shortcuts.remove("quit");
+        state.normalize_color_presets();
+        Ok(state)
+    }
+    pub fn load_or_recover(path: &Path) -> (Self, Option<String>) {
+        match Self::load(path) {
+            Ok(state) => (state, None),
+            Err(err) => {
+                let backup = path.with_extension("json.bak");
+                if path.exists()
+                    && let Err(copy_err) = fs::copy(path, &backup)
+                {
+                    crate::logging::warn("preferences", &format!("backup failed: {copy_err}"));
+                }
+                (Self::default(), Some(format!("{err:#}")))
+            }
+        }
+    }
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let dir = path.parent().expect("settings path has parent");
+        fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut tmp, self)?;
+        tmp.as_file().sync_data()?;
+        tmp.persist(path)?;
+        Ok(())
+    }
+}

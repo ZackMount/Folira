@@ -127,7 +127,11 @@ fn release_three_million() {
         let start = Instant::now();
         let blocks = layout(&v, Id::ROOT, Metric::Allocated, rect, &mut order);
         warm.push(start.elapsed());
-        let mesh = crate::panels::treemap::mesh(&v, &blocks, palette, None, rect, 8.);
+        let colors = ui_kit::tokens::TreemapColorTable::from_palette(
+            palette.treemap,
+            &ui_kit::tokens::TreemapColors::default(),
+        );
+        let mesh = crate::panels::treemap::mesh(&v, &blocks, palette, &colors, None, rect, 8.);
         black_box(&mesh);
         draw.push(start.elapsed());
         let start = Instant::now();
@@ -288,4 +292,78 @@ fn max_heap_prioritizes_large_dirs_and_marks_expanded_state() {
     assert!(!file_b.expanded);
     // Tiny directory below 2px threshold is folded or left unexpanded, never expanded ahead of big_dir.
     assert!(blocks.iter().position(|b| b.id == big_file).is_some());
+}
+
+#[test]
+fn extreme_size_ratio_keeps_tiny_files_and_aggregates_visible_and_clickable() {
+    let mut v = index();
+    let huge = v
+        .insert(Id::ROOT, b"huge.iso", meta(1, 50_000_000_000))
+        .unwrap();
+    let tiny_a = v.insert(Id::ROOT, b"notes.txt", meta(2, 4_096)).unwrap();
+    let tiny_b = v.insert(Id::ROOT, b"tiny.cfg", meta(3, 512)).unwrap();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
+    let blocks = layout(
+        &v,
+        Id::ROOT,
+        Metric::Allocated,
+        rect,
+        &mut Ordering::default(),
+    );
+
+    let huge_b = blocks
+        .iter()
+        .find(|b| b.id == huge && !b.aggregate)
+        .unwrap();
+    let a_b = blocks
+        .iter()
+        .find(|b| b.id == tiny_a && !b.aggregate)
+        .unwrap();
+    let b_b = blocks
+        .iter()
+        .find(|b| b.id == tiny_b && !b.aggregate)
+        .unwrap();
+    assert!(
+        huge_b.rect.area() / rect.area() >= 0.95,
+        "dominant file should still fill nearly the entire canvas"
+    );
+    for (label, blk, expected_bytes) in [("notes.txt", a_b, 4_096), ("tiny.cfg", b_b, 512)] {
+        assert_eq!(
+            blk.weight, expected_bytes,
+            "{label} must keep real byte weight"
+        );
+        assert!(
+            blk.rect.width() >= 6.0 && blk.rect.height() >= 6.0,
+            "{label} must remain visibly findable, got {:?}",
+            blk.rect.size()
+        );
+        assert_eq!(hit(&blocks, blk.rect.center()).unwrap().id, blk.id);
+    }
+
+    // With many tiny files beside a huge file, the aggregate tail block must also remain visible.
+    let mut many = index();
+    let giant = many
+        .insert(Id::ROOT, b"archive.tar", meta(1, 50_000_000_000))
+        .unwrap();
+    for i in 2..=120u64 {
+        many.insert(Id::ROOT, format!("f{i}.txt").as_bytes(), meta(i, 1_024))
+            .unwrap();
+    }
+    let many_blocks = layout(
+        &many,
+        Id::ROOT,
+        Metric::Allocated,
+        rect,
+        &mut Ordering::default(),
+    );
+    assert!(many_blocks.iter().any(|b| b.id == giant && !b.aggregate));
+    let agg = many_blocks
+        .iter()
+        .find(|b| b.aggregate)
+        .expect("aggregate tail must remain rendered instead of dropping below 2 px");
+    assert!(
+        agg.rect.width() >= 6.0 && agg.rect.height() >= 6.0,
+        "aggregate tail must be visibly clickable, got {:?}",
+        agg.rect.size()
+    );
 }

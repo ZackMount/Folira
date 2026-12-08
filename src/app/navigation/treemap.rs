@@ -159,9 +159,10 @@ impl App {
             volume: vol,
             entry: picked.id,
         };
+        let s = self.state.locale.strings();
         if let Err(e) = self
             .files
-            .select(c, key, None, Modifiers::NONE, true)
+            .select(c, key, None, Modifiers::NONE, true, s)
             .and_then(|()| self.files.sync_quick_look(c))
         {
             self.error(ctx, &e);

@@ -5,6 +5,7 @@ use std::{cmp::Ordering as Cmp, collections::BinaryHeap};
 
 const MIN: f32 = 2.;
 const LIMIT: usize = 8192;
+const RESCUE_LIMIT: usize = 12;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Block {
@@ -39,11 +40,66 @@ fn cell(r: Rect, vertical: bool, fraction: f32) -> (Rect, Rect) {
 struct Item {
     id: Id,
     weight: u64,
+    layout_weight: f64,
     aggregate: bool,
 }
-// Keep the tail's exact area. Its rectangle represents the containing directory.
-fn items(v: &Index, parent: Id, metric: Metric, ids: &[Id], area: f64, limit: usize) -> Vec<Item> {
+
+fn rescue_small_children(
+    v: &Index,
+    parent: Id,
+    metric: Metric,
+    included: &[Item],
+    max_rescue: usize,
+) -> Option<Vec<Item>> {
+    if max_rescue == 0 {
+        return None;
+    }
+    let cutoff = included.last().map_or(u64::MAX, |x| x.weight);
+    let mut small = Vec::new();
+    for id in v.children(parent) {
+        let weight = metric.bytes(v, id);
+        if weight == 0 || weight > cutoff {
+            continue;
+        }
+        if weight == cutoff
+            && included
+                .iter()
+                .rev()
+                .take_while(|x| x.weight == cutoff)
+                .any(|x| x.id == id)
+        {
+            continue;
+        }
+        if small.len() >= max_rescue {
+            return None;
+        }
+        small.push(Item {
+            id,
+            weight,
+            layout_weight: weight as f64,
+            aggregate: false,
+        });
+    }
+    if small.is_empty() {
+        return None;
+    }
+    small.sort_unstable_by_key(|a| std::cmp::Reverse(a.weight));
+    Some(small)
+}
+
+/// Keep the tail's exact byte weight while rescuing small individual siblings when a huge file
+/// coexists with a modest number of tiny files/folders so users can still find and click them.
+fn items(
+    v: &Index,
+    parent: Id,
+    metric: Metric,
+    ids: &[Id],
+    inner: Rect,
+    limit: usize,
+    is_root: bool,
+) -> Vec<Item> {
     let total = metric.bytes(v, parent);
+    let area = f64::from(inner.area());
     let mut left = total;
     let mut out = Vec::new();
     for &id in ids {
@@ -55,8 +111,24 @@ fn items(v: &Index, parent: Id, metric: Metric, ids: &[Id], area: f64, limit: us
         out.push(Item {
             id,
             weight,
+            layout_weight: weight as f64,
             aggregate: false,
         });
+    }
+    if left > 0 {
+        let can_rescue = (is_root || (inner.width() >= 96. && inner.height() >= 64.))
+            && inner.width() >= 32.
+            && inner.height() >= 24.
+            && out.len() + 1 < limit;
+        let rescued = can_rescue.then(|| {
+            let cap = RESCUE_LIMIT.min(limit.saturating_sub(out.len()));
+            rescue_small_children(v, parent, metric, &out, cap)
+        });
+        if let Some(Some(small)) = rescued {
+            let rescued_bytes: u64 = small.iter().map(|x| x.weight).sum();
+            out.extend(small);
+            left = left.saturating_sub(rescued_bytes);
+        }
     }
     if left > 0 {
         let at = out.partition_point(|x| x.weight >= left);
@@ -65,28 +137,104 @@ fn items(v: &Index, parent: Id, metric: Metric, ids: &[Id], area: f64, limit: us
             Item {
                 id: parent,
                 weight: left,
+                layout_weight: left as f64,
                 aggregate: true,
             },
         );
     }
     out
 }
-fn squarify(mut r: Rect, mut remaining: u64, mut items: &[Item], out: &mut Vec<Block>) {
-    while drawable(r) && !items.is_empty() {
+
+/// Guarantee a minimum visible visual share when extreme size ratios (e.g. a multi-GB video
+/// beside KB-sized files) would otherwise crush tiny items below 2 px and make them vanish.
+/// Normal size ratios stay 100% untouched (`layout_weight == weight as f64`).
+fn apply_visual_floor(items: &mut [Item], inner: Rect, is_root: bool) -> f64 {
+    let total: f64 = items.iter().map(|x| x.layout_weight).sum();
+    let eligible = is_root || (inner.width() >= 96. && inner.height() >= 64.);
+    if !eligible || items.len() < 2 || inner.width() < 24. || inner.height() < 24. || total <= 0. {
+        return total;
+    }
+    let area = f64::from(inner.area());
+    let short = f64::from(inner.width().min(inner.height()));
+    let long = f64::from(inner.width().max(inner.height()));
+    let min_strip = if is_root || area >= 40_000. {
+        8.0_f64.min(long * 0.08).max(f64::from(MIN) + 1.0)
+    } else {
+        4.5_f64.min(long * 0.10).max(f64::from(MIN) + 0.5)
+    };
+    let tail_strip_area = (short * min_strip).min(area * 0.08);
+    let min_cell_area = (min_strip * min_strip).min(area * 0.02);
+
+    // 1. Detect a starved tail immediately following a dominant block whose remaining strip
+    //    thickness would fall below `min_strip` (e.g. 10 GB + 4 KB).
+    let mut split = None;
+    let mut suffix_w = 0.0_f64;
+    for i in (1..items.len()).rev() {
+        suffix_w += items[i].layout_weight;
+        let suffix_area = area * (suffix_w / total);
+        let prev_area = area * (items[i - 1].layout_weight / total);
+        if prev_area >= tail_strip_area && suffix_area < tail_strip_area {
+            split = Some(i);
+            break;
+        }
+    }
+    if let Some(split_idx) = split {
+        let k = items.len() - split_idx;
+        let target_area = tail_strip_area
+            .max(k as f64 * min_cell_area)
+            .min(area * 0.14);
+        let frac = (target_area / area).clamp(0.001, 0.14);
+        let prefix_w: f64 = items[..split_idx].iter().map(|x| x.layout_weight).sum();
+        let target_tail_w = prefix_w * (frac / (1.0 - frac));
+        let real_tail_w: f64 = items[split_idx..].iter().map(|x| x.layout_weight).sum();
+        let cap_w = items[split_idx - 1].layout_weight;
+        for item in &mut items[split_idx..] {
+            let rel = if real_tail_w > 0. {
+                item.layout_weight / real_tail_w
+            } else {
+                1.0 / k as f64
+            };
+            let blended = (0.65 / k as f64 + 0.35 * rel) * target_tail_w;
+            item.layout_weight = blended.max(item.layout_weight).min(cap_w);
+        }
+        return items.iter().map(|x| x.layout_weight).sum();
+    }
+
+    // 2. Otherwise lift any individual tail items whose cell area would fall below `min_cell_area`.
+    let Some(first_tiny) = items
+        .iter()
+        .position(|x| area * (x.layout_weight / total) < min_cell_area)
+    else {
+        return total;
+    };
+    if first_tiny == 0 {
+        return total;
+    }
+    let k = items.len() - first_tiny;
+    let max_tiny_area = (k as f64 * min_cell_area).min(area * 0.14);
+    let per_item_area = max_tiny_area / k as f64;
+    let frac = (max_tiny_area / area).clamp(0.001, 0.14);
+    let prefix_w: f64 = items[..first_tiny].iter().map(|x| x.layout_weight).sum();
+    let floor_w = (prefix_w * (frac / (1.0 - frac)) / k as f64)
+        .max(total * (per_item_area / area))
+        .min(items[first_tiny - 1].layout_weight);
+    for item in &mut items[first_tiny..] {
+        item.layout_weight = item.layout_weight.max(floor_w);
+    }
+    items.iter().map(|x| x.layout_weight).sum()
+}
+
+fn squarify(mut r: Rect, mut remaining: f64, mut items: &[Item], out: &mut Vec<Block>) {
+    while drawable(r) && !items.is_empty() && remaining > 0. {
         let side = f64::from(r.width().min(r.height()));
-        let scale = f64::from(r.area()) / remaining as f64;
-        let largest = items[0].weight as f64 * scale;
-        let mut sum = items[0].weight;
+        let scale = f64::from(r.area()) / remaining;
+        let largest = items[0].layout_weight * scale;
+        let mut sum = items[0].layout_weight;
         let mut count = 1;
         let mut score = worst(side, largest, largest, largest);
         for item in &items[1..] {
-            let next = sum + item.weight;
-            let candidate = worst(
-                side,
-                next as f64 * scale,
-                largest,
-                item.weight as f64 * scale,
-            );
+            let next = sum + item.layout_weight;
+            let candidate = worst(side, next * scale, largest, item.layout_weight * scale);
             if candidate > score {
                 break;
             }
@@ -95,12 +243,24 @@ fn squarify(mut r: Rect, mut remaining: u64, mut items: &[Item], out: &mut Vec<B
             count += 1;
         }
         let vertical = r.width() >= r.height();
-        let (mut row, unused) = strip(r, (sum as f64 / remaining as f64) as f32);
+        let (mut row, unused) = if count == items.len() {
+            (r, Rect::NOTHING)
+        } else {
+            strip(r, (sum / remaining).clamp(0., 1.) as f32)
+        };
         let mut left = sum;
-        for item in &items[..count] {
-            let (rect, tail) = cell(row, vertical, (item.weight as f64 / left as f64) as f32);
+        for (idx, item) in items[..count].iter().enumerate() {
+            let (rect, tail) = if idx + 1 == count {
+                (row, Rect::NOTHING)
+            } else {
+                cell(
+                    row,
+                    vertical,
+                    (item.layout_weight / left).clamp(0., 1.) as f32,
+                )
+            };
             row = tail;
-            left -= item.weight;
+            left -= item.layout_weight;
             if drawable(rect) {
                 out.push(Block {
                     id: item.id,
@@ -112,7 +272,7 @@ fn squarify(mut r: Rect, mut remaining: u64, mut items: &[Item], out: &mut Vec<B
             }
         }
         items = &items[count..];
-        remaining -= sum;
+        remaining = (remaining - sum).max(0.);
         r = unused;
     }
 }
@@ -190,7 +350,8 @@ pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Order
         {
             continue;
         }
-        let list = items(
+        let is_root = b.id == root;
+        let mut list = items(
             v,
             b.id,
             metric,
@@ -200,21 +361,23 @@ pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Order
                 metric,
                 (f64::from(MIN * MIN) * b.weight as f64 / f64::from(inner.area())).ceil() as u64,
             ),
-            inner.area().into(),
+            inner,
             LIMIT - blocks.len(),
+            is_root,
         );
         // A single directory occupying the entire parent needs no second gutter.
         let skipped = list.len() == 1 && !list[0].aggregate && v.is_dir(list[0].id);
         if skipped {
             inner = b.rect;
         }
-        let child_depth = if b.id == root || skipped || inset == 0. {
+        let child_depth = if is_root || skipped || inset == 0. {
             top.inset_depth
         } else {
             top.inset_depth.saturating_add(1)
         };
+        let layout_total = apply_visual_floor(&mut list, inner, is_root);
         let before = blocks.len();
-        squarify(inner, b.weight, &list, &mut blocks);
+        squarify(inner, layout_total, &list, &mut blocks);
         if blocks.len() > before {
             blocks[top.index].expanded = true;
             for (idx, child) in blocks.iter().enumerate().skip(before) {

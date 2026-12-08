@@ -1,8 +1,64 @@
 use super::{
     Action, App, Command, Context, LaunchMode, Lifecycle, ViewportCommand, commands, macos,
 };
+use std::time::{Duration, Instant};
+
+const CARET_BLINK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl App {
+    fn sync_cursor_blink(&mut self, ctx: &Context) {
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| !matches!(e, egui::Event::WindowFocused(false)))
+        }) {
+            self.last_input_at = Instant::now();
+        }
+        let elapsed = self.last_input_at.elapsed();
+        let active_focused =
+            macos::presentation() == macos::Presentation::Active && ctx.input(|i| i.focused);
+        let want_blink = active_focused && elapsed < CARET_BLINK_IDLE_TIMEOUT;
+        if ctx.style().visuals.text_cursor.blink != want_blink {
+            ctx.style_mut(|s| s.visuals.text_cursor.blink = want_blink);
+        }
+        // Schedule a single one-shot transition from blinking to solid caret so focused inputs
+        // drop cleanly to 0 FPS once idle instead of repainting at 2 Hz indefinitely.
+        if want_blink && ctx.memory(|m| m.focused().is_some()) {
+            let remaining = CARET_BLINK_IDLE_TIMEOUT.saturating_sub(elapsed);
+            ctx.request_repaint_after(remaining.max(Duration::from_millis(50)));
+        }
+    }
+
+    fn handle_occluded_update(&mut self, ctx: &Context, close_requested: bool) -> bool {
+        if macos::presentation() != macos::Presentation::Occluded
+            || self.prefs.open
+            || self.overlays.permission_guide.open
+            || self.state.tiles.has_windows()
+            || self.lifecycle == Lifecycle::Quitting
+            || close_requested
+        {
+            return false;
+        }
+        let before = self.state.clone();
+        self.background(ctx);
+        let incoming: Vec<_> = self.native.incoming.try_iter().collect();
+        let had_commands = !incoming.is_empty();
+        for cmd in incoming {
+            self.dispatch(ctx, Action::Run(cmd));
+        }
+        if had_commands {
+            ctx.request_repaint();
+        }
+        self.persist(ctx, before != self.state);
+        true
+    }
+}
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.clear_rgba
+    }
+
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         static INIT_WINDOW: std::sync::Once = std::sync::Once::new();
         INIT_WINDOW.call_once(|| {
@@ -12,12 +68,17 @@ impl eframe::App for App {
                 macos::summon_open(crate::NAME);
             }
         });
-        let before = self.state.clone();
-        let was_recording = self.prefs.is_recording();
-        if ctx.input(|i| i.viewport().close_requested()) && self.lifecycle != Lifecycle::Quitting {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && self.lifecycle != Lifecycle::Quitting {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            macos::quicklook::close();
             macos::hide_main(crate::NAME);
         }
+        if self.handle_occluded_update(ctx, close_requested) {
+            return;
+        }
+        let before = self.state.clone();
+        let was_recording = self.prefs.is_recording();
         if self.native.take_summoned() {
             self.focus_search_if_open();
         }
@@ -72,11 +133,12 @@ impl eframe::App for App {
             self.dispatch(ctx, Action::Run(cmd));
         }
         self.appearance(ctx);
+        self.sync_cursor_blink(ctx);
         let scan = self.scan_activity();
         self.workspace(ctx, frame, &table);
         self.show_overlays(ctx, scan.as_ref());
         self.show_preferences_window(ctx, &table);
-        self.show_fda_guide_window(ctx);
+        self.show_permission_guide_window(ctx);
         ui_kit::layers::show_tooltip(ctx);
         self.sync_native(ctx, &before, active, selected, was_recording);
         if selected != self.files.model.selected.primary.is_some() {
@@ -85,19 +147,20 @@ impl eframe::App for App {
         self.persist(ctx, before != self.state);
     }
     fn on_exit(&mut self) {
+        macos::quicklook::close_sync();
         if let Err(e) = self.sharing.stop() {
-            eprintln!("{e:#}");
+            crate::logging::record_error("shutdown", &e);
         }
         if let Err(e) = self.monitor.shutdown() {
-            eprintln!("{e:#}");
+            crate::logging::record_error("shutdown", &e);
         }
         if let Err(e) = self.files.engine.shutdown() {
-            eprintln!("{e:#}");
+            crate::logging::record_error("shutdown", &e);
         }
         if self.save_at.is_some()
             && let Err(e) = self.state.save(&self.path)
         {
-            eprintln!("{e:#}");
+            crate::logging::record_error("shutdown", &e);
         }
     }
 }

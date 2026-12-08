@@ -1,105 +1,49 @@
+mod context_menu;
 mod disk_tree;
 pub mod events;
 mod extensions;
 mod http_panel;
 mod inspector;
+mod list_exit;
 mod marquee;
 mod search;
+mod search_lint;
+mod tooltip;
 pub(crate) mod treemap;
 mod volumes;
+
 use crate::{
     browser::{Model, Op},
     commands::{Command, Panel, Spec},
     engine::Catalog,
     i18n::Strings,
 };
-use egui::{Context, Id, LayerId, Rect, Response, Ui};
+use context_menu::{OpenContextTarget, record_context_menu, show_context_popup};
+use egui::{Context, Id, Rect, Response, Ui};
 use fs_index::GlobalEntryId as Key;
-use std::{path::PathBuf, sync::atomic::Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use ui_kit::components as c;
 
-#[derive(Clone)]
-enum OpenContextTarget {
-    File(Key),
-    Extension(u16),
-    Event(PathBuf),
+pub(super) fn is_disk_mount(path: &std::path::Path) -> bool {
+    path == std::path::Path::new("/")
+        || path.parent() == Some(std::path::Path::new("/Volumes"))
+        || path.starts_with("/System/Volumes")
 }
 
-#[derive(Clone)]
-struct OpenContextMenu {
-    popup_id: Id,
-    layer_id: LayerId,
-    last_pass: u64,
-    target: OpenContextTarget,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccessState {
+    #[default]
+    FullDisk,
+    ScopedActive(usize),
+    PausedNeedsSetup,
+    PausedUpdateReauth,
 }
 
-fn open_menu_slot(ctx: &Context, panel: Panel) -> Id {
-    Id::new(("panel-open-context-menu", ctx.viewport_id(), panel))
-}
-
-fn show_context_popup(res: &Response, body: impl FnOnce(&mut Ui)) -> bool {
-    let mut popup = egui::Popup::context_menu(res);
-    if res.secondary_clicked() {
-        // Re-right-clicking the same interactive surface (e.g. another Treemap block) should
-        // re-anchor and keep the menu open rather than letting CloseOnClick toggle it shut.
-        popup = popup.close_behavior(egui::PopupCloseBehavior::IgnoreClicks);
+impl AccessState {
+    #[must_use]
+    pub const fn is_paused(self) -> bool {
+        matches!(self, Self::PausedNeedsSetup | Self::PausedUpdateReauth)
     }
-    popup.show(body).is_some() && res.context_menu_opened()
-}
-
-fn record_context_menu(
-    panel: Panel,
-    res: &Response,
-    open: bool,
-    target: impl FnOnce() -> OpenContextTarget,
-) {
-    let ctx = &res.ctx;
-    let slot = open_menu_slot(ctx, panel);
-    let popup_id = egui::Popup::default_response_id(res);
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| {
-        if open {
-            d.insert_temp(
-                slot,
-                OpenContextMenu {
-                    popup_id,
-                    layer_id: res.layer_id,
-                    last_pass: pass,
-                    target: target(),
-                },
-            );
-        } else if d
-            .get_temp::<OpenContextMenu>(slot)
-            .is_some_and(|saved| saved.popup_id == popup_id)
-        {
-            d.remove::<OpenContextMenu>(slot);
-        }
-    });
-}
-
-fn reopen_context_popup(
-    ctx: &Context,
-    popup_id: Id,
-    layer_id: LayerId,
-    body: impl FnOnce(&mut Ui),
-) -> bool {
-    if !egui::Popup::is_id_open(ctx, popup_id) {
-        return false;
-    }
-    egui::Popup::new(
-        popup_id,
-        ctx.clone(),
-        egui::PopupAnchor::PointerFixed,
-        layer_id,
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .gap(0.0)
-    .open_memory(None)
-    .show(body)
-    .is_some()
-        && egui::Popup::is_id_open(ctx, popup_id)
 }
 
 pub struct View<'a> {
@@ -110,10 +54,12 @@ pub struct View<'a> {
     pub catalog: Option<&'a Catalog>,
     pub strings: &'static Strings,
     pub table: &'a [Spec],
-    pub fda: bool,
+    pub access: AccessState,
     pub focus: crate::app::navigation::PanelFocus,
-    pub drag_behavior: crate::preferences::DragBehavior,
+    pub drag: crate::preferences::DragConfig,
+    pub can_paste_files: bool,
 }
+
 pub(super) fn control_slot_with(
     ui: &Ui,
     focus: crate::app::navigation::PanelFocus,
@@ -201,6 +147,23 @@ impl View<'_> {
         active.then_some(total)
     }
 
+    pub(super) fn show_paused_permission(&self, ui: &mut Ui, out: &mut Vec<Op>) {
+        let s = self.strings;
+        let (title, hint) = match self.access {
+            AccessState::PausedUpdateReauth => (s.perm_updated_title, s.perm_updated_body),
+            _ => (s.perm_paused_title, s.perm_paused_body),
+        };
+        if c::empty_state(
+            ui,
+            c::Icon::Shield,
+            title,
+            hint,
+            Some(s.perm_configure_action),
+        ) {
+            out.push(Op::Run(Command::PermissionGuide));
+        }
+    }
+
     pub fn show(&self, panel: Panel, ui: &mut Ui, out: &mut Vec<Op>) {
         match panel {
             Panel::Search => search::show(self, ui, out),
@@ -221,7 +184,12 @@ impl View<'_> {
             Panel::Tree | Panel::Extensions | Panel::Map => self.disk_panel(panel, ui, out),
         }
     }
+
     fn disk_panel(&self, panel: Panel, ui: &mut Ui, out: &mut Vec<Op>) {
+        if self.access.is_paused() {
+            self.show_paused_permission(ui, out);
+            return;
+        }
         if let Some(request) = &self.model.disk {
             if panel == Panel::Map {
                 let size = ui.available_size();
@@ -268,134 +236,21 @@ impl View<'_> {
         });
         self.keep_open_menu(ui.ctx(), panel, out);
     }
-    fn file_menu_body(&self, ui: &mut Ui, key: Key, out: &mut Vec<Op>) {
-        ui.set_width(228.);
-        ui.spacing_mut().item_spacing.y = 2.;
-        for cmd in Command::FILE {
-            let spec = self
-                .table
-                .iter()
-                .find(|s| s.command == cmd)
-                .expect("file command");
-            if cmd == Command::Trash {
-                c::menu_divider(ui);
-            }
-            let glyph = match cmd {
-                Command::OpenItem => Some(c::Icon::ExternalLink),
-                Command::QuickLook => Some(c::Icon::Search),
-                Command::Reveal => Some(c::Icon::Folder),
-                Command::CopyFiles | Command::CopyPaths => Some(c::Icon::Copy),
-                Command::Analyze => Some(c::Icon::Grid),
-                Command::ShareFolder => Some(c::Icon::Share),
-                Command::Trash => Some(c::Icon::Trash),
-                _ => None,
-            };
-            let hint = spec.hint("");
-            if c::menu_item(
-                ui,
-                &spec.label,
-                c::MenuItemSpec {
-                    icon: glyph,
-                    shortcut: (!hint.is_empty()).then_some(hint.as_str()),
-                    danger: cmd == Command::Trash,
-                    ..c::MenuItemSpec::default()
-                },
-            )
-            .clicked()
-            {
-                out.push(Op::Context(key, cmd));
-                ui.close();
-            }
-        }
-    }
-    fn extension_menu_body(&self, ui: &mut Ui, id: u16, out: &mut Vec<Op>) {
-        ui.set_width(216.);
-        ui.spacing_mut().item_spacing.y = 2.;
-        if c::menu_item(
-            ui,
-            self.strings.find_ext,
-            c::MenuItemSpec {
-                icon: Some(c::Icon::Search),
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            out.push(Op::FindExtension(id));
-            ui.close();
-        }
-    }
-    fn menu(&self, panel: Panel, res: &Response, key: Key, out: &mut Vec<Op>) {
-        let open = show_context_popup(res, |ui| self.file_menu_body(ui, key, out));
-        record_context_menu(panel, res, open, || OpenContextTarget::File(key));
-    }
-    fn extension_menu(&self, res: &Response, id: u16, out: &mut Vec<Op>) {
-        let open = show_context_popup(res, |ui| self.extension_menu_body(ui, id, out));
-        record_context_menu(Panel::Extensions, res, open, || {
-            OpenContextTarget::Extension(id)
-        });
-    }
-    fn keep_open_menu(&self, ctx: &Context, panel: Panel, out: &mut Vec<Op>) {
-        let slot = open_menu_slot(ctx, panel);
-        let Some(mut saved) = ctx.data(|d| d.get_temp::<OpenContextMenu>(slot)) else {
-            return;
+
+    fn disk_ready(&self) -> bool {
+        let (Some(c), Some(d)) = (self.catalog, &self.model.disk) else {
+            return false;
         };
-        let pass = ctx.cumulative_pass_nr();
-        if saved.last_pass == pass {
-            return;
-        }
-        let still_open = match &saved.target {
-            OpenContextTarget::File(key) => {
-                reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
-                    self.file_menu_body(ui, *key, out);
-                })
-            }
-            OpenContextTarget::Extension(id) => {
-                reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
-                    self.extension_menu_body(ui, *id, out);
-                })
-            }
-            OpenContextTarget::Event(path) => {
-                reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
-                    events::menu_body(ui, self.events.strings, path, out);
-                })
-            }
-        };
-        ctx.data_mut(|d| {
-            if still_open {
-                saved.last_pass = pass;
-                d.insert_temp(slot, saved);
-            } else {
-                d.remove::<OpenContextMenu>(slot);
-            }
-        });
-    }
-    fn select(
-        &self,
-        panel: Panel,
-        res: &Response,
-        key: Key,
-        row: Option<usize>,
-        reveal_in_tree: bool,
-        out: &mut Vec<Op>,
-    ) {
-        if res.secondary_clicked() && !self.model.selected.contains(key) {
-            // Keep secondary-click selection lightweight (no async Disk Tree reveal/rebuild)
-            // so opening a context menu never races with projection updates.
-            out.push(Op::Select(key, row, egui::Modifiers::NONE, false));
-        }
-        if res.clicked() {
-            out.push(Op::Select(
-                key,
-                row,
-                res.ctx.input(|i| i.modifiers),
-                reveal_in_tree,
-            ));
-        }
-        self.menu(panel, res, key, out);
+        c.index(d.volume).is_some_and(|v| c.disk.matches(v, d))
     }
 }
+
 use c::table_cell as cell;
+
+pub(super) fn entry_presence_key(key: Key) -> u64 {
+    (u64::from(key.volume.0) << 32) | u64::from(key.entry.0)
+}
+
 pub(super) fn row_overlay(
     ui: &Ui,
     r: Rect,
@@ -404,6 +259,16 @@ pub(super) fn row_overlay(
     active_focus: bool,
 ) {
     c::table_row_overlay(ui, r, hovered, extra_selected, active_focus);
+}
+
+pub(super) fn row_selection_overlay(
+    ui: &Ui,
+    r: Rect,
+    selection: ui_kit::motion::SelectionPresenceSample,
+    hovered: bool,
+    active_focus: bool,
+) {
+    c::table_row_selection_overlay(ui, r, hovered, selection, active_focus);
 }
 
 #[derive(Clone, Copy)]
@@ -450,9 +315,11 @@ pub(super) fn cancel_scroll_on_manual_input(
     }
 }
 
-/// Smoothly chase `target_row` into view using a velocity-preserving scroll spring.
+/// Chase `target_row` smoothly into view using `Spring::ListSelection`, inheriting live momentum
+/// from the gliding selection pill so viewport scrolling and the selection box stay seamlessly in sync.
 pub(super) fn chase_row_scroll(
     ctx: &Context,
+    list_id: Id,
     spring_id: Id,
     metrics: ScrollMetrics,
     target_row: usize,
@@ -462,10 +329,40 @@ pub(super) fn chase_row_scroll(
         ui_kit::motion::ScalarTrack::scroll_spring_target(ctx, spring_id).unwrap_or(metrics.offset);
     let next = keep_row_visible(anchor, metrics.viewport, target_row, row_h);
     if (next - anchor).abs() > 0.5 {
-        let max_travel = (metrics.viewport * 2.5).max(row_h * 20.);
-        ui_kit::motion::ScalarTrack::chase_scroll(ctx, spring_id, metrics.offset, next, max_travel);
+        let max_travel = (metrics.viewport * 0.85).clamp(row_h * 4., row_h * 14.);
+        ui_kit::motion::ScalarTrack::chase_scroll_matched(
+            ctx,
+            spring_id,
+            c::list_selection_glide_id(list_id),
+            metrics.offset,
+            next,
+            max_travel,
+        );
     }
 }
+
+/// Step the list's scroll spring while keeping the smoothly gliding selection highlight locked
+/// inside `[offset, offset + viewport]` even at maximum arrow-hold acceleration.
+pub(super) fn step_row_scroll(
+    ctx: &Context,
+    list_id: Id,
+    spring_id: Id,
+    primary_row: Option<usize>,
+    row_h: f32,
+    viewport: f32,
+    max_scroll: f32,
+) -> Option<f32> {
+    ui_kit::motion::ScalarTrack::step_scroll_spring_synced(
+        ctx,
+        spring_id,
+        c::list_selection_glide_id(list_id),
+        primary_row,
+        row_h,
+        viewport,
+        max_scroll,
+    )
+}
+
 /// Minimal vertical scroll adjustment so `row_idx` stays cleanly inside the visible viewport
 /// during keyboard arrow navigation without jarring center jumps.
 pub(crate) fn keep_row_visible(offset: f32, viewport: f32, row_idx: usize, row_h: f32) -> f32 {
@@ -479,6 +376,7 @@ pub(crate) fn keep_row_visible(offset: f32, viewport: f32, row_idx: usize, row_h
         offset
     }
 }
+
 /// Convert `Shift + vertical mouse wheel` into horizontal scroll delta for wide tables.
 pub(super) fn shift_horiz_delta(ctx: &Context, rect: Option<Rect>) -> f32 {
     let Some(rect) = rect else {
@@ -497,14 +395,20 @@ pub(super) fn shift_horiz_delta(ctx: &Context, rect: Option<Rect>) -> f32 {
         }
     })
 }
-fn percentage(ui: &Ui, id: Id, rect: Rect, ratio: f32) {
-    let p = ui_kit::tokens::palette(ui.ctx());
-    let text = if ratio >= 1. {
-        "100%".to_owned()
-    } else {
-        format!("{:.1}%", ratio * 100.)
-    };
-    let (track, value) = rect.split_left_right_at_x((rect.right() - 52.).max(rect.left()));
+
+pub(super) fn percentage_val_width(ctx: &Context) -> f32 {
+    (ui_kit::text::measure_line(ctx, "99.9%", ui_kit::tokens::TextRole::MonoSmall, false)
+        .width_pt
+        .ceil()
+        + 8.)
+        .max(52.)
+}
+
+pub(super) fn percentage_split(rect: Rect, val_w: f32) -> (Rect, Rect) {
+    rect.split_left_right_at_x((rect.right() - val_w).max(rect.left()))
+}
+
+pub(super) fn percentage_bar(ui: &Ui, id: Id, track: Rect, ratio: f32) {
     if track.width() > 16. {
         c::share_at_animated(
             ui,
@@ -514,13 +418,14 @@ fn percentage(ui: &Ui, id: Id, rect: Rect, ratio: f32) {
             None,
         );
     }
-    c::compact_cell(ui, value, &text, p.text, true);
 }
-impl View<'_> {
-    fn disk_ready(&self) -> bool {
-        let (Some(c), Some(d)) = (self.catalog, &self.model.disk) else {
-            return false;
-        };
-        c.index(d.volume).is_some_and(|v| c.disk.matches(v, d))
-    }
+
+pub(super) fn percentage_label(ui: &Ui, value: Rect, ratio: f32) {
+    let p = ui_kit::tokens::palette(ui.ctx());
+    let text = if ratio >= 1. {
+        "100%".to_owned()
+    } else {
+        format!("{:.1}%", ratio * 100.)
+    };
+    c::compact_cell(ui, value, &text, p.text, true);
 }

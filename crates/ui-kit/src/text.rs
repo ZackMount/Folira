@@ -6,18 +6,23 @@
 //! tinted by vertex color.
 
 use crate::{
-    macos::text::{self as native, AlignX, FontStyle, Measure},
+    macos::text::{self as native, FontStyle, Measure},
     tokens::{TextRole, look},
 };
-use egui::{
-    Align, Color32, Context, Id, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Ui, pos2, vec2,
-};
-mod atlas;
-pub(crate) use atlas::release_retired;
-use atlas::{Key, WrapMode, with_atlas};
+use egui::{Align, Color32, Context, Id, Pos2, Rect, Response, Sense, Ui, vec2};
 use std::sync::{Arc, Mutex};
 
-const CAPTURE_ID: &str = "folira-coretext-capture";
+mod atlas;
+mod paint;
+
+pub(crate) use atlas::{note_replayed_textures, release_retired, snapshot_textures};
+pub use paint::{
+    BaselineSpec, SizedSpec, paint_line, paint_line_sized, paint_line_sized_strikethrough,
+    paint_on_baseline, paint_truncated, paint_truncated_strikethrough, paint_wrapped,
+    paint_wrapped_strikethrough,
+};
+
+pub(super) const CAPTURE_ID: &str = "folira-coretext-capture";
 const EPOCH_ID: &str = "folira-coretext-atlas-epoch";
 const MIN_LIVE_EPOCH_ID: &str = "folira-coretext-atlas-min-live";
 
@@ -70,7 +75,7 @@ pub struct Painted {
     pub lines: usize,
 }
 
-fn resolve_role(ctx: &Context, role: TextRole, strong: bool) -> (FontStyle, f32, bool) {
+pub(super) fn resolve_role(ctx: &Context, role: TextRole, strong: bool) -> (FontStyle, f32, bool) {
     let l = look(ctx);
     let font_id = role.font(l.text_size);
     let mono = matches!(role, TextRole::Mono | TextRole::MonoSmall);
@@ -84,16 +89,6 @@ fn resolve_role(ctx: &Context, role: TextRole, strong: bool) -> (FontStyle, f32,
         (true, true) => FontStyle::MonoBold,
     };
     (style, font_id.size, l.system_font)
-}
-
-fn emit_quad(paint: &Painter, texture_id: egui::TextureId, quad: Rect, uv: Rect, color: Color32) {
-    let mut mesh = Mesh::with_texture(texture_id);
-    mesh.add_rect_with_uv(quad, uv, color);
-    paint.add(Shape::mesh(mesh));
-}
-
-fn snap(v: f32, scale: f32) -> f32 {
-    (v * scale).round() / scale
 }
 
 #[must_use]
@@ -138,249 +133,6 @@ pub fn role_metrics(ctx: &Context, role: TextRole, strong: bool) -> native::Font
     native::font_metrics(style, size, system)
 }
 
-#[derive(Clone, Copy)]
-struct DrawReq<'a> {
-    rect: Rect,
-    align: Align,
-    text: &'a str,
-    style: FontStyle,
-    size: f32,
-    system: bool,
-    mode: WrapMode,
-    color: Color32,
-    baseline_y: Option<f32>,
-}
-
-pub fn paint_line(
-    paint: &Painter,
-    rect: Rect,
-    align: Align,
-    text: &str,
-    role: TextRole,
-    strong: bool,
-    color: Color32,
-) {
-    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
-    paint_internal(
-        paint,
-        DrawReq {
-            rect,
-            align,
-            text,
-            style,
-            size,
-            system,
-            mode: WrapMode::Line,
-            color,
-            baseline_y: None,
-        },
-    );
-}
-
-#[derive(Clone, Copy)]
-pub struct BaselineSpec {
-    pub baseline_y: f32,
-    pub role: TextRole,
-    pub strong: bool,
-    pub color: Color32,
-    pub truncate: bool,
-}
-
-pub fn paint_on_baseline(
-    paint: &Painter,
-    rect: Rect,
-    align: Align,
-    text: &str,
-    spec: BaselineSpec,
-) {
-    let (style, size, system) = resolve_role(paint.ctx(), spec.role, spec.strong);
-    let mode = if spec.truncate {
-        WrapMode::Truncate(rect.width().max(1.0).floor().to_bits())
-    } else {
-        WrapMode::Line
-    };
-    paint_internal(
-        paint,
-        DrawReq {
-            rect,
-            align,
-            text,
-            style,
-            size,
-            system,
-            mode,
-            color: spec.color,
-            baseline_y: Some(spec.baseline_y),
-        },
-    );
-}
-
-#[derive(Clone, Copy)]
-pub struct SizedSpec {
-    pub size: f32,
-    pub mono: bool,
-    pub strong: bool,
-    pub truncate_width: Option<f32>,
-}
-
-pub fn paint_line_sized(
-    paint: &Painter,
-    rect: Rect,
-    align: Align,
-    text: &str,
-    spec: SizedSpec,
-    color: Color32,
-) {
-    let system = look(paint.ctx()).system_font;
-    let style = match (spec.mono, spec.strong) {
-        (false, false) => FontStyle::Regular,
-        (false, true) => FontStyle::Semibold,
-        (true, false) => FontStyle::Mono,
-        (true, true) => FontStyle::MonoBold,
-    };
-    let mode = match spec.truncate_width {
-        Some(w) => WrapMode::Truncate(w.max(1.0).ceil().to_bits()),
-        None => WrapMode::Line,
-    };
-    paint_internal(
-        paint,
-        DrawReq {
-            rect,
-            align,
-            text,
-            style,
-            size: spec.size,
-            system,
-            mode,
-            color,
-            baseline_y: None,
-        },
-    );
-}
-
-pub fn paint_truncated(
-    paint: &Painter,
-    rect: Rect,
-    align: Align,
-    text: &str,
-    role: TextRole,
-    strong: bool,
-    color: Color32,
-) {
-    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
-    let limit = rect.width().max(1.0).floor();
-    paint_internal(
-        paint,
-        DrawReq {
-            rect,
-            align,
-            text,
-            style,
-            size,
-            system,
-            mode: WrapMode::Truncate(limit.to_bits()),
-            color,
-            baseline_y: None,
-        },
-    );
-}
-
-pub fn paint_wrapped(
-    paint: &Painter,
-    rect: Rect,
-    align: Align,
-    text: &str,
-    role: TextRole,
-    strong: bool,
-    color: Color32,
-) {
-    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
-    let align_x = match align {
-        Align::Min => AlignX::Left,
-        Align::Center => AlignX::Center,
-        Align::Max => AlignX::Right,
-    };
-    let limit = rect.width().max(1.0).floor();
-    paint_internal(
-        paint,
-        DrawReq {
-            rect,
-            align,
-            text,
-            style,
-            size,
-            system,
-            mode: WrapMode::Wrap(limit.to_bits(), align_x),
-            color,
-            baseline_y: None,
-        },
-    );
-}
-
-fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
-    let size_tenths = (req.size.clamp(4.0, 200.0) * 10.0).round() as u16;
-    let color_rgb = native::may_contain_color_emoji(req.text).then(|| {
-        let [r, g, b, _] = req.color.to_srgba_unmultiplied();
-        [r, g, b]
-    });
-    let key = Key {
-        text: req.text.to_owned(),
-        style: req.style,
-        size_tenths,
-        system: req.system,
-        mode: req.mode,
-        color_rgb,
-    };
-    let (found, scale) = with_atlas(paint.ctx(), |atlas, scale| {
-        (
-            atlas.get_or_insert(paint.ctx(), key, req.size, scale),
-            scale,
-        )
-    });
-    let Some((entry, tex_id)) = found else {
-        return;
-    };
-    if entry.width_pt <= 0.0 || entry.height_pt <= 0.0 {
-        return;
-    }
-
-    let (x, y) = match req.mode {
-        WrapMode::Wrap(_, _) => (
-            req.rect.left() - entry.pad_pt,
-            req.rect.top() - entry.pad_pt,
-        ),
-        WrapMode::Line | WrapMode::Truncate(_) => {
-            let x = match req.align {
-                Align::Min => req.rect.left() - entry.pad_pt,
-                Align::Center => req.rect.center().x - entry.content_width_pt * 0.5 - entry.pad_pt,
-                Align::Max => req.rect.right() - entry.content_width_pt - entry.pad_pt,
-            };
-            let y = match req.baseline_y {
-                Some(baseline_y) => baseline_y - entry.baseline_from_top_pt,
-                // Align the line's script-aware optical vertical midpoint directly to `req.rect.center().y`.
-                None => req.rect.center().y - entry.optical_mid_from_top_pt,
-            };
-            (x, y)
-        }
-    };
-    let quad = Rect::from_min_size(
-        pos2(snap(x, scale), snap(y, scale)),
-        vec2(entry.width_pt, entry.height_pt),
-    );
-    if let Some(buf) = paint
-        .ctx()
-        .data(|d| d.get_temp::<Arc<Mutex<Vec<String>>>>(Id::new(CAPTURE_ID)))
-    {
-        buf.lock().expect("capture lock").push(req.text.to_owned());
-    }
-    let tint = if entry.color_bitmap {
-        Color32::from_white_alpha(req.color.a())
-    } else {
-        req.color
-    };
-    emit_quad(paint, tex_id, quad, entry.uv, tint);
-}
-
 #[must_use]
 pub fn highlight_spans(
     ctx: &Context,
@@ -404,15 +156,7 @@ pub fn label_role(
     let height = m.height_pt.max(18.0);
     let (rect, res) =
         ui.allocate_exact_size(vec2(m.width_pt.ceil().max(1.0), height), Sense::hover());
-    paint_line(
-        &ui.painter_at(rect),
-        rect,
-        Align::Min,
-        text,
-        role,
-        strong,
-        color,
-    );
+    paint_line(ui.painter(), rect, Align::Min, text, role, strong, color);
     res
 }
 
@@ -423,19 +167,26 @@ pub fn wrap_label_role(
     strong: bool,
     color: Color32,
 ) -> Response {
+    wrap_label_role_styled(ui, text, role, strong, color, false)
+}
+
+pub fn wrap_label_role_styled(
+    ui: &mut Ui,
+    text: impl AsRef<str>,
+    role: TextRole,
+    strong: bool,
+    color: Color32,
+    strikethrough: bool,
+) -> Response {
     let text = text.as_ref();
     let width = ui.available_width().max(1.0);
     let m = measure_wrap(ui.ctx(), text, role, strong, width);
     let (rect, res) = ui.allocate_exact_size(vec2(width, m.height_pt), Sense::hover());
-    paint_wrapped(
-        &ui.painter_at(rect.expand(1.0)),
-        rect,
-        Align::Min,
-        text,
-        role,
-        strong,
-        color,
-    );
+    if strikethrough {
+        paint_wrapped_strikethrough(ui.painter(), rect, Align::Min, text, role, strong, color);
+    } else {
+        paint_wrapped(ui.painter(), rect, Align::Min, text, role, strong, color);
+    }
     res
 }
 
@@ -450,15 +201,7 @@ pub fn truncate_label_role(
     let width = ui.available_width().max(1.0);
     let h = line_height(ui.ctx(), role, strong).max(18.0);
     let (rect, res) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
-    paint_truncated(
-        &ui.painter_at(rect),
-        rect,
-        Align::Min,
-        text,
-        role,
-        strong,
-        color,
-    );
+    paint_truncated(ui.painter(), rect, Align::Min, text, role, strong, color);
     res
 }
 

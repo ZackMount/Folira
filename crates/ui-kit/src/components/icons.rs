@@ -37,6 +37,8 @@ pub enum Icon {
     File,
     HardDrive,
     Copy,
+    Cut,
+    Paste,
     Trash,
     ExternalLink,
     Pause,
@@ -45,10 +47,13 @@ pub enum Icon {
     Help,
     Plus,
     Shield,
+    AlertTriangle,
+    Exclude,
+    PutBack,
 }
 
 impl Icon {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 39] = [
         Self::Search,
         Self::Grid,
         Self::Stack,
@@ -75,6 +80,8 @@ impl Icon {
         Self::File,
         Self::HardDrive,
         Self::Copy,
+        Self::Cut,
+        Self::Paste,
         Self::Trash,
         Self::ExternalLink,
         Self::Pause,
@@ -83,6 +90,9 @@ impl Icon {
         Self::Help,
         Self::Plus,
         Self::Shield,
+        Self::AlertTriangle,
+        Self::Exclude,
+        Self::PutBack,
     ];
 
     /// Official macOS SF Symbol name rendered natively via `AppKit` `NSImage`.
@@ -115,6 +125,8 @@ impl Icon {
             Self::File => "doc",
             Self::HardDrive => "internaldrive",
             Self::Copy => "doc.on.doc",
+            Self::Cut => "scissors",
+            Self::Paste => "doc.on.clipboard",
             Self::Trash => "trash",
             Self::ExternalLink => "arrow.up.right.square",
             Self::Pause => "pause.fill",
@@ -123,6 +135,9 @@ impl Icon {
             Self::Help => "questionmark.circle",
             Self::Plus => "plus",
             Self::Shield => "lock.shield",
+            Self::AlertTriangle => "exclamationmark.triangle",
+            Self::Exclude => "nosign",
+            Self::PutBack => "arrow.uturn.backward",
         }
     }
 }

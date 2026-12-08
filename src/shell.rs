@@ -48,16 +48,38 @@ impl View<'_> {
         self.status_left(ui, tiles, out);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(theme::PAD);
-            if !self.panels.fda {
-                let chip = c::status_chip(
-                    ui,
-                    Some(Tone::Warning),
-                    s.fda_status_action,
-                    Tone::Warning,
-                    false,
-                );
-                if c::tooltip(chip, s.fda_status_tip).clicked() {
-                    out.push(Action::Run(Command::PermissionGuide));
+            match self.panels.access {
+                panels::AccessState::FullDisk => {}
+                panels::AccessState::ScopedActive(n) => {
+                    let label = s.perm_status_scoped_tpl.replace("{count}", &n.to_string());
+                    let chip = c::status_chip(ui, Some(Tone::Info), &label, Tone::Neutral, false);
+                    if c::tooltip(chip, s.fda_status_tip).clicked() {
+                        out.push(Action::Run(Command::PermissionGuide));
+                    }
+                }
+                panels::AccessState::PausedNeedsSetup => {
+                    let chip = c::status_chip(
+                        ui,
+                        Some(Tone::Warning),
+                        s.perm_configure_action,
+                        Tone::Warning,
+                        false,
+                    );
+                    if c::tooltip(chip, s.fda_status_tip).clicked() {
+                        out.push(Action::Run(Command::PermissionGuide));
+                    }
+                }
+                panels::AccessState::PausedUpdateReauth => {
+                    let chip = c::status_chip(
+                        ui,
+                        Some(Tone::Warning),
+                        s.perm_reauth_chip,
+                        Tone::Warning,
+                        false,
+                    );
+                    if c::tooltip(chip, s.perm_updated_body).clicked() {
+                        out.push(Action::Run(Command::PermissionGuide));
+                    }
                 }
             }
             let events = &self.panels.events;
@@ -150,8 +172,43 @@ impl View<'_> {
         out: &mut Vec<Action>,
     ) {
         let s = self.s;
-        let right_reserve = if self.panels.fda { 110. } else { 290. };
-        let max_w = (ui.available_width() - right_reserve).max(140.);
+        let fda_w = match self.panels.access {
+            panels::AccessState::FullDisk => 0.,
+            panels::AccessState::ScopedActive(n) => {
+                let label = s.perm_status_scoped_tpl.replace("{count}", &n.to_string());
+                ui_kit::text::measure_line(
+                    ui.ctx(),
+                    &label,
+                    ui_kit::tokens::TextRole::Caption,
+                    false,
+                )
+                .width_pt
+                .ceil()
+                    + 38.
+            }
+            panels::AccessState::PausedNeedsSetup | panels::AccessState::PausedUpdateReauth => {
+                ui_kit::text::measure_line(
+                    ui.ctx(),
+                    s.perm_configure_action,
+                    ui_kit::tokens::TextRole::Caption,
+                    false,
+                )
+                .width_pt
+                .ceil()
+                    + 38.
+            }
+        };
+        let size_w = ui_kit::text::measure_line(
+            ui.ctx(),
+            &format!("· {}", bytes(index.allocated(key.entry))),
+            ui_kit::tokens::TextRole::MonoSmall,
+            false,
+        )
+        .width_pt
+        .ceil()
+            + 26.;
+        let right_reserve = (fda_w + size_w + theme::PAD).max(110.);
+        let max_w = (ui.available_width() - right_reserve).max(120.);
         if self.split_path_bar {
             let ancestors = chain(index, key.entry);
             let labels: Vec<(String, bool)> = ancestors
@@ -203,8 +260,9 @@ impl View<'_> {
                 if !bounds.is_positive() {
                     return;
                 }
-                let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + theme::BAR);
-                let (middle, bottom) = rest.split_top_bottom_at_y(bounds.bottom() - theme::STATUS);
+                let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + l.bar_height());
+                let (middle, bottom) =
+                    rest.split_top_bottom_at_y(bounds.bottom() - l.status_height());
                 let r = middle.shrink2(vec2(0., l.gap));
                 if !r.is_positive() {
                     return;
@@ -285,5 +343,226 @@ impl View<'_> {
                 }
             });
         out
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::{
+        app::{events::Monitor, navigation::PanelFocus, sharing::Sharing},
+        browser::Model,
+        disk::Request,
+        engine::{Engine, Filter, Notice},
+        preferences::{DragConfig, Settings},
+    };
+    use fs_index::VolumeId;
+    use std::time::{Duration, Instant};
+
+    fn wait_catalog(engine: &Engine, done: impl Fn(&crate::engine::Catalog) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if done(&engine.catalog.read().expect("catalog")) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "catalog wait timed out");
+            match engine.notices.recv_timeout(Duration::from_millis(20)) {
+                Ok(Notice::Failed(_, e)) => panic!("load failed: {}", e.detail),
+                Ok(Notice::Error(e)) => panic!("engine error: {e}"),
+                Ok(Notice::Loaded(..) | Notice::Mounts(_))
+                | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    panic!("worker stopped")
+                }
+            }
+        }
+    }
+
+    struct BenchEnv<'a> {
+        strings: &'static Strings,
+        table: &'a [Spec],
+        sharing: &'a Sharing,
+        monitor: &'a Monitor,
+        model: &'a Model,
+        catalog: &'a crate::engine::Catalog,
+    }
+
+    fn run_frame(
+        ctx: &Context,
+        screen: egui::Rect,
+        t: f64,
+        env: &BenchEnv<'_>,
+        settings: &mut Settings,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(t),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            let view = View {
+                s: env.strings,
+                table: env.table,
+                panels: panels::View {
+                    sharing: env.sharing,
+                    events: panels::events::View {
+                        monitor: env.monitor,
+                        store: None,
+                        drops: 0,
+                        exporting: false,
+                        strings: env.strings,
+                        focused: false,
+                    },
+                    model: env.model,
+                    widths: settings.widths,
+                    catalog: Some(env.catalog),
+                    strings: env.strings,
+                    table: env.table,
+                    access: panels::AccessState::FullDisk,
+                    focus: PanelFocus::default(),
+                    drag: DragConfig::default(),
+                    can_paste_files: false,
+                },
+                unread: false,
+                workspace: settings.tiles.current(),
+                modal_open: false,
+                split_path_bar: settings.split_path_bar,
+            };
+            let _ = view.draw(ctx, 78., settings);
+        })
+    }
+
+    fn build_bench_fixture(ctx: &Context) -> (tempfile::TempDir, Engine, Filter, Request) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().canonicalize().expect("canonicalize");
+        let root = home.join("bench_scope");
+        std::fs::create_dir(&root).expect("create root");
+        let exts = ["rs", "mp4", "png", "pdf", "zip", "json", "md", "wav"];
+        for d in 0..20 {
+            let dir = root.join(format!("folder_{d:02}"));
+            std::fs::create_dir(&dir).expect("create dir");
+            for f in 0..25 {
+                let ext = exts[(d * 25 + f) % exts.len()];
+                let p = dir.join(format!("item_{d:02}_{f:02}.{ext}"));
+                std::fs::write(&p, vec![b'a'; (d + 1) * 512 + f * 128]).expect("write file");
+            }
+        }
+        let vol = VolumeId(1);
+        let mut engine = Engine::new(ctx, &home, vec![root.clone()]).expect("engine");
+        let mount = fs_macos::volumes::inspect(&root).expect("inspect");
+        engine.load(vol, mount, false).expect("load");
+        let mut filter = Filter::default();
+        filter.enabled.insert(vol);
+        let ticket = engine.query(filter.clone()).expect("query");
+        wait_catalog(&engine, |c| c.ticket == ticket && c.rows.len() > 400);
+        let disk_req = {
+            let cat = engine.catalog.read().expect("catalog");
+            let idx = cat.index(vol).expect("index");
+            let mut req = Request::new(idx);
+            req.size = vec2(960., 520.);
+            req
+        };
+        engine.disk(Some(disk_req.clone())).expect("disk");
+        wait_catalog(&engine, |c| !c.disk.tree.is_empty());
+        (tmp, engine, filter, disk_req)
+    }
+
+    #[test]
+    fn measure_gpu_draw_calls_and_idle_fps() {
+        let ctx = egui::Context::default();
+        ui_kit::theme::apply(
+            &ctx,
+            ui_kit::theme::Look::default(),
+            ui_kit::theme::Palette::new(true, ui_kit::tokens::Accent::default()),
+        );
+        let (_tmp, mut engine, filter, disk_req) = build_bench_fixture(&ctx);
+        let mut settings = Settings::default();
+        let mut model = Model {
+            filter,
+            disk: Some(disk_req),
+            ..Model::default()
+        };
+        let sharing = Sharing::new();
+        let monitor = Monitor::default();
+        let strings = settings.locale.strings();
+        let catalog_guard = engine.catalog.read().expect("catalog");
+        if !catalog_guard.rows.is_empty() {
+            let first = catalog_guard.at(0);
+            model
+                .selected
+                .select(&catalog_guard, first, Some(0), egui::Modifiers::NONE);
+        }
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1680., 860.));
+        let mut t = 1.0_f64;
+        for (ws_idx, ws_name) in [
+            (0usize, "Search"),
+            (1, "Disk+Treemap"),
+            (2, "Events"),
+            (3, "Server"),
+        ] {
+            settings.tiles.switch(ws_idx);
+            let table = crate::commands::table(
+                settings.locale.resolve(),
+                &settings.tiles,
+                &settings.shortcuts,
+                model.selected.primary.is_some(),
+            );
+            let env = BenchEnv {
+                strings,
+                table: &table,
+                sharing: &sharing,
+                monitor: &monitor,
+                model: &model,
+                catalog: &catalog_guard,
+            };
+            for _ in 0..90 {
+                t += 1.0 / 60.0;
+                let _ = run_frame(&ctx, screen, t, &env, &mut settings);
+            }
+            let (mut total_us, mut shapes, mut draw_calls, mut verts, mut tris) = (0, 0, 0, 0, 0);
+            let mut last_delay = Duration::ZERO;
+            for _ in 0..10 {
+                t += 1.0 / 60.0;
+                let start = Instant::now();
+                let out = run_frame(&ctx, screen, t, &env, &mut settings);
+                shapes = out.shapes.len();
+                let prims = ctx.tessellate(out.shapes, 2.0);
+                total_us += start.elapsed().as_micros();
+                draw_calls = prims.len();
+                verts = prims
+                    .iter()
+                    .map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                        egui::epaint::Primitive::Callback(_) => 0,
+                    })
+                    .sum();
+                tris = prims
+                    .iter()
+                    .map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) => m.indices.len() / 3,
+                        egui::epaint::Primitive::Callback(_) => 0,
+                    })
+                    .sum();
+                last_delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map_or(Duration::MAX, |v| v.repaint_delay);
+            }
+            assert_eq!(last_delay, Duration::MAX, "{ws_name} leaked idle repaint");
+            assert!(
+                draw_calls < 140,
+                "{ws_name} draw-call regression: {draw_calls}"
+            );
+            eprintln!(
+                "[PERF] {ws_name:<12} | draw_calls={draw_calls:>4} | shapes={shapes:>4} | verts={verts:>6} | tris={tris:>6} | avg_ms={:.3} | idle_repaint_delay={last_delay:?}",
+                (total_us as f64) / 10_000.0
+            );
+        }
+
+        drop(catalog_guard);
+        engine.shutdown().expect("shutdown");
     }
 }

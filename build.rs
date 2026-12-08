@@ -94,14 +94,22 @@ fn validate_locales(locales: &[LocaleFile]) -> Vec<&str> {
             "locale `{}` schema mismatch vs `en`: missing={missing:?}, extra={extra:?}",
             locale.code
         );
-        for tpl in ["show_panel_tpl", "workspace_tpl"] {
+        for (tpl, placeholder) in [
+            ("show_panel_tpl", "{name}"),
+            ("workspace_tpl", "{name}"),
+            ("drag_marquee_select", "{key}"),
+            ("drag_files", "{key}"),
+            ("perm_selected_count_tpl", "{count}"),
+            ("perm_start_guided_tpl", "{count}"),
+            ("perm_status_scoped_tpl", "{count}"),
+        ] {
             let value = locale
                 .strings
                 .get(tpl)
                 .unwrap_or_else(|| panic!("locale `{}` missing template `{tpl}`", locale.code));
             assert!(
-                value.contains("{name}"),
-                "locale `{}` template `{tpl}` must contain `{{name}}`",
+                value.contains(placeholder),
+                "locale `{}` template `{tpl}` must contain `{placeholder}`",
                 locale.code
             );
         }

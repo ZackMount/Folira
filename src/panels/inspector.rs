@@ -15,7 +15,18 @@ use ui_kit::{
 fn meta_row(ui: &mut Ui, label: &str, value: &str, tip: Option<String>, compact_value: bool) {
     let p = palette(ui.ctx());
     let w = ui.available_width();
-    if w < 200. {
+    let val_role = if compact_value {
+        theme::TextRole::MonoSmall
+    } else {
+        theme::TextRole::Mono
+    };
+    let label_w = ui_kit::text::measure_line(ui.ctx(), label, theme::TextRole::Body, false)
+        .width_pt
+        .ceil();
+    let value_w = ui_kit::text::measure_line(ui.ctx(), value, val_role, false)
+        .width_pt
+        .ceil();
+    if w < 200. || label_w + value_w + 14. > w {
         c::colored_label(ui, p.subtext, label);
         let res = if compact_value {
             c::caption(ui, value, true)
@@ -27,8 +38,10 @@ fn meta_row(ui: &mut Ui, label: &str, value: &str, tip: Option<String>, compact_
         }
         return;
     }
+    let row_h =
+        (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Body, false).ceil() + 4.).max(22.);
     ui.horizontal(|ui| {
-        ui.set_min_height(22.);
+        ui.set_min_height(row_h);
         c::colored_label(ui, p.subtext, label);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let res = if compact_value {
@@ -45,15 +58,22 @@ fn meta_row(ui: &mut Ui, label: &str, value: &str, tip: Option<String>, compact_
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
-    let p = palette(ui.ctx());
 
+    let width_key = ui.id().with("inspector-last-w");
+    let heading_id = ui.make_persistent_id("inspector-heading-h");
+    let badges_id = ui.make_persistent_id("inspector-badges-h");
+    let meta_id = ui.make_persistent_id("inspector-meta-h");
     let Some(key) = view.model.selected.primary else {
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 panel_control_slots_key(Panel::Inspector),
                 ControlSlots::default(),
             );
+            d.remove::<f32>(width_key);
         });
+        c::clear_flow_height(ui.ctx(), heading_id);
+        c::clear_flow_height(ui.ctx(), badges_id);
+        c::clear_flow_height(ui.ctx(), meta_id);
         c::empty_state(
             ui,
             c::Icon::Info,
@@ -78,6 +98,11 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let model = index.metadata(id);
     let totals = index.totals(id);
     let panel_w = (ui.available_width() - 10.).floor().max(1.);
+    let prev_w = ui.ctx().data(|d| d.get_temp::<f32>(width_key));
+    ui.ctx().data_mut(|d| d.insert_temp(width_key, panel_w));
+    // Snap 1:1 during live window or split-divider resize; animate smoothly when content
+    // height changes between selections at a stable panel width.
+    let animate = prev_w.is_some_and(|w| (w - panel_w).abs() <= 0.5);
     let mut slots = ControlSlots::default();
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -90,92 +115,176 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                     ui.set_width(panel_w);
                     ui.set_max_width(panel_w);
                     ui.spacing_mut().item_spacing.y = Space::SM;
-                    c::wrap_heading(ui, name(index, id));
-                    let full = path(index, id).display().to_string();
-                    ui.horizontal(|ui| {
-                        ui.set_max_width(panel_w);
-                        let copy_btn = c::icon_button(ui, c::Icon::Copy, strings.copy_path, false);
-                        if copy_btn.clicked()
-                            || view.control_slot(
-                                ui,
-                                Panel::Inspector,
-                                &mut slots,
-                                copy_btn.rect,
-                                theme::Radius::CONTROL,
-                            )
-                        {
-                            out.push(Op::Run(Command::CopyPaths));
-                        }
-                        c::tooltip(c::truncate_label(ui, &full, p.subtext), &full);
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        c::badge(
-                            ui,
-                            if index.is_dir(id) {
-                                strings.folders.to_owned()
-                            } else {
-                                ext(index, index.ext(id), strings)
-                            },
-                            Tone::Info,
-                        );
-                        for (flag, label) in [
-                            (F::IS_SYMLINK, strings.symlink),
-                            (F::IS_DATALESS, strings.dataless),
-                            (F::IS_HARDLINK_DUP, strings.duplicate),
-                        ] {
-                            if model.flags.contains(flag) {
-                                c::badge(ui, label, Tone::Warning);
-                            }
-                        }
-                    });
-                    meta_card(ui, strings, index, id, model, totals, panel_w);
-                    actions(view, ui, strings, panel_w, &mut slots, out);
+                    header_block(
+                        view,
+                        ui,
+                        &HeaderInput {
+                            index,
+                            id,
+                            model,
+                            panel_w,
+                            animate,
+                            heading_id,
+                            badges_id,
+                        },
+                        &mut slots,
+                        out,
+                    );
+                    meta_card(
+                        ui,
+                        &MetaCardInput {
+                            strings,
+                            index,
+                            id,
+                            model,
+                            totals,
+                            panel_w,
+                            animate,
+                            height_id: meta_id,
+                        },
+                    );
+                    let trash_state = view.menu_trash_state(key);
+                    actions(view, ui, strings, panel_w, trash_state, &mut slots, out);
                 });
         });
     ui.ctx()
         .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Inspector), slots));
 }
 
-fn meta_card(
+struct HeaderInput<'a> {
+    index: &'a fs_index::VolumeIndex,
+    id: fs_index::EntryId,
+    model: fs_index::Metadata,
+    panel_w: f32,
+    animate: bool,
+    heading_id: egui::Id,
+    badges_id: egui::Id,
+}
+
+fn header_block(
+    view: &View<'_>,
     ui: &mut Ui,
-    strings: &crate::i18n::Strings,
-    index: &fs_index::VolumeIndex,
+    input: &HeaderInput<'_>,
+    slots: &mut ControlSlots,
+    out: &mut Vec<Op>,
+) {
+    let strings = view.strings;
+    let p = palette(ui.ctx());
+    let HeaderInput {
+        index,
+        id,
+        model,
+        panel_w,
+        animate,
+        heading_id,
+        badges_id,
+    } = *input;
+    let in_trash = crate::browser::is_in_trash(index, id);
+    c::animated_flow_height(ui, heading_id, animate, |ui| {
+        if in_trash {
+            c::wrap_heading_styled(ui, name(index, id), p.red, true);
+        } else {
+            c::wrap_heading(ui, name(index, id));
+        }
+    });
+    let full = path(index, id).display().to_string();
+    ui.horizontal(|ui| {
+        ui.set_max_width(panel_w);
+        let copy_btn = c::icon_button(ui, c::Icon::Copy, strings.copy_path, false);
+        if copy_btn.clicked()
+            || view.control_slot(
+                ui,
+                Panel::Inspector,
+                slots,
+                copy_btn.rect,
+                theme::Radius::CONTROL,
+            )
+        {
+            out.push(Op::Run(Command::CopyPaths));
+        }
+        c::tooltip(c::truncate_label(ui, &full, p.subtext), &full);
+    });
+    c::animated_flow_height(ui, badges_id, animate, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            c::badge(
+                ui,
+                if index.is_dir(id) {
+                    strings.folders.to_owned()
+                } else {
+                    ext(index, index.ext(id), strings)
+                },
+                Tone::Info,
+            );
+            for (flag, label) in [
+                (F::IS_SYMLINK, strings.symlink),
+                (F::IS_DATALESS, strings.dataless),
+                (F::IS_HARDLINK_DUP, strings.duplicate),
+            ] {
+                if model.flags.contains(flag) {
+                    c::badge(ui, label, Tone::Warning);
+                }
+            }
+        });
+    });
+}
+
+struct MetaCardInput<'a> {
+    strings: &'a crate::i18n::Strings,
+    index: &'a fs_index::VolumeIndex,
     id: fs_index::EntryId,
     model: fs_index::Metadata,
     totals: fs_index::Totals,
     panel_w: f32,
-) {
+    animate: bool,
+    height_id: egui::Id,
+}
+
+fn meta_card(ui: &mut Ui, input: &MetaCardInput<'_>) {
+    let MetaCardInput {
+        strings,
+        index,
+        id,
+        model,
+        totals,
+        panel_w,
+        animate,
+        height_id,
+    } = *input;
     c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
         let inner_w = (panel_w - Space::MD * 2.).max(1.);
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
-        ui.spacing_mut().item_spacing.y = Space::XS;
-        for (label, n) in [
-            (strings.logical, totals.logical),
-            (strings.allocated, totals.allocated),
-        ] {
-            meta_row(ui, label, &bytes(n), Some(format!("{n} B")), false);
-            c::share_bar(
-                ui,
-                fraction(n, totals.logical.max(totals.allocated)),
-                7.,
-                None,
-            );
-        }
-        if index.is_dir(id) {
+        c::animated_flow_height(ui, height_id, animate, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = Space::XS;
             for (label, n) in [
-                (strings.files, totals.files),
-                (strings.folders, totals.dirs),
+                (strings.logical, totals.logical),
+                (strings.allocated, totals.allocated),
             ] {
-                meta_row(ui, label, &grouped(n as usize), None, false);
+                meta_row(ui, label, &bytes(n), Some(format!("{n} B")), false);
+                c::share_bar(
+                    ui,
+                    fraction(n, totals.logical.max(totals.allocated)),
+                    7.,
+                    None,
+                );
             }
-        }
-        for (label, time) in [
-            (strings.created, model.created),
-            (strings.modified, model.modified),
-        ] {
-            meta_row(ui, label, &date(time), None, true);
-        }
+            if index.is_dir(id) {
+                for (label, n) in [
+                    (strings.files, totals.files),
+                    (strings.folders, totals.dirs),
+                ] {
+                    meta_row(ui, label, &grouped(n as usize), None, false);
+                }
+            }
+            for (label, time) in [
+                (strings.created, model.created),
+                (strings.modified, model.modified),
+            ] {
+                meta_row(ui, label, &date(time), None, true);
+            }
+        });
     });
 }
 
@@ -218,6 +327,7 @@ fn actions(
     ui: &mut Ui,
     strings: &crate::i18n::Strings,
     panel_w: f32,
+    (any_trashed, all_trashed): (bool, bool),
     slots: &mut ControlSlots,
     out: &mut Vec<Op>,
 ) {
@@ -268,12 +378,32 @@ fn actions(
             render_action(view, ui, spec, w, slots, out);
         }
     }
+    if any_trashed {
+        render_action(
+            view,
+            ui,
+            ActionSpec {
+                icon: c::Icon::PutBack,
+                label: strings.put_back,
+                tip: None,
+                variant: c::Variant::Secondary,
+                cmd: Command::RestoreFromTrash,
+            },
+            w,
+            slots,
+            out,
+        );
+    }
     render_action(
         view,
         ui,
         ActionSpec {
             icon: c::Icon::Trash,
-            label: strings.trash,
+            label: if all_trashed {
+                strings.delete_permanently
+            } else {
+                strings.trash
+            },
             tip: None,
             variant: c::Variant::Danger,
             cmd: Command::Trash,
@@ -282,4 +412,77 @@ fn actions(
         slots,
         out,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::c;
+    use egui::{Pos2, RawInput, Rect, vec2};
+
+    #[test]
+    fn inspector_flow_height_animates_smoothly_is_interruptible_and_snaps_on_resize() {
+        let ctx = egui::Context::default();
+        let look = ui_kit::theme::Look::default();
+        ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(false, look.accent));
+
+        let run_frame = |time: f64, width: f32, content_h: f32, animate: bool| -> f32 {
+            let mut below_y = 0.;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(width);
+                        let id = ui.make_persistent_id("test-flow");
+                        c::animated_flow_height(ui, id, animate, |ui| {
+                            ui.allocate_space(vec2(width, content_h));
+                        });
+                        below_y = ui.cursor().min.y;
+                    });
+                },
+            );
+            below_y
+        };
+
+        // Initial render establishes baseline height at 24 pt.
+        let y0 = run_frame(1.0, 260., 24., false);
+        // Switching to a tall wrapped filename (96 pt) glides below_y smoothly instead of snapping.
+        let y1 = run_frame(1.02, 260., 96., true);
+        let y2 = run_frame(1.05, 260., 96., true);
+        assert!(
+            y1 > y0 && y1 < y0 + 72.,
+            "expected smooth growth: y0={y0}, y1={y1}"
+        );
+        assert!(
+            y2 > y1 && y2 < y0 + 72.,
+            "expected continued glide: y1={y1}, y2={y2}"
+        );
+
+        // Interrupt mid-flight back to 24 pt: reverses smoothly without teleporting or overshooting.
+        let y3 = run_frame(1.08, 260., 24., true);
+        let y4 = run_frame(1.16, 260., 24., true);
+        let y_settled = run_frame(2.0, 260., 24., true);
+        assert!(
+            y3 < y2 + 12.,
+            "interruption must not jump wildly: y2={y2}, y3={y3}"
+        );
+        assert!(
+            y4 < y2 && y4 > y0 - 0.5,
+            "expected smooth return: y4={y4}, y0={y0}"
+        );
+        assert!(
+            (y_settled - y0).abs() < 0.25,
+            "expected settled at baseline: {y_settled} vs {y0}"
+        );
+
+        // Live resize (`animate = false`) snaps 1:1 immediately.
+        let y_snap = run_frame(2.02, 320., 80., false);
+        assert!(
+            (y_snap - (y0 + 56.)).abs() < 0.5,
+            "expected 1:1 resize snap: {y_snap}"
+        );
+    }
 }

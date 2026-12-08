@@ -617,105 +617,34 @@ fn full_path_walk_merges_folded_sibling_subtrees() -> Result<()> {
     Ok(())
 }
 
-fn build_legacy_snapshot(vol: &Volume, version: u32, last_fsevent_id: u64) -> Vec<u8> {
-    let mut raw = Vec::new();
-    let push_word = |dst: &mut Vec<u8>, n: usize| dst.extend_from_slice(&(n as u64).to_le_bytes());
-    let push_col = |dst: &mut Vec<u8>, len: usize, bytes: &[u8]| {
-        push_word(dst, len);
-        dst.extend_from_slice(bytes);
-        dst.resize(dst.len() + bytes.len().wrapping_neg() % 8, 0);
-    };
-    let magic = if version == 1 {
-        b"AEFS0001"
-    } else {
-        b"AEFS0002"
-    };
-    raw.extend_from_slice(magic);
-    raw.extend_from_slice(&u64::from(version).to_le_bytes());
-    raw.extend_from_slice(&last_fsevent_id.to_le_bytes());
-    raw.extend_from_slice(&2u64.to_le_bytes());
-    raw.extend_from_slice(&[0u8; 32]);
-    push_word(&mut raw, 2);
-    push_col(&mut raw, vol.uuid.len(), vol.uuid.as_bytes());
-    let mount_b = vol.mount.as_os_str().as_encoded_bytes();
-    push_col(&mut raw, mount_b.len(), mount_b);
-    push_col(&mut raw, 0, b"");
-    push_col(&mut raw, 3, b"txt");
-    let lower = "测试a.txt".as_bytes();
-    push_col(&mut raw, lower.len(), lower);
-    push_col(&mut raw, 5, b"A.TXT");
-    push_word(&mut raw, 1);
-    push_word(&mut raw, 1);
-    raw.extend_from_slice(&0u32.to_le_bytes());
-    raw.extend_from_slice(&5u16.to_le_bytes());
-    raw.extend_from_slice(&1u16.to_le_bytes());
-    let parents = [u32::MAX, 0u32];
-    push_col(&mut raw, 2, bytemuck::cast_slice(&parents));
-    let mut spans = Vec::new();
-    for (off, len, ext) in [(0u32, 6u16, 0u16), (6, 5, 1)] {
-        spans.extend_from_slice(&off.to_le_bytes());
-        spans.extend_from_slice(&len.to_le_bytes());
-        spans.extend_from_slice(&ext.to_le_bytes());
-    }
-    push_col(&mut raw, 2, &spans);
-    let flags = [F::IS_DIR.bits(), 0u16];
-    push_col(&mut raw, 2, bytemuck::cast_slice(&flags));
-    if version == 1 {
-        let logical = [123u64, 123u64];
-        push_col(&mut raw, 2, bytemuck::cast_slice(&logical));
-        let alloc = [4096u64, 4096u64];
-        push_col(&mut raw, 2, bytemuck::cast_slice(&alloc));
-    } else {
-        let packed_logical = [123u32, 123u32];
-        push_col(&mut raw, 2, bytemuck::cast_slice(&packed_logical));
-        push_word(&mut raw, 0);
-        let packed_alloc = [8u32, 8u32];
-        push_col(&mut raw, 2, bytemuck::cast_slice(&packed_alloc));
-        push_word(&mut raw, 0);
-    }
-    let ts = [100u32, 200u32];
-    push_col(&mut raw, 2, bytemuck::cast_slice(&ts));
-    push_word(&mut raw, 0);
-    push_col(&mut raw, 2, bytemuck::cast_slice(&ts));
-    push_word(&mut raw, 0);
-    let inodes = [1u64, 2u64];
-    push_col(&mut raw, 2, bytemuck::cast_slice(&inodes));
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&raw[..32]);
-    hasher.update(&raw[64..]);
-    raw[32..64].copy_from_slice(hasher.finalize().as_bytes());
-    raw
-}
-
 #[test]
-fn legacy_v1_and_v2_snapshots_load_and_upgrade_to_v3() -> Result<()> {
+fn unsupported_snapshot_magic_or_version_is_rejected() -> Result<()> {
     let vol = volume();
     let dir = tempfile::tempdir()?;
-    for (version, fsevent_id) in [(1, 42), (2, 77)] {
-        let path = dir.path().join(format!("legacy_v{version}.idx"));
-        fs::write(&path, build_legacy_snapshot(&vol, version, fsevent_id))?;
-        let loaded = VolumeIndex::load(vol.clone(), &path)?;
-        assert_eq!(loaded.last_fsevent_id, fsevent_id);
-        assert_eq!(loaded.count(), 2);
-        assert_eq!(loaded.name(Id(1)), b"A.TXT");
-        assert_eq!(loaded.logical(Id(1)), 123);
-        assert_eq!(loaded.allocated(Id(1)), 4096);
-        check(&loaded);
 
-        loaded.save(&path)?;
-        let v3_bytes = fs::read(&path)?;
-        assert_eq!(&v3_bytes[..8], b"AEFS0003");
-        assert_eq!(u32::from_le_bytes(v3_bytes[8..12].try_into().unwrap()), 3);
-        let upgraded = VolumeIndex::load(vol.clone(), &path)?;
-        assert_eq!(upgraded.name(Id(1)), b"A.TXT");
-        assert_eq!(upgraded.metadata(Id(1)), loaded.metadata(Id(1)));
-        check(&upgraded);
-    }
+    let bad_magic = dir.path().join("bad_magic.idx");
+    let mut header = [0u8; 64];
+    header[..8].copy_from_slice(b"AEFS0001");
+    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&bad_magic, header)?;
+    assert!(matches!(
+        VolumeIndex::load(vol.clone(), &bad_magic),
+        Err(SnapshotError::Corrupted)
+    ));
+
+    let bad_ver = dir.path().join("bad_version.idx");
+    header[..8].copy_from_slice(b"AEFS0003");
+    header[8..12].copy_from_slice(&99u32.to_le_bytes());
+    fs::write(&bad_ver, header)?;
+    assert!(matches!(
+        VolumeIndex::load(vol, &bad_ver),
+        Err(SnapshotError::VersionMismatch(99))
+    ));
     Ok(())
 }
 
 #[test]
-fn v3_snapshot_preserves_sparse_compressed_hardlinks_and_mixed_case() -> Result<()> {
+fn snapshot_preserves_sparse_compressed_hardlinks_and_mixed_case() -> Result<()> {
     let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
     let dir = v.insert(Id::ROOT, b"Applications", item(2, F::IS_DIR))?;
     let sparse = v.insert(
