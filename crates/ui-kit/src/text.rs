@@ -18,8 +18,8 @@ mod paint;
 pub(crate) use atlas::{note_replayed_textures, release_retired, snapshot_textures};
 pub use paint::{
     BaselineSpec, SizedSpec, paint_line, paint_line_sized, paint_line_sized_strikethrough,
-    paint_on_baseline, paint_truncated, paint_truncated_strikethrough, paint_wrapped,
-    paint_wrapped_strikethrough,
+    paint_line_strikethrough, paint_on_baseline, paint_truncated, paint_truncated_strikethrough,
+    paint_wrapped, paint_wrapped_strikethrough,
 };
 
 pub(super) const CAPTURE_ID: &str = "folira-coretext-capture";

@@ -230,6 +230,7 @@ impl App {
                 },
                 model: &self.files.model,
                 widths: self.state.widths,
+                tree_name_width: self.state.tree_name_width,
                 catalog: read.as_deref(),
                 strings: s,
                 table,

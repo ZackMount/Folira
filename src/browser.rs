@@ -127,6 +127,7 @@ pub enum Op {
     Preset(&'static str),
     Sort(SortColumn),
     Width(usize, f32),
+    TreeNameWidth(Option<f32>),
     Focused,
     InputBlurred,
     Scrolled,

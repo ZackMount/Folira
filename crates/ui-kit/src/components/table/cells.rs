@@ -267,6 +267,37 @@ pub fn icon_at(ui: &Ui, r: Rect, g: Icon, color: Color32) {
     );
 }
 
+pub fn table_cell_untruncated(
+    painter: &egui::Painter,
+    r: Rect,
+    text_str: &str,
+    color: Color32,
+    strikethrough: bool,
+) {
+    let inner = Rect::from_min_max(pos2(r.left() + 6., r.top()), r.max);
+    if strikethrough {
+        text::paint_line_strikethrough(
+            painter,
+            inner,
+            Align::Min,
+            text_str,
+            TextRole::Body,
+            false,
+            color,
+        );
+    } else {
+        text::paint_line(
+            painter,
+            inner,
+            Align::Min,
+            text_str,
+            TextRole::Body,
+            false,
+            color,
+        );
+    }
+}
+
 pub fn column_edge(ui: &Ui, r: Rect, active: bool) {
     let p = palette(ui.ctx());
     ui.painter().line_segment(
@@ -277,6 +308,91 @@ pub fn column_edge(ui: &Ui, r: Rect, active: bool) {
             (1., p.surface1)
         },
     );
+}
+
+/// Subtle edge indicators for a horizontally scrollable column viewport.
+pub fn column_pan_edges(painter: &egui::Painter, rect: Rect, left_alpha: f32, right_alpha: f32) {
+    let p = palette(painter.ctx());
+    let la = left_alpha.clamp(0., 1.);
+    if la > 0.01 {
+        painter.line_segment(
+            [
+                pos2(rect.left() + 1., rect.top()),
+                pos2(rect.left() + 1., rect.bottom()),
+            ],
+            (2., p.accent[0].gamma_multiply(0.38 * la)),
+        );
+    }
+    let ra = right_alpha.clamp(0., 1.);
+    if ra > 0.01 {
+        painter.line_segment(
+            [
+                pos2(rect.right() - 0.5, rect.top()),
+                pos2(rect.right() - 0.5, rect.bottom()),
+            ],
+            (1., p.surface1.gamma_multiply(0.85 * ra)),
+        );
+    }
+}
+
+/// Interactive macOS-style slim overlay horizontal scrollbar confined to a single column.
+/// Returns `true` when the user dragged or clicked to change `offset`.
+pub fn column_h_scrollbar(
+    ui: &mut Ui,
+    id: Id,
+    track: Rect,
+    offset: &mut f32,
+    viewport: f32,
+    content: f32,
+    active: bool,
+) -> bool {
+    let max_offset = (content - viewport).max(0.);
+    if max_offset <= 1. || track.width() < 24. || !track.is_positive() {
+        return false;
+    }
+    let res = ui
+        .interact(track, id, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let inner_w = (track.width() - 8.).max(16.);
+    let ratio = (viewport / content).clamp(0.12, 1.);
+    let thumb_w = (inner_w * ratio).clamp(24., inner_w);
+    let travel = (inner_w - thumb_w).max(1.);
+    let mut changed = false;
+    if res.dragged() {
+        let dx = res.drag_delta().x;
+        if dx.abs() > 0.01 {
+            *offset = (*offset + dx * (max_offset / travel)).clamp(0., max_offset);
+            changed = true;
+        }
+    } else if res.clicked()
+        && let Some(pos) = res.interact_pointer_pos()
+    {
+        let left_min = track.left() + 4.;
+        let target_x = (pos.x - left_min - thumb_w * 0.5).clamp(0., travel);
+        *offset = (target_x / travel * max_offset).clamp(0., max_offset);
+        changed = true;
+    }
+    let emphasis = ScalarTrack::hover(
+        ui.ctx(),
+        id.with("emphasis"),
+        active || res.hovered() || res.dragged(),
+    );
+    let bar_h = 3.5 + 1.5 * emphasis;
+    let frac = (*offset / max_offset).clamp(0., 1.);
+    let thumb_x = track.left() + 4. + frac * travel;
+    let thumb = Rect::from_min_size(
+        pos2(thumb_x, track.bottom() - bar_h - 2.),
+        vec2(thumb_w, bar_h),
+    );
+    let p = palette(ui.ctx());
+    let alpha = if res.dragged() {
+        0.90
+    } else {
+        0.34 + 0.44 * emphasis
+    };
+    let fill = mix(p.overlay, p.subtext, emphasis).gamma_multiply(alpha);
+    ui.painter().rect_filled(thumb, bar_h * 0.5, fill);
+    changed
 }
 
 pub fn swatch(ui: &Ui, r: Rect, color: Color32) {

@@ -267,6 +267,7 @@ fn rendered(
         },
         model,
         widths: ui_kit::tokens::COLUMNS,
+        tree_name_width: None,
         catalog,
         strings: &EN,
         table: &[],
@@ -315,7 +316,12 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
     let removed = root.join("gone.pak");
     fs::write(&removed, vec![2; 4096])?;
     let ctx = egui::Context::default();
-    let look = Look::default();
+    // Snap animations in this single-frame engine test so soft-body bubble inflate/burst timing
+    // does not mask whether the underlying panel snapshot contains the expected entries.
+    let look = Look {
+        reduce_motion: true,
+        ..Look::default()
+    };
     tokens::apply(&ctx, look, Palette::new(true, look.accent));
     let id = VolumeId(0);
     let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
@@ -692,6 +698,7 @@ impl TreemapMenuFixture {
             },
             model: &self.model,
             widths: [200., 280., 84., 84., 130., 80.],
+            tree_name_width: None,
             catalog,
             strings: &crate::i18n::EN,
             table: &self.table,

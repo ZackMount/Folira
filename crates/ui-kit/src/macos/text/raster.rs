@@ -179,11 +179,11 @@ fn render_bitmap(
 }
 
 fn truncate_line(
-    raw_line: CfRef,
+    raw_line: &CfRef,
     limit: f32,
     attrs: CFDictionaryRef,
     ellipsis: CFStringRef,
-) -> CfRef {
+) -> Option<CfRef> {
     // SAFETY: `ellipsis`, `attrs`, and `raw_line` are valid CoreFoundation/CoreText refs.
     unsafe {
         let tok_astr = CfRef::own(CFAttributedStringCreate(ptr::null(), ellipsis, attrs))
@@ -192,11 +192,10 @@ fn truncate_line(
             CfRef::own(CTLineCreateWithAttributedString(tok_astr.as_ptr())).expect("ellipsis line");
         CfRef::own(CTLineCreateTruncatedLine(
             raw_line.as_ptr(),
-            f64::from(limit.max(1.0)),
+            f64::from(limit),
             TRUNCATE_END,
             token.as_ptr(),
         ))
-        .unwrap_or(raw_line)
     }
 }
 
@@ -228,7 +227,19 @@ pub fn rasterize_line(
             && raw_width > f64::from(limit) + 0.5
         {
             truncated = true;
-            truncate_line(raw_line, limit, attrs, cache.ellipsis.as_ptr())
+            // CoreText returns NULL when `limit` is narrower than the ellipsis token itself;
+            // never fall back to the untruncated line, which would spill across adjacent cells.
+            if limit <= 0.0 {
+                let mut empty = empty_rasterized(metrics);
+                empty.truncated = true;
+                return empty;
+            }
+            let Some(line) = truncate_line(&raw_line, limit, attrs, cache.ellipsis.as_ptr()) else {
+                let mut empty = empty_rasterized(metrics);
+                empty.truncated = true;
+                return empty;
+            };
+            line
         } else {
             raw_line
         };

@@ -1,3 +1,4 @@
+mod layout;
 mod rows;
 mod toolbar;
 
@@ -17,9 +18,10 @@ use crate::{
     disk::{Object, Request, TreeSort},
     engine::Catalog,
 };
-use egui::{Rect, ScrollArea, Ui};
+use egui::{Rect, ScrollArea, Ui, pos2};
 use fs_index::sort::SortOrder;
-use rows::{VisibleTreePass, draw_header, min_table_width, render_visible_tree_rows};
+use layout::{TableSpec, draw_header};
+use rows::{VisibleTreePass, render_visible_tree_rows};
 use ui_kit::{components as c, motion::ScalarTrack, theme};
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
@@ -33,15 +35,23 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     });
     let avail_w = ui.available_width().floor().max(1.);
     let avail_h = ui.available_height();
-    let width = avail_w.max(min_table_width(ui.ctx()));
+    let spec = layout::table_spec(ui.ctx(), avail_w, view.tree_name_width);
+    let width = spec.table_w;
     let h_scroll = width > avail_w + 1.;
     let row_h = theme::row_height(ui.ctx());
     let header_h = theme::header_height(ui.ctx());
     let v_height = (avail_h - header_h - if h_scroll { 12. } else { 0. }).max(row_h);
     let h_id = ui.id().with("disk-tree-h-scroll");
+    let pan_id = ui.id().with("disk-tree-name-pan");
     let h_rect_key = h_id.with("rect");
     let prev_h_rect = ui.ctx().data(|d| d.get_temp::<Rect>(h_rect_key));
-    let shift_dx = shift_horiz_delta(ui.ctx(), prev_h_rect);
+    let name_consumed_wheel =
+        layout::consume_name_wheel(ui.ctx(), pan_id, spec.widths[0], prev_h_rect, h_scroll);
+    let shift_dx = if name_consumed_wheel {
+        0.
+    } else {
+        shift_horiz_delta(ui.ctx(), prev_h_rect)
+    };
     let mut h_area = ScrollArea::horizontal()
         .id_salt(h_id)
         .auto_shrink([false, false])
@@ -50,6 +60,12 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         } else {
             egui::scroll_area::ScrollBarVisibility::AlwaysHidden
         });
+    if name_consumed_wheel {
+        h_area = h_area.scroll_source(egui::scroll_area::ScrollSource {
+            mouse_wheel: false,
+            ..egui::scroll_area::ScrollSource::ALL
+        });
+    }
     if !h_scroll {
         h_area = h_area.horizontal_scroll_offset(0.);
     } else if shift_dx.abs() > 0.1
@@ -61,8 +77,8 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let h_out = h_area.show(ui, |ui| {
         ui.set_min_width(width);
         ui.spacing_mut().item_spacing.y = 0.;
-        draw_header(ui, width, disk, strings, out);
-        tree_rows(view, catalog, ui, width, v_height, out);
+        draw_header(ui, &spec, pan_id, view.tree_name_width, disk, strings, out);
+        tree_rows(view, catalog, ui, &spec, pan_id, v_height, out);
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
@@ -129,6 +145,7 @@ fn prepare_tree_scroll(
     view: &View<'_>,
     catalog: &Catalog,
     scroll_id: egui::Id,
+    pan_id: egui::Id,
     v_height: f32,
     out: &mut Vec<Op>,
 ) -> ScrollArea {
@@ -144,6 +161,7 @@ fn prepare_tree_scroll(
         ui.ctx().data_mut(|d| d.insert_temp(ctx_id, tree_ctx));
         c::forget_list_selection(ui.ctx(), scroll_id);
         list_exit::forget(ui.ctx(), scroll_id);
+        layout::reset_pan_and_depth(ui.ctx(), pan_id, scroll_id);
     }
     let row_h = theme::row_height(ui.ctx());
     let metrics = ScrollMetrics::load(ui.ctx(), metrics_id, v_height.max(row_h * 6.));
@@ -201,7 +219,8 @@ fn tree_rows(
     view: &View<'_>,
     catalog: &Catalog,
     ui: &mut Ui,
-    width: f32,
+    spec: &TableSpec,
+    pan_id: egui::Id,
     v_height: f32,
     out: &mut Vec<Op>,
 ) {
@@ -211,7 +230,7 @@ fn tree_rows(
     let row_h = theme::row_height(ui.ctx());
     let total_rows = catalog.disk.tree.len();
     let pad_rows = usize::from((total_rows as f32 * row_h) > v_height - row_h);
-    let scroll = prepare_tree_scroll(ui, view, catalog, scroll_id, v_height, out);
+    let scroll = prepare_tree_scroll(ui, view, catalog, scroll_id, pan_id, v_height, out);
     let selected_idx = model
         .selected
         .primary
@@ -230,7 +249,9 @@ fn tree_rows(
         .map(entry_presence_key);
     let pass = VisibleTreePass {
         scroll_id,
-        width,
+        pan_id,
+        widths: spec.widths,
+        width: spec.table_w,
         v_height,
         row_h,
         total_rows,
@@ -241,41 +262,112 @@ fn tree_rows(
         backdrop_primary,
         single_primary_key,
     };
+    let mut base_depth = 0.0_f32;
     let output = scroll.show_rows(ui, row_h, total_rows + pad_rows, |ui, range| {
-        render_visible_tree_rows(view, catalog, ui, range, &pass, out);
+        base_depth = render_visible_tree_rows(view, catalog, ui, range, &pass, out);
     });
-    finish_tree_rows(ui, view, scroll_id, &output, row_h, total_rows, out);
+    finish_tree_rows(
+        ui,
+        view,
+        FinishTree {
+            scroll_id,
+            pan_id,
+            name_col_w: spec.widths[0],
+            base_depth,
+            row_h,
+            total_rows,
+        },
+        &output,
+        out,
+    );
+}
+
+#[derive(Clone, Copy)]
+struct FinishTree {
+    scroll_id: egui::Id,
+    pan_id: egui::Id,
+    name_col_w: f32,
+    base_depth: f32,
+    row_h: f32,
+    total_rows: usize,
 }
 
 fn finish_tree_rows(
     ui: &mut Ui,
     view: &View<'_>,
-    scroll_id: egui::Id,
+    info: FinishTree,
     output: &egui::scroll_area::ScrollAreaOutput<()>,
-    row_h: f32,
-    total_rows: usize,
     out: &mut Vec<Op>,
 ) {
-    marquee::handle_list_marquee(
-        ui,
-        ListMarqueeSpec {
-            id: scroll_id,
-            viewport: output.inner_rect,
-            scroll_offset: output.state.offset.y,
-            row_h,
-            total_rows,
-            drag: view.drag,
-        },
-        true,
-        out,
+    let viewport = output.inner_rect;
+    let name_rect = Rect::from_min_max(
+        viewport.min,
+        pos2(
+            (viewport.left() + info.name_col_w).min(viewport.right()),
+            viewport.bottom(),
+        ),
     );
-    let page_rows = ((output.inner_rect.height() / row_h).floor() as usize).max(1);
+    let visible_name = name_rect.intersect(ui.clip_rect());
+    let mut pan = layout::load_pan(ui.ctx(), info.pan_id);
+    pan.body_rect = visible_name;
+    let max_pan = (pan.content_w - info.name_col_w).max(0.);
+    pan.offset = pan.offset.clamp(0., max_pan);
+    let step = layout::indent_step(info.name_col_w);
+    let left_alpha = ((pan.offset + info.base_depth * step) / 12.).clamp(0., 1.);
+    let right_alpha = ((max_pan - pan.offset) / 12.).clamp(0., 1.);
+    if visible_name.is_positive() {
+        c::column_pan_edges(ui.painter(), name_rect, left_alpha, right_alpha);
+    }
+    let track = Rect::from_min_max(
+        pos2(
+            name_rect.left(),
+            (name_rect.bottom() - 12.).max(name_rect.top()),
+        ),
+        name_rect.max,
+    )
+    .intersect(ui.clip_rect());
+    let on_name_bar = max_pan > 1.
+        && track.is_positive()
+        && ui
+            .ctx()
+            .input(|i| i.pointer.press_origin().is_some_and(|p| track.contains(p)));
+    if max_pan > 1.
+        && track.is_positive()
+        && c::column_h_scrollbar(
+            ui,
+            info.scroll_id.with("name-h-bar"),
+            track,
+            &mut pan.offset,
+            info.name_col_w,
+            pan.content_w,
+            pan.active,
+        )
+    {
+        ui.ctx().request_repaint();
+    }
+    layout::store_pan(ui.ctx(), info.pan_id, pan);
+    if !on_name_bar {
+        marquee::handle_list_marquee(
+            ui,
+            ListMarqueeSpec {
+                id: info.scroll_id,
+                viewport,
+                scroll_offset: output.state.offset.y,
+                row_h: info.row_h,
+                total_rows: info.total_rows,
+                drag: view.drag,
+            },
+            true,
+            out,
+        );
+    }
+    let page_rows = ((viewport.height() / info.row_h).floor() as usize).max(1);
     ScrollMetrics {
         offset: output.state.offset.y,
-        viewport: output.inner_rect.height(),
-        rect: output.inner_rect,
+        viewport: viewport.height(),
+        rect: viewport,
     }
-    .store(ui.ctx(), scroll_id.with("metrics"));
+    .store(ui.ctx(), info.scroll_id.with("metrics"));
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(TREE_PAGE_ROWS_KEY), page_rows));
 }

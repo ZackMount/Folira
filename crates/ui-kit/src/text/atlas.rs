@@ -577,4 +577,73 @@ mod tests {
             "widths wider than text must reuse cached entries instead of thrashing atlas"
         );
     }
+
+    #[test]
+    fn narrow_truncate_width_never_spills_untruncated_text() {
+        let long_name = "rebuild-21ee83ab-20261110033848-very-long-directory-name";
+        let full = native::rasterize_line(
+            long_name,
+            native::FontStyle::Regular,
+            13.0,
+            true,
+            None,
+            None,
+            2.0,
+        );
+        assert!(full.content_width_pt > 200.0);
+
+        // Widths narrower than the ellipsis token must never fall back to the full untruncated line.
+        for limit in [0.0_f32, 1.0, 3.0, 6.0, 8.0, 12.0, 24.0, 60.0] {
+            let r = native::rasterize_line(
+                long_name,
+                native::FontStyle::Regular,
+                13.0,
+                true,
+                Some(limit),
+                None,
+                2.0,
+            );
+            assert!(
+                r.truncated,
+                "expected truncated=true for limit={limit}, got false"
+            );
+            assert!(
+                r.content_width_pt <= limit + 1.0,
+                "truncated line spilled past limit={limit}: content_width_pt={}",
+                r.content_width_pt
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::tokens::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for w in [-4.0_f32, 0.0, 1.0, 4.0, 8.0] {
+                    let rect =
+                        egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(w, 24.0));
+                    crate::text::paint_truncated(
+                        ui.painter(),
+                        rect,
+                        egui::Align::Min,
+                        long_name,
+                        crate::tokens::TextRole::Body,
+                        false,
+                        egui::Color32::BLACK,
+                    );
+                }
+            });
+        });
+        for cs in &out.shapes {
+            if let egui::Shape::Mesh(m) = &cs.shape {
+                for v in &m.vertices {
+                    assert!(
+                        v.pos.x <= 30.0,
+                        "narrow paint_truncated leaked vertex at x={}",
+                        v.pos.x
+                    );
+                }
+            }
+        }
+    }
 }

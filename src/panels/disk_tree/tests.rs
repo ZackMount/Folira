@@ -1,5 +1,9 @@
 use super::{
-    rows::{columns, min_table_width},
+    layout::{
+        MIN_NAME_WIDTH, NamePanState, TREE_PREFIX_W, columns, consume_name_wheel, indent_step,
+        load_pan, measure_visible_name_span, min_table_width, row_toggle_x, sample_base_depth,
+        store_pan, table_spec,
+    },
     tree_request_matches,
 };
 use crate::{
@@ -53,6 +57,7 @@ impl DiskHarness {
                 },
                 model: &self.model,
                 widths: theme::COLUMNS,
+                tree_name_width: self.settings.tree_name_width,
                 catalog: Some(&c),
                 strings,
                 table: &table,
@@ -129,6 +134,9 @@ impl DiskHarness {
                             self.engine.disk(Some(d.clone())).unwrap();
                         }
                     }
+                }
+                Op::TreeNameWidth(w) => {
+                    self.settings.tree_name_width = w;
                 }
                 Op::MapSize(sz) => {
                     if let Some(d) = self.model.disk.as_mut() {
@@ -392,4 +400,165 @@ fn disk_tree_columns_never_overflow_and_default_width_is_spacious() {
         tree_w >= 980.0,
         "default Disk Tree width too tight: {tree_w}"
     );
+}
+
+#[test]
+fn disk_tree_custom_name_width_resizes_one_to_one_and_clamps_bounds() {
+    let ctx = Context::default();
+    ui_kit::tokens::apply(
+        &ctx,
+        ui_kit::tokens::Look::default(),
+        ui_kit::tokens::Palette::new(false, ui_kit::tokens::Accent::Monochrome),
+    );
+    let auto = table_spec(&ctx, 1000., None);
+    let wider = table_spec(&ctx, 1000., Some(560.));
+    assert!((wider.widths[0] - 560.).abs() < 0.01);
+    assert_eq!(
+        wider.widths[1..],
+        auto.widths[1..],
+        "metric columns stay intact when widening Name"
+    );
+    assert!(
+        wider.table_w > 1000.,
+        "widening Name past pane width expands table for outer scroll"
+    );
+    let too_small = table_spec(&ctx, 1000., Some(20.));
+    assert!((too_small.widths[0] - MIN_NAME_WIDTH).abs() < 0.01);
+    let too_wide = table_spec(&ctx, 1000., Some(5000.));
+    assert!((too_wide.widths[0] - theme::COLUMN_MAX).abs() < 0.01);
+}
+
+#[test]
+fn disk_tree_adaptive_indent_reclaims_deep_whitespace_and_preserves_hierarchy() {
+    let ctx = Context::default();
+    let look = ui_kit::tokens::Look {
+        reduce_motion: true,
+        ..ui_kit::tokens::Look::default()
+    };
+    ui_kit::tokens::apply(&ctx, look, ui_kit::tokens::Palette::new(false, look.accent));
+    let mut index = fs_index::VolumeIndex::new(
+        fs_index::Volume {
+            id: VolumeId(0),
+            mount: "/".into(),
+            uuid: String::new(),
+            name: String::new(),
+        },
+        fs_index::Metadata::default(),
+    )
+    .unwrap();
+    let mut parent = EntryId::ROOT;
+    let mut chain = Vec::new();
+    let dir_meta = fs_index::Metadata {
+        flags: fs_index::EntryFlags::IS_DIR,
+        ..fs_index::Metadata::default()
+    };
+    for depth in 1..=13_u32 {
+        let label = if depth == 13 {
+            "a4cd8271-7f8a-4e21-9b34-0192837465ab-cache-entry"
+        } else {
+            "nested-folder"
+        };
+        parent = index.insert(parent, label.as_bytes(), dir_meta).unwrap();
+        chain.push((Object::new(&index, parent), depth));
+    }
+    // Viewport scrolled down to deep rows (depths 10..=13).
+    let visible = 9..13;
+    let name_col_w = 300.0_f32;
+    let (min_depth, content_w) =
+        measure_visible_name_span(&ctx, &index, &chain, &visible, name_col_w);
+    assert_eq!(min_depth, 10);
+    assert!(
+        content_w > name_col_w,
+        "long UUID filename exceeds Name column so column pan activates: {content_w}"
+    );
+    let base_depth = sample_base_depth(&ctx, egui::Id::new("deep-tree"), min_depth);
+    assert!((base_depth - 10.0).abs() < 0.01);
+    let step = indent_step(name_col_w);
+    let x10 = row_toggle_x(0., 10, base_depth, step, 0.);
+    let x11 = row_toggle_x(0., 11, base_depth, step, 0.);
+    let x13 = row_toggle_x(0., 13, base_depth, step, 0.);
+    assert!(
+        (x10 - 4.0).abs() < 0.01,
+        "shallowest visible row aligns left"
+    );
+    assert!(
+        (x11 - x10 - step).abs() < 0.01,
+        "parent-child step preserved"
+    );
+    assert!((x13 - x10 - 3.0 * step).abs() < 0.01);
+    assert!(
+        x13 + TREE_PREFIX_W < 100.,
+        "reclaimed dead left margin leaves ample filename width"
+    );
+}
+
+#[test]
+fn disk_tree_name_column_wheel_scroll_chains_cleanly_without_conflict() {
+    let ctx = Context::default();
+    let pan_id = egui::Id::new("pan-chain-test");
+    let name_body = Rect::from_min_max(pos2(0., 30.), pos2(240., 400.));
+    let outer_rect = Rect::from_min_max(pos2(0., 0.), pos2(600., 400.));
+    store_pan(
+        &ctx,
+        pan_id,
+        NamePanState {
+            offset: 0.,
+            content_w: 440.,
+            body_rect: name_body,
+            active: false,
+        },
+    );
+    let mut t = 1.0_f64;
+    let mut run_scroll = |hover: egui::Pos2, delta: egui::Vec2, outer_h: bool| -> (bool, f32) {
+        t += 0.25;
+        let mut consumed = false;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(t),
+                events: vec![
+                    Event::PointerMoved(hover),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..RawInput::default()
+            },
+            |ctx| {
+                consumed = consume_name_wheel(ctx, pan_id, 240., Some(outer_rect), outer_h);
+            },
+        );
+        (consumed, load_pan(&ctx, pan_id).offset)
+    };
+
+    // Vertical-dominant trackpad gesture must never wobble Name horizontally.
+    let (consumed, off) = run_scroll(pos2(100., 100.), vec2(-1., 24.), false);
+    assert!(!consumed && off == 0.);
+
+    // Deliberate leftward swipe (scroll right) over Name pans Name and consumes wheel.
+    let (consumed, off) = run_scroll(pos2(100., 100.), vec2(-80., 0.), true);
+    assert!(consumed && off > 0. && off <= 200.);
+
+    // Swiping over right metric columns in narrow pane never intercepts outer scroll.
+    let (consumed, off_after) = run_scroll(pos2(400., 100.), vec2(-80., 0.), true);
+    assert!(!consumed && (off_after - off).abs() < 0.01);
+
+    // Once Name hits its right bound, further right scrolling chains cleanly to outer table.
+    store_pan(
+        &ctx,
+        pan_id,
+        NamePanState {
+            offset: 200.,
+            content_w: 440.,
+            body_rect: name_body,
+            active: false,
+        },
+    );
+    let (consumed, off_end) = run_scroll(pos2(100., 100.), vec2(-40., 0.), true);
+    assert!(!consumed && (off_end - 200.).abs() < 0.01);
+
+    // Swiping back left still consumes and pans Name back toward 0.
+    let (consumed, off_back) = run_scroll(pos2(100., 100.), vec2(50., 0.), true);
+    assert!(consumed && off_back < 200.);
 }

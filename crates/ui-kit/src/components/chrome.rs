@@ -83,13 +83,33 @@ pub fn rotated_icon_at(
     color: Color32,
     target_angle_rad: f32,
 ) {
-    let angle = ScalarTrack::spring(
-        ui.ctx(),
+    rotated_icon_on(
+        ui.painter(),
         ui.id().with(id_salt),
+        rect,
+        active,
+        which,
+        color,
+        target_angle_rad,
+    );
+}
+
+pub fn rotated_icon_on(
+    painter: &egui::Painter,
+    id: egui::Id,
+    rect: Rect,
+    active: bool,
+    which: Icon,
+    color: Color32,
+    target_angle_rad: f32,
+) {
+    let angle = ScalarTrack::spring(
+        painter.ctx(),
+        id,
         if active { target_angle_rad } else { 0. },
         Spring::Snappy,
     );
-    icon_transformed(ui.painter(), rect, which, color, 1., angle);
+    icon_transformed(painter, rect, which, color, 1., angle);
 }
 
 /// Refined compact macOS tag chip used for Smart Filters (6px radius, crisp 1px border).

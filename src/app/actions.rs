@@ -245,6 +245,10 @@ impl App {
                 self.state.widths[i] = w;
                 ctx.request_repaint();
             }
+            crate::browser::Op::TreeNameWidth(w) => {
+                self.state.tree_name_width = w;
+                ctx.request_repaint();
+            }
             crate::browser::Op::MiddleClickFile(key) => {
                 let cmd = match self.state.general.middle_click_file {
                     crate::preferences::MiddleClickFileAction::QuickLook => Command::QuickLook,

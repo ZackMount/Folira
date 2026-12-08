@@ -175,6 +175,8 @@ pub struct Settings {
     #[serde(default = "default_widths")]
     pub widths: [f32; 6],
     #[serde(default)]
+    pub tree_name_width: Option<f32>,
+    #[serde(default)]
     pub permissions: permissions::PermissionSettings,
     #[serde(default = "default_true")]
     pub split_path_bar: bool,
@@ -203,6 +205,7 @@ impl Default for Settings {
             hotkey: commands::DEFAULT_HOTKEY.into(),
             tiles: commands::defaults(),
             widths: default_widths(),
+            tree_name_width: None,
             permissions: permissions::PermissionSettings::default(),
             split_path_bar: true,
             shortcuts: commands::ShortcutMap::new(),
@@ -229,6 +232,9 @@ impl Settings {
                 .all(|v| (theme::COLUMN_MIN..=theme::COLUMN_MAX).contains(v)),
             "Invalid column widths"
         );
+        state.tree_name_width = state
+            .tree_name_width
+            .filter(|w| w.is_finite() && (120.0..=theme::COLUMN_MAX).contains(w));
         let l = state.look;
         ensure!(state.tiles.valid(), "Invalid workspace tree");
         ensure!(

@@ -410,6 +410,7 @@ mod tests {
                             },
                             model: &model,
                             widths: ui_kit::tokens::COLUMNS,
+                            tree_name_width: None,
                             catalog: None,
                             strings: s,
                             table: &[],

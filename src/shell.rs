@@ -417,6 +417,7 @@ mod perf_tests {
                     },
                     model: env.model,
                     widths: settings.widths,
+                    tree_name_width: settings.tree_name_width,
                     catalog: Some(env.catalog),
                     strings: env.strings,
                     table: env.table,

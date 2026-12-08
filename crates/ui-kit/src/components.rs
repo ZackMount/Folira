@@ -31,7 +31,9 @@ pub use buttons::{
     icon_button_danger, icon_button_enabled, menu_divider, menu_item, secondary,
 };
 pub use callout::status_callout;
-pub use chrome::{action_button_fill, filter_chip, morph_icon_button, rotated_icon_at};
+pub use chrome::{
+    action_button_fill, filter_chip, morph_icon_button, rotated_icon_at, rotated_icon_on,
+};
 pub use color_picker::{
     ColorEdit, color_picker_inline, color_picker_inline_with_nav, color_swatch_button,
     palette_strip,

@@ -75,6 +75,33 @@ pub fn paint_line(
     );
 }
 
+pub fn paint_line_strikethrough(
+    paint: &Painter,
+    rect: Rect,
+    align: Align,
+    text: &str,
+    role: TextRole,
+    strong: bool,
+    color: Color32,
+) {
+    let (style, size, system) = resolve_role(paint.ctx(), role, strong);
+    paint_internal(
+        paint,
+        DrawReq {
+            rect,
+            align,
+            text,
+            style,
+            size,
+            system,
+            mode: WrapMode::Line,
+            color,
+            baseline_y: None,
+            strikethrough: true,
+        },
+    );
+}
+
 pub fn paint_on_baseline(
     paint: &Painter,
     rect: Rect,
@@ -84,7 +111,10 @@ pub fn paint_on_baseline(
 ) {
     let (style, size, system) = resolve_role(paint.ctx(), spec.role, spec.strong);
     let mode = if spec.truncate {
-        WrapMode::Truncate(rect.width().max(1.0).floor().to_bits())
+        if rect.width() <= 0.0 {
+            return;
+        }
+        WrapMode::Truncate(rect.width().floor().to_bits())
     } else {
         WrapMode::Line
     };
@@ -144,7 +174,8 @@ fn paint_line_sized_inner(
         (true, true) => FontStyle::MonoBold,
     };
     let mode = match spec.truncate_width {
-        Some(w) => WrapMode::Truncate(w.max(1.0).ceil().to_bits()),
+        Some(w) if w <= 0.0 => return,
+        Some(w) => WrapMode::Truncate(w.ceil().to_bits()),
         None => WrapMode::Line,
     };
     paint_internal(
@@ -173,8 +204,11 @@ pub fn paint_truncated(
     strong: bool,
     color: Color32,
 ) {
+    if rect.width() <= 0.0 {
+        return;
+    }
     let (style, size, system) = resolve_role(paint.ctx(), role, strong);
-    let limit = rect.width().max(1.0).floor();
+    let limit = rect.width().floor();
     paint_internal(
         paint,
         DrawReq {
@@ -201,8 +235,11 @@ pub fn paint_truncated_strikethrough(
     strong: bool,
     color: Color32,
 ) {
+    if rect.width() <= 0.0 {
+        return;
+    }
     let (style, size, system) = resolve_role(paint.ctx(), role, strong);
-    let limit = rect.width().max(1.0).floor();
+    let limit = rect.width().floor();
     paint_internal(
         paint,
         DrawReq {
@@ -370,9 +407,24 @@ fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
     } else {
         req.color
     };
-    emit_quad(paint, tex_id, quad, entry.uv, tint);
+    let clipped_paint;
+    let target = if matches!(req.mode, WrapMode::Truncate(_))
+        && (quad.left() < req.rect.left() - entry.pad_pt - 2.0
+            || quad.right() > req.rect.right() + entry.pad_pt + 2.0)
+    {
+        let clip = paint.clip_rect();
+        let horiz = Rect::from_min_max(
+            pos2(req.rect.left() - entry.pad_pt, clip.top()),
+            pos2(req.rect.right() + entry.pad_pt, clip.bottom()),
+        );
+        clipped_paint = paint.with_clip_rect(clip.intersect(horiz));
+        &clipped_paint
+    } else {
+        paint
+    };
+    emit_quad(target, tex_id, quad, entry.uv, tint);
     if req.strikethrough && entry.content_width_pt > 0.0 {
-        paint_strikes(paint, quad, &entry, &req, scale);
+        paint_strikes(target, quad, &entry, &req, scale);
     }
 }
 
