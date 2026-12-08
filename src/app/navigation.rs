@@ -177,7 +177,7 @@ impl App {
         {
             return;
         }
-        let (back, forward, zoom_delta) = ctx.input(|i| {
+        let (back, forward) = ctx.input(|i| {
             let mut back = false;
             let mut forward = false;
             for ev in &i.events {
@@ -194,21 +194,13 @@ impl App {
                     }
                 }
             }
-            let zoom = if i.modifiers.command && i.smooth_scroll_delta.y.abs() > 0.5 {
-                i.smooth_scroll_delta.y.signum() * 0.5
-            } else {
-                0.0
-            };
-            (back, forward, zoom)
+            (back, forward)
         });
         if back {
             self.dispatch(ctx, Action::Browse(Op::DiskBack));
         }
         if forward {
             self.dispatch(ctx, Action::Browse(Op::DiskForward));
-        }
-        if zoom_delta.abs() > 0.01 {
-            self.adjust_text_size(ctx, zoom_delta);
         }
     }
 

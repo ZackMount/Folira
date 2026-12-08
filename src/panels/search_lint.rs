@@ -383,6 +383,7 @@ mod tests {
             regex: true,
             case: true,
             directories: Some(false),
+            fuzzy: false,
         };
         apply_quick_fix("size:>10mb", raw_opts, &QuickFix::DisableRawMode, &mut ops);
         assert!(matches!(

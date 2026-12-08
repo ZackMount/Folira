@@ -47,7 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "",
         )?);
         filter.push(start.elapsed());
-        assert_eq!(store.len(), 10_000);
+        assert_eq!(store.len(), (round as usize + 1) * 10_000);
+        assert!(store.used_bytes() <= store.max_bytes());
         let start = Instant::now();
         for j in 0..1000 {
             for i in 0..40 {

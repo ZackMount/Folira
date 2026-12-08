@@ -24,7 +24,10 @@ impl App {
                 .to_str()
                 .context(self.state.locale.strings().err_invalid_path)?;
             self.files.model.filter.text = format!("path:\"{}\"", text.replace('"', "\\\""));
-            self.files.model.filter.options = fs_query::parser::Options::default();
+            self.files.model.filter.options = fs_query::parser::Options {
+                fuzzy: self.state.general.search.pinyin_fuzzy_search,
+                ..fs_query::parser::Options::default()
+            };
             self.files.query()?;
             self.run(ctx, Command::FocusSearch)?;
         }
@@ -66,8 +69,10 @@ impl App {
         let share_visible = active_app
             && (self.state.tiles.is_open(Panel::Server)
                 || self.state.tiles.is_open(Panel::Transfers));
-        if let Err(e) = self.sharing.poll(ctx, share_visible) {
-            self.error(ctx, &e);
+        match self.sharing.poll(ctx, share_visible) {
+            Ok(true) => self.notices.push(ctx, Message::ShareExpired),
+            Ok(false) => (),
+            Err(e) => self.error(ctx, &e),
         }
         match self.monitor.tick(ctx, &mut self.files.engine.timeline) {
             Ok(Some(n)) => self.notices.push(ctx, Message::Exported(n)),
@@ -83,7 +88,7 @@ impl App {
         self.poll_permission_guide(ctx);
         match self.files.tick(
             ctx,
-            self.state.general.auto_select_first_result,
+            self.state.general.search.auto_select_first_result,
             self.state.locale.strings(),
         ) {
             Ok(messages) => {
@@ -285,6 +290,31 @@ impl App {
     ) {
         if before.general.dock != self.state.general.dock {
             apply_dock_policy(self.state.general.dock);
+        }
+        if before.general.search.hide_folders_in_search
+            != self.state.general.search.hide_folders_in_search
+            && let Err(e) = self
+                .files
+                .set_hide_folders_default(self.state.general.search.hide_folders_in_search)
+        {
+            self.error(ctx, &e);
+        }
+        if before.general.search.pinyin_fuzzy_search
+            != self.state.general.search.pinyin_fuzzy_search
+            && let Err(e) = self
+                .files
+                .set_fuzzy_default(self.state.general.search.pinyin_fuzzy_search)
+        {
+            self.error(ctx, &e);
+        }
+        if before.general.event_log_max_mb != self.state.general.event_log_max_mb
+            && let Err(e) = self
+                .files
+                .engine
+                .timeline
+                .set_max_bytes(self.state.general.event_log_max_bytes())
+        {
+            self.error(ctx, &e);
         }
         let workspaces_changed = before.tiles.len() != self.state.tiles.len()
             || (0..self.state.tiles.len())

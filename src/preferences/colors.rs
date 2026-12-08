@@ -1,6 +1,7 @@
 mod treemap;
 
 use super::nav::PrefsNav;
+use super::spotlight::SettingTarget as ST;
 use super::{ColorAction, Edit, Settings};
 use crate::i18n::Strings;
 use egui::{Align, Layout, Ui};
@@ -106,7 +107,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActiveSlot {
     Theme(ThemeColorSlot),
     Treemap(TreemapCategory),
@@ -127,6 +128,10 @@ impl ColorEditor {
         self.active = None;
     }
 
+    pub(super) fn open_slot(&mut self, slot: ActiveSlot) {
+        self.active = Some(slot);
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -138,7 +143,9 @@ impl ColorEditor {
         let dark = palette(ui.ctx()).dark;
         let resolved = Palette::from_scheme(dark, state.look.accent, &state.colors);
 
-        self.toolbar(ui, state, s, nav, edits);
+        nav.spot_row(ui, ST::ColorsToolbar, |ui, nav| {
+            self.toolbar(ui, state, s, nav, edits);
+        });
         ui.add_space(Space::MD);
         accent_presets_section(ui, state, dark, s, nav);
         if !state.custom_colors.is_empty() {
@@ -224,7 +231,7 @@ impl ColorEditor {
                 let row_h =
                     (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Body, false).ceil() + 8.)
                         .max(28.);
-                ui.horizontal(|ui| {
+                let row_resp = ui.horizontal(|ui| {
                     ui.set_min_height(row_h);
                     c::label(ui, theme_slot_label(slot, s));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -244,6 +251,7 @@ impl ColorEditor {
                         }
                     });
                 });
+                nav.mark_spotlight(ui, ST::ColorsThemeSlot(slot), row_resp.response.rect);
                 c::animated_reveal(ui, ("theme-drawer", slot), is_open, |ui| {
                     match c::color_picker_inline_with_nav(
                         ui,
@@ -303,6 +311,7 @@ fn accent_presets_section(
             let colors = Palette::new(dark, accent).accent;
             let selected = state.active_color_preset.is_none() && state.look.accent == accent;
             let pill = c::accent_pill(ui, label, colors, selected);
+            nav.mark_spotlight(ui, ST::ColorsBuiltinAccent(accent), pill.rect);
             if nav.click_res(ui, &pill, pill.rect.height() * 0.5) {
                 state.select_builtin_accent(accent);
             }
@@ -326,6 +335,7 @@ fn custom_presets_section(
             let colors = Palette::from_scheme(dark, preset.accent, &preset.colors).accent;
             let selected = state.active_color_preset == Some(idx);
             let pill = c::accent_pill(ui, &preset.name, colors, selected);
+            nav.mark_spotlight(ui, ST::ColorsCustomPreset(idx), pill.rect);
             if nav.click_res(ui, &pill, pill.rect.height() * 0.5) {
                 picked = Some(idx);
             }

@@ -67,12 +67,18 @@ fn settings_ignore_unknown_fields_and_recover_corrupt_files_with_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("preferences.json");
     let defaults = Settings::default();
-    assert_eq!(defaults.general.search_enter, SearchEnterMode::FocusResults);
+    assert_eq!(
+        defaults.general.search.search_enter,
+        SearchEnterMode::FocusResults
+    );
     assert_eq!(
         defaults.general.middle_click_file,
         MiddleClickFileAction::QuickLook
     );
-    assert!(!defaults.general.auto_select_first_result);
+    assert!(!defaults.general.search.auto_select_first_result);
+    assert!(defaults.general.search.hide_folders_in_search);
+    assert!(defaults.general.search.pinyin_fuzzy_search);
+    assert_eq!(defaults.general.event_log_max_mb, 256);
 
     defaults.save(&path).unwrap();
     let mut val: serde_json::Value =

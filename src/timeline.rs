@@ -52,6 +52,7 @@ impl Feed {
 }
 enum Change {
     Filter(Filter),
+    SetMaxBytes(usize),
     TogglePause,
     Snapshot(Sender<Vec<Arc<LiveEvent>>>),
     Clear,
@@ -60,6 +61,12 @@ enum Change {
 fn apply(change: Change, shared: &RwLock<EventStore>) -> bool {
     match change {
         Change::Filter(filter) => shared.write().expect("event store").set_filter(filter),
+        Change::SetMaxBytes(max_bytes) => {
+            shared
+                .write()
+                .expect("event store")
+                .set_max_bytes(max_bytes);
+        }
         Change::TogglePause => {
             let mut store = shared.write().expect("event store");
             let on = !store.paused();
@@ -160,6 +167,9 @@ impl Timeline {
     }
     pub fn filter(&self, f: Filter) -> Result<()> {
         self.change(Change::Filter(f))
+    }
+    pub fn set_max_bytes(&self, max_bytes: usize) -> Result<()> {
+        self.change(Change::SetMaxBytes(max_bytes))
     }
     pub fn pause(&self) -> Result<()> {
         self.change(Change::TogglePause)

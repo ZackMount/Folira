@@ -185,6 +185,16 @@ pub fn highlighted_cell(ui: &Ui, r: Rect, text_str: &str, ranges: &[std::ops::Ra
     highlighted_cell_styled(ui, r, text_str, ranges, None, false);
 }
 
+fn highlight_pill_colors(p: tokens::Palette) -> (Color32, Color32) {
+    let pill_bg = mix(p.base, p.highlight, if p.dark { 0.34 } else { 0.40 });
+    let pill_border = if p.dark {
+        p.highlight.gamma_multiply(0.84)
+    } else {
+        mix(p.highlight, Color32::from_rgb(0x9a, 0x67, 0x00), 0.32).gamma_multiply(0.78)
+    };
+    (pill_bg, pill_border)
+}
+
 pub fn highlighted_cell_styled(
     ui: &Ui,
     r: Rect,
@@ -198,9 +208,7 @@ pub fn highlighted_cell_styled(
     let inner = r.shrink2(vec2(6., 0.));
     let metrics = text::measure_line(ui.ctx(), text_str, TextRole::Body, false);
     let pill_h = (metrics.cap_height_pt + 6.).min(r.height() - 4.);
-    // High-contrast translucent match pill + crisp rim so dark-mode hits stand out immediately.
-    let pill_bg = mix(p.base, p.highlight, if p.dark { 0.34 } else { 0.28 });
-    let pill_border = p.highlight.gamma_multiply(if p.dark { 0.78 } else { 0.58 });
+    let (pill_bg, pill_border) = highlight_pill_colors(p);
     for (x0, x1) in text::highlight_spans(ui.ctx(), text_str, TextRole::Body, ranges) {
         let left = (inner.left() + x0 - 0.5).max(inner.left());
         let right = (inner.left() + x1 + 0.5).min(inner.right());
@@ -245,6 +253,71 @@ pub fn highlighted_cell_styled(
             ink,
         );
     }
+}
+
+/// Paint single-line truncated text with high-contrast yellow highlight pills behind `ranges`.
+pub fn paint_highlighted_text(
+    painter: &egui::Painter,
+    rect: Rect,
+    text_str: &str,
+    role: TextRole,
+    strong: bool,
+    ink: Color32,
+    ranges: &[std::ops::Range<usize>],
+) {
+    let ctx = painter.ctx();
+    let p = palette(ctx);
+    if !ranges.is_empty() {
+        let metrics = text::measure_line(ctx, text_str, role, strong);
+        let pill_h = (metrics.cap_height_pt + 5.).min(rect.height().max(12.) - 2.);
+        let (pill_bg, pill_border) = highlight_pill_colors(p);
+        for (x0, x1) in text::highlight_spans(ctx, text_str, role, ranges) {
+            let left = (rect.left() + x0 - 1.0).max(rect.left());
+            let right = (rect.left() + x1 + 1.0).min(rect.right());
+            if right > left {
+                painter.rect(
+                    Rect::from_min_max(
+                        pos2(left, rect.center().y - pill_h * 0.5),
+                        pos2(right, rect.center().y + pill_h * 0.5),
+                    ),
+                    3.0,
+                    pill_bg,
+                    (1., pill_border),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+    text::paint_truncated(painter, rect, Align::Min, text_str, role, strong, ink);
+}
+
+/// Paint a luminous yellow spotlight highlight around a navigated setting row (`intensity`: `0..=1`).
+pub fn paint_spotlight(painter: &egui::Painter, rect: Rect, radius: f32, intensity: f32) {
+    let t = intensity.clamp(0.0, 1.0);
+    if t <= 0.005 || !rect.is_positive() {
+        return;
+    }
+    let p = palette(painter.ctx());
+    let fill = p
+        .highlight
+        .gamma_multiply(if p.dark { 0.24 } else { 0.26 } * t);
+    let halo = p
+        .highlight
+        .gamma_multiply(if p.dark { 0.14 } else { 0.12 } * t);
+    let rim_base = if p.dark {
+        p.highlight
+    } else {
+        mix(p.highlight, Color32::from_rgb(0xb8, 0x7a, 0x00), 0.24)
+    };
+    let rim = rim_base.gamma_multiply(0.95 * t);
+    painter.rect_filled(rect.expand(3.0), radius + 3.0, halo);
+    painter.rect(
+        rect,
+        radius,
+        fill,
+        egui::Stroke::new(1.75_f32, rim),
+        egui::StrokeKind::Inside,
+    );
 }
 
 pub fn heading_cell(ui: &Ui, r: Rect, label: &str, right: bool) {
@@ -347,13 +420,13 @@ pub fn column_h_scrollbar(
     active: bool,
 ) -> bool {
     let max_offset = (content - viewport).max(0.);
-    if max_offset <= 1. || track.width() < 24. || !track.is_positive() {
+    let inner_w = track.width() - 8.;
+    if max_offset <= 1. || !track.is_positive() || inner_w < 24. || !inner_w.is_finite() {
         return false;
     }
     let res = ui
         .interact(track, id, Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let inner_w = (track.width() - 8.).max(16.);
     let ratio = (viewport / content).clamp(0.12, 1.);
     let thumb_w = (inner_w * ratio).clamp(24., inner_w);
     let travel = (inner_w - thumb_w).max(1.);
@@ -418,4 +491,40 @@ pub fn marquee_rect_alpha(ui: &Ui, rect: Rect, alpha: f32) {
     );
     ui.painter()
         .rect(rect, 2., fill, stroke, egui::StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::column_h_scrollbar;
+    use egui::{Id, Pos2, RawInput, Rect, pos2, vec2};
+
+    #[test]
+    fn column_h_scrollbar_handles_partially_clipped_narrow_tracks_without_panicking() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 200.))),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut offset = 40.0_f32;
+                    for width in [0.0, 12.0, 24.0, 26.5, 28.0, 31.9, 32.0, 36.0, 180.0] {
+                        let track = Rect::from_min_size(pos2(10., 40.), vec2(width, 12.));
+                        let _ = column_h_scrollbar(
+                            ui,
+                            Id::new(("test-h-bar", width.to_bits())),
+                            track,
+                            &mut offset,
+                            200.0,
+                            640.0,
+                            true,
+                        );
+                    }
+                });
+            },
+        );
+    }
 }

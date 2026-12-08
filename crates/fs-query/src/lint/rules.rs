@@ -78,7 +78,7 @@ impl Linter<'_> {
             });
             return;
         }
-        if k == "folder" && self.options.directories == Some(false) {
+        if matches!(k, "folder" | "dir") && self.options.directories == Some(false) {
             self.diagnostics.push(Diagnostic {
                 severity: Severity::Warning,
                 span: full_span,
@@ -103,7 +103,7 @@ impl Linter<'_> {
         value: &str,
     ) {
         match k {
-            "ext" => {
+            "ext" | "type" => {
                 let parts: Vec<&str> = value
                     .split([';', ','])
                     .map(|s| s.trim_start_matches('.'))
@@ -112,7 +112,7 @@ impl Linter<'_> {
                     let cleaned: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
                     let fix = (!cleaned.is_empty()).then(|| QuickFix::ReplaceText {
                         span: full_span,
-                        replacement: format!("ext:{}", cleaned.join(";")),
+                        replacement: format!("{k}:{}", cleaned.join(";")),
                     });
                     self.diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -122,10 +122,12 @@ impl Linter<'_> {
                     });
                 }
             }
-            "size" | "alloc" => self.validate_numeric_range(Field::Size, val_span, value),
-            "dm" => self.validate_numeric_range(Field::Modified, val_span, value),
+            "size" | "alloc" | "disk" => self.validate_numeric_range(Field::Size, val_span, value),
+            "dm" | "modified" | "date" | "mtime" => {
+                self.validate_numeric_range(Field::Modified, val_span, value);
+            }
             "depth" => self.validate_numeric_range(Field::Depth, val_span, value),
-            "dup" if !matches!(value, "name" | "size") => {
+            "dup" if !value.eq_ignore_ascii_case("name") && !value.eq_ignore_ascii_case("size") => {
                 let target = if value.to_ascii_lowercase().starts_with('n') {
                     "dup:name"
                 } else {
@@ -211,12 +213,12 @@ impl Linter<'_> {
 
 fn suggest_modifier(input: &str) -> Option<&'static str> {
     match input {
-        "dir" | "dirs" | "directory" | "folders" => return Some("folder"),
+        "dirs" | "directory" | "folders" => return Some("folder"),
         "files" => return Some("file"),
         "sz" | "bytes" => return Some("size"),
-        "allocated" | "disk" => return Some("alloc"),
-        "modified" | "mtime" | "date" | "mod" => return Some("dm"),
-        "extension" | "exts" | "type" => return Some("ext"),
+        "allocated" => return Some("alloc"),
+        "mod" => return Some("dm"),
+        "extension" | "exts" => return Some("ext"),
         "re" | "rx" | "regexp" => return Some("regex"),
         "duplicate" | "dups" | "dupe" => return Some("dup"),
         "cloud" | "icloud" => return Some("dataless"),

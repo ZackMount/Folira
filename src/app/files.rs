@@ -29,6 +29,8 @@ pub struct Files {
     pub engine: Engine,
     pub confirmation: Option<Confirmation>,
     pub(super) pending_notices: Vec<crate::notifications::Message>,
+    default_hide_folders: bool,
+    default_fuzzy: bool,
 
     next_id: u16,
 
@@ -53,19 +55,44 @@ impl Files {
         home: &Path,
         target: IndexTarget,
         scope: fs_macos::apfs::AccessScope,
+        hide_folders: bool,
+        fuzzy: bool,
     ) -> Result<Self> {
         let mut engine = Engine::with_target(ctx, home, target)?;
         engine.set_access_scope(scope);
+        let mut model = Model::default();
+        model.filter.options.directories = hide_folders.then_some(false);
+        model.filter.options.fuzzy = fuzzy;
+        engine.query(model.filter.clone())?;
         Ok(Self {
-            model: Model::default(),
+            model,
             engine,
             confirmation: None,
             pending_notices: Vec::new(),
+            default_hide_folders: hide_folders,
+            default_fuzzy: fuzzy,
 
             next_id: 0,
 
             epoch: 0,
         })
+    }
+    pub fn default_options(&self) -> fs_query::parser::Options {
+        fs_query::parser::Options {
+            directories: self.default_hide_folders.then_some(false),
+            fuzzy: self.default_fuzzy,
+            ..fs_query::parser::Options::default()
+        }
+    }
+    pub fn set_hide_folders_default(&mut self, hide: bool) -> Result<()> {
+        self.default_hide_folders = hide;
+        self.model.filter.options.directories = hide.then_some(false);
+        self.query()
+    }
+    pub fn set_fuzzy_default(&mut self, fuzzy: bool) -> Result<()> {
+        self.default_fuzzy = fuzzy;
+        self.model.filter.options.fuzzy = fuzzy;
+        self.query()
     }
     pub fn apply_target(
         &mut self,
@@ -403,7 +430,15 @@ impl Files {
             }
             Op::Preset(text) => {
                 self.model.filter.text = text.into();
-                self.model.filter.options = fs_query::parser::Options::default();
+                self.model.filter.options =
+                    if text.contains("folder:") || text.contains("DerivedData") {
+                        fs_query::parser::Options {
+                            fuzzy: self.default_fuzzy,
+                            ..fs_query::parser::Options::default()
+                        }
+                    } else {
+                        self.default_options()
+                    };
                 self.model.filter.order = Order::Desc;
                 self.model.filter.column = Col::AllocSize;
                 self.query()?;

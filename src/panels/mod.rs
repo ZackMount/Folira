@@ -6,7 +6,7 @@ mod http_panel;
 mod inspector;
 mod list_exit;
 mod marquee;
-mod search;
+pub(crate) mod search;
 mod search_lint;
 mod tooltip;
 pub(crate) mod treemap;

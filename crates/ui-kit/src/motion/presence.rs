@@ -1,6 +1,6 @@
 use super::spring::{Spring, SpringState};
 use super::tracks::ScalarTrack;
-use super::{DurationPreset, Easing, now, request_repaint_after_if_visible};
+use super::{DurationPreset, Easing, fade_blur_radius, now, request_repaint_after_if_visible};
 use crate::tokens::look;
 use egui::{Context, Id};
 
@@ -10,6 +10,7 @@ pub struct PresenceFrame {
     pub opacity: f32,
     pub scale: f32,
     pub slide_y: f32,
+    pub blur_radius: f32,
     pub alive: bool,
 }
 
@@ -22,6 +23,18 @@ impl PresenceFrame {
     #[must_use]
     pub fn flash(self) -> f32 {
         (1. - self.progress).clamp(0., 1.)
+    }
+
+    fn settled(visible: bool, scale_from: f32, slide_px: f32) -> Self {
+        let p = f32::from(visible);
+        Self {
+            progress: p,
+            opacity: p,
+            scale: if visible { 1. } else { scale_from },
+            slide_y: if visible { 0. } else { slide_px },
+            blur_radius: 0.,
+            alive: visible,
+        }
     }
 }
 
@@ -56,20 +69,16 @@ impl Presence {
             opacity: progress,
             scale: egui::lerp(0.96..=1., progress),
             slide_y: 0.,
+            blur_radius: 0.,
             alive: true,
         }
     }
 
     #[must_use]
     pub fn item_enter(ctx: &Context, id: Id, is_new: bool, slide_px: f32) -> PresenceFrame {
-        if !is_new {
-            return PresenceFrame {
-                progress: 1.,
-                opacity: 1.,
-                scale: 1.,
-                slide_y: 0.,
-                alive: true,
-            };
+        let l = look(ctx);
+        if !is_new || l.reduce_motion || !l.motion.lists.selection_glide {
+            return PresenceFrame::settled(true, 1., 0.);
         }
         Self::appear(ctx, id, true, Spring::Smooth, slide_px)
     }
@@ -87,18 +96,55 @@ impl Presence {
         spring: Spring,
         slide_px: f32,
     ) -> PresenceFrame {
-        let base = look(ctx).enter_scale.clamp(
+        Self::appear_if(ctx, id, visible, spring, slide_px, true)
+    }
+
+    /// Overlay/modal/toast/popover presence gated by `Look::motion.overlays.overlays`.
+    #[must_use]
+    pub fn overlay(
+        ctx: &Context,
+        id: Id,
+        visible: bool,
+        spring: Spring,
+        slide_px: f32,
+    ) -> PresenceFrame {
+        let enabled = look(ctx).motion.overlays.overlays;
+        Self::appear_if(ctx, id, visible, spring, slide_px, enabled)
+    }
+
+    /// Expand/collapse reveal presence gated by `Look::motion.pages.reveals`.
+    #[must_use]
+    pub fn reveal(
+        ctx: &Context,
+        id: Id,
+        visible: bool,
+        spring: Spring,
+        slide_px: f32,
+    ) -> PresenceFrame {
+        let enabled = look(ctx).motion.pages.reveals;
+        Self::appear_if(ctx, id, visible, spring, slide_px, enabled)
+    }
+
+    fn appear_if(
+        ctx: &Context,
+        id: Id,
+        visible: bool,
+        spring: Spring,
+        slide_px: f32,
+        category_enabled: bool,
+    ) -> PresenceFrame {
+        let l = look(ctx);
+        let base = l.enter_scale.clamp(
             *crate::tokens::ENTER_SCALE.start(),
             *crate::tokens::ENTER_SCALE.end(),
         );
+        let slide = slide_px * l.motion.overlays.slide_distance;
+        if !category_enabled {
+            ctx.data_mut(|d| d.remove::<SpringState>(id));
+            return PresenceFrame::settled(visible, base, slide);
+        }
         if !visible && ctx.data(|d| d.get_temp::<SpringState>(id).is_none()) {
-            return PresenceFrame {
-                progress: 0.,
-                opacity: 0.,
-                scale: base,
-                slide_y: slide_px,
-                alive: false,
-            };
+            return PresenceFrame::settled(false, base, slide);
         }
         let raw = ScalarTrack::spring_from(ctx, id, 0., f32::from(visible), spring);
         let clamped = raw.clamp(0., 1.);
@@ -110,19 +156,25 @@ impl Presence {
             progress: clamped,
             opacity: clamped,
             scale: base + (1.0 - base) * raw,
-            slide_y: slide_px * (1. - raw),
+            slide_y: slide * (1. - raw),
+            blur_radius: if visible {
+                0.
+            } else {
+                fade_blur_radius(l, clamped)
+            },
             alive,
         }
     }
 
     #[must_use]
     pub fn hover_reveal(ctx: &Context, id: Id, visible: bool) -> PresenceFrame {
-        Self::appear(ctx, id, visible, Spring::Snappy, 5.)
+        let enabled = look(ctx).motion.lists.hover_transitions;
+        Self::appear_if(ctx, id, visible, Spring::Snappy, 5., enabled)
     }
 
     #[must_use]
     pub fn tooltip(ctx: &Context, id: Id, visible: bool) -> PresenceFrame {
-        Self::appear(ctx, id, visible, Spring::Snappy, 4.)
+        Self::overlay(ctx, id, visible, Spring::Snappy, 4.)
     }
 
     /// Gate hover activation behind a strict dwell delay per distinct `target_key`.
@@ -162,6 +214,58 @@ impl Presence {
         }
     }
 
+    /// Constant-energy (`enter_opacity + depart_opacity == 1.0`) arrival transition pairing
+    /// silky `EaseOutQuint` spatial glide with razor-sharp focus (no blur on fade-in).
+    #[must_use]
+    pub fn crossfade_enter(
+        ctx: &Context,
+        id: Id,
+        duration: DurationPreset,
+        slide_px: f32,
+    ) -> PresenceFrame {
+        let u = ScalarTrack::sample_from(ctx, id, 0., 1., duration, Easing::Linear);
+        let slide_t = Easing::EaseOutQuint.at(u);
+        let rem = (1. - u).max(0.);
+        let opacity = (1. - rem * rem).clamp(0., 1.);
+        PresenceFrame {
+            progress: u,
+            opacity,
+            scale: 1.,
+            slide_y: slide_px * (1. - slide_t),
+            blur_radius: 0.,
+            alive: true,
+        }
+    }
+
+    /// Constant-energy departure counterpart to [`Self::crossfade_enter`]: begins softening into
+    /// optical Gaussian blur immediately as the departing page or workspace glides away.
+    #[must_use]
+    pub fn crossfade_depart(
+        ctx: &Context,
+        id: Id,
+        duration: DurationPreset,
+        scale_from: f32,
+        slide_px: f32,
+    ) -> PresenceFrame {
+        let l = look(ctx);
+        let u = ScalarTrack::sample_from(ctx, id, 0., 1., duration, Easing::Linear);
+        let rem = (1. - u).max(0.);
+        let opacity = (rem * rem).clamp(0., 1.);
+        let alive = u < 0.999 && opacity > 0.001;
+        if !alive {
+            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
+        }
+        let slide_t = Easing::EaseOutCubic.at(u);
+        PresenceFrame {
+            progress: 1. - u,
+            opacity,
+            scale: egui::lerp(1.0..=scale_from, slide_t),
+            slide_y: slide_px * slide_t,
+            blur_radius: fade_blur_radius(l, opacity),
+            alive,
+        }
+    }
+
     #[must_use]
     pub fn depart(
         ctx: &Context,
@@ -170,6 +274,7 @@ impl Presence {
         scale_from: f32,
         slide_px: f32,
     ) -> PresenceFrame {
+        let l = look(ctx);
         let progress = ScalarTrack::sample_from(ctx, id, 1., 0., duration, Easing::EaseInCubic);
         let alive = progress > 0.001;
         if !alive {
@@ -180,6 +285,7 @@ impl Presence {
             opacity: progress,
             scale: egui::lerp(scale_from..=1., progress),
             slide_y: slide_px * (1. - progress),
+            blur_radius: fade_blur_radius(l, progress),
             alive,
         }
     }
@@ -194,14 +300,9 @@ impl Presence {
         scale_from: f32,
         slide_px: f32,
     ) -> PresenceFrame {
+        let l = look(ctx);
         if !visible && ctx.data(|d| d.get_temp::<ScalarTrack>(id).is_none()) {
-            return PresenceFrame {
-                progress: 0.,
-                opacity: 0.,
-                scale: scale_from,
-                slide_y: slide_px,
-                alive: false,
-            };
+            return PresenceFrame::settled(false, scale_from, slide_px);
         }
         let (duration, easing) = if visible {
             (enter, Easing::EaseOutQuint)
@@ -218,6 +319,11 @@ impl Presence {
             opacity: progress,
             scale: egui::lerp(scale_from..=1., progress),
             slide_y: slide_px * (1. - progress),
+            blur_radius: if visible {
+                0.
+            } else {
+                fade_blur_radius(l, progress)
+            },
             alive,
         }
     }

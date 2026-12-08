@@ -29,9 +29,12 @@ fn store_scene(ui: &Ui, scene: TreemapScene) {
     ui.ctx().data_mut(|d| d.insert_temp(scene_id(ui), scene));
 }
 
-/// Scaled frame step while motion is allowed, `None` under reduced motion or live resize.
+/// Scaled frame step while motion is allowed, `None` under reduced motion, disabled Treemap
+/// motion, or live resize.
 fn frame_step(ui: &Ui, animate: bool) -> Option<f32> {
-    SoftClock::tick(ui.ctx(), scene_id(ui).with("clock")).filter(|_| animate)
+    let l = ui_kit::theme::look(ui.ctx());
+    SoftClock::tick(ui.ctx(), scene_id(ui).with("clock"))
+        .filter(|_| animate && l.motion.treemap.enabled)
 }
 
 pub(in crate::panels::treemap) fn step_and_paint_scene(
@@ -40,13 +43,19 @@ pub(in crate::panels::treemap) fn step_and_paint_scene(
 ) -> SceneFrame {
     let mut scene = take_scene(ui);
     let was_active = scene.active;
+    let l = ui_kit::theme::look(ui.ctx());
     let dt = frame_step(ui, input.animate);
-    let root_changed = scene.sync(input, palette(ui.ctx()), dt.is_some());
+    let root_changed = scene.sync(
+        input,
+        palette(ui.ctx()),
+        dt.is_some(),
+        l.motion.treemap.stagger,
+    );
     match dt {
         Some(dt) if scene.active => {
             // Waking from idle shouldn't launch an animation with a 33 ms step jump.
             let step = if was_active { dt } else { dt.min(1. / 60.) };
-            scene.active = !scene.step(step);
+            scene.active = !scene.step(step, l);
         }
         None if scene.active || !scene.departing.is_empty() => scene.snap(),
         _ => {}
@@ -82,10 +91,11 @@ pub(in crate::panels::treemap) fn paint_empty_transition(
     scene.root = Some(RootKey::from_disk(disk));
     scene.size = Some(bounds.size());
     scene.active = false;
+    let l = ui_kit::theme::look(ui.ctx());
     let dt = frame_step(ui, animate).filter(|_| !resized);
     let animating = match dt {
         Some(dt) if !scene.departing.is_empty() => {
-            scene.step(dt);
+            scene.step(dt, l);
             let painter = ui.painter().with_clip_rect(bounds);
             paint_departing(
                 ui,
@@ -112,10 +122,19 @@ fn paint_scene(ui: &Ui, scene: &mut TreemapScene, input: &SceneInput<'_>) -> Vec
     let bounds = input.bounds;
     let corner_r = corner_radius(input.bottom_radius, bounds);
     let pal = palette(ui.ctx());
+    let ext_anim = input.ext_blend.is_animating();
+    let refresh_colors = ext_anim || scene.was_ext_anim || scene.palette_base != pal.base;
+    scene.palette_base = pal.base;
+    scene.was_ext_anim = ext_anim;
+    let style = PaintStyle {
+        pal,
+        corner_r,
+        refresh_colors,
+    };
     let painter = ui.painter().with_clip_rect(bounds);
     geometry::fill_concentric_block(&painter, bounds, bounds, input.bottom_radius, pal.gutter());
     if let Some(zoom) = scene.zoom {
-        return paint_zoom(ui, &painter, scene, zoom, input, pal, corner_r);
+        return paint_zoom(ui, &painter, scene, zoom, input, style);
     }
     paint_beds(&painter, scene, bounds, corner_r, pal);
     paint_departing(
@@ -131,14 +150,20 @@ fn paint_scene(ui: &Ui, scene: &mut TreemapScene, input: &SceneInput<'_>) -> Vec
         &painter,
         &mut scene.live,
         input,
-        pal,
+        style,
         LivePass {
             view: None,
             fade: 1.,
             occluded: None,
-            corner_r,
         },
     )
+}
+
+#[derive(Clone, Copy)]
+struct PaintStyle {
+    pal: Palette,
+    corner_r: f32,
+    refresh_colors: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -146,7 +171,6 @@ struct LivePass {
     view: Option<View>,
     fade: f32,
     occluded: Option<(Rect, f32)>,
-    corner_r: f32,
 }
 
 fn paint_zoom(
@@ -155,8 +179,7 @@ fn paint_zoom(
     scene: &mut TreemapScene,
     zoom: zoom::Zoom,
     input: &SceneInput<'_>,
-    pal: Palette,
-    corner_r: f32,
+    style: PaintStyle,
 ) -> Vec<AnimatedLabel> {
     let bounds = input.bounds;
     let origin = bounds.min.to_vec2();
@@ -174,7 +197,7 @@ fn paint_zoom(
                     sheet,
                     bounds,
                     input.bottom_radius,
-                    pal.gutter().gamma_multiply(gutter_alpha),
+                    style.pal.gutter().gamma_multiply(gutter_alpha),
                 );
             }
         }
@@ -195,12 +218,11 @@ fn paint_zoom(
                 painter,
                 &mut scene.live,
                 input,
-                pal,
+                style,
                 LivePass {
                     view: Some(view),
                     fade: alpha,
                     occluded: None,
-                    corner_r,
                 },
             )
         }
@@ -209,12 +231,11 @@ fn paint_zoom(
                 painter,
                 &mut scene.live,
                 input,
-                pal,
+                style,
                 LivePass {
                     view: Some(view),
                     fade: 1.,
                     occluded: Some((zoom.top_sheet, alpha)),
-                    corner_r,
                 },
             );
             paint_top_gutter();
@@ -236,7 +257,7 @@ fn paint_live_layer(
     painter: &egui::Painter,
     live: &mut [Body],
     input: &SceneInput<'_>,
-    pal: Palette,
+    style: PaintStyle,
     pass: LivePass,
 ) -> Vec<AnimatedLabel> {
     if pass.fade <= 0.004 {
@@ -253,8 +274,15 @@ fn paint_live_layer(
         if body.container {
             continue;
         }
-        body.colors =
-            geometry::shades_blended(input.index, b, pal, input.color_table, input.ext_blend);
+        if style.refresh_colors || body.colors[1].a() == 0 {
+            body.colors = geometry::shades_blended(
+                input.index,
+                b,
+                style.pal,
+                input.color_table,
+                input.ext_blend,
+            );
+        }
         let Some(mut cell) = body.cell(origin, pass.view) else {
             continue;
         };
@@ -268,7 +296,7 @@ fn paint_live_layer(
             &cell,
             body.colors,
             bounds,
-            pass.corner_r,
+            style.corner_r,
         );
         let label_alpha = match pass.occluded {
             Some((cover, cover_alpha)) if cover.contains(b.rect.center()) => {
@@ -309,6 +337,8 @@ fn paint_beds(
     let origin = bounds.min.to_vec2();
     let cushion = pal.cushion_muted(pal.no_extension, 0.);
     let mut mesh = Mesh::default();
+    mesh.reserve_vertices(scene.beds.len() * 4);
+    mesh.reserve_triangles(scene.beds.len() * 2);
     for bed in &scene.beds {
         let alpha = bed.alpha(scene.time);
         let rect = bed.rect.translate(origin);
@@ -339,6 +369,8 @@ fn paint_departing(
     let origin = bounds.min.to_vec2();
     let corner_r = corner_radius(bottom_radius, bounds);
     let mut mesh = Mesh::default();
+    mesh.reserve_vertices(departing.len() * 4);
+    mesh.reserve_triangles(departing.len() * 2);
     let mut poly = Vec::new();
     let mut frames = Vec::new();
     for body in departing {

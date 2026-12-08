@@ -8,7 +8,7 @@ use super::super::{
 use super::layout;
 use crate::{
     app::navigation::TreeFocus,
-    browser::{Op, bytes, compact_count, date, fraction, name},
+    browser::{Op, bytes, compact_count, date, fraction, name, path},
     commands::{Command, Panel},
     disk::{Object, Request},
     engine::Catalog,
@@ -103,6 +103,7 @@ fn sync_tree_exit(
                             entry: id,
                         },
                         name: name(index, id).into_owned(),
+                        path: path(index, id),
                         dir: index.is_dir(id),
                         in_trash: crate::browser::is_in_trash(index, id),
                         indent_x: indent,
@@ -225,6 +226,7 @@ pub(super) fn render_visible_tree_rows(
             } else {
                 presence.sample(entry_presence_key(key), model.selected.contains(key))
             };
+            let (enter_alpha, enter_dy) = exit.enter_sample(key);
             if let Some(prepared) = prepare_tree_row(
                 view,
                 ui,
@@ -236,6 +238,8 @@ pub(super) fn render_visible_tree_rows(
                     is_single_primary,
                     marquee_active: pass.marquee_active,
                     selection,
+                    enter_alpha,
+                    enter_dy,
                     shift,
                     pct_val_w,
                 },
@@ -265,6 +269,8 @@ struct TreeRowSpec {
     is_single_primary: bool,
     marquee_active: bool,
     selection: SelectionPresenceSample,
+    enter_alpha: f32,
+    enter_dy: f32,
     shift: NameShift,
     pct_val_w: f32,
 }
@@ -274,6 +280,7 @@ struct VisibleTreeRow {
     dir: bool,
     in_trash: bool,
     expanded: bool,
+    enter_alpha: f32,
     toggle: Rect,
     glyph_rect: Rect,
     label_rect: Rect,
@@ -283,12 +290,13 @@ struct VisibleTreeRow {
 }
 
 fn paint_batched_tree_rows(
-    ui: &Ui,
+    ui: &mut Ui,
     index: &fs_index::VolumeIndex,
     name_x: (f32, f32),
     batched: &[VisibleTreeRow],
 ) {
     let pal = palette(ui.ctx());
+    let base_opacity = ui.opacity();
     let clip = ui.clip_rect();
     // Reserve a 3 pt gutter inside the right edge so panned/clipped glyphs stay crisp next to
     // the Name column separator hairline without breaking single-batch GPU rendering.
@@ -296,42 +304,38 @@ fn paint_batched_tree_rows(
         pos2(name_x.0, clip.top()),
         pos2((name_x.1 - 3.).max(name_x.0), clip.bottom()),
     ));
-    let name_painter = ui.painter().with_clip_rect(name_clip);
-    // Pass 2: batch all disclosure chevrons and folder/file SF Symbols into one texture run.
+    // Pass 2a: batch disclosure chevrons (SF Symbol atlas), then Pass 2b: entry icons (single
+    // native RGBA atlas or SF Symbol atlas) so GPU texture binds stay minimal.
     if name_clip.is_positive() {
         for row in batched {
             if row.dir
                 && row.toggle.max.x >= name_clip.left()
                 && row.toggle.min.x <= name_clip.right()
             {
+                let name_painter = ui.painter().with_clip_rect(name_clip);
                 c::rotated_icon_on(
                     &name_painter,
                     ui.id().with(("tree-chevron", row.id)),
                     row.toggle,
                     row.expanded,
                     c::Icon::ChevronRight,
-                    pal.subtext,
+                    pal.subtext.gamma_multiply(row.enter_alpha),
                     std::f32::consts::FRAC_PI_2,
                 );
             }
+        }
+        for row in batched {
             if row.glyph_rect.max.x >= name_clip.left() && row.glyph_rect.min.x <= name_clip.right()
             {
-                let icon_color = if row.in_trash {
-                    pal.red
-                } else if row.dir {
-                    pal.blue
-                } else {
-                    pal.overlay
-                };
-                c::icon(
+                ui.set_opacity(base_opacity * row.enter_alpha);
+                let name_painter = ui.painter().with_clip_rect(name_clip);
+                let full_path = path(index, row.id);
+                c::paint_entry_icon(
                     &name_painter,
                     Rect::from_center_size(row.glyph_rect.center(), egui::Vec2::splat(theme::ICON)),
-                    if row.dir {
-                        c::Icon::Folder
-                    } else {
-                        c::Icon::File
-                    },
-                    icon_color,
+                    &full_path,
+                    row.dir,
+                    row.in_trash,
                 );
             }
         }
@@ -339,6 +343,8 @@ fn paint_batched_tree_rows(
         // horizontal panning never re-rasterizes glyphs or breaks GPU draw-call batching.
         for row in batched {
             if row.label_rect.left() < name_clip.right() {
+                ui.set_opacity(base_opacity * row.enter_alpha);
+                let name_painter = ui.painter().with_clip_rect(name_clip);
                 let color = if row.in_trash { pal.red } else { pal.text };
                 c::table_cell_untruncated(
                     &name_painter,
@@ -352,6 +358,7 @@ fn paint_batched_tree_rows(
     }
     // Pass 3b: batch all pinned metric CoreText cells into one texture run.
     for row in batched {
+        ui.set_opacity(base_opacity * row.enter_alpha);
         percentage_label(ui, row.pct_value, row.ratio);
         numbers(
             ui,
@@ -360,6 +367,7 @@ fn paint_batched_tree_rows(
             index.modified(row.id),
         );
     }
+    ui.set_opacity(base_opacity);
 }
 
 struct RowNameGeo {
@@ -417,9 +425,10 @@ fn prepare_tree_row(
     if !object.current(index) {
         return None;
     }
-    let cols = layout::column_rects(&spec.widths, rect);
+    let shift_y = vec2(0., spec.enter_dy);
+    let cols = layout::column_rects(&spec.widths, rect.translate(shift_y));
     let root = id == disk.root.id;
-    let geo = row_name_geometry(cols[0], rect, depth, spec.shift);
+    let geo = row_name_geometry(cols[0], rect.translate(shift_y), depth, spec.shift);
     let mut hit = rect;
     if geo.toggle_hit.is_positive() {
         hit.min.x = geo.toggle_hit.right();
@@ -480,6 +489,7 @@ fn prepare_tree_row(
         dir,
         in_trash: crate::browser::is_in_trash(index, id),
         expanded,
+        enter_alpha: spec.enter_alpha,
         toggle: geo.toggle,
         glyph_rect: geo.glyph_rect,
         label_rect: geo.label_rect,

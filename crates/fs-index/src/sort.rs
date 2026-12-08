@@ -32,6 +32,7 @@ pub(super) struct SortedViews {
 }
 struct View {
     column: SortColumn,
+    files_only: bool,
     revision: u64,
     ids: Arc<Vec<EntryId>>,
 }
@@ -324,8 +325,29 @@ impl VolumeIndex {
         order: SortOrder,
         cancel: &(impl Fn() -> bool + Sync),
     ) -> Result<Rows, Cancelled> {
+        self.try_sorted_scope(column, order, false, cancel)
+    }
+    /// # Panics
+    /// Panics if the sort cache mutex was poisoned or the index invariants fail.
+    /// # Errors
+    /// Cancelled views are never added to the cache.
+    pub fn try_sorted_files(
+        &self,
+        column: SortColumn,
+        order: SortOrder,
+        cancel: &(impl Fn() -> bool + Sync),
+    ) -> Result<Rows, Cancelled> {
+        self.try_sorted_scope(column, order, true, cancel)
+    }
+    fn try_sorted_scope(
+        &self,
+        column: SortColumn,
+        order: SortOrder,
+        files_only: bool,
+        cancel: &(impl Fn() -> bool + Sync),
+    ) -> Result<Rows, Cancelled> {
         check(cancel)?;
-        if let Some(rows) = self.cached(column, order) {
+        if let Some(rows) = self.cached_scope(column, order, files_only) {
             return Ok(rows);
         }
         let old = self
@@ -334,15 +356,26 @@ impl VolumeIndex {
             .lock()
             .expect("sort cache")
             .iter()
-            .find(|v| v.column == column)
+            .find(|v| v.column == column && v.files_only == files_only)
             .map(|v| (v.revision, v.ids.clone()));
         let ids = if let Some((revision, old)) = old
             && let Some(dirty) = self.dirty_since((self.identity, revision))
         {
-            self.merge_sort(&old, dirty, column, cancel)?
+            self.merge_sort(&old, dirty, column, files_only, cancel)?
+        } else if files_only && let Some(all) = self.cached_scope(column, SortOrder::Asc, false) {
+            // Preserve the already-sorted all-entries permutation without re-sorting.
+            let mut ids = Vec::with_capacity(all.ids.len());
+            for page in all.ids.chunks(8192) {
+                check(cancel)?;
+                ids.extend(page.iter().copied().filter(|&id| !self.is_dir(id)));
+            }
+            ids
         } else if column == SortColumn::Path {
             let mut ids = vec![EntryId::NONE; self.count()];
             path::walk_order(self, &mut ids, cancel)?;
+            if files_only {
+                ids.retain(|&id| !self.is_dir(id));
+            }
             ids
         } else {
             let mut ids = Vec::with_capacity(self.count());
@@ -351,7 +384,7 @@ impl VolumeIndex {
                 ids.extend(
                     (page..(page + 8192).min(self.slots()))
                         .map(|i| EntryId(i as u32))
-                        .filter(|&id| self.live(id)),
+                        .filter(|&id| self.live(id) && (!files_only || !self.is_dir(id))),
                 );
             }
             self.try_sort_ids(&mut ids, column, cancel)?;
@@ -362,15 +395,16 @@ impl VolumeIndex {
         let mut recent = self.views.recent.lock().expect("sort cache");
         let previous = recent
             .iter()
-            .position(|v| v.column == column)
+            .position(|v| v.column == column && v.files_only == files_only)
             .map(|i| recent.remove(i));
         recent.push(View {
             column,
+            files_only,
             revision: self.generation,
             ids: ids.clone(),
         });
-        let oldest =
-            (recent.len() > if self.views.explicit_warm { 4 } else { 2 }).then(|| recent.remove(0));
+        let limit = if self.views.explicit_warm { 4 } else { 2 };
+        let oldest = (recent.len() > limit).then(|| recent.remove(0));
         drop(recent);
         if self.views.defer_drop {
             self.views
@@ -386,13 +420,17 @@ impl VolumeIndex {
         old: &[EntryId],
         dirty: Vec<EntryId>,
         col: SortColumn,
+        files_only: bool,
         cancel: &(impl Fn() -> bool + Sync),
     ) -> Result<Vec<EntryId>, Cancelled> {
         let mut mask = vec![0u64; self.slots().div_ceil(64)];
         for &id in &dirty {
             mask[id.i() / 64] |= 1 << (id.i() % 64);
         }
-        let mut changed: Vec<_> = dirty.into_iter().filter(|&id| self.live(id)).collect();
+        let mut changed: Vec<_> = dirty
+            .into_iter()
+            .filter(|&id| self.live(id) && (!files_only || !self.is_dir(id)))
+            .collect();
         changed.sort_unstable_by(|&a, &b| self.compare_key(col, a, b));
         let mut ids = Vec::with_capacity(self.count());
         let mut tail = old;
@@ -429,8 +467,13 @@ impl VolumeIndex {
     /// Panics if the sort cache mutex was poisoned or the index invariants fail.
     #[must_use]
     pub fn cached(&self, column: SortColumn, order: SortOrder) -> Option<Rows> {
+        self.cached_scope(column, order, false)
+    }
+    fn cached_scope(&self, column: SortColumn, order: SortOrder, files_only: bool) -> Option<Rows> {
         let mut recent = self.views.recent.lock().expect("sort cache");
-        let i = recent.iter().position(|v| v.column == column)?;
+        let i = recent
+            .iter()
+            .position(|v| v.column == column && v.files_only == files_only)?;
         let v = &recent[i];
         let r = v.revision;
         if self.changes.affects(

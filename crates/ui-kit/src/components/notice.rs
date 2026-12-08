@@ -208,11 +208,11 @@ fn paint_notice_chrome(
 fn notice_trailing(ui: &mut Ui, g: NoticeGeom, spec: NoticeCardSpec<'_>) -> bool {
     let ctx = ui.ctx().clone();
     let p = palette(&ctx);
-    let (show_btn, btn_opacity) = if spec.elevated {
-        (true, 1.)
+    let (show_btn, btn_opacity, btn_blur) = if spec.elevated {
+        (true, 1., 0.)
     } else {
         let rev = Presence::hover_reveal(&ctx, g.card_id.with("del"), g.hovered);
-        (rev.alive, rev.opacity)
+        (rev.alive, rev.opacity, rev.blur_radius)
     };
     if let Some(stamp) = spec.time {
         let time_alpha = (1. - btn_opacity).clamp(0., 1.);
@@ -242,18 +242,30 @@ fn notice_trailing(ui: &mut Ui, g: NoticeGeom, spec: NoticeCardSpec<'_>) -> bool
         ),
         Vec2::splat(tokens::BUTTON),
     );
+    let layer = ui.layer_id();
+    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
     let mut btn_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(g.card_id.with("btn"))
             .max_rect(btn_rect)
             .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
     );
-    btn_ui.multiply_opacity(btn_opacity);
-    if spec.elevated {
+    let clicked = if spec.elevated {
         icon_button(&mut btn_ui, Icon::Close, spec.dismiss_tip, false).clicked()
     } else {
         icon_button_danger(&mut btn_ui, Icon::Close, spec.dismiss_tip).clicked()
+    };
+    if btn_opacity < 0.999 {
+        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+        crate::layers::blur_layer_range(
+            &ctx,
+            layer,
+            start,
+            end,
+            crate::layers::BlurSpec::new(ui.clip_rect(), btn_blur, btn_opacity),
+        );
     }
+    clicked
 }
 
 /// Draggable macOS application card used in the floating Full Disk Access guide.

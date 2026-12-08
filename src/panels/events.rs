@@ -5,7 +5,7 @@ use crate::{
         events::{Action, Monitor},
         navigation::{ControlSlots, PanelFocus, panel_control_slots_key},
     },
-    browser::{Op, grouped},
+    browser::{Op, bytes, grouped},
     commands::{Command, Panel},
     i18n::Strings,
 };
@@ -246,21 +246,35 @@ impl View<'_> {
             }
         });
         ui.separator();
-        if self.monitor.invalid.is_some() {
-            c::empty_state(
-                ui,
-                c::Icon::Pulse,
-                s.filter_error,
-                s.lint_invalid_regex,
-                None,
-            );
-            return;
-        }
-        if store.is_empty() {
-            c::empty_state(ui, c::Icon::Pulse, s.no_events, s.event_help, None);
-            return;
-        }
-        self.table(ui, store, out);
+        let stage = ui.available_rect_before_wrap();
+        let body_state = if self.monitor.invalid.is_some() {
+            1_u64
+        } else if store.is_empty() {
+            2_u64
+        } else {
+            3_u64
+        };
+        c::animated_content_fade(
+            ui,
+            ui.id().with("events-body-stage"),
+            body_state,
+            stage,
+            |ui| {
+                if self.monitor.invalid.is_some() {
+                    c::empty_state(
+                        ui,
+                        c::Icon::Pulse,
+                        s.filter_error,
+                        s.lint_invalid_regex,
+                        None,
+                    );
+                } else if store.is_empty() {
+                    c::empty_state(ui, c::Icon::Pulse, s.no_events, s.event_help, None);
+                } else {
+                    self.table(ui, store, out);
+                }
+            },
+        );
     }
     fn controls(&self, ui: &mut Ui, store: &EventStore, focus: PanelFocus, out: &mut Vec<Op>) {
         let s = self.strings;
@@ -268,17 +282,21 @@ impl View<'_> {
         ui.spacing_mut().item_spacing.x = Space::XS;
         self.toolbar(ui, store, focus, &mut slots, out);
         self.filters(ui, focus, &mut slots, out);
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Events), slots));
         ui.horizontal_wrapped(|ui| {
+            // Lock wrapped row cross-axis to button height so caption, badges, and info icon
+            // share one exact vertical midpoint instead of drifting 5pt apart.
+            ui.spacing_mut().interact_size.y = theme::BUTTON;
+            let max_mb = (store.max_bytes() / (1024 * 1024)).max(1);
             c::caption(
                 ui,
                 format!(
-                    "{} {} · {} {} · {} {}",
+                    "{} {} · {} {} ({} / {} MB) · {} {}",
                     grouped(store.len()),
                     s.results,
                     grouped(store.total()),
                     s.retained,
+                    bytes(store.used_bytes() as u64),
+                    max_mb,
                     grouped(store.evicted as usize),
                     s.evicted
                 ),
@@ -300,9 +318,23 @@ impl View<'_> {
             }
             if self.deep_controls() {
                 let info = c::icon_button(ui, c::Icon::Info, s.event_help, false);
-                egui::Popup::menu(&info).show(|ui| self.stats(ui));
+                let popup_id = egui::Popup::default_response_id(&info);
+                if control_slot_with(
+                    ui,
+                    focus,
+                    Panel::Events,
+                    &mut slots,
+                    info.rect,
+                    theme::Radius::CONTROL,
+                ) {
+                    egui::Popup::toggle_id(ui.ctx(), popup_id);
+                }
+                let shown = egui::Popup::menu(&info).show(|ui| self.stats(ui));
+                ui_kit::layers::animate_popup(ui.ctx(), popup_id, shown.as_ref());
             }
         });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Events), slots));
     }
     fn toolbar(
         &self,
@@ -327,7 +359,7 @@ impl View<'_> {
             {
                 send(out, Action::Run(Command::EventPause));
             }
-            let follow_res = pill(ui, s.follow, m.follow);
+            let follow_res = pill(ui, s.follow, m.follow.is_on());
             if follow_res.clicked()
                 || slot(ui, slots, follow_res.rect, follow_res.rect.height() * 0.5)
             {
@@ -355,18 +387,21 @@ impl View<'_> {
                     send(out, Action::Run(cmd));
                 }
             }
-            let deep_res = c::button(
-                ui,
-                if m.active() { s.stop_io } else { s.deep_short },
-                c::ButtonSpec {
-                    variant: if m.active() {
-                        c::Variant::Danger
-                    } else {
-                        c::Variant::Secondary
+            let deep_res = c::tooltip(
+                c::button(
+                    ui,
+                    if m.active() { s.stop_io } else { s.deep_short },
+                    c::ButtonSpec {
+                        variant: if m.active() {
+                            c::Variant::Danger
+                        } else {
+                            c::Variant::Secondary
+                        },
+                        enabled: !m.stopping,
+                        ..Default::default()
                     },
-                    enabled: !m.stopping,
-                    ..Default::default()
-                },
+                ),
+                s.deep,
             );
             if deep_res.clicked()
                 || (slot(ui, slots, deep_res.rect, theme::Radius::CONTROL) && !m.stopping)
@@ -491,7 +526,8 @@ impl View<'_> {
         ) {
             egui::Popup::toggle_id(ui.ctx(), egui::Popup::default_response_id(&filter));
         }
-        egui::Popup::menu(&filter)
+        let filter_popup_id = egui::Popup::default_response_id(&filter);
+        let shown = egui::Popup::menu(&filter)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(300.);
@@ -526,6 +562,7 @@ impl View<'_> {
                     }
                 });
             });
+        ui_kit::layers::animate_popup(ui.ctx(), filter_popup_id, shown.as_ref());
     }
     fn stats(&self, ui: &mut Ui) {
         let s = self.strings;

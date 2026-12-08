@@ -156,7 +156,8 @@ fn toolbar_volume_picker(
             let pos = ids.iter().position(|&id| id == disk.volume).unwrap_or(0);
             out.push(Op::Choose(ids[(pos + 1) % ids.len()]));
         }
-        egui::Popup::menu(&button).show(|ui| {
+        let popup_id = egui::Popup::default_response_id(&button);
+        let shown = egui::Popup::menu(&button).show(|ui| {
             ui.spacing_mut().item_spacing.y = theme::Space::XS;
             for (&id, volume) in &catalog.volumes {
                 if c::pill(
@@ -171,5 +172,6 @@ fn toolbar_volume_picker(
                 }
             }
         });
+        ui_kit::layers::animate_popup(ui.ctx(), popup_id, shown.as_ref());
     });
 }

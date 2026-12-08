@@ -92,6 +92,91 @@ impl View<'_> {
         ui.ctx()
             .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
     }
+    fn prepare_event_scroll(
+        &self,
+        ui: &Ui,
+        store: &EventStore,
+        spec: EventScrollSpec,
+        out: &mut Vec<Op>,
+    ) -> ScrollArea {
+        let EventScrollSpec {
+            v_id,
+            v_height,
+            total_with_pad,
+            selected_idx,
+        } = spec;
+        let row_h = theme::row_height(ui.ctx());
+        let follow =
+            self.monitor.follow.is_on() && !store.paused() && !egui::Popup::is_any_open(ui.ctx());
+        let follow_jump = self.monitor.follow == crate::app::events::Follow::Jump;
+        let spring_id = v_id.with("scroll-spring");
+        let prev_follow_key = v_id.with("was-following");
+        let was_following = ui.ctx().data_mut(|d| {
+            let slot = d.get_temp_mut_or(prev_follow_key, false);
+            let prev = *slot;
+            *slot = follow;
+            prev
+        });
+        let metrics = super::super::ScrollMetrics::load(ui.ctx(), v_id.with("metrics"), v_height);
+        let max_scroll = (total_with_pad as f32 * row_h - metrics.viewport).max(0.);
+        let user_scrolled_up = follow
+            && metrics.rect.is_positive()
+            && ui.ctx().input(|i| {
+                let hovered = i
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|p| metrics.rect.contains(p));
+                hovered && (i.smooth_scroll_delta.y > 0.5 || i.raw_scroll_delta.y > 0.5)
+            });
+        let follow_active = follow && !user_scrolled_up;
+        if user_scrolled_up {
+            ScalarTrack::cancel_scroll_spring(ui.ctx(), spring_id);
+            send(out, Action::StopFollow);
+        } else if !follow_active {
+            super::super::cancel_scroll_on_manual_input(
+                ui.ctx(),
+                spring_id,
+                metrics.rect,
+                self.monitor.scroll_row.is_some(),
+            );
+        }
+        if let Some(target_row) = self.monitor.scroll_row {
+            super::super::chase_row_scroll(ui.ctx(), v_id, spring_id, metrics, target_row, row_h);
+            send(out, Action::Scrolled);
+        }
+        let mut v_area = ScrollArea::vertical()
+            .id_salt(v_id)
+            .max_height(v_height)
+            .auto_shrink([false, false])
+            .stick_to_bottom(follow_active);
+        if follow_active {
+            if let Some(off) = resolve_follow_offset(
+                ui.ctx(),
+                FollowSpec {
+                    spring_id,
+                    metrics,
+                    max_scroll,
+                    row_h,
+                    jump: follow_jump,
+                    was_following,
+                },
+                out,
+            ) {
+                v_area = v_area.vertical_scroll_offset(off);
+            }
+        } else if let Some(off) = super::super::step_row_scroll(
+            ui.ctx(),
+            v_id,
+            spring_id,
+            self.monitor.scroll_row.or(selected_idx),
+            row_h,
+            metrics.viewport,
+            max_scroll,
+        ) {
+            v_area = v_area.vertical_scroll_offset(off);
+        }
+        v_area
+    }
     fn event_rows(
         &self,
         ui: &mut Ui,
@@ -104,45 +189,20 @@ impl View<'_> {
         let row_h = theme::row_height(ui.ctx());
         let total = store.len();
         let pad_rows = usize::from((total as f32 * row_h) > v_height - row_h);
-        let follow = self.monitor.follow && !store.paused() && !egui::Popup::is_any_open(ui.ctx());
         let v_id = ui.id().with("event-rows");
-        let spring_id = v_id.with("scroll-spring");
         let v_metrics_key = v_id.with("metrics");
-        let metrics = super::super::ScrollMetrics::load(ui.ctx(), v_metrics_key, v_height);
-        if follow {
-            ScalarTrack::cancel_scroll_spring(ui.ctx(), spring_id);
-        } else {
-            super::super::cancel_scroll_on_manual_input(
-                ui.ctx(),
-                spring_id,
-                metrics.rect,
-                self.monitor.scroll_row.is_some(),
-            );
-        }
         let selected_idx = find_seq_index(store, self.monitor.selected_seq);
-        if let Some(target_row) = self.monitor.scroll_row {
-            super::super::chase_row_scroll(ui.ctx(), v_id, spring_id, metrics, target_row, row_h);
-            send(out, Action::Scrolled);
-        }
-        let mut v_area = ScrollArea::vertical()
-            .id_salt(v_id)
-            .max_height(v_height)
-            .auto_shrink([false, false])
-            .stick_to_bottom(follow);
-        let max_scroll = ((total + pad_rows) as f32 * row_h - metrics.viewport).max(0.);
-        if !follow
-            && let Some(off) = super::super::step_row_scroll(
-                ui.ctx(),
+        let v_area = self.prepare_event_scroll(
+            ui,
+            store,
+            EventScrollSpec {
                 v_id,
-                spring_id,
-                self.monitor.scroll_row.or(selected_idx),
-                row_h,
-                metrics.viewport,
-                max_scroll,
-            )
-        {
-            v_area = v_area.vertical_scroll_offset(off);
-        }
+                v_height,
+                total_with_pad: total + pad_rows,
+                selected_idx,
+            },
+            out,
+        );
         let v_out = v_area.show_rows(ui, row_h, total + pad_rows, |ui, range| {
             let real_end = range.end.min(total);
             let visible = range.start.min(real_end)..real_end;
@@ -202,6 +262,77 @@ impl View<'_> {
         ui.ctx()
             .data_mut(|d| d.insert_temp(Id::new(EVENTS_PAGE_ROWS_KEY), page_rows));
     }
+}
+
+#[derive(Clone, Copy)]
+struct EventScrollSpec {
+    v_id: Id,
+    v_height: f32,
+    total_with_pad: usize,
+    selected_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct FollowSpec {
+    spring_id: Id,
+    metrics: super::super::ScrollMetrics,
+    max_scroll: f32,
+    row_h: f32,
+    jump: bool,
+    was_following: bool,
+}
+
+fn resolve_follow_offset(ctx: &egui::Context, spec: FollowSpec, out: &mut Vec<Op>) -> Option<f32> {
+    let FollowSpec {
+        spring_id,
+        metrics,
+        max_scroll,
+        row_h,
+        jump,
+        was_following,
+    } = spec;
+    if jump || !was_following {
+        if max_scroll <= 0.5 || metrics.offset >= max_scroll - 1. {
+            ScalarTrack::cancel_scroll_spring(ctx, spring_id);
+            if jump {
+                send(out, Action::FollowJumped);
+            }
+            return Some(max_scroll);
+        }
+        if ScalarTrack::scroll_spring_target(ctx, spring_id)
+            .is_none_or(|t| (t - max_scroll).abs() > 0.5)
+        {
+            ScalarTrack::chase_scroll(
+                ctx,
+                spring_id,
+                metrics.offset,
+                max_scroll,
+                (metrics.viewport * 2.5).max(row_h * 20.),
+            );
+        }
+        if let Some(off) = ScalarTrack::step_scroll_spring(ctx, spring_id) {
+            let clamped = off.clamp(0., max_scroll);
+            if clamped >= max_scroll - 1. && jump {
+                send(out, Action::FollowJumped);
+            }
+            return Some(clamped);
+        }
+        if jump {
+            send(out, Action::FollowJumped);
+        }
+        return Some(max_scroll);
+    }
+    if let Some(off) = ScalarTrack::step_scroll_spring(ctx, spring_id) {
+        return Some(off.clamp(0., max_scroll));
+    }
+    if metrics.offset < max_scroll - 2. {
+        if ctx.input(|i| i.pointer.primary_down()) {
+            send(out, Action::StopFollow);
+            return None;
+        }
+        return Some(max_scroll);
+    }
+    None
 }
 
 fn find_seq_index(store: &EventStore, target: Option<u64>) -> Option<usize> {
@@ -444,6 +575,113 @@ pub(in crate::panels) fn menu_body(
     }
 }
 
+fn display_path<'a>(event: &LiveEvent, s: &Strings, path: &'a str) -> std::borrow::Cow<'a, str> {
+    if !path.is_empty() {
+        return path.into();
+    }
+    event.process().and_then(|p| p.descriptor).map_or_else(
+        || std::borrow::Cow::Borrowed(s.no_path),
+        |fd| std::borrow::Cow::Owned(format!("FD {fd} · {}", s.no_path)),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn reactivating_follow_scrolls_back_to_newest_event() {
+    use super::{Kind, Monitor, PanelFocus};
+    let ctx = egui::Context::default();
+    let look = theme::Look {
+        reduce_motion: true,
+        ..theme::Look::default()
+    };
+    theme::apply(&ctx, look, theme::Palette::new(true, look.accent));
+    let mut store = EventStore::default();
+    for id in 0..200_i64 {
+        store.push(LiveEvent {
+            timestamp_us: 1_800_000_000_000_000 + id,
+            kind: Kind::Modified,
+            path: format!("/tmp/ev-{id}.txt").into(),
+            origin: Origin::Journal {
+                volume: 1,
+                id: id.cast_unsigned(),
+                flags: 0,
+                replay: false,
+                ext_id: 1,
+                before: None,
+                after: None,
+            },
+        });
+    }
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 360.));
+    let mut monitor = Monitor::default();
+    monitor.follow = crate::app::events::Follow::Off;
+    let mut t = 1.0_f64;
+    let run = |store: &EventStore, monitor: &Monitor, t: &mut f64| -> (Vec<Op>, String) {
+        *t += 1. / 60.;
+        ui_kit::text::begin_capture(&ctx);
+        let mut ops = Vec::new();
+        let view = View {
+            monitor,
+            store: Some(store),
+            drops: 0,
+            exporting: false,
+            strings: &crate::i18n::EN,
+            focused: true,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(*t),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| view.show(ui, PanelFocus::default(), &mut ops));
+            },
+        );
+        (ops, ui_kit::text::take_captured(&ctx).join(" "))
+    };
+    // Initial frames with follow disabled stay at the top (`ev-0.txt`).
+    let _ = run(&store, &monitor, &mut t);
+    let (_, top_text) = run(&store, &monitor, &mut t);
+    assert!(top_text.contains("ev-0.txt") && !top_text.contains("ev-199.txt"));
+    // Re-activate Auto-scroll (`Follow::Jump`) and verify immediate jump to newest row.
+    monitor.follow = crate::app::events::Follow::Jump;
+    let (ops, _) = run(&store, &monitor, &mut t);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::Event(Action::FollowJumped))),
+        "re-activating follow should jump to newest row and emit FollowJumped"
+    );
+    monitor.follow = crate::app::events::Follow::Active;
+    let (_, bottom_text) = run(&store, &monitor, &mut t);
+    assert!(
+        bottom_text.contains("ev-199.txt"),
+        "expected newest event ev-199.txt visible after re-activating follow, got: {bottom_text}"
+    );
+    // Incoming event continues to be followed automatically.
+    store.push(LiveEvent {
+        timestamp_us: 1_800_000_000_000_200,
+        kind: Kind::Created,
+        path: "/tmp/ev-200.txt".into(),
+        origin: Origin::Journal {
+            volume: 1,
+            id: 200,
+            flags: 0,
+            replay: false,
+            ext_id: 1,
+            before: None,
+            after: None,
+        },
+    });
+    let _ = run(&store, &monitor, &mut t);
+    let (_, latest_text) = run(&store, &monitor, &mut t);
+    assert!(
+        latest_text.contains("ev-200.txt"),
+        "expected incoming ev-200.txt followed automatically, got: {latest_text}"
+    );
+}
+
 #[cfg(all(test, not(debug_assertions)))]
 #[test]
 fn release_virtual_event_frames() {
@@ -471,7 +709,7 @@ fn release_virtual_event_frames() {
         });
     }
     let mut monitor = Monitor::default();
-    monitor.follow = false;
+    monitor.follow = crate::app::events::Follow::Off;
     let view = View {
         monitor: &monitor,
         store: Some(&store),
@@ -513,13 +751,4 @@ fn release_virtual_event_frames() {
         (samples[59] + samples[60]) / 2,
         samples[113]
     );
-}
-fn display_path<'a>(event: &LiveEvent, s: &Strings, path: &'a str) -> std::borrow::Cow<'a, str> {
-    if !path.is_empty() {
-        return path.into();
-    }
-    event.process().and_then(|p| p.descriptor).map_or_else(
-        || std::borrow::Cow::Borrowed(s.no_path),
-        |fd| std::borrow::Cow::Owned(format!("FD {fd} · {}", s.no_path)),
-    )
 }

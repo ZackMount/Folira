@@ -33,55 +33,77 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
         toolbar::toolbar(ui, view, catalog, disk, index, out);
     });
-    let avail_w = ui.available_width().floor().max(1.);
-    let avail_h = ui.available_height();
-    let spec = layout::table_spec(ui.ctx(), avail_w, view.tree_name_width);
-    let width = spec.table_w;
-    let h_scroll = width > avail_w + 1.;
-    let row_h = theme::row_height(ui.ctx());
-    let header_h = theme::header_height(ui.ctx());
-    let v_height = (avail_h - header_h - if h_scroll { 12. } else { 0. }).max(row_h);
-    let h_id = ui.id().with("disk-tree-h-scroll");
-    let pan_id = ui.id().with("disk-tree-name-pan");
-    let h_rect_key = h_id.with("rect");
-    let prev_h_rect = ui.ctx().data(|d| d.get_temp::<Rect>(h_rect_key));
-    let name_consumed_wheel =
-        layout::consume_name_wheel(ui.ctx(), pan_id, spec.widths[0], prev_h_rect, h_scroll);
-    let shift_dx = if name_consumed_wheel {
-        0.
-    } else {
-        shift_horiz_delta(ui.ctx(), prev_h_rect)
-    };
-    let mut h_area = ScrollArea::horizontal()
-        .id_salt(h_id)
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(if h_scroll {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        });
-    if name_consumed_wheel {
-        h_area = h_area.scroll_source(egui::scroll_area::ScrollSource {
-            mouse_wheel: false,
-            ..egui::scroll_area::ScrollSource::ALL
-        });
-    }
-    if !h_scroll {
-        h_area = h_area.horizontal_scroll_offset(0.);
-    } else if shift_dx.abs() > 0.1
-        && let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id))
-    {
-        h_area =
-            h_area.horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., width - avail_w));
-    }
-    let h_out = h_area.show(ui, |ui| {
-        ui.set_min_width(width);
-        ui.spacing_mut().item_spacing.y = 0.;
-        draw_header(ui, &spec, pan_id, view.tree_name_width, disk, strings, out);
-        tree_rows(view, catalog, ui, &spec, pan_id, v_height, out);
-    });
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
+    let stage = ui.available_rect_before_wrap();
+    let mut state_hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(
+        &(
+            disk.volume.0,
+            disk.root.id.0,
+            disk.root.inode,
+            disk.tree_sort as u8,
+            disk.tree_order as u8,
+        ),
+        &mut state_hasher,
+    );
+    let tree_state_key = std::hash::Hasher::finish(&state_hasher);
+    c::animated_content_fade(
+        ui,
+        ui.id().with("disk-tree-stage"),
+        tree_state_key,
+        stage,
+        |ui| {
+            let avail_w = ui.available_width().floor().max(1.);
+            let avail_h = ui.available_height();
+            let spec = layout::table_spec(ui.ctx(), avail_w, view.tree_name_width);
+            let width = spec.table_w;
+            let h_scroll = width > avail_w + 1.;
+            let row_h = theme::row_height(ui.ctx());
+            let header_h = theme::header_height(ui.ctx());
+            let v_height = (avail_h - header_h - if h_scroll { 12. } else { 0. }).max(row_h);
+            let h_id = ui.id().with("disk-tree-h-scroll");
+            let pan_id = ui.id().with("disk-tree-name-pan");
+            let h_rect_key = h_id.with("rect");
+            let prev_h_rect = ui.ctx().data(|d| d.get_temp::<Rect>(h_rect_key));
+            let name_consumed_wheel =
+                layout::consume_name_wheel(ui.ctx(), pan_id, spec.widths[0], prev_h_rect, h_scroll);
+            let shift_dx = if name_consumed_wheel {
+                0.
+            } else {
+                shift_horiz_delta(ui.ctx(), prev_h_rect)
+            };
+            let mut h_area = ScrollArea::horizontal()
+                .id_salt(h_id)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(if h_scroll {
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                } else {
+                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                });
+            if name_consumed_wheel {
+                h_area = h_area.scroll_source(egui::scroll_area::ScrollSource {
+                    mouse_wheel: false,
+                    ..egui::scroll_area::ScrollSource::ALL
+                });
+            }
+            if !h_scroll {
+                h_area = h_area.horizontal_scroll_offset(0.);
+            } else if shift_dx.abs() > 0.1
+                && let Some(st) =
+                    egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id))
+            {
+                h_area = h_area
+                    .horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., width - avail_w));
+            }
+            let h_out = h_area.show(ui, |ui| {
+                ui.set_min_width(width);
+                ui.spacing_mut().item_spacing.y = 0.;
+                draw_header(ui, &spec, pan_id, view.tree_name_width, disk, strings, out);
+                tree_rows(view, catalog, ui, &spec, pan_id, v_height, out);
+            });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
+        },
+    );
 }
 
 fn tree_request_matches(catalog: &Catalog, disk: &Request) -> bool {

@@ -54,9 +54,12 @@ impl App {
         }
     }
     pub(super) fn show_preferences_window(&mut self, ctx: &Context, table: &[Spec]) {
-        if !self.prefs.open || ui_kit::macos::is_hidden() {
+        if ui_kit::macos::is_hidden()
+            || (!self.prefs.open && !ui_kit::viewport::is_auxiliary_closing(ctx, "preferences"))
+        {
             return;
         }
+        let was_open = self.prefs.open;
         let s = self.state.locale.strings();
         let status = self.status(s);
         let registered = self.native.registered();
@@ -99,9 +102,11 @@ impl App {
             ctx.request_repaint();
         }
         self.prefs.open = open;
-        if !open {
+        if was_open && !open {
             self.prefs.stop_recording();
             self.apply_exclusions(ctx);
+        }
+        if !open && !ui_kit::viewport::is_auxiliary_closing(ctx, "preferences") {
             ui_kit::macos::sync_after_auxiliary_close();
             ctx.request_repaint();
         }

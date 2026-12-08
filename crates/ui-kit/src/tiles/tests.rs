@@ -711,7 +711,7 @@ fn run_maximize_atlas_frame(
                                 theme::palette(ctx).text,
                             );
                             if spam_atlas && p == 1 {
-                                for i in 0..420 {
+                                for i in 0..760 {
                                     let r = Rect::from_min_size(
                                         ui.cursor().min,
                                         vec2(120. + (i % 17) as f32, 80.),

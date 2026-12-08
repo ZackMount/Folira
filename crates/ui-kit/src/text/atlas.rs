@@ -1,4 +1,4 @@
-use super::{EPOCH_ID, MIN_LIVE_EPOCH_ID};
+use super::{epoch_id, min_live_epoch_id};
 use crate::{
     macos::text::{self as native, AlignX, FontStyle},
     tokens::palette,
@@ -8,9 +8,10 @@ use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex};
 
 const ATLAS_WIDTH: usize = 2048;
-const ATLAS_HEIGHT: usize = 2048;
-const INITIAL_ATLAS_HEIGHT: usize = 2048;
-const MAX_ATLAS_PAGES: usize = 2;
+const ATLAS_HEIGHT: usize = 1024;
+const INITIAL_ATLAS_HEIGHT: usize = 512;
+const MAX_ATLAS_PAGES: usize = 6;
+const MAX_SCALES: usize = 2;
 const RETIRED_GRACE_PASSES: u64 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum WrapMode {
@@ -53,9 +54,9 @@ struct AtlasPage {
 }
 
 impl AtlasPage {
-    fn new(ctx: &Context, serial: u64, page_idx: usize, height: usize) -> Self {
+    fn new(ctx: &Context, scale_bits: u32, serial: u64, page_idx: usize, height: usize) -> Self {
         let texture = ctx.load_texture(
-            format!("folira-coretext-atlas-{serial}-{page_idx}"),
+            format!("folira-coretext-atlas-{scale_bits:x}-{serial}-{page_idx}"),
             ColorImage::filled([ATLAS_WIDTH, height], Color32::TRANSPARENT),
             TextureOptions::LINEAR,
         );
@@ -90,7 +91,6 @@ impl AtlasPage {
 pub(super) struct Atlas {
     pages: Vec<AtlasPage>,
     retired: Vec<AtlasPage>,
-    replayed: Vec<TextureHandle>,
     retired_until_pass: u64,
     dark: bool,
     scale_bits: u32,
@@ -99,29 +99,42 @@ pub(super) struct Atlas {
     entries: FxHashMap<Key, Entry>,
 }
 
+fn root_pass(ctx: &Context) -> u64 {
+    ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT)
+}
+
 impl Atlas {
     fn new(ctx: &Context, dark: bool, scale: f32) -> Self {
-        let page = AtlasPage::new(ctx, 0, 0, INITIAL_ATLAS_HEIGHT);
+        let scale_bits = scale.to_bits();
+        let page = AtlasPage::new(ctx, scale_bits, 0, 0, INITIAL_ATLAS_HEIGHT);
         ctx.data_mut(|d| {
-            d.insert_temp(Id::new(EPOCH_ID), 0_u64);
-            d.insert_temp(Id::new(MIN_LIVE_EPOCH_ID), 0_u64);
+            d.insert_temp(epoch_id(scale_bits), 0_u64);
+            d.insert_temp(min_live_epoch_id(scale_bits), 0_u64);
         });
         Self {
             pages: vec![page],
             retired: Vec::new(),
-            replayed: Vec::new(),
             retired_until_pass: 0,
             dark,
-            scale_bits: scale.to_bits(),
+            scale_bits,
             epoch: 0,
-            last_pass: ctx.cumulative_pass_nr(),
+            last_pass: root_pass(ctx),
             entries: FxHashMap::default(),
         }
     }
 
     fn reset(&mut self, ctx: &Context, dark: bool, scale: f32, keep_retired: bool, pass: u64) {
+        let new_scale_bits = scale.to_bits();
+        if self.scale_bits != new_scale_bits {
+            let old_scale = self.scale_bits;
+            let evicted = self.epoch.wrapping_add(1);
+            ctx.data_mut(|d| {
+                d.insert_temp(epoch_id(old_scale), evicted);
+                d.insert_temp(min_live_epoch_id(old_scale), evicted);
+            });
+        }
         self.dark = dark;
-        self.scale_bits = scale.to_bits();
+        self.scale_bits = new_scale_bits;
         let prev_epoch = self.epoch;
         self.epoch = self.epoch.wrapping_add(1);
         self.entries.clear();
@@ -133,29 +146,31 @@ impl Atlas {
             self.retired_until_pass = 0;
             self.pages.clear();
         }
-        self.pages
-            .push(AtlasPage::new(ctx, self.epoch, 0, INITIAL_ATLAS_HEIGHT));
+        self.pages.push(AtlasPage::new(
+            ctx,
+            self.scale_bits,
+            self.epoch,
+            0,
+            INITIAL_ATLAS_HEIGHT,
+        ));
         let min_live = if keep_retired { prev_epoch } else { self.epoch };
         ctx.data_mut(|d| {
-            d.insert_temp(Id::new(EPOCH_ID), self.epoch);
-            d.insert_temp(Id::new(MIN_LIVE_EPOCH_ID), min_live);
+            d.insert_temp(epoch_id(self.scale_bits), self.epoch);
+            d.insert_temp(min_live_epoch_id(self.scale_bits), min_live);
         });
     }
 
     fn begin_pass(&mut self, ctx: &Context, dark: bool, scale: f32) {
-        let pass = ctx.cumulative_pass_nr();
+        let pass = root_pass(ctx);
         let mode_changed = self.dark != dark || self.scale_bits != scale.to_bits();
         let new_pass = pass != self.last_pass;
         self.last_pass = pass;
-        if new_pass {
-            self.replayed.clear();
-        }
         if new_pass && !self.retired.is_empty() && pass >= self.retired_until_pass {
             self.retired.clear();
-            ctx.data_mut(|d| d.insert_temp(Id::new(MIN_LIVE_EPOCH_ID), self.epoch));
+            ctx.data_mut(|d| d.insert_temp(min_live_epoch_id(self.scale_bits), self.epoch));
         }
         // Never wipe an atlas page mid-pass (which would erase text already emitted earlier
-        // in the same frame). Evict excess pages only at the clean boundary of a new pass,
+        // in the same frame). Evict excess pages only at the clean boundary of a new root pass,
         // keeping the previous epoch's textures alive for a short grace window so retained
         // snapshots never drop out during lock contention.
         if mode_changed {
@@ -179,8 +194,13 @@ impl Atlas {
             return Some((last_idx, ax, ay));
         }
         let next_idx = self.pages.len();
-        self.pages
-            .push(AtlasPage::new(ctx, self.epoch, next_idx, ATLAS_HEIGHT));
+        self.pages.push(AtlasPage::new(
+            ctx,
+            self.scale_bits,
+            self.epoch,
+            next_idx,
+            ATLAS_HEIGHT,
+        ));
         let (ax, ay) = self.pages[next_idx].alloc(width, height)?;
         Some((next_idx, ax, ay))
     }
@@ -352,32 +372,45 @@ fn collect_mesh_textures(shape: &egui::Shape, out: &mut Vec<egui::TextureId>) {
     }
 }
 
-/// Record `TextureHandle`s replayed during this pass (e.g. from a retained snapshot) so an
-/// enclosing tile capture can pin them alongside current atlas pages.
-pub(crate) fn note_replayed_textures(ctx: &Context, handles: &[TextureHandle]) {
-    if handles.is_empty() {
-        return;
-    }
-    let id = Id::new("folira-coretext-atlas-state");
-    if let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<Atlas>>>(id)) {
-        let mut atlas = shared.lock().expect("text atlas mutex");
-        for handle in handles {
-            if !atlas.replayed.iter().any(|h| h.id() == handle.id()) {
-                atlas.replayed.push(handle.clone());
-            }
+/// Retain separate per-DPI atlases (up to `MAX_SCALES`) so windows on mixed-DPI displays
+/// (e.g. Retina 2x main window + 1x external monitor Preferences) never ping-pong wipe the atlas.
+struct AtlasBank {
+    atlases: Vec<Atlas>,
+}
+
+impl AtlasBank {
+    fn new(ctx: &Context, dark: bool, scale: f32) -> Self {
+        Self {
+            atlases: vec![Atlas::new(ctx, dark, scale)],
         }
+    }
+
+    fn select(&mut self, ctx: &Context, dark: bool, scale: f32) -> &mut Atlas {
+        let scale_bits = scale.to_bits();
+        if let Some(pos) = self.atlases.iter().position(|a| a.scale_bits == scale_bits) {
+            let atlas = &mut self.atlases[pos];
+            atlas.begin_pass(ctx, dark, scale);
+            return atlas;
+        }
+        if self.atlases.len() < MAX_SCALES {
+            self.atlases.push(Atlas::new(ctx, dark, scale));
+            return self.atlases.last_mut().expect("pushed atlas");
+        }
+        let target = &mut self.atlases[0];
+        target.begin_pass(ctx, dark, scale);
+        target
     }
 }
 
 /// Retain `TextureHandle` clones for every CoreText atlas texture referenced by `shapes` so
-/// frozen snapshots (tile ghosts, retained panels) never reference a freed GPU texture even if
-/// the text atlas rotates multiple times while the snapshot is still fading out.
+/// frozen snapshots (tile ghosts) never reference a freed GPU texture even if the text atlas
+/// rotates while the snapshot is still fading out.
 pub(crate) fn snapshot_textures(
     ctx: &Context,
     shapes: &[egui::epaint::ClippedShape],
 ) -> Arc<[TextureHandle]> {
     let id = Id::new("folira-coretext-atlas-state");
-    let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<Atlas>>>(id)) else {
+    let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<AtlasBank>>>(id)) else {
         return Arc::from([]);
     };
     let mut used = Vec::new();
@@ -387,18 +420,19 @@ pub(crate) fn snapshot_textures(
     if used.is_empty() {
         return Arc::from([]);
     }
-    let atlas = shared.lock().expect("text atlas mutex");
+    let bank = shared.lock().expect("text atlas mutex");
     let mut kept: Vec<TextureHandle> = Vec::new();
-    for handle in atlas
-        .pages
-        .iter()
-        .chain(atlas.retired.iter())
-        .map(|p| &p.texture)
-        .chain(atlas.replayed.iter())
-    {
-        let tid = handle.id();
-        if used.contains(&tid) && !kept.iter().any(|h| h.id() == tid) {
-            kept.push(handle.clone());
+    for atlas in &bank.atlases {
+        for handle in atlas
+            .pages
+            .iter()
+            .chain(atlas.retired.iter())
+            .map(|p| &p.texture)
+        {
+            let tid = handle.id();
+            if used.contains(&tid) && !kept.iter().any(|h| h.id() == tid) {
+                kept.push(handle.clone());
+            }
         }
     }
     Arc::from(kept)
@@ -406,12 +440,21 @@ pub(crate) fn snapshot_textures(
 
 pub(crate) fn release_retired(ctx: &Context) {
     let id = Id::new("folira-coretext-atlas-state");
-    if let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<Atlas>>>(id)) {
-        let mut atlas = shared.lock().expect("text atlas mutex");
-        atlas.replayed.clear();
-        if !atlas.retired.is_empty() {
-            atlas.retired.clear();
-            ctx.data_mut(|data| data.insert_temp(Id::new(MIN_LIVE_EPOCH_ID), atlas.epoch));
+    if let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<AtlasBank>>>(id)) {
+        let mut bank = shared.lock().expect("text atlas mutex");
+        let mut updated = Vec::new();
+        for atlas in &mut bank.atlases {
+            if !atlas.retired.is_empty() {
+                atlas.retired.clear();
+                updated.push((atlas.scale_bits, atlas.epoch));
+            }
+        }
+        if !updated.is_empty() {
+            ctx.data_mut(|data| {
+                for (scale_bits, epoch) in updated {
+                    data.insert_temp(min_live_epoch_id(scale_bits), epoch);
+                }
+            });
         }
     }
 }
@@ -420,16 +463,16 @@ pub(super) fn with_atlas<R>(ctx: &Context, f: impl FnOnce(&mut Atlas, f32) -> R)
     let dark = palette(ctx).dark;
     let scale = ctx.pixels_per_point().max(1.0);
     let id = Id::new("folira-coretext-atlas-state");
-    let shared = if let Some(s) = ctx.data(|d| d.get_temp::<Arc<Mutex<Atlas>>>(id)) {
+    let shared = if let Some(s) = ctx.data(|d| d.get_temp::<Arc<Mutex<AtlasBank>>>(id)) {
         s
     } else {
-        let created = Arc::new(Mutex::new(Atlas::new(ctx, dark, scale)));
+        let created = Arc::new(Mutex::new(AtlasBank::new(ctx, dark, scale)));
         ctx.data_mut(|d| d.insert_temp(id, created.clone()));
         created
     };
     let mut guard = shared.lock().expect("text atlas mutex");
-    guard.begin_pass(ctx, dark, scale);
-    f(&mut guard, scale)
+    let atlas = guard.select(ctx, dark, scale);
+    f(atlas, scale)
 }
 
 #[cfg(test)]
@@ -502,6 +545,7 @@ mod tests {
     #[test]
     fn multipage_atlas_never_wipes_mid_pass_and_keeps_grace_epoch() {
         let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.0);
         let mut atlas = None;
         let mut initial_epoch = 0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -645,5 +689,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn atlas_bank_preserves_entries_across_mixed_dpi_scales() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::tokens::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+
+        let run_at_scale = |scale: f32, label: &str| -> (usize, u64) {
+            ctx.set_pixels_per_point(scale);
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .expect("root viewport")
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r =
+                        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 24.0));
+                    crate::text::paint_line(
+                        ui.painter(),
+                        r,
+                        egui::Align::Min,
+                        label,
+                        crate::tokens::TextRole::Body,
+                        false,
+                        egui::Color32::BLACK,
+                    );
+                });
+            });
+            let count = super::with_atlas(&ctx, |atlas, _| atlas.entries.len());
+            (count, crate::text::atlas_epoch(&ctx))
+        };
+
+        let (c2_before, e2_before) = run_at_scale(2.0, "Retina-2x");
+        assert_eq!(c2_before, 1);
+        assert_eq!(e2_before, 0);
+
+        let (c1, e1) = run_at_scale(1.0, "External-1x");
+        assert_eq!(c1, 1);
+        assert_eq!(e1, 0);
+
+        // Returning to 2x must keep the cached 2x atlas intact with zero reset or epoch bump.
+        let (c2_after, e2_after) = run_at_scale(2.0, "Retina-2x-second");
+        assert_eq!(
+            c2_after, 2,
+            "2x atlas entries were wiped when a 1x viewport rendered"
+        );
+        assert_eq!(e2_after, 0);
+        assert!(crate::text::atlas_epoch_live(&ctx, e2_before));
     }
 }

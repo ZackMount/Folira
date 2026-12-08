@@ -1,4 +1,5 @@
 mod colors;
+mod motion;
 mod paint;
 mod schemes;
 
@@ -6,6 +7,11 @@ pub use colors::{
     CUSTOM_CATEGORY_DEFAULTS, ColorPresetFile, ColorScheme, CustomTreemapCategory, HexColor,
     SavedColorPreset, ThemeColorSlot, ThemeColors, TreemapCategory, TreemapColorTable,
     TreemapColors, TreemapPalette, format_extensions, parse_extensions, preview_extension_tokens,
+};
+pub use motion::{
+    FADE_BLUR_CURVE, FADE_BLUR_RADIUS, FadeBlurSettings, ListMotionSettings, MotionSettings,
+    OverlayMotionSettings, PAGE_TRAVEL, PageMotionSettings, SLIDE_DISTANCE, SPRING_BOUNCE,
+    SPRING_STIFFNESS, TOOLTIP_DELAY, TREEMAP_STAGGER, TreemapMotionSettings,
 };
 pub use paint::{backdrop, gradient_border, rounded_gradient, shadow};
 pub use schemes::{Palette, Tone, ToneStyle, contrast_danger_ink, contrast_ink, mix};
@@ -35,6 +41,9 @@ pub const ICON: f32 = 16.;
 pub const BUTTON: f32 = 26.;
 pub const TITLE: f32 = 22.;
 pub const LINE: f32 = 1.;
+/// Minimum unclipped bleed around interactive controls for [`crate::components::focus_ring`]
+/// (`2.5 pt` outset stroke plus anti-aliasing feather).
+pub const FOCUS_RING_BLEED: f32 = 4.;
 pub const ROW: f32 = 26.;
 pub const INDENT: f32 = 15.;
 pub const SWATCH: f32 = 10.;
@@ -124,6 +133,15 @@ impl Accent {
     ];
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileIconStyle {
+    /// Native macOS file, folder, volume, and `.app` icons fetched via `AppKit` `NSWorkspace`.
+    #[default]
+    System,
+    /// Folira's monochrome/tinted SF Symbol vector icons.
+    Vector,
+}
+
 const fn default_enter_scale() -> f32 {
     0.95
 }
@@ -132,6 +150,8 @@ const fn default_enter_scale() -> f32 {
 pub struct Look {
     pub mode: ThemeMode,
     pub accent: Accent,
+    #[serde(default)]
+    pub file_icons: FileIconStyle,
     pub gap: f32,
     pub margin: f32,
     pub rounding: f32,
@@ -144,6 +164,8 @@ pub struct Look {
     pub enter_scale: f32,
     pub reduce_motion: bool,
     pub system_font: bool,
+    #[serde(default)]
+    pub motion: MotionSettings,
 }
 
 impl Default for Look {
@@ -151,6 +173,7 @@ impl Default for Look {
         Self {
             mode: ThemeMode::System,
             accent: Accent::Monochrome,
+            file_icons: FileIconStyle::System,
             gap: 8.,
             margin: 6.,
             rounding: 10.,
@@ -162,11 +185,30 @@ impl Default for Look {
             enter_scale: default_enter_scale(),
             reduce_motion: false,
             system_font: true,
+            motion: MotionSettings::default(),
         }
     }
 }
 
 impl Look {
+    #[must_use]
+    pub fn is_motion_default(self) -> bool {
+        let def = Self::default();
+        self.reduce_motion == def.reduce_motion
+            && self.loop_border == def.loop_border
+            && (self.motion_speed - def.motion_speed).abs() < 1e-4
+            && (self.enter_scale - def.enter_scale).abs() < 1e-4
+            && self.motion.approx_eq(def.motion)
+    }
+
+    pub fn reset_motion(&mut self) {
+        let def = Self::default();
+        self.reduce_motion = def.reduce_motion;
+        self.loop_border = def.loop_border;
+        self.motion_speed = def.motion_speed;
+        self.enter_scale = def.enter_scale;
+        self.motion = def.motion;
+    }
     #[must_use]
     pub fn row_height(self) -> f32 {
         (self.text_size * 1.35 + 6.).ceil().max(ROW)
@@ -291,6 +333,8 @@ pub fn apply(ctx: &Context, l: Look, p: Palette) {
     ctx.style_mut(|s| {
         let v = &mut s.visuals;
         v.panel_fill = Color32::TRANSPARENT;
+        // Match outset focus-ring bleed so ScrollArea never shaves 0.5 pt off rings on scroll axes.
+        v.clip_rect_margin = FOCUS_RING_BLEED;
         v.window_fill = p.base;
         v.window_stroke = egui::Stroke::new(LINE, p.surface1);
         v.window_corner_radius = 12.into();
@@ -362,6 +406,9 @@ pub fn apply(ctx: &Context, l: Look, p: Palette) {
         s.spacing.item_spacing = egui::vec2(8., Space::SM);
         s.spacing.button_padding = egui::vec2(9., 5.);
     });
+    // Folira owns `Cmd+=` / `Cmd+-` / `Cmd+0` via `Look::text_size`; keep egui's viewport
+    // zoom disabled so keyboard/pinch scaling never double-scales or drifts silently.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
 #[cfg(test)]
@@ -379,6 +426,12 @@ mod tests {
                 assert!(seen.insert(p.accent));
                 assert_ne!(p.accent[0], p.accent[1]);
                 assert_ne!(p.accent, Palette::new(!dark, accent).accent);
+                // Search highlight must always stay high-contrast warm yellow (never black/gray).
+                assert!(
+                    p.highlight.r() >= 220 && p.highlight.g() >= 170 && p.highlight.b() <= 100,
+                    "dark={dark} accent={accent:?} highlight should be warm yellow, got {:?}",
+                    p.highlight
+                );
             }
         }
     }

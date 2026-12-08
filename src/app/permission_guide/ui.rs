@@ -65,9 +65,10 @@ pub(super) fn body(
     });
     let header_h = (inner.cursor().top() - top).max(0.);
 
+    let bleed = ui_kit::theme::FOCUS_RING_BLEED;
     let stage_rect = Rect::from_min_max(
-        pos2(inner_rect.left(), inner.cursor().top()),
-        inner_rect.max,
+        pos2(inner_rect.left() - bleed, inner.cursor().top()),
+        pos2(inner_rect.right() + bleed, inner_rect.bottom()),
     );
     let page_index = match guide.tab {
         PermissionTab::FullDisk => 0,
@@ -80,8 +81,8 @@ pub(super) fn body(
         PageAxis::Horizontal,
         stage_rect,
         |ui| {
-            ui.set_width(w);
-            ui.set_max_width(w);
+            ui.set_width(stage_rect.width());
+            ui.set_max_width(stage_rect.width());
             ui.spacing_mut().item_spacing.y = Space::MD;
             match guide.tab {
                 PermissionTab::FullDisk => fda_tab_body(ui, gctx, guide, &mut actions),
@@ -147,77 +148,90 @@ fn fda_tab_body(
     } else {
         egui::scroll_area::ScrollBarVisibility::AlwaysHidden
     };
+    let bleed = ui_kit::theme::FOCUS_RING_BLEED;
+    let inner_w = (ui.available_width() - 2. * bleed).max(200.);
     egui::ScrollArea::vertical()
         .id_salt("perm-fda-scroll")
         .max_height(max_body_h)
         .auto_shrink([false, true])
         .scroll_bar_visibility(vis)
         .show(ui, |ui| {
-            let start_y = ui.cursor().top();
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = Space::MD;
-            match guide.reason {
-                GuideReason::UpdatedReauth => {
-                    c::status_callout(
-                        ui,
-                        Tone::Warning,
-                        c::Icon::Refresh,
-                        s.perm_updated_title,
-                        s.perm_updated_body,
-                    );
-                }
-                GuideReason::FdaRevoked => {
-                    c::status_callout(
-                        ui,
-                        Tone::Warning,
-                        c::Icon::AlertTriangle,
-                        s.perm_revoked_title,
-                        s.perm_revoked_body,
-                    );
-                }
-                GuideReason::Normal | GuideReason::FirstLaunch => {}
-            }
-            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = Space::SM;
-                ui.horizontal(|ui| {
-                    c::badge(ui, s.fda_step1_title, Tone::Info);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if c::button(
-                            ui,
-                            s.settings,
-                            c::ButtonSpec {
-                                size: c::Size::Sm,
-                                ..c::ButtonSpec::variant(c::Variant::Primary)
-                            },
-                        )
-                        .clicked()
-                        {
-                            actions.push(GuideAction::Run(Command::Privacy));
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(bleed as i8))
+                .show(ui, |ui| {
+                    let start_y = ui.cursor().top();
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = Space::MD;
+                    match guide.reason {
+                        GuideReason::UpdatedReauth => {
+                            c::status_callout(
+                                ui,
+                                Tone::Warning,
+                                c::Icon::Refresh,
+                                s.perm_updated_title,
+                                s.perm_updated_body,
+                            );
+                        }
+                        GuideReason::FdaRevoked => {
+                            c::status_callout(
+                                ui,
+                                Tone::Warning,
+                                c::Icon::AlertTriangle,
+                                s.perm_revoked_title,
+                                s.perm_revoked_body,
+                            );
+                        }
+                        GuideReason::Normal | GuideReason::FirstLaunch => {}
+                    }
+                    c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = Space::SM;
+                        ui.horizontal(|ui| {
+                            c::badge(ui, s.fda_step1_title, Tone::Info);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if c::button(
+                                    ui,
+                                    s.settings,
+                                    c::ButtonSpec {
+                                        size: c::Size::Sm,
+                                        ..c::ButtonSpec::variant(c::Variant::Primary)
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    actions.push(GuideAction::Run(Command::Privacy));
+                                }
+                            });
+                        });
+                        c::wrap_label(ui, s.fda_step1_desc, p.text);
+                    });
+                    c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = Space::SM;
+                        c::badge(ui, s.fda_step2_title, Tone::Info);
+                        c::wrap_label(ui, s.fda_step2_desc, p.text);
+                        let drag =
+                            c::drag_app_card(ui, icon_tex.as_ref(), gctx.app_name, s.fda_drag_hint);
+                        if drag.drag_started() {
+                            actions.push(GuideAction::DragApp);
                         }
                     });
+                    content_h = (ui.min_rect().max.y - start_y).max(0.) + 2. * bleed;
                 });
-                c::wrap_label(ui, s.fda_step1_desc, p.text);
-            });
-            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = Space::SM;
-                c::badge(ui, s.fda_step2_title, Tone::Info);
-                c::wrap_label(ui, s.fda_step2_desc, p.text);
-                let drag = c::drag_app_card(ui, icon_tex.as_ref(), gctx.app_name, s.fda_drag_hint);
-                if drag.drag_started() {
-                    actions.push(GuideAction::DragApp);
-                }
-            });
-            content_h = (ui.min_rect().max.y - start_y).max(0.);
         });
 
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if c::secondary(ui, s.recheck_access).clicked() {
-                actions.push(GuideAction::Run(Command::Probe));
-            }
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(bleed as i8, 0))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if c::secondary(ui, s.recheck_access).clicked() {
+                        actions.push(GuideAction::Run(Command::Probe));
+                    }
+                });
+            });
         });
-    });
     content_h + Space::MD + footer_h
 }

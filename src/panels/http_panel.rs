@@ -1,19 +1,59 @@
+mod live;
+mod log;
+
+pub(super) use log::log;
+
 use super::{Command, Op, View};
 use crate::{
     app::{
         navigation::{ControlSlots, panel_control_slots_key},
-        sharing::{Action as A, Mode},
+        sharing::{Action as A, Mode, ShareLimit},
     },
-    browser::bytes,
     commands::Panel,
 };
-use egui::{Align, Id, Layout, Rect, ScrollArea, Sense, Ui, vec2};
+use egui::{Id, Key, Modifiers, Rect, ScrollArea, Ui, vec2};
+use live::{live_share_reveal, pin_controls};
+use std::time::Duration;
 use ui_kit::{
-    components as c,
-    motion::{Presence, Spring},
+    components as c, text,
     theme::{self, palette},
-    tokens::{Space, TextRole, Tone},
+    tokens::{Space, Tone},
 };
+
+pub(super) const COPY_FEEDBACK_SECS: f64 = 1.5;
+
+pub(super) fn mark_copied(ctx: &egui::Context, id: Id) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(id, now));
+    ctx.request_repaint_after(Duration::from_secs_f64(COPY_FEEDBACK_SECS));
+}
+
+pub(super) fn is_recently_copied(ctx: &egui::Context, id: Id) -> bool {
+    let Some(at) = ctx.data(|d| d.get_temp::<f64>(id)) else {
+        return false;
+    };
+    let elapsed = (ctx.input(|i| i.time) - at).max(0.);
+    if elapsed < COPY_FEEDBACK_SECS {
+        let rem = (COPY_FEEDBACK_SECS - elapsed).max(0.05);
+        ctx.request_repaint_after(Duration::from_secs_f64(rem));
+        true
+    } else {
+        ctx.data_mut(|d| d.remove::<f64>(id));
+        false
+    }
+}
+
+fn format_remaining(rem: Duration) -> String {
+    let secs = rem.as_secs();
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let s = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{s:02}")
+    } else {
+        format!("{mins:02}:{s:02}")
+    }
+}
 
 fn edit(
     ui: &mut Ui,
@@ -37,146 +77,7 @@ fn edit(
     }
     res
 }
-fn qr(ui: &mut Ui, width: usize, modules: &[bool], scale_anim: f32, opacity: f32) {
-    let scale = ui.ctx().pixels_per_point();
-    let side = (width + 8) as f32;
-    let cell = ((ui.available_width().min(210.) * scale / side)
-        .floor()
-        .max(1.))
-        / scale;
-    let full = side * cell;
-    let (slot, _response) = ui.allocate_exact_size(egui::Vec2::splat(full), egui::Sense::hover());
-    let drawn = egui::Rect::from_center_size(slot.center(), egui::Vec2::splat(full * scale_anim));
-    let scaled_cell = cell * scale_anim;
-    let paint = ui.painter();
-    paint.rect_filled(
-        drawn,
-        theme::Radius::CARD,
-        theme::QR_PAPER.gamma_multiply(opacity),
-    );
-    let ink = theme::QR_INK.gamma_multiply(opacity);
-    for (i, dark) in modules.iter().enumerate() {
-        if *dark {
-            let pos = drawn.min
-                + egui::vec2((4 + i % width) as f32, (4 + i / width) as f32) * scaled_cell;
-            paint.rect_filled(
-                egui::Rect::from_min_size(pos, egui::Vec2::splat(scaled_cell)),
-                0.,
-                ink,
-            );
-        }
-    }
-}
 
-#[derive(Clone)]
-struct CachedShareSession {
-    url: String,
-    width: usize,
-    modules: Vec<bool>,
-}
-
-fn live_share_reveal(
-    v: &View<'_>,
-    ui: &mut Ui,
-    server: Option<&fs_http::Server>,
-    copy_tip: &str,
-    slots: &mut ControlSlots,
-    out: &mut Vec<Op>,
-) {
-    let ctx = ui.ctx().clone();
-    let cache_id = ui.id().with("http-qr-cache");
-    if let Some(live) = server {
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                cache_id,
-                CachedShareSession {
-                    url: format!("http://{}/", live.address),
-                    width: live.qr.width,
-                    modules: live.qr.modules.clone(),
-                },
-            );
-        });
-    }
-    let frame = Presence::appear(
-        &ctx,
-        ui.id().with("http-qr-presence"),
-        server.is_some(),
-        Spring::Smooth,
-        10.,
-    );
-    if !frame.alive {
-        if server.is_none() {
-            ctx.data_mut(|d| d.remove::<CachedShareSession>(cache_id));
-        }
-        return;
-    }
-    let Some(cached) = ctx.data(|d| d.get_temp::<CachedShareSession>(cache_id)) else {
-        return;
-    };
-    let qr_side = {
-        let scale = ctx.pixels_per_point();
-        let side = (cached.width + 8) as f32;
-        let cell = ((ui.available_width().min(210.) * scale / side)
-            .floor()
-            .max(1.))
-            / scale;
-        side * cell
-    };
-    let url_h =
-        (ui_kit::text::line_height(&ctx, TextRole::Mono, false).ceil() + 6.).max(theme::BUTTON);
-    let full_h = Space::SM + url_h + Space::SM + qr_side + Space::MD;
-    let slot_h = (full_h * frame.progress).max(1.);
-    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), slot_h), Sense::hover());
-    let mut inner = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("http-qr-inner")
-            .max_rect(
-                Rect::from_min_size(slot.min, vec2(slot.width(), full_h))
-                    .translate(vec2(0., frame.slide_y)),
-            )
-            .layout(Layout::top_down(Align::Min)),
-    );
-    let clip = if frame.progress < 0.999 {
-        slot.intersect(ui.clip_rect())
-    } else {
-        ui.clip_rect()
-    };
-    inner.set_clip_rect(clip);
-    inner.spacing_mut().item_spacing.y = Space::SM;
-    inner.multiply_opacity(frame.opacity);
-    if server.is_none() {
-        let op = inner.opacity();
-        inner.disable();
-        inner.set_opacity(op);
-    }
-    inner.add_space(Space::SM);
-    let url_color = palette(inner.ctx()).text;
-    inner.horizontal(|ui| {
-        ui.set_max_width(slot.width());
-        let copy_btn = c::icon_button(ui, c::Icon::Copy, copy_tip, false);
-        let act = server.is_some()
-            && v.control_slot(
-                ui,
-                Panel::Server,
-                slots,
-                copy_btn.rect,
-                theme::Radius::CONTROL,
-            );
-        if copy_btn.clicked() || act {
-            out.push(Op::Share(A::Copy));
-        }
-        c::tooltip(c::truncate_mono(ui, &cached.url, url_color), &cached.url);
-    });
-    inner.vertical_centered(|ui| {
-        qr(
-            ui,
-            cached.width,
-            &cached.modules,
-            frame.scale,
-            frame.opacity,
-        );
-    });
-}
 pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let h = v.sharing;
     let s = v.strings;
@@ -187,16 +88,16 @@ pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::NONE
-                .inner_margin(egui::Margin::same(4))
+                .inner_margin(egui::Margin::same(theme::FOCUS_RING_BLEED as i8))
                 .show(ui, |ui| {
                     ui.set_width(panel_w);
                     ui.set_max_width(panel_w);
                     c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
                         ui.set_width(ui.available_width());
                         c::banner(ui, Tone::Warning, s.plain_http, None, false);
-                        if h.mode == Mode::None {
+                        c::animated_reveal(ui, "http-no-auth-banner", h.mode == Mode::None, |ui| {
                             c::banner(ui, Tone::Danger, s.no_auth, None, false);
-                        }
+                        });
                         ui.horizontal(|ui| {
                             let toggle_btn = c::button(
                                 ui,
@@ -220,28 +121,17 @@ pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                             if toggle_btn.clicked() || (act && h.pending.is_none()) {
                                 out.push(Op::Run(Command::ToggleHttpServer));
                             }
-                            if h.mode == Mode::Pin {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if !running {
-                                        let rot =
-                                            c::icon_button(ui, c::Icon::Refresh, s.rotate, false);
-                                        if rot.clicked()
-                                            || v.control_slot(
-                                                ui,
-                                                Panel::Server,
-                                                &mut slots,
-                                                rot.rect,
-                                                theme::Radius::CONTROL,
-                                            )
-                                        {
-                                            out.push(Op::Share(A::Rotate));
-                                        }
-                                    }
-                                    c::badge(ui, format!("PIN  {}", h.pin), Tone::Accent);
-                                });
+                            if let Some(rem) = h.remaining() {
+                                let tone = if rem.as_secs() <= 60 {
+                                    Tone::Warning
+                                } else {
+                                    Tone::Info
+                                };
+                                c::badge(ui, format_remaining(rem), tone);
                             }
+                            pin_controls(v, ui, &mut slots, out);
                         });
-                        live_share_reveal(v, ui, h.server.as_ref(), s.copy_url, &mut slots, out);
+                        live_share_reveal(v, ui, h.server.as_ref(), &mut slots, out);
                     });
                     ui.add_enabled_ui(!running, |ui| {
                         c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
@@ -256,6 +146,170 @@ pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     ui.ctx()
         .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Server), slots));
 }
+
+const DURATION_OPTIONS: [ShareLimit; 5] = [
+    ShareLimit::Minutes10,
+    ShareLimit::Minutes30,
+    ShareLimit::Minutes60,
+    ShareLimit::Custom,
+    ShareLimit::Unlimited,
+];
+
+fn duration_label(limit: ShareLimit, s: &crate::i18n::Strings) -> String {
+    match limit {
+        ShareLimit::Minutes10 => format!("10 {}", s.share_minutes_short),
+        ShareLimit::Minutes30 => format!("30 {}", s.share_minutes_short),
+        ShareLimit::Minutes60 => format!("60 {}", s.share_minutes_short),
+        ShareLimit::Custom => s.share_duration_custom.to_owned(),
+        ShareLimit::Unlimited => s.share_duration_unlimited.to_owned(),
+    }
+}
+
+fn duration_popup_menu(
+    ui: &mut Ui,
+    current: ShareLimit,
+    s: &crate::i18n::Strings,
+    cursor_key: Id,
+    out: &mut Vec<Op>,
+) {
+    let labels: Vec<String> = DURATION_OPTIONS
+        .iter()
+        .map(|&opt| duration_label(opt, s))
+        .collect();
+    let current_idx = DURATION_OPTIONS
+        .iter()
+        .position(|&opt| opt == current)
+        .unwrap_or(0);
+    let total = DURATION_OPTIONS.len();
+    let mut cursor = ui
+        .ctx()
+        .data(|d| d.get_temp::<usize>(cursor_key))
+        .unwrap_or(current_idx)
+        .min(total - 1);
+    let (up, down, confirm, esc) = ui.ctx().input_mut(|i| {
+        (
+            i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(Modifiers::NONE, Key::Enter)
+                || i.consume_key(Modifiers::NONE, Key::Space),
+            i.consume_key(Modifiers::NONE, Key::Escape),
+        )
+    });
+    if esc {
+        ui.close();
+        return;
+    }
+    if up || down {
+        cursor = if up {
+            (cursor + total - 1) % total
+        } else {
+            (cursor + 1) % total
+        };
+        c::set_keyboard_focus_visible(ui.ctx(), true);
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(cursor_key, cursor));
+
+    let max_label_w = labels
+        .iter()
+        .map(|label| {
+            text::measure_line(ui.ctx(), label, theme::TextRole::Body, false)
+                .width_pt
+                .ceil()
+        })
+        .fold(0.0_f32, f32::max);
+    let menu_w = (max_label_w + 46.).clamp(132., 260.);
+    ui.set_width(menu_w);
+    ui.set_max_width(menu_w);
+    ui.spacing_mut().item_spacing.y = 2.;
+    for (idx, (&opt, label)) in DURATION_OPTIONS.iter().zip(&labels).enumerate() {
+        if opt == ShareLimit::Unlimited {
+            c::menu_divider(ui);
+        }
+        let res = c::menu_item(
+            ui,
+            label,
+            c::MenuItemSpec {
+                checked: Some(current == opt),
+                ..c::MenuItemSpec::default()
+            },
+        );
+        c::paint_focus_ring_if(ui, res.rect, theme::Radius::CONTROL, cursor == idx);
+        if res.clicked() || (confirm && cursor == idx) {
+            out.push(Op::Share(A::Limit(opt)));
+            ui.close();
+        }
+    }
+}
+
+fn duration_controls(
+    v: &View<'_>,
+    ui: &mut Ui,
+    slots: &mut ControlSlots,
+    editable: bool,
+    out: &mut Vec<Op>,
+) {
+    let h = v.sharing;
+    let s = v.strings;
+    let popup_id = ui.make_persistent_id("http-duration-popup");
+    let cursor_key = popup_id.with("cursor");
+    let is_open = editable && egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if !editable && egui::Popup::is_id_open(ui.ctx(), popup_id) {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+    }
+    let current_idx = DURATION_OPTIONS
+        .iter()
+        .position(|&opt| opt == h.limit)
+        .unwrap_or(0);
+    let current_label = duration_label(h.limit, s);
+
+    c::key_value_row(ui, s.share_duration, |ui| {
+        let button = c::select_button(ui, &current_label, is_open, 124.);
+        let act = editable
+            && v.control_slot(
+                ui,
+                Panel::Server,
+                slots,
+                button.rect,
+                theme::Radius::CONTROL,
+            );
+        if editable && (button.clicked() || act) {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(cursor_key, current_idx));
+            if act {
+                egui::Popup::toggle_id(ui.ctx(), popup_id);
+                ui.ctx().request_repaint();
+            }
+        }
+        let shown = if editable {
+            egui::Popup::menu(&button).id(popup_id).show(|ui| {
+                duration_popup_menu(ui, h.limit, s, cursor_key, out);
+            })
+        } else {
+            None
+        };
+        ui_kit::layers::animate_popup(ui.ctx(), popup_id, shown.as_ref());
+    });
+    c::animated_reveal(
+        ui,
+        "http-custom-duration",
+        h.limit == ShareLimit::Custom,
+        |ui| {
+            c::key_value_row(ui, s.share_duration_minutes, |ui| {
+                let mut mins = h.custom_minutes;
+                let (res, mins_changed) =
+                    c::numeric_input_response(ui, "http-duration-mins", &mut mins, 1..=1440, 110.);
+                if mins_changed {
+                    out.push(Op::Share(A::CustomMinutes(mins)));
+                }
+                if editable && h.limit == ShareLimit::Custom {
+                    v.control_text_slot(ui, Panel::Server, slots, &res);
+                }
+            });
+        },
+    );
+}
+
 fn connection(
     v: &View<'_>,
     ui: &mut Ui,
@@ -290,6 +344,7 @@ fn connection(
             v.control_text_slot(ui, Panel::Server, slots, &res);
         }
     });
+    duration_controls(v, ui, slots, editable, out);
     let mut mode = h.mode;
     let seg_start = ui.cursor().min;
     let seg_changed = c::segmented(
@@ -315,21 +370,111 @@ fn connection(
         };
         out.push(Op::Share(A::Mode(next)));
     }
-    if h.mode == Mode::Basic {
+    c::animated_reveal(ui, "http-basic-auth-fields", h.mode == Mode::Basic, |ui| {
         c::key_value_row(ui, s.user_name, |ui| {
             let res = edit(ui, &h.user, false, A::User, out);
-            if editable {
+            if editable && h.mode == Mode::Basic {
                 v.control_text_slot(ui, Panel::Server, slots, &res);
             }
         });
         c::key_value_row(ui, s.secret, |ui| {
             let res = edit(ui, &h.password, true, A::Password, out);
-            if editable {
+            if editable && h.mode == Mode::Basic {
                 v.control_text_slot(ui, Panel::Server, slots, &res);
             }
         });
+    });
+}
+
+#[derive(Clone)]
+struct CachedFolder {
+    id: u32,
+    path: String,
+    alias: String,
+    allow_upload: bool,
+}
+
+fn cached_from_root(root: &fs_http::SharedRoot) -> CachedFolder {
+    CachedFolder {
+        id: root.id,
+        path: root.path().display().to_string(),
+        alias: root.alias.clone(),
+        allow_upload: root.allow_upload,
     }
 }
+
+fn merge_cached_folders(
+    cached: Vec<CachedFolder>,
+    roots: &[fs_http::SharedRoot],
+) -> Vec<(Option<usize>, CachedFolder)> {
+    let mut entries = Vec::with_capacity(cached.len().max(roots.len()));
+    for prev in cached {
+        if let Some(i) = roots.iter().position(|r| r.id == prev.id) {
+            entries.push((Some(i), cached_from_root(&roots[i])));
+        } else {
+            entries.push((None, prev));
+        }
+    }
+    for (i, root) in roots.iter().enumerate() {
+        if !entries.iter().any(|(_, entry)| entry.id == root.id) {
+            entries.push((Some(i), cached_from_root(root)));
+        }
+    }
+    entries
+}
+
+fn render_folder_card(
+    v: &View<'_>,
+    ui: &mut Ui,
+    active_idx: Option<usize>,
+    entry: &CachedFolder,
+    slots: &mut ControlSlots,
+    out: &mut Vec<Op>,
+) {
+    let s = v.strings;
+    let p = palette(ui.ctx());
+    ui.push_id(entry.id, |ui| {
+        c::surface(ui, c::SurfaceKind::Card, Space::SM, |ui| {
+            ui.set_width(ui.available_width());
+            c::tooltip(c::truncate_label(ui, &entry.path, p.text), &entry.path);
+            let mut alias_text = entry.alias.clone();
+            let alias_res = c::text_input(
+                ui,
+                &mut alias_text,
+                c::TextInputSpec {
+                    monospace: true,
+                    ..c::TextInputSpec::new(ui.next_auto_id())
+                },
+            );
+            if let Some(i) = active_idx {
+                if alias_res.changed() {
+                    out.push(Op::Share(A::Alias(i, alias_text)));
+                }
+                v.control_text_slot(ui, Panel::Server, slots, &alias_res);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let mut write = entry.allow_upload;
+                let sw = c::switch(ui, &mut write, s.allow_writes);
+                let rm = c::button(ui, s.unshare, c::ButtonSpec::variant(c::Variant::Danger));
+                if let Some(i) = active_idx {
+                    let sw_act =
+                        v.control_slot(ui, Panel::Server, slots, sw.rect, theme::Radius::CONTROL);
+                    if sw.changed() {
+                        out.push(Op::Share(A::Write(i, write)));
+                    } else if sw_act {
+                        out.push(Op::Share(A::Write(i, !write)));
+                    }
+                    let rm_act =
+                        v.control_slot(ui, Panel::Server, slots, rm.rect, theme::Radius::CONTROL);
+                    if rm.clicked() || rm_act {
+                        out.push(Op::Share(A::Remove(i)));
+                    }
+                }
+            });
+        });
+    });
+}
+
 fn folders(v: &View<'_>, ui: &mut Ui, slots: &mut ControlSlots, editable: bool, out: &mut Vec<Op>) {
     let h = v.sharing;
     let s = v.strings;
@@ -353,7 +498,7 @@ fn folders(v: &View<'_>, ui: &mut Ui, slots: &mut ControlSlots, editable: bool, 
     } else if up_act {
         out.push(Op::Share(A::Upload(!enabled)));
     }
-    if enabled {
+    c::animated_reveal(ui, "http-upload-cap", enabled, |ui| {
         c::key_value_row(ui, s.upload_cap, |ui| {
             let mut cap = h.cap;
             let (res, changed) =
@@ -361,211 +506,140 @@ fn folders(v: &View<'_>, ui: &mut Ui, slots: &mut ControlSlots, editable: bool, 
             if changed {
                 out.push(Op::Share(A::Cap(cap)));
             }
-            if editable {
+            if editable && enabled {
                 v.control_text_slot(ui, Panel::Server, slots, &res);
             }
         });
-    }
-    for (i, root) in h.roots.iter().enumerate() {
-        let enter = Presence::item_enter(ui.ctx(), Id::new(("share-root", root.id)), true, 6.);
-        ui.push_id(root.id, |ui| {
-            ui.scope(|ui| {
-                ui.multiply_opacity(enter.opacity);
-                c::surface(ui, c::SurfaceKind::Card, Space::SM, |ui| {
-                    let path = root.path().display().to_string();
-                    c::tooltip(c::truncate_label(ui, &path, p.text), path);
-                    let alias_res = edit(ui, &root.alias, false, |value| A::Alias(i, value), out);
-                    if editable {
-                        v.control_text_slot(ui, Panel::Server, slots, &alias_res);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        let mut write = root.allow_upload;
-                        let sw = c::switch(ui, &mut write, s.allow_writes);
-                        let sw_act = editable
-                            && v.control_slot(
-                                ui,
-                                Panel::Server,
-                                slots,
-                                sw.rect,
-                                theme::Radius::CONTROL,
-                            );
-                        if sw.changed() {
-                            out.push(Op::Share(A::Write(i, write)));
-                        } else if sw_act {
-                            out.push(Op::Share(A::Write(i, !write)));
-                        }
-                        let rm =
-                            c::button(ui, s.unshare, c::ButtonSpec::variant(c::Variant::Danger));
-                        let rm_act = editable
-                            && v.control_slot(
-                                ui,
-                                Panel::Server,
-                                slots,
-                                rm.rect,
-                                theme::Radius::CONTROL,
-                            );
-                        if rm.clicked() || rm_act {
-                            out.push(Op::Share(A::Remove(i)));
-                        }
-                    });
-                });
-            });
-        });
-    }
-}
-fn columns(rect: Rect) -> [Rect; 6] {
-    let mut x = rect.left();
-    [82., 140., 78., 104., 117., rect.width() - 521.].map(|w| {
-        let cell = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, rect.height()));
-        x += w;
-        cell
-    })
-}
-pub(super) fn log(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
-    let s = v.strings;
-    let (active, count) = v.sharing.log.active();
-    c::surface(ui, c::SurfaceKind::Canvas, Space::MD, |ui| {
-        c::section_header(ui, s.live_transfers, |ui| {
-            c::badge(ui, crate::browser::grouped(active.len()), Tone::Neutral);
-        });
-        if !active.is_empty() {
-            let list_w = ui.available_width().max(1.);
-            let text_color = palette(ui.ctx()).text;
-            ScrollArea::vertical()
-                .id_salt("active")
-                .auto_shrink([false, false])
-                .max_height(ui.available_height() * 0.36)
-                .show(ui, |ui| {
-                    ui.set_width(list_w);
-                    ui.set_max_width(list_w);
-                    for row in active {
-                        c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
-                            let inner_w = (list_w - Space::SM * 2. - 2.).max(1.);
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            let line = format!("{}  {}  {}", row.client_ip, row.method, row.path);
-                            c::tooltip(c::truncate_mono(ui, &line, text_color), &line);
-                            let n = row.bytes();
-                            let speed = row.bytes_per_second() / 1e6;
-                            let total = row
-                                .total
-                                .map_or_else(String::new, |t| format!(" / {}", bytes(t)));
-                            let fraction = row.total.map_or(0., |t| crate::browser::fraction(n, t));
-                            c::share_bar(
-                                ui,
-                                fraction,
-                                22.,
-                                Some(&format!("{}{total} · {speed:.2} MB/s", bytes(n))),
-                            );
-                        });
-                    }
-                });
-        }
-        ui.add_space(Space::XS);
-        ui.separator();
-        ui.add_space(Space::XS);
-        c::section_header(ui, s.access_log, |ui| {
-            if c::ghost(ui, s.clear).clicked() {
-                out.push(Op::Share(A::Clear));
-            }
-        });
     });
-    if count == 0 {
-        c::empty_state(
-            ui,
-            c::Icon::Share,
-            s.no_transfers,
-            s.no_transfers_hint,
-            None,
-        );
-        return;
-    }
-    history(v, ui, count);
-}
-fn history(v: &View, ui: &mut Ui, count: usize) {
-    const RIGHT_COL: [bool; 6] = [false, false, false, false, true, false];
-    let s = v.strings;
-    let p = palette(ui.ctx());
-    let avail_w = ui.available_width().floor().max(1.);
-    let width = avail_w.max(720.);
-    let h_scroll = width > avail_w + 1.;
-    let mut h_area = ScrollArea::horizontal()
-        .id_salt("log-columns")
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(if h_scroll {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        });
-    if !h_scroll {
-        h_area = h_area.horizontal_scroll_offset(0.);
-    }
-    h_area.show(ui, |ui| {
-        ui.set_min_width(width);
+    let cache_id = ui.make_persistent_id("http-share-folders-cache");
+    let cached = ui
+        .ctx()
+        .data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<CachedFolder>>(cache_id)));
+    let entries = merge_cached_folders(cached, &h.roots);
+    let inner_spacing_y = ui.spacing().item_spacing.y;
+    let mut next_cached = Vec::with_capacity(entries.len());
+    ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
-        let header_h = theme::header_height(ui.ctx());
-        let row_h = theme::row_height(ui.ctx());
-        let (header, _response) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
-        c::table_header(ui, header);
-        for (idx, (r, label)) in columns(header)
-            .into_iter()
-            .zip([
-                s.time,
-                s.client,
-                s.method,
-                s.response_code,
-                s.transferred,
-                s.path,
-            ])
-            .enumerate()
-        {
-            c::heading_cell(ui, r, label, RIGHT_COL[idx]);
+        for (live_idx, entry) in entries {
+            let active_idx = live_idx.filter(|_| editable);
+            let shown_h = c::animated_reveal(
+                ui,
+                ("share-root-reveal", entry.id),
+                live_idx.is_some(),
+                |ui| {
+                    ui.add_space(Space::SM);
+                    ui.spacing_mut().item_spacing.y = inner_spacing_y;
+                    render_folder_card(v, ui, active_idx, &entry, slots, out);
+                },
+            );
+            if live_idx.is_some() || shown_h > 0. {
+                next_cached.push(entry);
+            }
         }
-        ScrollArea::vertical()
-            .id_salt("history")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, count, |ui, range| {
-                for (i, row) in range.clone().zip(v.sharing.log.recent(range)) {
-                    let (r, res) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-                    c::table_row(ui, r, i, res.hovered(), false);
-                    let cols = columns(r);
-                    let time: chrono::DateTime<chrono::Local> = row.started_at.into();
-                    c::cell_role(
-                        ui,
-                        cols[0],
-                        time.format("%H:%M:%S"),
-                        p.subtext,
-                        false,
-                        TextRole::Mono,
-                    );
-                    c::cell_role(ui, cols[1], row.client_ip, p.text, false, TextRole::Mono);
-                    c::cell_role(
-                        ui,
-                        cols[2],
-                        &row.method,
-                        p.subtext,
-                        false,
-                        TextRole::MonoSmall,
-                    );
-                    let interrupted = row.outcome == fs_http::Outcome::Interrupted;
-                    let tone = if interrupted || row.status >= 400 {
-                        Tone::Danger
-                    } else {
-                        Tone::Success
-                    };
-                    let status = if interrupted {
-                        s.interrupted.to_owned()
-                    } else {
-                        row.status.to_string()
-                    };
-                    c::badge_compact_at(ui, cols[3], &status, tone);
-                    c::table_cell(ui, cols[4], bytes(row.bytes()), p.text, true);
-                    c::table_cell(ui, cols[5], &row.path, p.text, false);
-                    c::tooltip(
-                        res,
-                        format!("{} · {} · {} B", row.path, row.status, row.bytes()),
-                    );
-                }
-            });
     });
+    ui.ctx().data_mut(|d| d.insert_temp(cache_id, next_cached));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Pos2, RawInput};
+
+    #[test]
+    fn folder_list_animates_add_and_remove_and_evicts_ghosts() {
+        let dir = std::env::temp_dir().join(format!("folira-share-anim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root_a = fs_http::SharedRoot::new(1, "alpha".into(), &dir, false, false).unwrap();
+        let root_b = fs_http::SharedRoot::new(2, "beta".into(), &dir, false, false).unwrap();
+
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look::default();
+        ui_kit::theme::apply(&ctx, look, ui_kit::tokens::Palette::new(false, look.accent));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 600.));
+
+        let run_frame = |t: f64, roots: &[fs_http::SharedRoot]| -> (f32, usize) {
+            let mut total_h = 0.;
+            let mut cached_len = 0;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(t),
+                    screen_rect: Some(screen),
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let cache_id = ui.make_persistent_id("http-share-folders-cache");
+                        let cached = ui.ctx().data_mut(|d| {
+                            std::mem::take(d.get_temp_mut_or_default::<Vec<CachedFolder>>(cache_id))
+                        });
+                        let entries = merge_cached_folders(cached, roots);
+                        let mut next_cached = Vec::with_capacity(entries.len());
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            for (live_idx, entry) in entries {
+                                let shown_h = c::animated_reveal(
+                                    ui,
+                                    ("share-root-reveal", entry.id),
+                                    live_idx.is_some(),
+                                    |ui| {
+                                        ui.add_space(Space::SM);
+                                        let _ = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 64.),
+                                            egui::Sense::hover(),
+                                        );
+                                    },
+                                );
+                                total_h += shown_h;
+                                if live_idx.is_some() || shown_h > 0. {
+                                    next_cached.push(entry);
+                                }
+                            }
+                        });
+                        cached_len = next_cached.len();
+                        ui.ctx().data_mut(|d| d.insert_temp(cache_id, next_cached));
+                    });
+                },
+            );
+            (total_h, cached_len)
+        };
+
+        // Add alpha + beta: starts collapsed on frame 0 and expands smoothly to full height.
+        let both = [root_a.clone(), root_b];
+        let (h0, c0) = run_frame(0.0, &both);
+        assert_eq!(c0, 2);
+        let (h_mid, _) = run_frame(0.06, &both);
+        let (h_full, _) = run_frame(1.5, &both);
+        assert!(
+            h_mid > h0 && h_mid < h_full,
+            "add expands: {h0} < {h_mid} < {h_full}"
+        );
+
+        // Remove beta: stays cached while collapsing smoothly, then evicts cleanly.
+        let one = [root_a];
+        let (h_exit_mid, c_exit_mid) = run_frame(1.56, &one);
+        assert_eq!(c_exit_mid, 2, "removed folder stays alive as exiting card");
+        assert!(
+            h_exit_mid < h_full && h_exit_mid > h_full * 0.5,
+            "remove collapses smoothly: {h_exit_mid} vs {h_full}"
+        );
+        let mut t = 1.62;
+        let mut final_c = c_exit_mid;
+        let mut final_h = h_exit_mid;
+        for _ in 0..90 {
+            let (h, c) = run_frame(t, &one);
+            final_h = h;
+            final_c = c;
+            if c == 1 {
+                break;
+            }
+            t += 1. / 60.;
+        }
+        assert_eq!(final_c, 1, "exiting ghost evicted cleanly after collapse");
+        assert!(
+            (final_h - h_full * 0.5).abs() < 1.5,
+            "settled height matches remaining folder: {final_h} vs {}",
+            h_full * 0.5
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

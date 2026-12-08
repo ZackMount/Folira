@@ -120,12 +120,12 @@ impl App {
             LaunchMode::Foreground
         };
         apply_dock_policy(state.general.dock);
-        let info = cc
+        let render_state = cc
             .wgpu_render_state
             .as_ref()
-            .context("Metal device unavailable")?
-            .adapter
-            .get_info();
+            .context("Metal device unavailable")?;
+        ui_kit::layers::install_blur_renderer(ctx, render_state);
+        let info = render_state.adapter.get_info();
         let renderer = format!("{:?} · {}", info.backend, info.name);
         crate::logging::info("boot", &format!("Folira · {renderer}"));
         fonts::install(ctx, state.look.system_font)?;
@@ -441,7 +441,18 @@ fn init_files_and_access(
             include_media_libraries: false,
         }
     };
-    let mut files = files::Files::new(ctx, home, initial_target, initial_scope)?;
+    let mut files = files::Files::new(
+        ctx,
+        home,
+        initial_target,
+        initial_scope,
+        state.general.search.hide_folders_in_search,
+        state.general.search.pinyin_fuzzy_search,
+    )?;
+    files
+        .engine
+        .timeline
+        .set_max_bytes(state.general.event_log_max_bytes())?;
     let resolved_exclusions = state.exclusions.resolve(home);
     files.engine.set_exclusions(&resolved_exclusions);
     macos::observe_system(

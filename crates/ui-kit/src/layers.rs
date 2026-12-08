@@ -1,5 +1,13 @@
+mod blur;
+mod popover;
 mod tooltip;
+pub use blur::{
+    BlurSpec, blur_cached_shapes, blur_layer_range, blur_shapes, install_blur_renderer,
+    resolve_captured_shapes, tick_blur_idle,
+};
+pub use popover::{animate_popup, popover};
 pub use tooltip::{TooltipContent, offer_tooltip, show_tooltip, suppress_tooltips};
+pub(crate) use tooltip::{note_keyboard_focus_rect, set_keyboard_focus_active};
 
 use crate::{
     motion::{DurationPreset as D, Easing, Presence, RectTrack, ScalarTrack, Spring},
@@ -182,9 +190,13 @@ impl<K: Copy + Hash> OverlayHost<K> {
         let l = look(ctx);
         let screen = ctx.content_rect();
         let frame = if drawer {
-            Presence::sample(ctx, id, !self.closing, D::Normal, D::Normal, 1., 0.)
+            if l.motion.overlays.overlays {
+                Presence::sample(ctx, id, !self.closing, D::Normal, D::Normal, 1., 0.)
+            } else {
+                Presence::overlay(ctx, id, !self.closing, Spring::Smooth, 0.)
+            }
         } else {
-            Presence::appear(ctx, id, !self.closing, Spring::Smooth, -10.)
+            Presence::overlay(ctx, id, !self.closing, Spring::Smooth, -10.)
         };
         if !frame.alive {
             self.active = None;
@@ -205,11 +217,32 @@ impl<K: Copy + Hash> OverlayHost<K> {
             });
         ctx.move_to_top(scrim.response.layer_id);
         ctx.memory_mut(|m| m.set_modal_layer(scrim.response.layer_id));
+        let card_layer = self.paint_card(ctx, id, screen, drawer, frame, body);
+        ctx.set_sublayer(scrim.response.layer_id, card_layer);
+        if scrim.inner.clicked()
+            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close(ctx);
+        }
+        None
+    }
+
+    fn paint_card(
+        &self,
+        ctx: &Context,
+        id: Id,
+        screen: Rect,
+        drawer: bool,
+        frame: crate::motion::PresenceFrame,
+        body: impl FnOnce(&mut Ui),
+    ) -> egui::LayerId {
+        let p = palette(ctx);
+        let l = look(ctx);
         let (pivot, point, delta) = if drawer {
             (
                 egui::Align2::RIGHT_CENTER,
                 screen.right_center() - vec2(l.margin, 0.),
-                vec2(frame.offset(70.), 0.),
+                vec2(frame.offset(70. * l.motion.overlays.slide_distance), 0.),
             )
         } else {
             (
@@ -219,12 +252,14 @@ impl<K: Copy + Hash> OverlayHost<K> {
             )
         };
         let radius = (l.rounding + 2.).min(16.);
-        let card = area(id.with("card"), Z::OverlayHost)
+        let card_id = id.with("card");
+        let card_layer = egui::LayerId::new(Z::OverlayHost.order(), card_id);
+        let start = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
+        let card = area(card_id, Z::OverlayHost)
             .pivot(pivot)
             .fixed_pos(point + delta)
             .sense(Sense::click())
             .show(ctx, |ui| {
-                ui.multiply_opacity(frame.opacity);
                 if self.closing {
                     let opacity = ui.opacity();
                     ui.disable();
@@ -258,17 +293,17 @@ impl<K: Copy + Hash> OverlayHost<K> {
                     );
                 }
             });
-        ctx.set_sublayer(scrim.response.layer_id, card.response.layer_id);
-        ctx.set_transform_layer(
+        let end = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
+        let xform = transform(card.response.rect.center(), frame.scale, Vec2::ZERO);
+        blur_layer_range(
+            ctx,
             card.response.layer_id,
-            transform(card.response.rect.center(), frame.scale, Vec2::ZERO),
+            start,
+            end,
+            BlurSpec::new(screen, frame.blur_radius, frame.opacity).with_transform(xform),
         );
-        if scrim.inner.clicked()
-            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.close(ctx);
-        }
-        None
+        ctx.set_transform_layer(card.response.layer_id, TSTransform::IDENTITY);
+        card.response.layer_id
     }
 }
 struct Entry {
@@ -312,16 +347,22 @@ impl ToastStack {
         let mut top = l.bar_height() + 2. * l.margin;
         let mut live_dismissed = false;
 
+        let screen = ctx.content_rect();
         let live_id = Id::new("toast-live-slot");
-        let live_frame = Presence::appear(ctx, live_id, live_visible, Spring::Smooth, -8.);
+        let live_frame = Presence::overlay(ctx, live_id, live_visible, Spring::Smooth, -8.);
         if live_frame.alive {
-            let point = ctx.content_rect().right_top()
-                + vec2(-l.margin + live_frame.offset(44.), top + live_frame.slide_y);
-            let card = area(live_id.with("card"), Z::ToastStack)
+            let point = screen.right_top()
+                + vec2(
+                    -l.margin + live_frame.offset(44. * l.motion.overlays.slide_distance),
+                    top + live_frame.slide_y,
+                );
+            let card_id = live_id.with("card");
+            let card_layer = egui::LayerId::new(Z::ToastStack.order(), card_id);
+            let start = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
+            let card = area(card_id, Z::ToastStack)
                 .pivot(egui::Align2::RIGHT_TOP)
                 .fixed_pos(point)
                 .show(ctx, |ui| {
-                    ui.multiply_opacity(live_frame.opacity);
                     if !live_visible {
                         let opacity = ui.opacity();
                         ui.disable();
@@ -329,11 +370,18 @@ impl ToastStack {
                     }
                     live_body(ui)
                 });
-            ctx.set_sublayer(group(Z::ToastStack), card.response.layer_id);
-            ctx.set_transform_layer(
+            let end = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
+            let xform = transform(card.response.rect.center(), live_frame.scale, Vec2::ZERO);
+            blur_layer_range(
+                ctx,
                 card.response.layer_id,
-                transform(card.response.rect.center(), live_frame.scale, Vec2::ZERO),
+                start,
+                end,
+                BlurSpec::new(screen, live_frame.blur_radius, live_frame.opacity)
+                    .with_transform(xform),
             );
+            ctx.set_sublayer(group(Z::ToastStack), card.response.layer_id);
+            ctx.set_transform_layer(card.response.layer_id, TSTransform::IDENTITY);
             live_dismissed = card.inner;
             if live_visible {
                 top += card.response.rect.height() + l.gap;
@@ -343,19 +391,24 @@ impl ToastStack {
         self.entries.retain_mut(|e| {
             e.closing = e.closing || Presence::expired(ctx, e.until);
             let id = Id::new(("toast", e.key));
-            let frame = Presence::appear(ctx, id, !e.closing, Spring::Smooth, -8.);
+            let frame = Presence::overlay(ctx, id, !e.closing, Spring::Smooth, -8.);
             if !frame.alive {
                 ScalarTrack::forget(ctx, id.with("slot"));
                 return false;
             }
             let y = ScalarTrack::sample(ctx, id.with("slot"), top, D::Smooth, Easing::EaseOutCubic);
-            let point = ctx.content_rect().right_top()
-                + vec2(-l.margin + frame.offset(48.), y + frame.slide_y);
-            let card = area(id.with("card"), Z::ToastStack)
+            let point = screen.right_top()
+                + vec2(
+                    -l.margin + frame.offset(48. * l.motion.overlays.slide_distance),
+                    y + frame.slide_y,
+                );
+            let card_id = id.with("card");
+            let card_layer = egui::LayerId::new(Z::ToastStack.order(), card_id);
+            let start = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
+            let card = area(card_id, Z::ToastStack)
                 .pivot(egui::Align2::RIGHT_TOP)
                 .fixed_pos(point)
                 .show(ctx, |ui| {
-                    ui.multiply_opacity(frame.opacity);
                     if e.closing {
                         let opacity = ui.opacity();
                         ui.disable();
@@ -363,12 +416,17 @@ impl ToastStack {
                     }
                     body(ui, e.key)
                 });
-
-            ctx.set_sublayer(group(Z::ToastStack), card.response.layer_id);
-            ctx.set_transform_layer(
+            let end = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
+            let xform = transform(card.response.rect.center(), frame.scale, Vec2::ZERO);
+            blur_layer_range(
+                ctx,
                 card.response.layer_id,
-                transform(card.response.rect.center(), frame.scale, Vec2::ZERO),
+                start,
+                end,
+                BlurSpec::new(screen, frame.blur_radius, frame.opacity).with_transform(xform),
             );
+            ctx.set_sublayer(group(Z::ToastStack), card.response.layer_id);
+            ctx.set_transform_layer(card.response.layer_id, TSTransform::IDENTITY);
             if card.inner {
                 e.closing = true;
                 ctx.request_repaint();
@@ -568,8 +626,8 @@ struct LastPaint {
     origin: egui::Pos2,
     dark: bool,
     scale_bits: u32,
+    atlas_epoch: u64,
     shapes: std::sync::Arc<[egui::epaint::ClippedShape]>,
-    textures: std::sync::Arc<[egui::TextureHandle]>,
 }
 pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut Ui)) {
     let ctx = ui.ctx().clone();
@@ -578,11 +636,11 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
     let dark = palette(&ctx).dark;
     let scale_bits = ctx.pixels_per_point().max(1.0).to_bits();
     if !ready {
-        if let Some(last) = ctx
-            .data(|d| d.get_temp::<LastPaint>(key))
-            .filter(|saved| saved.dark == dark && saved.scale_bits == scale_bits)
-        {
-            crate::text::note_replayed_textures(&ctx, &last.textures);
+        if let Some(last) = ctx.data(|d| d.get_temp::<LastPaint>(key)).filter(|saved| {
+            saved.dark == dark
+                && saved.scale_bits == scale_bits
+                && crate::text::atlas_epoch_live(&ctx, saved.atlas_epoch)
+        }) {
             let shift = TSTransform::from_translation(origin - last.origin);
             let clip = ui.clip_rect();
             let opacity = ui.opacity();
@@ -611,7 +669,11 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
     if opacity < 1.
         && ctx
             .data(|d| d.get_temp::<LastPaint>(key))
-            .is_some_and(|saved| saved.dark == dark && saved.scale_bits == scale_bits)
+            .is_some_and(|saved| {
+                saved.dark == dark
+                    && saved.scale_bits == scale_bits
+                    && crate::text::atlas_epoch_live(&ctx, saved.atlas_epoch)
+            })
     {
         // Do not replace a complete picture with the clipped edge of a sliding card.
         draw(ui);
@@ -623,7 +685,7 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
     ui.set_opacity(1.);
     draw(ui);
     ui.set_opacity(opacity);
-    let shapes: std::sync::Arc<[egui::epaint::ClippedShape]> = ctx.graphics_mut(|g| {
+    let raw_shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| {
         let list = g.entry(layer);
         let shapes = list.all_entries().skip(start).cloned().collect();
         if opacity < 1. {
@@ -639,7 +701,8 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
         }
         shapes
     });
-    let textures = crate::text::snapshot_textures(&ctx, &shapes);
+    let shapes = resolve_captured_shapes(&ctx, raw_shapes);
+    let atlas_epoch = crate::text::atlas_epoch(&ctx);
     ctx.data_mut(|d| {
         d.insert_temp(
             key,
@@ -647,8 +710,8 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
                 origin,
                 dark,
                 scale_bits,
+                atlas_epoch,
                 shapes,
-                textures,
             },
         );
     });

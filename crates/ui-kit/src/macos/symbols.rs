@@ -35,8 +35,11 @@ fn draw_image_rgba(
     height_pt: f32,
     scale: f32,
 ) -> Option<RgbaBitmap> {
-    let w_px = (width_pt * scale).ceil().max(1.) as usize;
-    let h_px = (height_pt * scale).ceil().max(1.) as usize;
+    let actual_scale = scale.max(1.);
+    let w_px = (width_pt * actual_scale).ceil().max(1.) as usize;
+    let h_px = (height_pt * actual_scale).ceil().max(1.) as usize;
+    let canvas_width = w_px as f32 / actual_scale;
+    let canvas_height = h_px as f32 / actual_scale;
     let row_bytes = w_px.checked_mul(4)?;
     let mut pixels = vec![0u8; row_bytes.checked_mul(h_px)?];
     let mut plane: *mut u8 = pixels.as_mut_ptr();
@@ -59,13 +62,21 @@ fn draw_image_rgba(
             32,
         )
     }?;
-    rep.setSize(NSSize::new(f64::from(width_pt), f64::from(height_pt)));
+    // Match `rep`'s logical size to exact integer pixels / scale so AppKit never introduces
+    // fractional horizontal or vertical resampling blur on 1px SF Symbol strokes.
+    rep.setSize(NSSize::new(
+        f64::from(canvas_width),
+        f64::from(canvas_height),
+    ));
 
     let gfx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
     NSGraphicsContext::saveGraphicsState_class();
     NSGraphicsContext::setCurrentContext(Some(&gfx));
     let dst = NSRect::new(
-        NSPoint::new(0., 0.),
+        NSPoint::new(
+            f64::from((canvas_width - width_pt) * 0.5),
+            f64::from((canvas_height - height_pt) * 0.5),
+        ),
         NSSize::new(f64::from(width_pt), f64::from(height_pt)),
     );
     let src = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
@@ -148,11 +159,13 @@ pub fn rasterize_sf_symbol(name: &str, point_size: f32, scale: f32) -> Option<Al
         } else {
             (width_pt, height_pt, height_pt, height_pt * 0.5)
         };
+    let bitmap_width_pt = rgba.width_px as f32 / actual_scale;
+    let bitmap_height_pt = rgba.height_px as f32 / actual_scale;
     Some(AlphaBitmap {
         width_px: rgba.width_px,
         height_px: rgba.height_px,
-        width_pt,
-        height_pt,
+        width_pt: bitmap_width_pt,
+        height_pt: bitmap_height_pt,
         ink_width_pt,
         ink_height_pt,
         ink_bottom_from_top_pt,

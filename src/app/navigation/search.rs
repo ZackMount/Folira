@@ -9,15 +9,14 @@ use crate::{
 use egui::{Id, Key, Modifiers};
 use ui_kit::components as c;
 
-impl App {
-    pub(super) fn handle_search_input_keys(
-        &mut self,
-        ctx: &Context,
-        table: &[crate::commands::Spec],
-    ) {
-        let reveal_pressed = crate::commands::consume_command(ctx, table, Command::Reveal, false);
-        let (tab, shift_tab, down, enter, esc) = ctx.input_mut(|i| {
-            let mut enter = false;
+fn consume_search_input_keys(
+    ctx: &Context,
+    ac_open: bool,
+    ac_accept_enter: bool,
+) -> (bool, bool, bool, bool, bool) {
+    ctx.input_mut(|i| {
+        let mut enter = false;
+        if !ac_accept_enter {
             i.events.retain(|ev| {
                 if !enter
                     && let egui::Event::Key {
@@ -34,14 +33,31 @@ impl App {
                 }
                 true
             });
-            (
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                enter,
-                i.consume_key(Modifiers::NONE, Key::Escape),
-            )
-        });
+        }
+        (
+            !ac_open && i.consume_key(Modifiers::NONE, Key::Tab),
+            i.consume_key(Modifiers::SHIFT, Key::Tab),
+            !ac_open && i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            enter,
+            !ac_open && i.consume_key(Modifiers::NONE, Key::Escape),
+        )
+    })
+}
+
+impl App {
+    pub(super) fn handle_search_input_keys(
+        &mut self,
+        ctx: &Context,
+        table: &[crate::commands::Spec],
+    ) {
+        let ac_open = crate::panels::search::autocomplete_open(ctx);
+        let ac_accept_enter = ac_open && crate::panels::search::autocomplete_user_selected(ctx);
+        let reveal_pressed = crate::commands::consume_command(ctx, table, Command::Reveal, false);
+        let (tab, shift_tab, down, enter, esc) =
+            consume_search_input_keys(ctx, ac_open, ac_accept_enter);
+        if enter && ac_open {
+            crate::panels::search::autocomplete_dismiss(ctx);
+        }
         if tab {
             clear_egui_focus(ctx);
             c::set_keyboard_focus_visible(ctx, true);
@@ -106,7 +122,7 @@ impl App {
             self.files.model.input_focus = InputFocus::Blur;
             self.nav.search = SearchFocus::Results;
             self.dispatch(ctx, Action::Run(Command::Reveal));
-        } else if enter && self.state.general.search_enter == SearchEnterMode::OpenFirst {
+        } else if enter && self.state.general.search.search_enter == SearchEnterMode::OpenFirst {
             self.dispatch(ctx, Action::Run(Command::OpenItem));
         } else {
             clear_egui_focus(ctx);

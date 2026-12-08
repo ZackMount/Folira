@@ -32,7 +32,9 @@ impl App {
     fn handle_occluded_update(&mut self, ctx: &Context, close_requested: bool) -> bool {
         if macos::presentation() != macos::Presentation::Occluded
             || self.prefs.open
+            || ui_kit::viewport::is_auxiliary_closing(ctx, "preferences")
             || self.overlays.permission_guide.open
+            || ui_kit::viewport::is_auxiliary_closing(ctx, "permission-guide")
             || self.state.tiles.has_windows()
             || self.lifecycle == Lifecycle::Quitting
             || close_requested
@@ -140,6 +142,7 @@ impl eframe::App for App {
         self.show_preferences_window(ctx, &table);
         self.show_permission_guide_window(ctx);
         ui_kit::layers::show_tooltip(ctx);
+        ui_kit::layers::tick_blur_idle(ctx);
         self.sync_native(ctx, &before, active, selected, was_recording);
         if selected != self.files.model.selected.primary.is_some() {
             ctx.request_repaint();

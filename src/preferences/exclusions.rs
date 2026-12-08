@@ -1,4 +1,5 @@
 use super::nav::PrefsNav;
+use super::spotlight::SettingTarget as ST;
 use super::{Edit, Settings};
 use egui::{Align, Layout, Ui};
 use serde::{Deserialize, Serialize};
@@ -127,23 +128,25 @@ pub(super) fn show(
     let resolved = state.exclusions.resolve(home);
     let pending = resolved != active_exclusions;
 
-    ui.horizontal(|ui| {
-        c::strong(ui, s.exclusions);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = Space::SM;
-            let _ = nav.switch_slot(ui, &mut state.exclusions.enabled, s.exclusions);
-            let pick = c::button(
-                ui,
-                s.exclusions_choose_folder,
-                c::ButtonSpec {
-                    icon: Some(c::Icon::Folder),
-                    size: c::Size::Sm,
-                    ..c::ButtonSpec::variant(c::Variant::Secondary)
-                },
-            );
-            if nav.click_res(ui, &pick, Radius::CONTROL) {
-                edits.push(Edit::PickExclusionFolder);
-            }
+    nav.spot_row(ui, ST::IndexingExclusionsToggle, |ui, nav| {
+        ui.horizontal(|ui| {
+            c::strong(ui, s.exclusions);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = Space::SM;
+                let _ = nav.switch_slot(ui, &mut state.exclusions.enabled, s.exclusions);
+                let pick = c::button(
+                    ui,
+                    s.exclusions_choose_folder,
+                    c::ButtonSpec {
+                        icon: Some(c::Icon::Folder),
+                        size: c::Size::Sm,
+                        ..c::ButtonSpec::variant(c::Variant::Secondary)
+                    },
+                );
+                if nav.click_res(ui, &pick, Radius::CONTROL) {
+                    edits.push(Edit::PickExclusionFolder);
+                }
+            });
         });
     });
 
@@ -200,6 +203,8 @@ pub(super) fn show(
             ..c::TextAreaSpec::new("exclusions-multiline")
         },
     );
+    let area_rect = c::text_input_frame_rect(ui.ctx(), edit.id).unwrap_or(edit.rect);
+    nav.mark_spotlight(ui, ST::IndexingExclusionsEditor, area_rect);
     nav.text_slot(ui, &edit, Radius::CONTROL);
 }
 

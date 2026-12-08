@@ -1,5 +1,8 @@
+mod values;
+
 use crate::glob::{Glob, has_wildcard};
-use chrono::{Datelike, Days, Local, NaiveDate, TimeZone};
+use values::range;
+pub(crate) use values::{dates, size};
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("byte {offset}: {message}")]
 pub struct ParseError {
@@ -32,6 +35,7 @@ pub(crate) enum Field {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Name,
+    FuzzyName,
     Case,
     Path,
     CasePath,
@@ -48,6 +52,7 @@ impl Eq for Pattern {}
 struct Parser<'a> {
     s: &'a str,
     pos: usize,
+    fuzzy: bool,
 }
 impl Parser<'_> {
     fn error(&self, message: &str) -> ParseError {
@@ -118,6 +123,7 @@ impl Parser<'_> {
         let start = self.pos;
         let mut token = String::new();
         let mut quoted = false;
+        let mut saw_quote = false;
         let mut colon = None;
         while let Some(c) = self.peek() {
             if !quoted && (c.is_whitespace() || "()|".contains(c)) {
@@ -126,6 +132,7 @@ impl Parser<'_> {
             self.pos += c.len_utf8();
             if c == '"' {
                 quoted = !quoted;
+                saw_quote = true;
                 continue;
             }
             if quoted && c == '\\' && self.eat('"') {
@@ -144,7 +151,7 @@ impl Parser<'_> {
             return Err(self.error("expected term"));
         }
         let (key, value) = colon.map_or(("", token.as_str()), |i| (&token[..i], &token[i + 1..]));
-        term(key, value).map_err(|message| ParseError {
+        term(key, value, self.fuzzy && !saw_quote).map_err(|message| ParseError {
             offset: start + colon.map_or(0, |i| i + 1),
             message,
         })
@@ -153,7 +160,10 @@ impl Parser<'_> {
 /// # Errors
 /// Reports the UTF-8 byte offset of malformed syntax or predicates.
 pub fn parse(s: &str) -> Result<Query, ParseError> {
-    let mut p = Parser { s, pos: 0 };
+    parse_expr(s, false)
+}
+fn parse_expr(s: &str, fuzzy: bool) -> Result<Query, ParseError> {
+    let mut p = Parser { s, pos: 0, fuzzy };
     p.space();
     if p.peek().is_none() {
         return Ok(Query(Expr::All(vec![])));
@@ -164,21 +174,24 @@ pub fn parse(s: &str) -> Result<Query, ParseError> {
     }
     Ok(Query(e))
 }
-fn term(key: &str, value: &str) -> Result<Expr, String> {
+fn term(key: &str, value: &str, fuzzy_plain: bool) -> Result<Expr, String> {
     let key = key.to_ascii_lowercase();
     let k = key.as_str();
     if value.is_empty() {
         return match k {
             "file" => Ok(Expr::Dir(false)),
-            "folder" => Ok(Expr::Dir(true)),
+            "folder" | "dir" => Ok(Expr::Dir(true)),
             "dataless" => Ok(Expr::Dataless),
-            "ext" | "size" | "alloc" | "dm" | "depth" | "dup" | "regex" | "ww" | "case"
-            | "path" | "parent" => Err("missing value".into()),
+            "empty" => Ok(Expr::Number(Field::Size, 0, 0)),
+            "ext" | "type" | "size" | "alloc" | "disk" | "dm" | "modified" | "date" | "mtime"
+            | "depth" | "dup" | "regex" | "ww" | "case" | "path" | "parent" => {
+                Err("missing value".into())
+            }
             _ => Err(format!("unknown or invalid modifier {key}")),
         };
     }
     match k {
-        "ext" => {
+        "ext" | "type" => {
             let xs: Vec<_> = value
                 .split([';', ','])
                 .map(|s| fs_index::fold(s.trim_start_matches('.').as_bytes()))
@@ -188,17 +201,19 @@ fn term(key: &str, value: &str) -> Result<Expr, String> {
             }
             Ok(Expr::Ext(xs))
         }
-        "size" | "alloc" | "dm" | "depth" => {
+        "size" | "alloc" | "disk" | "dm" | "modified" | "date" | "mtime" | "depth" => {
             let f = match k {
                 "size" => Field::Size,
-                "alloc" => Field::Alloc,
-                "dm" => Field::Modified,
+                "alloc" | "disk" => Field::Alloc,
+                "dm" | "modified" | "date" | "mtime" => Field::Modified,
                 _ => Field::Depth,
             };
             let (a, b) = range(f, value).ok_or("invalid comparison or range")?;
             Ok(Expr::Number(f, a, b))
         }
-        "dup" if matches!(value, "name" | "size") => Ok(Expr::Dup(value == "name")),
+        "dup" if value.eq_ignore_ascii_case("name") || value.eq_ignore_ascii_case("size") => {
+            Ok(Expr::Dup(value.eq_ignore_ascii_case("name")))
+        }
         "regex" | "ww" => {
             let pattern = if k == "ww" {
                 format!(r"(?i)\b{}\b", regex::escape(value))
@@ -221,11 +236,20 @@ fn term(key: &str, value: &str) -> Result<Expr, String> {
                 "parent" => Target::Parent,
                 "path" => Target::Path,
                 _ if value.contains('/') => Target::Path,
+                _ if fuzzy_plain => Target::FuzzyName,
                 _ => Target::Name,
             };
             if has_wildcard(value) {
                 let path_mode = matches!(t, Target::Path | Target::Parent);
-                Ok(Expr::Glob(t, Glob::compile(value, path_mode, false)))
+                let glob_target = if t == Target::FuzzyName {
+                    Target::Name
+                } else {
+                    t
+                };
+                Ok(Expr::Glob(
+                    glob_target,
+                    Glob::compile(value, path_mode, false),
+                ))
             } else {
                 Ok(Expr::Text(t, fs_index::fold(value.as_bytes())))
             }
@@ -233,87 +257,13 @@ fn term(key: &str, value: &str) -> Result<Expr, String> {
         _ => Err(format!("unknown or invalid modifier {key}")),
     }
 }
-fn range(f: Field, s: &str) -> Option<(i128, i128)> {
-    let value = |x: &str| -> Option<(i128, i128)> {
-        if f == Field::Modified {
-            return dates(x);
-        }
-        let n = if f == Field::Depth {
-            i128::from(x.parse::<u16>().ok()?)
-        } else {
-            i128::from(size(x)?)
-        };
-        Some((n, n))
-    };
-    if let Some((a, b)) = s.split_once("..") {
-        let (l, h) = (value(a)?.0, value(b)?.1);
-        return (l <= h).then_some((l, h));
-    }
-    for op in [">=", "<=", ">", "<", "==", "="] {
-        if let Some(x) = s.strip_prefix(op) {
-            let (l, h) = value(x)?;
-            return Some(match op {
-                ">=" => (l, i128::MAX),
-                "<=" => (i128::MIN, h),
-                ">" => (h + 1, i128::MAX),
-                "<" => (i128::MIN, l - 1),
-                _ => (l, h),
-            });
-        }
-    }
-    value(s)
-}
-pub(crate) fn size(s: &str) -> Option<u64> {
-    if s == "empty" {
-        return Some(0);
-    }
-    let i = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let power = match s[i..].to_ascii_lowercase().as_str() {
-        "" | "b" => 0,
-        "k" | "kb" => 1,
-        "m" | "mb" => 2,
-        "g" | "gb" => 3,
-        "t" | "tb" => 4,
-        _ => return None,
-    };
-    s[..i].parse::<u64>().ok()?.checked_mul(1024u64.pow(power))
-}
-pub(crate) fn dates(s: &str) -> Option<(i128, i128)> {
-    let today = Local::now().date_naive();
-    let jan = |y| NaiveDate::from_ymd_opt(y, 1, 1);
-    let (a, b) = match s {
-        "today" => (today, today.succ_opt()?),
-        "yesterday" => (today.pred_opt()?, today),
-        "last7days" | "last30days" => (
-            today.checked_sub_days(Days::new(if s == "last7days" { 6 } else { 29 }))?,
-            today.succ_opt()?,
-        ),
-        "thisyear" => (jan(today.year())?, jan(today.year() + 1)?),
-        _ if s.len() == 7 => {
-            let d = NaiveDate::parse_from_str(&format!("{s}-01"), "%Y-%m-%d").ok()?;
-            (d, d.checked_add_months(chrono::Months::new(1))?)
-        }
-        _ => {
-            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
-            (d, d.succ_opt()?)
-        }
-    };
-    let ts = |d: NaiveDate| {
-        Some(i128::from(
-            Local
-                .from_local_datetime(&d.and_hms_opt(0, 0, 0)?)
-                .earliest()?
-                .timestamp(),
-        ))
-    };
-    Some((ts(a)?, ts(b)? - 1))
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub case: bool,
     pub regex: bool,
     pub directories: Option<bool>,
+    pub fuzzy: bool,
 }
 /// # Errors
 /// Reports syntax offsets in the original input, including raw regular expressions.
@@ -343,7 +293,7 @@ pub fn parse_with(s: &str, options: Options) -> Result<Query, ParseError> {
             Expr::Text(Target::Case, s.as_bytes().to_vec())
         }
     } else {
-        parse(s)?.0
+        parse_expr(s, options.fuzzy)?.0
     };
     Ok(Query(if let Some(dir) = options.directories {
         Expr::All(vec![Expr::Dir(dir), expr])
@@ -354,6 +304,10 @@ pub fn parse_with(s: &str, options: Options) -> Result<Query, ParseError> {
 enum HighlightRule {
     Full(regex::bytes::Regex),
     Captures(regex::bytes::Regex),
+    Fuzzy {
+        exact: regex::bytes::Regex,
+        query: Vec<u8>,
+    },
 }
 
 #[derive(Default)]
@@ -381,14 +335,23 @@ impl Query {
                 }
                 Expr::Text(target, text) if !negative => {
                     let pattern = regex::escape(&String::from_utf8_lossy(text));
-                    out.push((
-                        matches!(target, Target::Path | Target::Parent),
-                        HighlightRule::Full(
-                            regex::bytes::RegexBuilder::new(&pattern)
-                                .case_insensitive(*target != Target::Case)
-                                .build()?,
-                        ),
-                    ));
+                    let exact = regex::bytes::RegexBuilder::new(&pattern)
+                        .case_insensitive(*target != Target::Case)
+                        .build()?;
+                    if *target == Target::FuzzyName {
+                        out.push((
+                            false,
+                            HighlightRule::Fuzzy {
+                                exact,
+                                query: text.clone(),
+                            },
+                        ));
+                    } else {
+                        out.push((
+                            matches!(target, Target::Path | Target::Parent),
+                            HighlightRule::Full(exact),
+                        ));
+                    }
                 }
                 _ => (),
             }
@@ -417,6 +380,20 @@ impl Highlights {
                             if let Some(m) = cap.get(idx) {
                                 ranges.push(m.range());
                             }
+                        }
+                    }
+                }
+                HighlightRule::Fuzzy { exact, query } => {
+                    let before = ranges.len();
+                    for m in exact.find_iter(bytes) {
+                        ranges.push(m.range());
+                    }
+                    if ranges.len() == before {
+                        if crate::pinyin::has_cjk(bytes) {
+                            crate::pinyin::highlight_ranges(text, query, &mut ranges);
+                        }
+                        if ranges.len() == before {
+                            crate::fuzzy::highlight_ranges(text, query, &mut ranges);
                         }
                     }
                 }

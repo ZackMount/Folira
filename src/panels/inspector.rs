@@ -57,6 +57,24 @@ fn meta_row(ui: &mut Ui, label: &str, value: &str, tip: Option<String>, compact_
 }
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+    let stage = ui.available_rect_before_wrap();
+    let state_key = match view.model.selected.primary {
+        None => 0_u64,
+        Some(key) if view.catalog.is_some_and(|c| c.live(key)) => {
+            ((u64::from(key.volume.0) << 32) | u64::from(key.entry.0)).wrapping_add(2)
+        }
+        Some(_) => 1_u64,
+    };
+    c::animated_content_fade(
+        ui,
+        ui.id().with("inspector-stage"),
+        state_key,
+        stage,
+        |ui| show_inner(view, ui, out),
+    );
+}
+
+fn show_inner(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
 
     let width_key = ui.id().with("inspector-last-w");
@@ -108,7 +126,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::NONE
-                .inner_margin(egui::Margin::same(4))
+                .inner_margin(egui::Margin::same(theme::FOCUS_RING_BLEED as i8))
                 .show(ui, |ui| {
                     // Lock ScrollArea inner width strictly to the tile width so long filenames
                     // can never stretch cards or buttons past the right edge.
@@ -180,14 +198,29 @@ fn header_block(
         badges_id,
     } = *input;
     let in_trash = crate::browser::is_in_trash(index, id);
+    let full_path = path(index, id);
+    let full = full_path.display().to_string();
+    let is_dir = index.is_dir(id);
     c::animated_flow_height(ui, heading_id, animate, |ui| {
-        if in_trash {
-            c::wrap_heading_styled(ui, name(index, id), p.red, true);
-        } else {
-            c::wrap_heading(ui, name(index, id));
-        }
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = Space::SM;
+            let hero = c::paint_entry_hero_icon(ui, &full_path, is_dir, in_trash, 38.);
+            let title_w = (panel_w - hero.width() - Space::SM).max(40.);
+            ui.allocate_ui_with_layout(
+                egui::vec2(title_w, hero.height()),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(title_w);
+                    ui.set_max_width(title_w);
+                    if in_trash {
+                        c::wrap_heading_styled(ui, name(index, id), p.red, true);
+                    } else {
+                        c::wrap_heading(ui, name(index, id));
+                    }
+                },
+            );
+        });
     });
-    let full = path(index, id).display().to_string();
     ui.horizontal(|ui| {
         ui.set_max_width(panel_w);
         let copy_btn = c::icon_button(ui, c::Icon::Copy, strings.copy_path, false);

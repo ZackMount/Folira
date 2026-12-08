@@ -1,3 +1,5 @@
+use crate::tokens::Look;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spring {
     /// Tactile responsive spring for tooltips, hover controls, and selection indicators.
@@ -35,6 +37,26 @@ impl Spring {
             Self::Pop => (17., 0.72),
         }
     }
+
+    /// Resolve `(omega, zeta)` modulated by user-configured spring stiffness and bounce.
+    /// At default (`stiffness = 1.0`, `bounce = 0.35`), returns the exact base parameters.
+    pub(super) fn params_for(self, l: Look) -> (f32, f32) {
+        let (base_omega, base_zeta) = self.params();
+        let omega = base_omega * l.motion.spring_stiffness.clamp(0.5, 2.0);
+        if base_zeta >= 0.999 {
+            return (omega, 1.0);
+        }
+        let bounce = l.motion.spring_bounce.clamp(0.0, 1.0);
+        let zeta = if bounce <= 0.35 {
+            let t = bounce / 0.35;
+            1.0 + (base_zeta - 1.0) * t
+        } else {
+            let t = (bounce - 0.35) / 0.65;
+            let low = (base_zeta * 0.62).max(0.45);
+            base_zeta + (low - base_zeta) * t
+        };
+        (omega, zeta)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,11 +69,11 @@ pub(super) struct SpringState {
 }
 
 impl SpringState {
-    pub(super) fn step(&mut self, time: f64, speed: f32, spring: Spring, eps: f64) -> bool {
+    pub(super) fn step(&mut self, time: f64, l: Look, spring: Spring, eps: f64) -> bool {
         // Closed-form analytical oscillator is unconditionally stable for any dt >= 0.
-        let dt = (time - self.last_time).max(0.) * f64::from(speed);
+        let dt = (time - self.last_time).max(0.) * f64::from(l.motion_speed);
         self.last_time = time;
-        let (omega, zeta) = spring.params();
+        let (omega, zeta) = spring.params_for(l);
         let (omega, zeta) = (f64::from(omega), f64::from(zeta));
         if dt <= 0. {
             return (self.value - self.target).abs() <= eps

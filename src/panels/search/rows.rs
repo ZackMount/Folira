@@ -204,6 +204,8 @@ struct RowPlace {
     is_single_primary: bool,
     marquee_active: bool,
     selection: SelectionPresenceSample,
+    enter_alpha: f32,
+    enter_dy: f32,
     width: f32,
     scroll_id: egui::Id,
 }
@@ -212,6 +214,8 @@ struct VisibleSearchRow {
     key: fs_index::GlobalEntryId,
     dir: bool,
     in_trash: bool,
+    enter_alpha: f32,
+    full_path: std::path::PathBuf,
     icon_rect: Rect,
     cols: [Rect; 6],
 }
@@ -241,16 +245,24 @@ fn prepare_search_row(
         list_active,
     );
     let mut cols = cells(rect, &view.widths);
+    if place.enter_dy.abs() > 0.05 {
+        for c_rect in &mut cols {
+            *c_rect = c_rect.translate(vec2(0., place.enter_dy));
+        }
+    }
     let center = cols[0].left_center() + vec2(theme::PAD, 0.);
     let icon_rect = Rect::from_center_size(center, egui::Vec2::splat(theme::ICON));
     let dir = index.is_dir(id);
     let in_trash = crate::browser::is_in_trash(index, id);
+    let full_path = path(index, id);
     cols[0].min.x += theme::ICON + 4.;
     handle_search_row_interactions(view, &res, place, index, key, dir, out);
     Some(VisibleSearchRow {
         key,
         dir,
         in_trash,
+        enter_alpha: place.enter_alpha,
+        full_path,
         icon_rect,
         cols,
     })
@@ -265,8 +277,7 @@ fn paint_search_row_text(
 ) {
     let index = catalog.volumes[&row.key.volume].index();
     let id = row.key.entry;
-    let full = path(index, id);
-    let path_text = full.to_string_lossy();
+    let path_text = row.full_path.to_string_lossy();
     highlighted(
         ui,
         catalog,
@@ -390,6 +401,7 @@ fn sync_search_exit(
                         row_index,
                         key,
                         name: name(index, id).into_owned(),
+                        path: path(index, id),
                         dir: index.is_dir(id),
                         in_trash: crate::browser::is_in_trash(index, id),
                         indent_x: 0.,
@@ -403,31 +415,37 @@ fn sync_search_exit(
 
 fn paint_batched_search_rows(
     view: &View,
-    ui: &Ui,
+    ui: &mut Ui,
     catalog: &Catalog,
     batched: &[VisibleSearchRow],
 ) {
     let palette_values = palette(ui.ctx());
-    // Pass 2: batch all SF Symbol icons into one contiguous texture run.
+    let base_opacity = ui.opacity();
+    // Pass 2: batch all entry icons into one contiguous atlas texture run.
     for row in batched {
-        let icon_color = if row.in_trash {
-            palette_values.red
-        } else if row.dir {
-            palette_values.blue
-        } else {
-            palette_values.overlay
-        };
-        c::icon_at(
-            ui,
+        if row.enter_alpha < 0.999 {
+            ui.set_opacity(base_opacity * row.enter_alpha);
+        } else if (ui.opacity() - base_opacity).abs() > 1e-4 {
+            ui.set_opacity(base_opacity);
+        }
+        c::paint_entry_icon(
+            ui.painter(),
             row.icon_rect,
-            if row.dir { Icon::Folder } else { Icon::File },
-            icon_color,
+            &row.full_path,
+            row.dir,
+            row.in_trash,
         );
     }
     // Pass 3: batch all CoreText labels into one contiguous texture run.
     for row in batched {
+        if row.enter_alpha < 0.999 {
+            ui.set_opacity(base_opacity * row.enter_alpha);
+        } else if (ui.opacity() - base_opacity).abs() > 1e-4 {
+            ui.set_opacity(base_opacity);
+        }
         paint_search_row_text(view, ui, catalog, row, palette_values);
     }
+    ui.set_opacity(base_opacity);
 }
 
 pub(super) fn render_visible_search_rows(
@@ -503,6 +521,7 @@ pub(super) fn render_visible_search_rows(
             } else {
                 presence.sample(entry_presence_key(key), view.model.selected.contains(key))
             };
+            let (enter_alpha, enter_dy) = exit.enter_sample(key);
             if let Some(prepared) = prepare_search_row(
                 view,
                 ui,
@@ -512,6 +531,8 @@ pub(super) fn render_visible_search_rows(
                     is_single_primary,
                     marquee_active,
                     selection,
+                    enter_alpha,
+                    enter_dy,
                     width: l.width,
                     scroll_id: l.v_id,
                 },

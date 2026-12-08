@@ -43,6 +43,7 @@ pub enum Message {
     Excluded(usize),
     Restored(usize),
     DeletedPermanently(usize),
+    ShareExpired,
     Reset,
     VolumeFailed {
         volume: String,
@@ -86,6 +87,7 @@ impl Message {
                 grouped(*n),
                 s.items
             ),
+            Self::ShareExpired => s.share_expired.into(),
             Self::Reset => s.reset_done.into(),
             Self::VolumeFailed { volume, failure } => format!(
                 "{volume} · {} — {}",
@@ -99,14 +101,14 @@ impl Message {
         match self {
             Self::Error { .. } | Self::VolumeFailed { .. } => Tone::Danger,
             Self::AccessDenied | Self::Cancelled => Tone::Warning,
-            Self::UpdateAvailable { .. } => Tone::Info,
+            Self::UpdateAvailable { .. } | Self::ShareExpired => Tone::Info,
             _ => Tone::Success,
         }
     }
     fn icon(&self) -> c::Icon {
         match self {
             Self::VolumeFailed { .. } | Self::Error { .. } => c::Icon::AlertTriangle,
-            Self::AccessDenied | Self::Cancelled => c::Icon::Info,
+            Self::AccessDenied | Self::Cancelled | Self::ShareExpired => c::Icon::Info,
             Self::AccessGranted => c::Icon::Shield,
             Self::UpdateAvailable { .. } => c::Icon::Refresh,
             _ => c::Icon::Check,
@@ -370,11 +372,13 @@ impl Notices {
                     ui.spacing_mut().item_spacing.y = 0.;
                     let len = self.history.len();
                     for (idx, n) in self.history.iter().enumerate() {
+                        let ctx = ui.ctx().clone();
                         let enter =
-                            Presence::item_enter(ui.ctx(), Id::new(("notice-row", n.id)), true, 6.);
+                            Presence::item_enter(&ctx, Id::new(("notice-row", n.id)), true, 6.);
+                        let layer = ui.layer_id();
+                        let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                         ui.scope(|ui| {
                             ui.set_width(ui.available_width());
-                            ui.multiply_opacity(enter.opacity);
                             let (dismissed, triggered) = drawer_card(ui, s, n, idx + 1 < len);
                             if dismissed {
                                 remove_id = Some(n.id);
@@ -383,6 +387,20 @@ impl Notices {
                                 triggered_action = triggered;
                             }
                         });
+                        if enter.opacity < 0.999 {
+                            let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                            ui_kit::layers::blur_layer_range(
+                                &ctx,
+                                layer,
+                                start,
+                                end,
+                                ui_kit::layers::BlurSpec::new(
+                                    ui.clip_rect(),
+                                    enter.blur_radius,
+                                    enter.opacity,
+                                ),
+                            );
+                        }
                     }
                 });
             if let Some(id) = remove_id {

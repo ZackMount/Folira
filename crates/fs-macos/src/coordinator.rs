@@ -27,6 +27,8 @@ pub enum State {
     Live,
     NeedsRescan,
 }
+const PENDING_EVENT_CAP: usize = 100_000;
+
 pub struct IndexCoordinator {
     pub index: VolumeIndex,
     pending_events: std::collections::VecDeque<LiveEvent>,
@@ -446,7 +448,7 @@ impl IndexCoordinator {
         }
     }
     fn publish(&mut self, event: LiveEvent) {
-        if self.pending_events.len() == fs_events::CAPACITY {
+        if self.pending_events.len() == PENDING_EVENT_CAP {
             self.pending_events.pop_front();
             self.lost_events += 1;
         }

@@ -1,4 +1,5 @@
 use super::nav::PrefsNav;
+use super::spotlight::SettingTarget as ST;
 use super::{Edit, LayoutEdit, Settings};
 use crate::commands::workspace_name;
 use egui::{Align, Layout, Ui};
@@ -42,7 +43,9 @@ impl LayoutManager {
             self.rename_idx = None;
         }
 
-        self.toolbar(ui, s, count, nav, edits);
+        nav.spot_row(ui, ST::LayoutsToolbar, |ui, nav| {
+            self.toolbar(ui, s, count, nav, edits);
+        });
         ui.add_space(Space::MD);
 
         c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
@@ -50,6 +53,7 @@ impl LayoutManager {
             ui.spacing_mut().item_spacing.y = 0.;
             for i in 0..count {
                 let row_rect = self.workspace_row(ui, state, i, count, nav, edits);
+                nav.mark_spotlight(ui, ST::LayoutsWorkspace(i), row_rect);
                 if i + 1 < count {
                     ui.painter().line_segment(
                         [row_rect.left_bottom(), row_rect.right_bottom()],
@@ -60,7 +64,9 @@ impl LayoutManager {
         });
 
         ui.add_space(Space::MD);
-        self.restore_card(ui, s, nav, edits);
+        nav.spot_row(ui, ST::LayoutsRestore, |ui, nav| {
+            self.restore_card(ui, s, nav, edits);
+        });
     }
 
     fn toolbar(

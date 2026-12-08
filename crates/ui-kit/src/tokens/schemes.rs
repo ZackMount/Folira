@@ -98,7 +98,7 @@ impl Palette {
         p.subtext = pair(0x00dc_dce4, 0x0024_242a);
         p.text = pair(0x00ff_ffff, 0x0000_0000);
         p.on_accent = pair(0x0000_0000, 0x00ff_ffff);
-        p.highlight = pair(0x00ff_ffff, 0x0000_0000);
+        p.highlight = pair(0x00ff_d43b, 0x00f5_b800);
         p.elevated_control = pair(0x0024_242a, 0x00ff_ffff);
         p.switch_knob = pair(0x00ff_ffff, 0x00ff_ffff);
         p.backdrop_top = pair(0x0000_0000, 0x00f2_f2f6);
@@ -172,7 +172,7 @@ impl Palette {
             flamingo: pair(0x00f2_cdcd, 0x00dd_7878),
             maroon: pair(0x00eb_a0ac, 0x00e6_4561),
             no_extension: pair(0x0096_aac6, 0x0059_7998),
-            highlight: pair(0x00ff_c857, 0x00df_8e1d),
+            highlight: pair(0x00ff_d24c, 0x00f5_b800),
             treemap: TreemapPalette {
                 video: pair(0x0089_b4fa, 0x001e_66f5),
                 audio: pair(0x00f2_cdcd, 0x00dd_7878),

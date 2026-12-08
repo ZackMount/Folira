@@ -7,8 +7,6 @@ use crate::{
 use egui::{Align, Context, Id, LayerId, Order, Pos2, Rect, Response, Vec2, pos2, vec2};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-const TOOLTIP_DELAY_SECS: f64 = 0.42;
-
 #[derive(Clone, PartialEq, Eq)]
 pub enum TooltipContent {
     Plain(String),
@@ -25,14 +23,23 @@ struct TooltipCandidate {
     anchor: Rect,
     pointer: Pos2,
     layer_order: Order,
+    from_keyboard: bool,
     content: TooltipContent,
 }
 
 #[derive(Clone, Default)]
 struct TooltipState {
-    candidate: Option<TooltipCandidate>,
+    pointer_candidate: Option<TooltipCandidate>,
+    focus_candidate: Option<TooltipCandidate>,
     shown: Option<TooltipCandidate>,
     suppressed: bool,
+    kb_active: bool,
+    kb_modality: bool,
+    kb_focus_pass: u64,
+    kb_focus_cur: Option<Rect>,
+    kb_focus_prev: Option<Rect>,
+    kb_suppressed_key: Option<u64>,
+    last_pointer_pos: Option<Pos2>,
 }
 
 fn state_id(ctx: &Context) -> Id {
@@ -44,6 +51,10 @@ fn hash_key(id: Id, salt: u64) -> u64 {
     id.hash(&mut h);
     salt.hash(&mut h);
     h.finish()
+}
+
+fn rects_match(a: Rect, b: Rect) -> bool {
+    (a.min - b.min).length_sq() <= 4.0 && (a.max - b.max).length_sq() <= 4.0
 }
 
 fn pointer_busy(ctx: &Context) -> bool {
@@ -61,29 +72,111 @@ fn pointer_busy(ctx: &Context) -> bool {
     })
 }
 
+fn keyboard_activation_or_escape(ctx: &Context) -> (bool, bool) {
+    ctx.input(|i| {
+        let mut activate = false;
+        let mut escape = false;
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } = ev
+            {
+                match key {
+                    egui::Key::Enter | egui::Key::Space => activate = true,
+                    egui::Key::Escape => escape = true,
+                    _ => {}
+                }
+            }
+        }
+        (activate, escape)
+    })
+}
+
+pub(crate) fn set_keyboard_focus_active(ctx: &Context, visible: bool) {
+    let sid = state_id(ctx);
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<TooltipState>(sid);
+        state.kb_active = visible;
+        state.kb_modality = visible;
+        if !visible {
+            state.kb_focus_cur = None;
+            state.kb_focus_prev = None;
+            state.kb_suppressed_key = None;
+            state.focus_candidate = None;
+        }
+    });
+}
+
+pub(crate) fn note_keyboard_focus_rect(ctx: &Context, rect: Rect) {
+    let sid = state_id(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<TooltipState>(sid);
+        state.kb_active = true;
+        state.kb_focus_pass = pass;
+        state.kb_focus_cur = Some(rect);
+    });
+}
+
 pub fn offer_tooltip(res: &Response, salt: u64, build: impl FnOnce() -> TooltipContent) {
-    if !res.hovered() || !res.enabled() {
+    if !res.enabled() {
         return;
     }
     let ctx = &res.ctx;
     // Never let background panels or chrome offer tooltips underneath an open popup/menu.
-    if (egui::Popup::is_any_open(ctx) && res.layer_id.order < Order::Foreground)
-        || pointer_busy(ctx)
-    {
+    if egui::Popup::is_any_open(ctx) && res.layer_id.order < Order::Foreground {
         return;
     }
-    let pointer = ctx.pointer_hover_pos().unwrap_or_else(|| res.rect.center());
-    let candidate = TooltipCandidate {
-        key: hash_key(res.id, salt),
-        anchor: res.rect,
-        pointer,
-        layer_order: res.layer_id.order,
-        content: build(),
-    };
     let sid = state_id(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    let hovered = res.hovered() && !pointer_busy(ctx);
+    let (kb_active, focus_target) = ctx.data(|d| {
+        d.get_temp::<TooltipState>(sid)
+            .filter(|state| state.kb_active)
+            .map_or((false, None), |state| {
+                let target = if state.kb_focus_pass == pass {
+                    state.kb_focus_cur
+                } else {
+                    state.kb_focus_prev
+                };
+                (true, target)
+            })
+    });
+    // Check `res.has_focus()` outside `ctx.data(...)` because egui's `has_focus()` acquires a
+    // write lock via `ctx.input(...)` and would deadlock under a held read lock.
+    let kb_focused =
+        kb_active && (focus_target.is_some_and(|r| rects_match(r, res.rect)) || res.has_focus());
+    if !hovered && !kb_focused {
+        return;
+    }
+    let content = build();
+    let key = hash_key(res.id, salt);
+    let pointer = ctx.pointer_hover_pos().unwrap_or_else(|| res.rect.center());
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<TooltipState>(sid);
-        state.candidate = Some(candidate);
+        if hovered {
+            state.pointer_candidate = Some(TooltipCandidate {
+                key,
+                anchor: res.rect,
+                pointer,
+                layer_order: res.layer_id.order,
+                from_keyboard: false,
+                content: content.clone(),
+            });
+        }
+        if kb_focused {
+            state.focus_candidate = Some(TooltipCandidate {
+                key,
+                anchor: res.rect,
+                pointer: res.rect.center(),
+                layer_order: res.layer_id.order,
+                from_keyboard: true,
+                content,
+            });
+        }
     });
 }
 
@@ -92,7 +185,8 @@ pub fn suppress_tooltips(ctx: &Context) {
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<TooltipState>(sid);
         state.suppressed = true;
-        state.candidate = None;
+        state.pointer_candidate = None;
+        state.focus_candidate = None;
     });
 }
 
@@ -136,7 +230,8 @@ fn measure_card(ctx: &Context, content: &TooltipContent, max_w: f32) -> (Vec2, f
             } else {
                 max_left + 18. + max_right
             };
-            let w = row_w.clamp(260., inner_w.min(400.));
+            let max_card_w = inner_w.min(400.);
+            let w = row_w.clamp(260_f32.min(max_card_w), max_card_w);
             let title_m = text::measure_wrap(ctx, title, TextRole::Body, true, w);
             let mut h = title_m.height_pt.ceil();
             if let Some(sub) = subtitle {
@@ -154,7 +249,8 @@ fn measure_card(ctx: &Context, content: &TooltipContent, max_w: f32) -> (Vec2, f
 
 fn place_tooltip(screen: Rect, cand: &TooltipCandidate, size: Vec2) -> Pos2 {
     let margin = 8.;
-    let use_pointer = cand.anchor.width() > 260. || cand.anchor.height() > 64.;
+    let use_pointer =
+        !cand.from_keyboard && (cand.anchor.width() > 260. || cand.anchor.height() > 64.);
     let mut x = if use_pointer {
         cand.pointer.x + 14.
     } else {
@@ -330,8 +426,88 @@ fn paint_tooltip_card_rows(
     }
 }
 
+fn resolve_candidate(
+    ctx: &Context,
+    state: &mut TooltipState,
+    pass: u64,
+    popup_open: bool,
+) -> (Option<TooltipCandidate>, bool) {
+    if let Some(pos) = ctx.pointer_hover_pos() {
+        let moved = state
+            .last_pointer_pos
+            .is_some_and(|prev| (pos - prev).length_sq() > 1.0)
+            || ctx.input(|i| i.pointer.delta().length_sq() > 1.0);
+        if moved {
+            state.kb_modality = false;
+        }
+        state.last_pointer_pos = Some(pos);
+    }
+
+    let cur_focus = (state.kb_active && state.kb_focus_pass == pass)
+        .then_some(state.kb_focus_cur)
+        .flatten();
+    let focus_moved = match (cur_focus, state.kb_focus_prev) {
+        (Some(a), Some(b)) => !rects_match(a, b),
+        (None, None) => false,
+        _ => true,
+    };
+    if focus_moved {
+        state.kb_modality = cur_focus.is_some();
+        state.kb_suppressed_key = None;
+        // When `c::tooltip` ran before `paint_focus_ring_if` on the frame focus arrived, discard
+        // any stale previous-rect candidate and request one immediate follow-up frame so the
+        // newly focused control starts its dwell timer cleanly without flashing the old target.
+        let matched_new = cur_focus.is_some_and(|r| {
+            state
+                .focus_candidate
+                .as_ref()
+                .is_some_and(|c| rects_match(r, c.anchor))
+        });
+        if !matched_new {
+            state.focus_candidate = None;
+            if cur_focus.is_some() {
+                ctx.request_repaint();
+            }
+        }
+    }
+    state.kb_focus_prev = cur_focus;
+    state.kb_focus_cur = None;
+
+    let (kb_activate, kb_escape) = keyboard_activation_or_escape(ctx);
+    if popup_open {
+        let bg = |c: &TooltipCandidate| c.layer_order < Order::Foreground;
+        if state.pointer_candidate.as_ref().is_some_and(bg) {
+            state.pointer_candidate = None;
+        }
+        if state.focus_candidate.as_ref().is_some_and(bg) {
+            state.focus_candidate = None;
+        }
+    }
+
+    if (kb_activate || kb_escape)
+        && let Some(cand) = &state.focus_candidate
+    {
+        state.kb_suppressed_key = Some(cand.key);
+    }
+    if state
+        .focus_candidate
+        .as_ref()
+        .is_some_and(|c| state.kb_suppressed_key == Some(c.key))
+    {
+        state.focus_candidate = None;
+    }
+
+    let chosen = if state.kb_active && state.kb_modality {
+        state.focus_candidate.clone()
+    } else {
+        state.pointer_candidate.clone()
+    };
+    (chosen, kb_escape)
+}
+
 pub fn show_tooltip(ctx: &Context) {
     let sid = state_id(ctx);
+    let pass = ctx.cumulative_pass_nr();
     let mut state = ctx
         .data(|d| d.get_temp::<TooltipState>(sid))
         .unwrap_or_default();
@@ -339,39 +515,38 @@ pub fn show_tooltip(ctx: &Context) {
     let secondary_active = ctx.input(|i| {
         i.pointer.secondary_down() || i.pointer.secondary_pressed() || i.pointer.secondary_clicked()
     });
-    if popup_open
-        && state
-            .candidate
-            .as_ref()
-            .is_some_and(|c| c.layer_order < Order::Foreground)
-    {
-        state.candidate = None;
-    }
+    let (chosen, kb_escape) = resolve_candidate(ctx, &mut state, pass, popup_open);
+
     let dwell_id = sid.with("dwell");
     let presence_id = sid.with("presence");
     let layer_id = LayerId::new(Z::Tooltip.order(), sid.with("area"));
-    // Dismiss background tooltips immediately on right-click or open popup so they never
+    // Dismiss background tooltips immediately on right-click, Escape, or open popup so they never
     // linger or cover context menus on Order::Tooltip.
     let hard_dismiss = secondary_active
+        || kb_escape
         || (popup_open
             && state
                 .shown
                 .as_ref()
                 .is_some_and(|s| s.layer_order < Order::Foreground));
+    let delay_secs = f64::from(tokens::look(ctx).motion.overlays.tooltip_delay);
     if hard_dismiss {
         state.shown = None;
         Presence::forget(ctx, presence_id);
-        let _ = Presence::dwell(ctx, dwell_id, None, TOOLTIP_DELAY_SECS);
+        let _ = Presence::dwell(ctx, dwell_id, None, delay_secs);
     }
-    let active_key = if state.suppressed || hard_dismiss || pointer_busy(ctx) {
+    let active_key = if state.suppressed
+        || hard_dismiss
+        || (chosen.as_ref().is_some_and(|c| !c.from_keyboard) && pointer_busy(ctx))
+    {
         None
     } else {
-        state.candidate.as_ref().map(|c| c.key)
+        chosen.as_ref().map(|c| c.key)
     };
-    let ready_key = Presence::dwell(ctx, dwell_id, active_key, TOOLTIP_DELAY_SECS);
+    let ready_key = Presence::dwell(ctx, dwell_id, active_key, delay_secs);
     let visible = ready_key.is_some();
     if visible {
-        state.shown.clone_from(&state.candidate);
+        state.shown = chosen;
     }
     let frame = Presence::tooltip(ctx, presence_id, visible && state.shown.is_some());
     if !frame.alive {
@@ -386,8 +561,8 @@ pub fn show_tooltip(ctx: &Context) {
         let p = palette(ctx);
         // Paint directly to Order::Tooltip without registering an Area/WidgetRect so a
         // floating tooltip can never steal hit-testing or close menus beneath it.
-        let mut painter = ctx.layer_painter(layer_id);
-        painter.set_opacity(frame.opacity);
+        let start = ctx.graphics_mut(|g| g.entry(layer_id).next_idx());
+        let painter = ctx.layer_painter(layer_id);
         tokens::shadow(&painter, rect);
         painter.rect(
             rect,
@@ -398,9 +573,19 @@ pub fn show_tooltip(ctx: &Context) {
         );
         let body_painter = painter.with_clip_rect(rect.shrink(1.));
         paint_tooltip_body(ctx, &body_painter, rect, inner_w, &shown.content);
-        ctx.set_transform_layer(layer_id, transform(rect.center(), frame.scale, Vec2::ZERO));
+        let end = ctx.graphics_mut(|g| g.entry(layer_id).next_idx());
+        let xform = transform(rect.center(), frame.scale, Vec2::ZERO);
+        super::blur_layer_range(
+            ctx,
+            layer_id,
+            start,
+            end,
+            super::BlurSpec::new(screen, frame.blur_radius, frame.opacity).with_transform(xform),
+        );
+        ctx.set_transform_layer(layer_id, egui::emath::TSTransform::IDENTITY);
     }
-    state.candidate = None;
+    state.pointer_candidate = None;
+    state.focus_candidate = None;
     state.suppressed = false;
     ctx.data_mut(|d| d.insert_temp(sid, state));
 }
@@ -644,5 +829,129 @@ mod tests {
             inner_w >= 260. && size.x <= 420.5,
             "card width out of range at 18pt: size={size:?} inner_w={inner_w}"
         );
+    }
+
+    fn kb_tooltip_step(
+        ctx: &Context,
+        time: f64,
+        focused: Option<u8>,
+        events: Vec<Event>,
+    ) -> (Vec<String>, Option<Rect>, Rect, Rect) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 400.));
+        let mut rect_a = Rect::NOTHING;
+        let mut rect_b = Rect::NOTHING;
+        text::begin_capture(ctx);
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(screen),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let a = crate::components::tooltip(
+                            crate::components::pill(ui, "Hide folders", false),
+                            "Hide all folders",
+                        );
+                        crate::components::paint_focus_ring_if(
+                            ui,
+                            a.rect,
+                            a.rect.height() * 0.5,
+                            focused == Some(0),
+                        );
+                        rect_a = a.rect;
+
+                        let b = crate::components::tooltip(
+                            crate::components::pill(ui, "Folders", false),
+                            "Show folders only",
+                        );
+                        crate::components::paint_focus_ring_if(
+                            ui,
+                            b.rect,
+                            b.rect.height() * 0.5,
+                            focused == Some(1),
+                        );
+                        rect_b = b.rect;
+                    });
+                });
+                show_tooltip(ctx);
+            },
+        );
+        let tip_rect = out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Rect(r) if r.rect.top() >= rect_a.bottom() && r.stroke.width > 0. => {
+                Some(r.rect)
+            }
+            _ => None,
+        });
+        (text::take_captured(ctx), tip_rect, rect_a, rect_b)
+    }
+
+    #[test]
+    fn keyboard_focus_dwells_anchors_to_widget_and_dismisses_on_move_or_activate() {
+        let ctx = Context::default();
+        apply(&ctx, Look::default(), Palette::new(true, Accent::Aurora));
+        let key_press = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Initial pointer parked far away; then keyboard navigation focuses "Folders" (slot 1).
+        let _ = kb_tooltip_step(&ctx, 0.0, None, vec![Event::PointerMoved(pos2(540., 360.))]);
+        crate::components::set_keyboard_focus_visible(&ctx, true);
+        let (t1, _, _, _) = kb_tooltip_step(&ctx, 0.02, Some(1), vec![]);
+        assert!(!t1.iter().any(|s| s.contains("Show folders only")));
+        let (t2, _, _, _) = kb_tooltip_step(&ctx, 0.04, Some(1), vec![]);
+        assert!(!t2.iter().any(|s| s.contains("Show folders only")));
+        let (t3, tip_b, _, rect_b) = kb_tooltip_step(&ctx, 0.55, Some(1), vec![]);
+        assert!(
+            t3.iter().any(|s| s.contains("Show folders only")),
+            "expected keyboard focus tooltip after dwell: {t3:?}"
+        );
+        let tip_b = tip_b.expect("tooltip frame rect");
+        assert!(
+            (tip_b.left() - rect_b.left()).abs() < 4.0
+                && tip_b.top() >= rect_b.bottom()
+                && tip_b.top() <= rect_b.bottom() + 20.0,
+            "keyboard tooltip must anchor to focused widget rect_b={rect_b:?}, got {tip_b:?}"
+        );
+
+        // Activating with Space suppresses the tooltip on that control even if dwell elapses again.
+        let _ = kb_tooltip_step(&ctx, 0.60, Some(1), vec![key_press(egui::Key::Space)]);
+        let (after_space, _, _, _) = kb_tooltip_step(&ctx, 1.40, Some(1), vec![]);
+        assert!(!after_space.iter().any(|s| s.contains("Show folders only")));
+
+        // Moving keyboard focus to sibling slot 0 resets suppression and shows slot 0's tooltip.
+        let _ = kb_tooltip_step(&ctx, 1.45, Some(0), vec![]);
+        let _ = kb_tooltip_step(&ctx, 1.47, Some(0), vec![]);
+        let (moved, tip_a, rect_a, rect_b) = kb_tooltip_step(&ctx, 2.05, Some(0), vec![]);
+        assert!(moved.iter().any(|s| s.contains("Hide all folders")));
+        assert!((tip_a.expect("sibling tooltip rect").left() - rect_a.left()).abs() < 4.0);
+
+        // Escape dismisses immediately and suppresses re-opening on the same focused control.
+        let (on_esc, _, _, _) =
+            kb_tooltip_step(&ctx, 2.10, Some(0), vec![key_press(egui::Key::Escape)]);
+        assert!(!on_esc.iter().any(|s| s.contains("Hide all folders")));
+        let (after_esc, _, _, _) = kb_tooltip_step(&ctx, 2.80, Some(0), vec![]);
+        assert!(!after_esc.iter().any(|s| s.contains("Hide all folders")));
+
+        // Moving the mouse over slot 1 switches smoothly back to pointer hover tooltips.
+        let _ = kb_tooltip_step(
+            &ctx,
+            2.85,
+            Some(0),
+            vec![Event::PointerMoved(rect_b.center())],
+        );
+        let (hovered, _, _, _) = kb_tooltip_step(
+            &ctx,
+            3.40,
+            Some(0),
+            vec![Event::PointerMoved(rect_b.center())],
+        );
+        assert!(hovered.iter().any(|s| s.contains("Show folders only")));
     }
 }

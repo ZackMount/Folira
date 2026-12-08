@@ -12,6 +12,7 @@ mod callout;
 mod chrome;
 mod color_picker;
 mod controls;
+mod file_icons;
 mod forms;
 mod icons;
 mod inputs;
@@ -28,7 +29,7 @@ pub use breadcrumbs::{
 };
 pub use buttons::{
     ButtonSpec, MenuItemSpec, Size, Variant, button, confirm_buttons, ghost, icon_button,
-    icon_button_danger, icon_button_enabled, menu_divider, menu_item, secondary,
+    icon_button_danger, icon_button_enabled, menu_divider, menu_item, secondary, select_button,
 };
 pub use callout::status_callout;
 pub use chrome::{
@@ -39,9 +40,10 @@ pub use color_picker::{
     palette_strip,
 };
 pub use controls::{
-    CheckState, accent_pill, checkbox, checkbox_tristate, mono_pill, pill, segmented, switch,
-    workspace_pill, workspace_pill_height,
+    CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, mono_pill, pill, segmented,
+    switch, workspace_pill, workspace_pill_height,
 };
+pub use file_icons::{paint_entry_hero_icon, paint_entry_icon, paint_vector_entry_icon};
 pub use forms::*;
 pub use icons::{
     Icon, file_icon_texture, icon, icon_fitted_ink, icon_fitted_width, icon_on_baseline,
@@ -57,8 +59,8 @@ pub use layout::*;
 pub use markdown::{MarkdownBlock, MarkdownSpan, markdown_blocks, parse_markdown};
 pub use notice::{NoticeCardSpec, NoticeOutcome, drag_app_card, notice_card};
 pub use reveal::{
-    PageAxis, animated_flow_height, animated_height, animated_height_measured,
-    animated_page_switch, animated_reveal, clear_flow_height,
+    PageAxis, animated_content_fade, animated_flow_height, animated_height,
+    animated_height_measured, animated_page_switch, animated_reveal, clear_flow_height,
 };
 pub use table::*;
 
@@ -109,30 +111,31 @@ pub fn surface<T>(
     frame.fill(bg).stroke((1., edge)).show(ui, body)
 }
 
-/// Attach a delayed, 80%->100% spring-animated native CoreText tooltip to any widget response.
-pub fn tooltip(res: Response, text_str: impl Into<String>) -> Response {
-    if res.hovered() && res.enabled() {
-        layers::offer_tooltip(&res, 0, || TooltipContent::Plain(text_str.into()));
+/// Attach a delayed, 80%->100% spring-animated native CoreText tooltip to any widget response
+/// (triggered on either pointer hover or visible keyboard focus after the configured dwell delay).
+pub fn tooltip(res: Response, text_str: impl AsRef<str>) -> Response {
+    let text_str = text_str.as_ref();
+    if !text_str.is_empty() {
+        layers::offer_tooltip(&res, 0, || TooltipContent::Plain(text_str.to_owned()));
     }
     res
 }
 
-/// Attach a delayed, spring-animated structured tooltip card (e.g. Treemap hover details).
+/// Attach a delayed, spring-animated structured tooltip card (e.g. Treemap hover details or
+/// Search syntax help) for both pointer hover and keyboard focus.
 pub fn tooltip_card(
     res: Response,
     salt: u64,
     build: impl FnOnce() -> (String, Option<String>, Vec<(String, String)>),
 ) -> Response {
-    if res.hovered() && res.enabled() {
-        layers::offer_tooltip(&res, salt, || {
-            let (title, subtitle, rows) = build();
-            TooltipContent::Card {
-                title,
-                subtitle,
-                rows,
-            }
-        });
-    }
+    layers::offer_tooltip(&res, salt, || {
+        let (title, subtitle, rows) = build();
+        TooltipContent::Card {
+            title,
+            subtitle,
+            rows,
+        }
+    });
     res
 }
 
@@ -148,6 +151,73 @@ pub fn badge(ui: &mut Ui, text_str: impl AsRef<str>, tone: Tone) -> Response {
     let h = (m.height_pt.ceil() + 6.).max(20.);
     let (r, res) = ui.allocate_exact_size(vec2(w.min(ui.available_width()), h), Sense::hover());
     badge_at(ui, r, label, tone);
+    res
+}
+
+pub fn badge_button(
+    ui: &mut Ui,
+    text_str: impl AsRef<str>,
+    trailing: Option<Icon>,
+    tone: Tone,
+) -> Response {
+    let label = text_str.as_ref();
+    let metrics = text::measure_line(ui.ctx(), label, TextRole::MonoSmall, false);
+    let icon_extra = if trailing.is_some() { 18. } else { 0. };
+    let width = metrics.width_pt.ceil() + 14. + icon_extra;
+    let height = (metrics.height_pt.ceil() + 6.).max(20.);
+    let (rect, res) = ui.allocate_exact_size(
+        vec2(width.min(ui.available_width()), height),
+        Sense::click(),
+    );
+    let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let pal = palette(ui.ctx());
+    let style = pal.tone(tone);
+    let hover = ScalarTrack::hover(ui.ctx(), res.id.with("badge-btn-hover"), res.hovered());
+    let bg = if res.is_pointer_button_down_on() {
+        mix(style.bg, style.fg, 0.14)
+    } else {
+        mix(style.bg, style.fg, 0.08 * hover)
+    };
+    let border = mix(style.border, style.fg, 0.22 * hover);
+    let paint = ui.painter();
+    paint.rect(
+        rect,
+        rect.height() / 2.,
+        bg,
+        (1., border),
+        StrokeKind::Inside,
+    );
+    let text_rect = if trailing.is_some() {
+        Rect::from_min_max(
+            pos2(rect.left() + 7., rect.top()),
+            pos2((rect.right() - 22.).max(rect.left() + 8.), rect.bottom()),
+        )
+    } else {
+        rect
+    };
+    ink(
+        paint,
+        text_rect,
+        if trailing.is_some() {
+            Align::Min
+        } else {
+            Align::Center
+        },
+        label,
+        TextRole::MonoSmall,
+        false,
+        style.fg,
+    );
+    if let Some(ic) = trailing {
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.right() - 12., rect.center().y), Vec2::splat(12.));
+        icon(
+            paint,
+            icon_rect,
+            ic,
+            style.fg.gamma_multiply(0.75 + 0.25 * hover),
+        );
+    }
     res
 }
 

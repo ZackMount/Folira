@@ -1,5 +1,5 @@
 use super::atlas::{Entry, Key, WrapMode, with_atlas};
-use super::{CAPTURE_ID, resolve_role};
+use super::{CAPTURE_ID, is_layout_animating, resolve_role};
 use crate::{
     macos::text::{self as native, AlignX, FontStyle},
     tokens::{TextRole, look},
@@ -323,20 +323,21 @@ pub fn paint_wrapped_strikethrough(
     );
 }
 
-fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
-    let size_tenths = (req.size.clamp(4.0, 200.0) * 10.0).round() as u16;
-    let color_rgb = native::may_contain_color_emoji(req.text).then(|| {
-        let [r, g, b, _] = req.color.to_srgba_unmultiplied();
-        [r, g, b]
-    });
-    // Canonicalize widths that do not actually clip or wrap the text so animating container
-    // widths (e.g. tile maximize/restore) reuse one cached glyph run instead of thrashing the atlas.
-    let mode = match req.mode {
+/// Canonicalize widths that do not actually clip or wrap the text so animating container widths
+/// reuse one cached glyph run instead of thrashing the atlas.
+fn canonical_wrap_mode(ctx: &egui::Context, req: &DrawReq<'_>) -> WrapMode {
+    match req.mode {
         WrapMode::Truncate(w) => {
             let limit = f32::from_bits(w);
             let natural = native::measure_line(req.text, req.style, req.size, req.system).width_pt;
             if natural <= limit {
                 WrapMode::Line
+            } else if is_layout_animating(ctx) {
+                // During active tile width springs, quantize truncation to 32 pt steps (while the
+                // quad remains strictly clipped to `req.rect`) so 120 Hz layout motion never
+                // rasterizes 30 distinct CoreText bitmaps per visible row.
+                let bucket = ((limit / 32.0).floor() * 32.0).max(8.0);
+                WrapMode::Truncate(bucket.to_bits())
             } else {
                 WrapMode::Truncate(w)
             }
@@ -351,7 +352,16 @@ fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
             }
         }
         other => other,
-    };
+    }
+}
+
+fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
+    let size_tenths = (req.size.clamp(4.0, 200.0) * 10.0).round() as u16;
+    let color_rgb = native::may_contain_color_emoji(req.text).then(|| {
+        let [r, g, b, _] = req.color.to_srgba_unmultiplied();
+        [r, g, b]
+    });
+    let mode = canonical_wrap_mode(paint.ctx(), &req);
     let key = Key {
         text: req.text.to_owned(),
         style: req.style,

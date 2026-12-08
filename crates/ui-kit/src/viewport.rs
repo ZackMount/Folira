@@ -6,7 +6,13 @@ use crate::{
     tokens::{self as theme, look, palette},
 };
 use egui::{Align, Context, Id, Layout, Sense, Ui, Vec2, ViewportId};
-use std::hash::Hash;
+use std::{
+    hash::Hash,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[derive(Clone, Copy)]
 pub struct AuxiliarySpec<'a> {
@@ -24,7 +30,7 @@ pub struct AuxiliarySpec<'a> {
     pub capture_keys: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AuxGeometry {
     /// Frozen size passed to `ViewportBuilder` while open so live resizing never fights `patch()`.
     builder_size: [f32; 2],
@@ -41,6 +47,10 @@ struct AuxGeometry {
     /// Whether an adaptive height override is currently active.
     auto_height_active: bool,
     was_open: bool,
+    presented_window: Option<isize>,
+    /// Set while a GPU fade + scale dismiss animation is in flight so the viewport stays painted
+    /// until `orderOut` completes (zero black flash).
+    closing: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +80,7 @@ fn track_viewport_geometry(ctx: &Context, size: &mut [f32; 2], pos: &mut Option<
     });
 }
 
-fn build_aux_viewport(spec: AuxiliarySpec<'_>, geo: AuxGeometry) -> egui::ViewportBuilder {
+fn build_aux_viewport(spec: AuxiliarySpec<'_>, geo: &AuxGeometry) -> egui::ViewportBuilder {
     let mut builder = macos::window()
         .with_title(spec.window_title)
         .with_inner_size(geo.builder_size)
@@ -203,9 +213,8 @@ fn step_adaptive_height(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeo
     }
 }
 
-fn prepare_aux_geometry(ctx: &Context, geo_key: Id, spec: AuxiliarySpec<'_>) -> AuxGeometry {
-    let mut geo = ctx
-        .data(|d| d.get_temp::<Option<AuxGeometry>>(geo_key).flatten())
+fn load_aux_geometry(ctx: &Context, geo_key: Id, spec: AuxiliarySpec<'_>) -> AuxGeometry {
+    ctx.data(|d| d.get_temp::<Option<AuxGeometry>>(geo_key).flatten())
         .unwrap_or(AuxGeometry {
             builder_size: spec.default_size,
             builder_pos: None,
@@ -215,7 +224,12 @@ fn prepare_aux_geometry(ctx: &Context, geo_key: Id, spec: AuxiliarySpec<'_>) -> 
             last_applied_height: None,
             auto_height_active: false,
             was_open: false,
-        });
+            presented_window: None,
+            closing: None,
+        })
+}
+
+fn prepare_aux_geometry(geo: &mut AuxGeometry, spec: AuxiliarySpec<'_>) {
     if !geo.was_open {
         geo.builder_size = if spec.resizable {
             geo.last_size
@@ -227,6 +241,8 @@ fn prepare_aux_geometry(ctx: &Context, geo_key: Id, spec: AuxiliarySpec<'_>) -> 
         geo.last_applied_height = None;
         geo.auto_height_active = false;
         geo.was_open = true;
+        geo.presented_window = None;
+        geo.closing = None;
     } else if !spec.resizable
         && spec.target_height.is_none()
         && size_changed(geo.builder_size, spec.default_size)
@@ -234,12 +250,143 @@ fn prepare_aux_geometry(ctx: &Context, geo_key: Id, spec: AuxiliarySpec<'_>) -> 
         // Non-resizable static sheets resize directly when no adaptive height spring is active.
         geo.builder_size = spec.default_size;
     }
-    geo
+}
+
+fn finish_aux_close(ctx: &Context, id_salt: &str, geo: &mut AuxGeometry) {
+    reset_adaptive_height(ctx, id_salt, geo);
+    geo.was_open = false;
+    geo.presented_window = None;
+    geo.closing = None;
+}
+
+fn begin_aux_dismiss(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeometry) -> bool {
+    if let Some(done) = &geo.closing {
+        if done.load(Ordering::Acquire) {
+            finish_aux_close(ctx, spec.id_salt, geo);
+            return true;
+        }
+        return false;
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let done_cb = done.clone();
+    let root_ctx = ctx.clone();
+    macos::dismiss_named_animated(spec.window_title, move || {
+        done_cb.store(true, Ordering::Release);
+        root_ctx.request_repaint_of(ViewportId::ROOT);
+    });
+    if done.load(Ordering::Acquire) {
+        finish_aux_close(ctx, spec.id_salt, geo);
+        return true;
+    }
+    geo.closing = Some(done);
+    false
+}
+
+/// Returns `true` while an auxiliary window is still playing its GPU close transition so callers
+/// keep driving [`auxiliary_window`] until `orderOut` finishes.
+#[must_use]
+pub fn is_auxiliary_closing(ctx: &Context, id_salt: &str) -> bool {
+    let geo_key = Id::new(("aux-window-geo", id_salt));
+    ctx.data(|d| {
+        d.get_temp::<Option<AuxGeometry>>(geo_key)
+            .flatten()
+            .is_some_and(|g| g.closing.is_some() || g.was_open)
+    })
+}
+
+struct AuxFrameOutcome {
+    close_requested: bool,
+}
+
+fn render_aux_viewport(
+    ctx: &Context,
+    spec: AuxiliarySpec<'_>,
+    geo: &mut AuxGeometry,
+    is_closing: bool,
+    body: &mut impl FnMut(&mut Ui, &mut bool),
+) -> AuxFrameOutcome {
+    let mut close_requested = !is_closing
+        && (ctx.input(|i| i.viewport().close_requested())
+            || (!spec.capture_keys
+                && !egui::Popup::is_any_open(ctx)
+                && !crate::components::is_text_input_focused(ctx)
+                && ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+                })));
+    if !is_closing {
+        track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
+        step_adaptive_height(ctx, spec, geo);
+    }
+    let l = look(ctx);
+    let bar_h = l.bar_height();
+    let inset = macos::align_named(
+        spec.window_title,
+        l.margin + bar_h / 2.,
+        l.margin + theme::PAD,
+    )
+    .unwrap_or(76.);
+    if spec.floating {
+        macos::set_floating_named(spec.window_title);
+    }
+    if !is_closing && !close_requested {
+        geo.presented_window =
+            macos::present_named_animated(spec.window_title, geo.presented_window);
+    }
+    // Always paint full backdrop + UI even on the closing frame so eframe's black
+    // immediate-viewport clear color never flashes through during GPU fade-out.
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ctx, |ui| {
+            layers::backdrop(ui);
+            let bounds = ui.max_rect().shrink(l.margin);
+            if !bounds.is_positive() {
+                return;
+            }
+            let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + bar_h);
+            let content =
+                egui::Rect::from_min_max(egui::pos2(rest.left(), rest.top() + l.gap), rest.max);
+            paint_window_bar(
+                ui,
+                top,
+                WindowBarSpec {
+                    inset,
+                    margin: l.margin,
+                    glyph: spec.icon,
+                    title: spec.title,
+                    dock_label: None,
+                    resizable: spec.resizable,
+                },
+            );
+            if content.is_positive() {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("aux-body", spec.id_salt))
+                        .max_rect(content)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                child.set_clip_rect(content);
+                if is_closing || close_requested {
+                    let op = child.opacity();
+                    child.disable();
+                    child.set_opacity(op);
+                }
+                let mut keep_open = true;
+                body(&mut child, &mut keep_open);
+                if !keep_open {
+                    close_requested = true;
+                }
+            }
+        });
+    if !is_closing && !close_requested {
+        layers::show_tooltip(ctx);
+    }
+    AuxFrameOutcome { close_requested }
 }
 
 /// Host an auxiliary native macOS window (such as Preferences) using real `AppKit`
-/// traffic-light buttons, native resizing, and the same Hyprland floating chrome
-/// as the main workspace window.
+/// traffic-light buttons, native resizing, zero-flash GPU open/close transitions, and the same
+/// Hyprland floating chrome as the main workspace window.
 pub fn auxiliary_window(
     ctx: &Context,
     spec: AuxiliarySpec<'_>,
@@ -247,94 +394,40 @@ pub fn auxiliary_window(
     mut body: impl FnMut(&mut Ui, &mut bool),
 ) {
     let geo_key = Id::new(("aux-window-geo", spec.id_salt));
-    if !*open {
-        ctx.data_mut(|d| {
-            if let Some(geo) = d.get_temp_mut_or_default::<Option<AuxGeometry>>(geo_key) {
-                reset_adaptive_height(ctx, spec.id_salt, geo);
-                geo.was_open = false;
-            }
-        });
-        return;
+    let mut geo = load_aux_geometry(ctx, geo_key, spec);
+
+    if *open && geo.closing.is_some() {
+        // Reopened while a close transition was still in flight: reverse smoothly back in.
+        geo.closing = None;
+        geo.presented_window = None;
     }
-    let mut geo = prepare_aux_geometry(ctx, geo_key, spec);
-    let builder = build_aux_viewport(spec, geo);
-    let mut closed = false;
+    if *open {
+        prepare_aux_geometry(&mut geo, spec);
+    } else {
+        if !geo.was_open && geo.closing.is_none() {
+            return;
+        }
+        if begin_aux_dismiss(ctx, spec, &mut geo) {
+            ctx.data_mut(|d| d.insert_temp(geo_key, Some(geo)));
+            return;
+        }
+    }
+
+    let is_closing = geo.closing.is_some();
+    let builder = build_aux_viewport(spec, &geo);
+    let mut outcome = AuxFrameOutcome {
+        close_requested: false,
+    };
     ctx.show_viewport_immediate(
         ViewportId::from_hash_of(("aux-window", spec.id_salt)),
         builder,
         |ctx, _| {
-            if ctx.input(|i| i.viewport().close_requested())
-                || (!spec.capture_keys
-                    && !egui::Popup::is_any_open(ctx)
-                    && !crate::components::is_text_input_focused(ctx)
-                    && ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                            || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
-                    }))
-            {
-                closed = true;
-                return;
-            }
-            track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
-            step_adaptive_height(ctx, spec, &mut geo);
-            let l = look(ctx);
-            let bar_h = l.bar_height();
-            let inset = macos::align_named(
-                spec.window_title,
-                l.margin + bar_h / 2.,
-                l.margin + theme::PAD,
-            )
-            .unwrap_or(76.);
-            if spec.floating {
-                macos::set_floating_named(spec.window_title);
-            }
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
-                    layers::backdrop(ui);
-                    let bounds = ui.max_rect().shrink(l.margin);
-                    if !bounds.is_positive() {
-                        return;
-                    }
-                    let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + bar_h);
-                    let content = egui::Rect::from_min_max(
-                        egui::pos2(rest.left(), rest.top() + l.gap),
-                        rest.max,
-                    );
-                    paint_window_bar(
-                        ui,
-                        top,
-                        WindowBarSpec {
-                            inset,
-                            margin: l.margin,
-                            glyph: spec.icon,
-                            title: spec.title,
-                            dock_label: None,
-                            resizable: spec.resizable,
-                        },
-                    );
-                    if content.is_positive() {
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt(("aux-body", spec.id_salt))
-                                .max_rect(content)
-                                .layout(Layout::top_down(Align::Min)),
-                        );
-                        child.set_clip_rect(content);
-                        let mut keep_open = true;
-                        body(&mut child, &mut keep_open);
-                        if !keep_open {
-                            closed = true;
-                        }
-                    }
-                });
-            layers::show_tooltip(ctx);
+            outcome = render_aux_viewport(ctx, spec, &mut geo, is_closing, &mut body);
         },
     );
-    if closed {
-        reset_adaptive_height(ctx, spec.id_salt, &mut geo);
-        geo.was_open = false;
+    if outcome.close_requested {
         *open = false;
+        let _ = begin_aux_dismiss(ctx, spec, &mut geo);
     }
     ctx.data_mut(|d| d.insert_temp(geo_key, Some(geo)));
 }
@@ -420,7 +513,7 @@ fn paint_detached_card<P: Copy + Hash>(
             .max_rect(inner)
             .layout(Layout::top_down(Align::Min)),
     );
-    sub.set_clip_rect(inner);
+    sub.set_clip_rect(card.shrink(1.).intersect(ui.clip_rect()));
     body(panel, &mut sub);
 }
 
@@ -456,9 +549,10 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                     if ctx.input(|i| i.viewport().close_requested()) {
                         actions.push(Intent::Dock(panel));
                         docked = true;
-                        return;
                     }
-                    track_viewport_geometry(ctx, &mut w.size, &mut w.position);
+                    if !docked {
+                        track_viewport_geometry(ctx, &mut w.size, &mut w.position);
+                    }
                     let l = look(ctx);
                     let bar_h = l.bar_height();
                     let inset =

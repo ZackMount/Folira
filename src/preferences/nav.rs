@@ -1,4 +1,7 @@
-use super::Page;
+use super::{
+    Page,
+    spotlight::{SettingTarget, Spotlight},
+};
 use crate::app::navigation::pick_control_neighbor;
 use egui::{Context, Event, Id, Key, Modifiers, Rect, Response, Ui};
 use ui_kit::{components as c, tiles::NavDir};
@@ -27,6 +30,7 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct PrefsNav {
     pub zone: PrefsZone,
+    pub spotlight: Spotlight,
     prev_slots: Vec<Slot>,
     cur_slots: Vec<Slot>,
     activate: bool,
@@ -36,6 +40,24 @@ pub(super) struct PrefsNav {
 }
 
 impl PrefsNav {
+    /// Wrap a setting row/section and paint the Preferences Spotlight highlight if targeted.
+    pub(super) fn spot_row<R>(
+        &mut self,
+        ui: &mut Ui,
+        target: SettingTarget,
+        body: impl FnOnce(&mut Ui, &mut Self) -> R,
+    ) -> R {
+        let mut out = None;
+        let resp = ui.scope(|ui| {
+            out = Some(body(ui, self));
+        });
+        self.spotlight.mark(ui, target, resp.response.rect);
+        out.expect("spot_row body executed")
+    }
+
+    pub(super) fn mark_spotlight(&self, ui: &Ui, target: SettingTarget, rect: Rect) {
+        self.spotlight.mark(ui, target, rect);
+    }
     pub(super) fn on_page_changed(&mut self, page: Page) {
         if self.last_page != Some(page) {
             self.last_page = Some(page);
@@ -48,6 +70,14 @@ impl PrefsNav {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn focused_rect(&self) -> Option<Rect> {
+        let PrefsZone::Content(idx) = self.zone else {
+            return None;
+        };
+        self.prev_slots.get(idx).map(|slot| slot.rect)
+    }
+
     pub(super) fn is_sidebar_focused(&self) -> bool {
         self.zone == PrefsZone::Sidebar
     }
@@ -55,6 +85,11 @@ impl PrefsNav {
     #[cfg(test)]
     pub(super) fn slot_rects(&self) -> Vec<Rect> {
         self.cur_slots.iter().map(|slot| slot.rect).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_slot_rects(&self) -> Vec<Rect> {
+        self.prev_slots.iter().map(|slot| slot.rect).collect()
     }
 
     /// Process Preferences window keyboard events before rendering sidebar and content.
@@ -71,6 +106,7 @@ impl PrefsNav {
         self.activate = false;
         self.adjust = 0;
         self.scroll_to_focused = false;
+        self.spotlight.begin_frame(ctx);
 
         let clicked_any = ctx.input(|i| {
             i.events
@@ -133,6 +169,7 @@ impl PrefsNav {
     }
 
     pub(super) fn end_frame(&mut self) {
+        self.spotlight.end_frame();
         self.prev_slots = std::mem::take(&mut self.cur_slots);
         if let PrefsZone::Content(idx) = self.zone {
             if self.prev_slots.is_empty() {

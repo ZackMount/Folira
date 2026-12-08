@@ -15,6 +15,14 @@ const fn default_true() -> bool {
     true
 }
 
+pub const EVENT_LOG_MIN_MB: u32 = 16;
+pub const EVENT_LOG_MAX_MB: u32 = 4096;
+pub const EVENT_LOG_DEFAULT_MB: u32 = 256;
+
+const fn default_event_log_max_mb() -> u32 {
+    EVENT_LOG_DEFAULT_MB
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchEnterMode {
     #[default]
@@ -118,14 +126,37 @@ impl Default for DockSettings {
 
 pub use ui_kit::macos::drag::DragTransferMode;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchSettings {
+    #[serde(default)]
+    pub search_enter: SearchEnterMode,
+    #[serde(default)]
+    pub auto_select_first_result: bool,
+    #[serde(default = "default_true")]
+    pub hide_folders_in_search: bool,
+    #[serde(default = "default_true")]
+    pub pinyin_fuzzy_search: bool,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            search_enter: SearchEnterMode::FocusResults,
+            auto_select_first_result: false,
+            hide_folders_in_search: true,
+            pinyin_fuzzy_search: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralSettings {
     #[serde(flatten)]
     pub dock: DockSettings,
+    #[serde(flatten)]
+    pub search: SearchSettings,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
-    #[serde(default)]
-    pub search_enter: SearchEnterMode,
     #[serde(default)]
     pub middle_click_file: MiddleClickFileAction,
     #[serde(default)]
@@ -134,8 +165,8 @@ pub struct GeneralSettings {
     pub drag_modifier: DragModifier,
     #[serde(default)]
     pub drag_transfer: DragTransferMode,
-    #[serde(default)]
-    pub auto_select_first_result: bool,
+    #[serde(default = "default_event_log_max_mb")]
+    pub event_log_max_mb: u32,
 }
 
 impl GeneralSettings {
@@ -146,19 +177,31 @@ impl GeneralSettings {
             modifier: self.drag_modifier,
         }
     }
+
+    #[must_use]
+    pub const fn event_log_max_bytes(&self) -> usize {
+        let mb = if self.event_log_max_mb < EVENT_LOG_MIN_MB {
+            EVENT_LOG_MIN_MB
+        } else if self.event_log_max_mb > EVENT_LOG_MAX_MB {
+            EVENT_LOG_MAX_MB
+        } else {
+            self.event_log_max_mb
+        };
+        (mb as usize) * 1024 * 1024
+    }
 }
 
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             dock: DockSettings::default(),
+            search: SearchSettings::default(),
             auto_check_updates: true,
-            search_enter: SearchEnterMode::FocusResults,
             middle_click_file: MiddleClickFileAction::QuickLook,
             drag_behavior: DragBehavior::MarqueeSelect,
             drag_modifier: DragModifier::Control,
             drag_transfer: DragTransferMode::Copy,
-            auto_select_first_result: false,
+            event_log_max_mb: EVENT_LOG_DEFAULT_MB,
         }
     }
 }
@@ -248,8 +291,13 @@ impl Settings {
                 && ENTER_SCALE.contains(&l.enter_scale),
             "Invalid appearance settings"
         );
+        state.look.motion.normalize();
         state.shortcuts.remove("hide");
         state.shortcuts.remove("quit");
+        state.general.event_log_max_mb = state
+            .general
+            .event_log_max_mb
+            .clamp(EVENT_LOG_MIN_MB, EVENT_LOG_MAX_MB);
         state.normalize_color_presets();
         Ok(state)
     }
@@ -268,10 +316,12 @@ impl Settings {
         }
     }
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write as _;
         let dir = path.parent().expect("settings path has parent");
         fs::create_dir_all(dir)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut tmp, self)?;
+        tmp.write_all(&bytes)?;
         tmp.as_file().sync_data()?;
         tmp.persist(path)?;
         Ok(())

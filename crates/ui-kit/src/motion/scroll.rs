@@ -32,7 +32,10 @@ impl ScalarTrack {
     pub fn start_scroll_spring(ctx: &Context, id: Id, current: f32, target: f32) {
         let l = look(ctx);
         let time = now(ctx);
-        let start = if l.reduce_motion || (target - current).abs() <= 0.5 {
+        let start = if l.reduce_motion
+            || !l.motion.lists.smooth_scroll
+            || (target - current).abs() <= 0.5
+        {
             target
         } else {
             current
@@ -61,13 +64,11 @@ impl ScalarTrack {
     pub fn step_scroll_spring(ctx: &Context, id: Id) -> Option<f32> {
         let mut entry = ctx.data(|d| d.get_temp::<ScrollSpring>(id))?;
         let l = look(ctx);
-        if l.reduce_motion {
+        if l.reduce_motion || !l.motion.lists.smooth_scroll {
             ctx.data_mut(|d| d.remove::<ScrollSpring>(id));
             return Some(entry.state.target as f32);
         }
-        let settled = entry
-            .state
-            .step(now(ctx), l.motion_speed, entry.spring, 0.25);
+        let settled = entry.state.step(now(ctx), l, entry.spring, 0.25);
         if settled {
             ctx.data_mut(|d| d.remove::<ScrollSpring>(id));
             Some(entry.state.target as f32)
@@ -96,7 +97,7 @@ impl ScalarTrack {
         let time = now(ctx);
         let max_scroll32 = max_scroll.max(0.);
         let max_scroll64 = f64::from(max_scroll32);
-        if l.reduce_motion {
+        if l.reduce_motion || !l.motion.lists.smooth_scroll {
             ctx.data_mut(|d| d.remove::<ScrollSpring>(id));
             return Some((entry.state.target as f32).clamp(0., max_scroll32));
         }
@@ -160,7 +161,7 @@ impl ScalarTrack {
         // Fallback for independent scroll springs ("Scroll to Tree", Shift+Arrow multi-select
         // where `list_backdrop` uses per-row pills and clears `glide_id`, or first frame before
         // `list_backdrop` initializes `glide_id`).
-        let scroll_settled = entry.state.step(time, l.motion_speed, entry.spring, 0.25);
+        let scroll_settled = entry.state.step(time, l, entry.spring, 0.25);
         let off = entry.state.value.clamp(0., max_scroll64);
         entry.state.value = off;
         if scroll_settled {
@@ -225,7 +226,7 @@ impl ScalarTrack {
         let target = f64::from(target);
         let follow_selection = glide_id.is_some();
         ctx.data_mut(|d| {
-            if l.reduce_motion {
+            if l.reduce_motion || !l.motion.lists.smooth_scroll {
                 d.insert_temp(
                     id,
                     ScrollSpring {
@@ -342,7 +343,7 @@ impl ScalarTrack {
             }
         }
         state.target = target_y;
-        state.step(time, l.motion_speed, Spring::ListSelection, eps)
+        state.step(time, l, Spring::ListSelection, eps)
     }
 
     /// Velocity-preserving, critically-damped vertical glide for virtualized list selection
@@ -357,7 +358,7 @@ impl ScalarTrack {
     ) -> ListSelectionFrame {
         let l = look(ctx);
         let time = now(ctx);
-        if l.reduce_motion {
+        if l.reduce_motion || !l.motion.lists.selection_glide {
             ctx.data_mut(|d| {
                 d.insert_temp(
                     id,
@@ -398,7 +399,7 @@ impl ScalarTrack {
                 && glide.spring.target.to_bits() == target_y.to_bits();
             let (y, settled, edge_locked) = if already_stepped {
                 let eps = 0.25_f64;
-                let (omega, _) = Spring::ListSelection.params();
+                let (omega, _) = Spring::ListSelection.params_for(l);
                 let s = (glide.spring.value - glide.spring.target).abs() <= eps
                     && glide.spring.velocity.abs() <= eps * f64::from(omega);
                 (

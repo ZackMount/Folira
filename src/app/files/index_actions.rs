@@ -95,6 +95,7 @@ impl Files {
                 ensure!(c.epoch == self.epoch, s.changed);
                 let d = self.model.disk.as_ref().context(s.no_volume)?;
                 let v = c.index(d.volume).context(s.no_volume)?;
+                let default_opts = self.default_options();
                 let filter = &mut self.model.filter;
                 filter.text = if id == 0 {
                     r#"file: regex:"^(?:[^.]*|\.[^.]*|.*\.)$""#.into()
@@ -104,7 +105,7 @@ impl Files {
                         std::str::from_utf8(v.extension(id))?.replace('"', "\\\"")
                     )
                 };
-                filter.options = fs_query::parser::Options::default();
+                filter.options = default_opts;
                 filter.enabled = HashSet::from([d.volume]);
                 filter.column = if d.metric == Metric::Allocated {
                     Col::AllocSize
@@ -240,8 +241,10 @@ impl Files {
             };
             let keep_hide_folders =
                 (self.model.filter.options.directories == Some(false)).then_some(false);
+            let keep_fuzzy = self.model.filter.options.fuzzy;
             self.model.filter.options = fs_query::parser::Options {
                 directories: keep_hide_folders,
+                fuzzy: keep_fuzzy,
                 ..fs_query::parser::Options::default()
             };
             self.model.filter.enabled = HashSet::from([vol]);

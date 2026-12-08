@@ -96,8 +96,8 @@ impl Zoom {
     }
 
     /// Returns `true` once the flight has landed.
-    pub(super) fn step(&mut self, dt: f32) -> bool {
-        self.progress.step(1., dt, FLIGHT, FLIGHT_EPS)
+    pub(super) fn step(&mut self, dt: f32, look: ui_kit::theme::Look) -> bool {
+        self.progress.step_with(1., dt, FLIGHT, FLIGHT_EPS, look)
     }
 
     pub(super) fn view(&self) -> View {

@@ -1,5 +1,8 @@
 use super::ActiveSlot;
-use crate::{i18n::Strings, preferences::Settings, preferences::nav::PrefsNav};
+use crate::{
+    i18n::Strings,
+    preferences::{Settings, nav::PrefsNav, spotlight::SettingTarget as ST},
+};
 use egui::{Align, CursorIcon, Layout, Rect, Sense, Ui, vec2};
 use ui_kit::{
     components as c,
@@ -299,26 +302,28 @@ fn builtin_category_row(
         0.
     };
 
-    let toggled = category_header_row(
-        ui,
-        cat,
-        CategoryRowSpec {
-            title: treemap_cat_label(cat, s),
-            preview: &preview,
-            color: current,
-            is_open,
-            extra_right_w: extra_w,
-        },
-        |ui, nav| {
-            if is_custom {
-                let reset = c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false);
-                if nav.click_res(ui, &reset, Radius::CONTROL) {
-                    reset_all = true;
+    let toggled = nav.spot_row(ui, ST::ColorsTreemapCategory(cat), |ui, nav| {
+        category_header_row(
+            ui,
+            cat,
+            CategoryRowSpec {
+                title: treemap_cat_label(cat, s),
+                preview: &preview,
+                color: current,
+                is_open,
+                extra_right_w: extra_w,
+            },
+            |ui, nav| {
+                if is_custom {
+                    let reset = c::icon_button(ui, c::Icon::Refresh, s.reset_single_color, false);
+                    if nav.click_res(ui, &reset, Radius::CONTROL) {
+                        reset_all = true;
+                    }
                 }
-            }
-        },
-        nav,
-    );
+            },
+            nav,
+        )
+    });
     if reset_all {
         state.edit_active_colors(|colors| {
             colors.treemap.set(cat, None);
@@ -450,24 +455,26 @@ fn custom_categories_list(
             )
         };
 
-        let toggled = category_header_row(
-            ui,
-            ("custom-cat", idx),
-            CategoryRowSpec {
-                title: &title,
-                preview: &preview,
-                color: current,
-                is_open,
-                extra_right_w: theme::BUTTON + Space::XS,
-            },
-            |ui, nav| {
-                let del = c::icon_button_danger(ui, c::Icon::Trash, s.tm_delete_category);
-                if nav.click_res(ui, &del, Radius::CONTROL) {
-                    delete_idx = Some(idx);
-                }
-            },
-            nav,
-        );
+        let toggled = nav.spot_row(ui, ST::ColorsCustomTreemapCategory(idx), |ui, nav| {
+            category_header_row(
+                ui,
+                ("custom-cat", idx),
+                CategoryRowSpec {
+                    title: &title,
+                    preview: &preview,
+                    color: current,
+                    is_open,
+                    extra_right_w: theme::BUTTON + Space::XS,
+                },
+                |ui, nav| {
+                    let del = c::icon_button_danger(ui, c::Icon::Trash, s.tm_delete_category);
+                    if nav.click_res(ui, &del, Radius::CONTROL) {
+                        delete_idx = Some(idx);
+                    }
+                },
+                nav,
+            )
+        });
         if toggled {
             *active = (!is_open).then_some(target);
         }

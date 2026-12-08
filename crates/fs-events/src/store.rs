@@ -4,7 +4,8 @@ use crate::{
 };
 use regex::bytes::{Regex, RegexBuilder};
 use std::{collections::VecDeque, sync::Arc, time::Instant};
-pub const CAPACITY: usize = 100_000;
+/// Default in-memory event log retention budget (256 MiB).
+pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Source {
     #[default]
@@ -95,10 +96,18 @@ pub struct EventStore {
     start: Instant,
     buckets: [u64; 60],
     second: u64,
+    packed_bytes: usize,
+    max_bytes: usize,
     pub evicted: u64,
 }
 impl Default for EventStore {
     fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_BYTES)
+    }
+}
+impl EventStore {
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             blocks: VecDeque::new(),
             count: 0,
@@ -110,11 +119,25 @@ impl Default for EventStore {
             start: Instant::now(),
             buckets: [0; 60],
             second: 0,
+            packed_bytes: 0,
+            max_bytes: max_bytes.max(1),
             evicted: 0,
         }
     }
-}
-impl EventStore {
+    #[must_use]
+    pub fn used_bytes(&self) -> usize {
+        self.packed_bytes + self.visible.len() * size_of::<u64>()
+    }
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1);
+        self.trim_to_limit();
+        self.blocks.shrink_to_fit();
+        self.visible.shrink_to_fit();
+    }
     fn next(&self) -> u64 {
         self.first + self.count as u64
     }
@@ -124,32 +147,42 @@ impl EventStore {
         }
         self.second = now;
     }
+    fn evict_oldest(&mut self) {
+        let front = self.blocks.front().expect("nonempty store");
+        let dropped = front.row_bytes(self.skipped);
+        self.packed_bytes = self.packed_bytes.saturating_sub(dropped);
+        self.skipped += 1;
+        self.count -= 1;
+        if self.skipped == BLOCK || self.count == 0 {
+            self.blocks.pop_front();
+            self.skipped = 0;
+        }
+        if self.visible.front() == Some(&self.first) {
+            self.visible.pop_front();
+        }
+        self.first += 1;
+        self.evicted += 1;
+    }
+    fn trim_to_limit(&mut self) {
+        while self.count > 1 && self.used_bytes() > self.max_bytes {
+            self.evict_oldest();
+        }
+    }
     /// # Panics
     /// A populated store always has an active block.
     pub fn push(&mut self, event: LiveEvent) {
         self.advance(self.start.elapsed().as_secs());
         self.buckets[self.second as usize % 60] += 1;
-        if self.count == CAPACITY {
-            self.skipped += 1;
-            self.count -= 1;
-            if self.skipped == BLOCK {
-                self.blocks.pop_front();
-                self.skipped = 0;
-            }
-            if self.visible.front() == Some(&self.first) {
-                self.visible.pop_front();
-            }
-            self.first += 1;
-            self.evicted += 1;
-        }
         if self.filter.matches(&event) {
             self.visible.push_back(self.next());
         }
         if self.blocks.back().is_none_or(|b| b.len() == BLOCK) {
             self.blocks.push_back(Block::default());
         }
-        self.blocks.back_mut().expect("active block").push(event);
+        let added = self.blocks.back_mut().expect("active block").push(event);
+        self.packed_bytes += added;
         self.count += 1;
+        self.trim_to_limit();
     }
     /// Oldest second first. Empty seconds expire even when the input goes idle.
     #[must_use]
@@ -176,6 +209,7 @@ impl EventStore {
             }
         }
         self.filter = filter;
+        self.trim_to_limit();
     }
     pub fn pause(&mut self, paused: bool) {
         self.paused = paused.then(|| self.next());
@@ -226,9 +260,12 @@ impl EventStore {
     pub fn clear(&mut self) {
         self.first = self.next();
         self.blocks.clear();
+        self.blocks.shrink_to_fit();
         self.count = 0;
         self.skipped = 0;
+        self.packed_bytes = 0;
         self.visible.clear();
+        self.visible.shrink_to_fit();
         self.buckets.fill(0);
         self.evicted = 0;
         if self.paused.is_some() {
@@ -277,29 +314,35 @@ mod tests {
     }
     #[test]
     fn pause_eviction_resume_and_clear() {
-        let mut s = EventStore::default();
+        let mut s = EventStore::with_max_bytes(4096);
         s.push(journal(0));
         s.pause(true);
-        for i in 1..=CAPACITY {
-            s.push(journal(i as u64));
+        let mut pushed = 0u64;
+        while s.evicted == 0 {
+            pushed += 1;
+            s.push(journal(pushed));
         }
-        assert_eq!(s.total(), CAPACITY);
-        assert_eq!(s.evicted, 1);
+        assert!(s.used_bytes() <= s.max_bytes());
+        assert!(s.evicted >= 1);
         assert!(s.is_empty());
-        assert_eq!(s.pending(), 100_000);
+        assert_eq!(s.pending(), pushed);
+        let first_retained = s.evicted;
         s.pause(false);
-        assert_eq!(s.row(0).0, 1);
+        assert_eq!(s.row(0).0, first_retained);
         assert_eq!(s.row(0).1.size_delta(), Some(-i128::from(u64::MAX)));
         s.clear();
         assert!(s.is_empty());
+        assert_eq!(s.used_bytes(), 0);
         assert_eq!(s.rates(), [0; 60]);
         s.push(deep());
-        assert_eq!(s.row(0).0, 100_001);
+        assert_eq!(s.row(0).0, pushed + 1);
     }
     #[test]
-    fn packed_retention_is_bounded_at_capacity() {
-        let mut store = EventStore::default();
-        for id in 0..200_000 {
+    fn packed_retention_tracks_byte_budget_and_resizes_live() {
+        assert_eq!(EventStore::default().max_bytes(), DEFAULT_MAX_BYTES);
+        let budget = 2 * 1024 * 1024;
+        let mut store = EventStore::with_max_bytes(budget);
+        for id in 0..100_000 {
             let mut event = journal(id);
             event.path =
                 format!("/Users/example/Library/Developer/BuildCache/tool-output-{id:07}.log")
@@ -309,15 +352,24 @@ mod tests {
             }
             store.push(event);
         }
-        assert_eq!(store.total(), CAPACITY);
-        assert_eq!(store.sequence(0), 100_000);
-        assert_eq!(store.row(0).1.process().unwrap().thread_id, 456);
-        assert_eq!(store.row(1).1.size_delta(), Some(-i128::from(u64::MAX)));
-        let bytes = store.blocks.iter().map(Block::allocated).sum::<usize>()
+        assert!(store.evicted > 0, "exceeding 2 MiB budget evicts oldest");
+        assert!(store.used_bytes() <= budget);
+        assert_eq!(store.sequence(0), store.evicted);
+        let allocated = store.blocks.iter().map(Block::allocated).sum::<usize>()
             + store.visible.capacity() * size_of::<u64>()
             + store.blocks.capacity() * size_of::<Block>();
-        println!("100k retained events: {bytes} bytes");
-        assert!(bytes <= 8_000_000);
+        assert!(
+            allocated <= budget + 512 * 1024,
+            "RSS stays tight: {allocated}"
+        );
+
+        // Lowering budget trims oldest events immediately without clearing retained tail.
+        let smaller = 512 * 1024;
+        let prev_total = store.total();
+        store.set_max_bytes(smaller);
+        assert!(store.used_bytes() <= smaller);
+        assert!(store.total() < prev_total);
+        assert_eq!(store.sequence(0), store.evicted);
     }
     #[test]
     fn idle_seconds_and_wrap() {

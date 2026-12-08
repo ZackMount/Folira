@@ -380,10 +380,17 @@ pub(super) fn cached_static_mesh(
             && Arc::ptr_eq(&x.color_table, color_table)
             && x.palette == palette_values
             && x.extension == extension
-            && x.bounds == bounds
+            && x.bounds.size() == bounds.size()
             && x.bottom_radius_bits == bottom_radius_bits
     }) {
-        cache.mesh
+        if cache.bounds.min == bounds.min {
+            return cache.mesh;
+        }
+        // Workspace transitions translate the treemap horizontally without changing its size:
+        // shift cached vertices directly instead of rebuilding 10,000+ clipped polygons per frame.
+        let mut shifted = (*cache.mesh).clone();
+        shifted.translate(bounds.min - cache.bounds.min);
+        Arc::new(shifted)
     } else {
         let built = Arc::new(mesh(
             index,

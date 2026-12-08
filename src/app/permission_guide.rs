@@ -341,7 +341,10 @@ impl App {
     }
 
     pub(super) fn show_permission_guide_window(&mut self, ctx: &Context) {
-        if !self.overlays.permission_guide.open || ui_kit::macos::is_hidden() {
+        if ui_kit::macos::is_hidden()
+            || (!self.overlays.permission_guide.open
+                && !ui_kit::viewport::is_auxiliary_closing(ctx, "permission-guide"))
+        {
             return;
         }
         if self
@@ -414,7 +417,9 @@ impl App {
         self.overlays.permission_guide.open = open;
         if !open {
             self.overlays.permission_guide.pending_probes.clear();
-            ui_kit::macos::sync_after_auxiliary_close();
+            if !ui_kit::viewport::is_auxiliary_closing(ctx, "permission-guide") {
+                ui_kit::macos::sync_after_auxiliary_close();
+            }
         }
         self.handle_guide_actions(ctx, &window_title, bundle.as_deref(), actions);
     }

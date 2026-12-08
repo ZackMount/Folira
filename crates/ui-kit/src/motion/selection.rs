@@ -61,7 +61,14 @@ impl PresenceItem {
         (self.spring.value as f32).clamp(0., 1.)
     }
 
-    fn step_toward(&mut self, want: f64, time: f64, speed: f32, reduce_motion: bool) -> bool {
+    fn step_toward(
+        &mut self,
+        want: f64,
+        time: f64,
+        speed: f32,
+        stiffness: f32,
+        reduce_motion: bool,
+    ) -> bool {
         if reduce_motion {
             self.spring.value = want;
             self.spring.velocity = 0.;
@@ -69,13 +76,14 @@ impl PresenceItem {
             self.spring.last_time = time;
             return true;
         }
+        let omega =
+            if want > 0.5 { 22.0_f64 } else { 18.0_f64 } * f64::from(stiffness.clamp(0.5, 2.0));
         let target_changed = (self.spring.target - want).abs() > 0.5;
         if target_changed {
             self.spring.target = want;
             // Give a gentle directional velocity kick + half-frame lead when starting from rest
             // so both enter and exit begin visibly on frame 1 with zero perceived lag.
             if self.spring.velocity.abs() < 0.25 {
-                let omega = if want > 0.5 { 22.0 } else { 18.0 };
                 let dir = if want > self.spring.value { 1.0 } else { -1.0 };
                 self.spring.velocity = dir * omega * if want > 0.5 { 0.45 } else { 0.35 };
                 self.spring.last_time = time - (1.0 / 120.0);
@@ -84,7 +92,6 @@ impl PresenceItem {
             }
         }
         // Critically damped (zeta = 1.0, zero overshoot): snappy ~170ms enter, smooth ~210ms exit.
-        let omega = if want > 0.5 { 22.0_f64 } else { 18.0_f64 };
         let dt = (time - self.spring.last_time).max(0.) * f64::from(speed);
         self.spring.last_time = time;
         if dt > 0. {
@@ -123,6 +130,7 @@ pub struct SelectionPresence {
     id: Id,
     time: f64,
     speed: f32,
+    stiffness: f32,
     reduce_motion: bool,
     rev_changed: bool,
     animating: bool,
@@ -186,7 +194,8 @@ impl SelectionPresence {
             id: key,
             time,
             speed: l.motion_speed,
-            reduce_motion: l.reduce_motion,
+            stiffness: l.motion.spring_stiffness,
+            reduce_motion: l.reduce_motion || !l.motion.lists.selection_glide,
             rev_changed,
             animating: false,
             store,
@@ -205,7 +214,13 @@ impl SelectionPresence {
         let want = f64::from(u8::from(selected));
         if let Some(item) = self.store.items.get_mut(&item_key) {
             item.last_epoch = epoch;
-            let settled = item.step_toward(want, self.time, self.speed, self.reduce_motion);
+            let settled = item.step_toward(
+                want,
+                self.time,
+                self.speed,
+                self.stiffness,
+                self.reduce_motion,
+            );
             if !settled {
                 self.animating = true;
             }
@@ -219,7 +234,7 @@ impl SelectionPresence {
         }
         if self.rev_changed && !self.reduce_motion {
             let mut item = PresenceItem::settled(0., self.time, epoch);
-            let settled = item.step_toward(1., self.time, self.speed, false);
+            let settled = item.step_toward(1., self.time, self.speed, self.stiffness, false);
             let val = item.value();
             self.store.items.insert(item_key, item);
             if !settled {

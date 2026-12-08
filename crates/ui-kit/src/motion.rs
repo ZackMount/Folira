@@ -25,6 +25,7 @@ pub use wave::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
+    Linear,
     EaseOutQuint,
     EaseOutCubic,
     EaseInCubic,
@@ -34,6 +35,7 @@ pub enum Easing {
 impl Easing {
     pub(crate) const fn control_points(self) -> [f32; 4] {
         match self {
+            Self::Linear => [0.0, 0.0, 1.0, 1.0],
             Self::EaseOutQuint => [0.23, 1., 0.32, 1.],
             Self::EaseOutCubic => [0.16, 1., 0.30, 1.],
             Self::EaseInCubic => [0.40, 0., 1., 1.],
@@ -42,7 +44,7 @@ impl Easing {
     }
 
     pub(super) fn at(self, x: f32) -> f32 {
-        if x <= 0. || x >= 1. {
+        if matches!(self, Self::Linear) || x <= 0. || x >= 1. {
             return x.clamp(0., 1.);
         }
         let [x1, y1, x2, y2] = self.control_points();
@@ -94,6 +96,18 @@ pub fn apply_style_timing(ctx: &Context, l: Look) {
     });
 }
 
+/// Compute the optical Gaussian blur radius (in logical points) for a fading element at `opacity`.
+/// Returns `0.0` once settled, invisible, under reduced motion, or when fade blur is disabled.
+#[must_use]
+pub fn fade_blur_radius(l: Look, opacity: f32) -> f32 {
+    if l.reduce_motion || !l.motion.blur.enabled || opacity >= 0.995 || opacity <= 0.002 {
+        return 0.;
+    }
+    let defocus = (1. - opacity.clamp(0., 1.)).powf(l.motion.blur.curve.clamp(0.6, 2.5));
+    let radius = l.motion.blur.radius * defocus;
+    if radius < 0.15 { 0. } else { radius.min(32.) }
+}
+
 /// Pure-math timing & scale descriptor consumed by native macOS GPU-composited window transitions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WindowTransition {
@@ -104,7 +118,7 @@ pub(crate) struct WindowTransition {
 
 #[must_use]
 pub(crate) fn window_transition(l: Look, opening: bool) -> Option<WindowTransition> {
-    if l.reduce_motion {
+    if l.reduce_motion || !l.motion.overlays.windows {
         return None;
     }
     let preset = if opening {

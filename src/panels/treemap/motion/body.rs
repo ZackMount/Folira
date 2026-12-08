@@ -140,7 +140,7 @@ impl Body {
     }
 
     /// Returns `true` once released and fully at rest.
-    pub(super) fn step(&mut self, time: f32, dt: f32) -> bool {
+    pub(super) fn step(&mut self, time: f32, dt: f32, look: ui_kit::theme::Look) -> bool {
         let released = time >= self.release;
         if released {
             self.target = self.next;
@@ -148,12 +148,12 @@ impl Body {
         }
         let mut rest = released;
         for (edge, goal) in self.edges.iter_mut().zip(edges_of(self.target)) {
-            rest &= edge.step(goal, dt, CELL, EDGE_EPS);
+            rest &= edge.step_with(goal, dt, CELL, EDGE_EPS, look);
         }
         let spring = if self.pops { POP } else { FADE };
         rest &= self
             .presence
-            .step(self.presence_target, dt, spring, PRESENCE_EPS);
+            .step_with(self.presence_target, dt, spring, PRESENCE_EPS, look);
         rest
     }
 
@@ -200,29 +200,33 @@ impl Body {
         if !r.is_positive() {
             return None;
         }
+        if !liquid && (r.width() < 0.75 || r.height() < 0.75) {
+            return None;
+        }
         // Squash & stretch: elongate along the dominant direction of travel while keeping
         // the area, capped in pixels so large cells never shove deep into their neighbours.
-        let v = self.velocity();
-        let k = ((v.x.abs() - v.y.abs()) / SQUASH_SPEED).clamp(-1., 1.) * SQUASH_MAX;
-        if liquid && k.abs() > 1e-3 {
-            let size = r.size();
-            let grown = vec2(size.x * (1. + k), size.y / (1. + k));
-            let clamp = |want: f32, base: f32| {
-                want.clamp(base - 2. * SQUASH_MAX_PX, base + 2. * SQUASH_MAX_PX)
-            };
-            r = Rect::from_center_size(
-                r.center(),
-                vec2(clamp(grown.x, size.x), clamp(grown.y, size.y)),
-            );
+        if liquid {
+            let v = self.velocity();
+            let k = ((v.x.abs() - v.y.abs()) / SQUASH_SPEED).clamp(-1., 1.) * SQUASH_MAX;
+            if k.abs() > 1e-3 {
+                let size = r.size();
+                let grown = vec2(size.x * (1. + k), size.y / (1. + k));
+                let clamp = |want: f32, base: f32| {
+                    want.clamp(base - 2. * SQUASH_MAX_PX, base + 2. * SQUASH_MAX_PX)
+                };
+                r = Rect::from_center_size(
+                    r.center(),
+                    vec2(clamp(grown.x, size.x), clamp(grown.y, size.y)),
+                );
+            }
         }
         let dim = r.width().min(r.height());
-        let wobble = self.wobble(dim);
         let seam = if self.container || dim < 6. { 0. } else { 0.35 };
         Some(Cell {
             rect: r.translate(origin),
             inset: seam,
             radius: if liquid && dim >= ROUND_MIN_DIM {
-                wobble * MAX_RADIUS
+                self.wobble(dim) * MAX_RADIUS
             } else {
                 0.
             },

@@ -33,6 +33,10 @@ const STAGGER_REFLOW: f32 = 0.06;
 const SWAP_HOLD: f32 = 0.22;
 /// Departing bodies kept alive at once (largest first); tiny ones vanish instantly.
 const MAX_DEPARTING: usize = 900;
+/// Neutral cushion beds kept alive at once (largest first) to bound GPU vertex load.
+const MAX_BEDS: usize = 900;
+/// Minimum bed dimension (pt); sub-4 px specks never flash noticeable gutter voids.
+const MIN_BED_DIM: f32 = 4.;
 /// How long a bed stays solid under a cell that pops in or out, then how long it fades.
 const BED_HOLD: f32 = 0.4;
 const BED_FADE: f32 = 0.2;
@@ -166,6 +170,10 @@ struct TreemapScene {
     beds: Vec<Bed>,
     time: f32,
     active: bool,
+    /// Palette base color cached alongside `live` colors so static theme flips refresh cleanly.
+    palette_base: Color32,
+    /// True on the previous painted frame while an extension highlight blend was in flight.
+    was_ext_anim: bool,
     /// In-flight folder zoom; both layouts are drawn through its camera while it lasts.
     zoom: Option<zoom::Zoom>,
     /// Rigid outgoing layout riding the zoom camera.
@@ -253,7 +261,7 @@ impl TreemapScene {
     }
 
     /// Retarget every body at the new layout. Returns whether the folder root changed.
-    fn sync(&mut self, input: &SceneInput<'_>, pal: Palette, animate: bool) -> bool {
+    fn sync(&mut self, input: &SceneInput<'_>, pal: Palette, animate: bool, stagger: f32) -> bool {
         let root = RootKey::from_disk(input.disk);
         let root_changed = self.root.is_some_and(|prev| prev != root);
         let size = input.bounds.size();
@@ -283,10 +291,11 @@ impl TreemapScene {
             Some(Plan::Zoom(direction, camera)) => {
                 self.retarget_zoom(input, pal, direction, camera, local);
             }
-            _ => self.retarget(input, pal, plan, local),
+            _ => self.retarget(input, pal, plan, local, stagger),
         }
         self.root = Some(root);
         self.size = Some(size);
+        self.palette_base = pal.base;
         self.blocks = input.blocks.clone();
         if plan.is_none() {
             self.snap();
@@ -296,7 +305,14 @@ impl TreemapScene {
         root_changed
     }
 
-    fn retarget(&mut self, input: &SceneInput<'_>, pal: Palette, plan: Option<Plan>, local: Rect) {
+    fn retarget(
+        &mut self,
+        input: &SceneInput<'_>,
+        pal: Palette,
+        plan: Option<Plan>,
+        local: Rect,
+        stagger: f32,
+    ) {
         let reflow = matches!(plan, Some(Plan::Reflow));
         let swap = matches!(plan, Some(Plan::Swap));
         let (mut old, ghosts) = self.take_bodies();
@@ -319,7 +335,11 @@ impl TreemapScene {
             } else {
                 changes.push((b.rect.center(), b.rect.area()));
                 arrivals.push(i);
-                if reflow && !container {
+                if reflow
+                    && !container
+                    && b.rect.width() >= MIN_BED_DIM
+                    && b.rect.height() >= MIN_BED_DIM
+                {
                     self.beds.push(Bed {
                         rect: b.rect,
                         start: self.time,
@@ -364,7 +384,7 @@ impl TreemapScene {
                 } else {
                     body.burst(now);
                 }
-                if reflow {
+                if reflow && r.width() >= MIN_BED_DIM && r.height() >= MIN_BED_DIM {
                     self.beds.push(Bed {
                         rect: r,
                         start: now,
@@ -378,8 +398,13 @@ impl TreemapScene {
                 .sort_unstable_by(|a, b| b.rect().area().total_cmp(&a.rect().area()));
             self.departing.truncate(MAX_DEPARTING);
         }
+        if self.beds.len() > MAX_BEDS {
+            self.beds
+                .sort_unstable_by(|a, b| b.rect.area().total_cmp(&a.rect.area()));
+            self.beds.truncate(MAX_BEDS);
+        }
         if let Some(plan) = plan {
-            self.release(plan, input.blocks, &changes, &arrivals, local);
+            self.release(plan, input.blocks, &changes, &arrivals, local, stagger);
         }
     }
 
@@ -416,14 +441,19 @@ impl TreemapScene {
             let body = &mut self.live[i];
             let mut ghost = body.clone();
             ghost.burst(now);
-            self.beds.push(Bed {
-                rect: ghost.rect(),
-                start: now,
-            });
-            self.beds.push(Bed {
-                rect: target,
-                start: now,
-            });
+            let ghost_rect = ghost.rect();
+            if ghost_rect.width() >= MIN_BED_DIM && ghost_rect.height() >= MIN_BED_DIM {
+                self.beds.push(Bed {
+                    rect: ghost_rect,
+                    start: now,
+                });
+            }
+            if target.width() >= MIN_BED_DIM && target.height() >= MIN_BED_DIM {
+                self.beds.push(Bed {
+                    rect: target,
+                    start: now,
+                });
+            }
             self.departing.push(ghost);
             let mut fresh = Body::spawn(body.key, target, false, true);
             fresh.colors = body.colors;
@@ -443,12 +473,18 @@ impl TreemapScene {
         changes: &[(Pos2, f32)],
         arrivals: &[usize],
         local: Rect,
+        stagger: f32,
     ) {
         let now = self.time;
+        let stagger = stagger.clamp(0.0, 2.0);
         let (focus, spread, survivors_ripple) = match plan {
-            Plan::Arrive => (local.center(), STAGGER_ARRIVE, true),
-            Plan::Swap | Plan::Zoom(_, _) => (local.center(), STAGGER_ARRIVE * 0.6, true),
-            Plan::Reflow => (weighted_focus(changes, local), STAGGER_REFLOW, false),
+            Plan::Arrive => (local.center(), STAGGER_ARRIVE * stagger, true),
+            Plan::Swap | Plan::Zoom(_, _) => (local.center(), STAGGER_ARRIVE * 0.6 * stagger, true),
+            Plan::Reflow => (
+                weighted_focus(changes, local),
+                STAGGER_REFLOW * stagger,
+                false,
+            ),
         };
         let reach = [
             local.left_top(),
@@ -485,7 +521,7 @@ impl TreemapScene {
     }
 
     /// Advance every body; returns `true` once the whole scene has come to rest.
-    fn step(&mut self, dt: f32) -> bool {
+    fn step(&mut self, dt: f32, look: ui_kit::theme::Look) -> bool {
         self.time += dt;
         let time = self.time;
         let local = self
@@ -493,18 +529,18 @@ impl TreemapScene {
             .map_or(Rect::NOTHING, |s| Rect::from_min_size(Pos2::ZERO, s));
         let mut rest = true;
         if let Some(zoom) = &mut self.zoom {
-            if zoom.step(dt) {
+            if zoom.step(dt, look) {
                 self.zoom = None;
                 self.ghosts.clear();
             } else {
-                rest = false;
+                return false;
             }
         }
         for body in &mut self.live {
-            rest &= body.step(time, dt);
+            rest &= body.step(time, dt, look);
         }
         self.departing.retain_mut(|body| {
-            body.step(time, dt);
+            body.step(time, dt, look);
             !body.gone(local)
         });
         self.beds.retain(|bed| bed.alpha(time) > 0.);

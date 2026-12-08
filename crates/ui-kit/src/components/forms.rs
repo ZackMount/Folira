@@ -9,6 +9,7 @@ pub enum Unit {
     Points,
     Percent,
     Speed,
+    Seconds,
 }
 
 impl Unit {
@@ -27,7 +28,7 @@ impl Unit {
         let (scale, step) = match self {
             Self::Points => (1., 0.5_f32),
             Self::Percent => (100., 1.0_f32),
-            Self::Speed => (1., 0.05_f32),
+            Self::Speed | Self::Seconds => (1., 0.05_f32),
         };
         let next = (*value * scale / step).round() * step + f32::from(steps) * step;
         *value = (next / scale).clamp(min, max);
@@ -45,6 +46,7 @@ pub fn setting_slider(
         Unit::Points => (1., 1, " pt", 0.5_f32),
         Unit::Percent => (100., 0, "%", 1.0_f32),
         Unit::Speed => (1., 2, "×", 0.05_f32),
+        Unit::Seconds => (1., 2, " s", 0.05_f32),
     };
     let min = *range.start();
     let max = *range.end();

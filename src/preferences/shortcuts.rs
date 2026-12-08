@@ -1,3 +1,4 @@
+use super::spotlight::SettingTarget as ST;
 use super::{Edit, Preferences, RecordTarget, Settings};
 use crate::{
     commands::{self, Spec},
@@ -97,7 +98,7 @@ impl Preferences {
         let row_h = (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Caption, false).ceil()
             + 14.)
             .max(30.);
-        ui.horizontal(|ui| {
+        let global_row = ui.horizontal(|ui| {
             ui.set_min_height(row_h);
             c::label(ui, s.summon);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -128,6 +129,8 @@ impl Preferences {
                 }
             });
         });
+        self.nav
+            .mark_spotlight(ui, ST::ShortcutsGlobal, global_row.response.rect);
         if !registered {
             c::colored_label(ui, p.yellow, s.unavailable);
         }
@@ -198,6 +201,11 @@ impl Preferences {
                         self.shortcut_row_controls(ui, spec, &hint, is_rec, s, edits);
                     });
                 });
+                self.nav.mark_spotlight(
+                    ui,
+                    ST::ShortcutsCommand(spec.command),
+                    row_resp.response.rect,
+                );
                 if idx + 1 < group_specs.len() {
                     let r = row_resp.response.rect;
                     ui.painter().line_segment(

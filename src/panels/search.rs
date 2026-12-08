@@ -1,5 +1,11 @@
+mod autocomplete;
 mod bar;
 mod rows;
+
+pub(crate) use autocomplete::{
+    dismiss as autocomplete_dismiss, is_open as autocomplete_open,
+    user_selected as autocomplete_user_selected,
+};
 
 use super::{
     ScrollMetrics, View, cancel_scroll_on_manual_input, chase_row_scroll,
@@ -39,9 +45,45 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     {
         ui.ctx().request_repaint();
     }
-    ui_kit::layers::retained(ui, "search-rows", current.is_some(), |ui| {
-        results(view, ui, out, current);
-    });
+    let stage = ui.available_rect_before_wrap();
+    let v_id = ui.id().with("search-v-scroll");
+    let state_key_id = ui.id().with("search-body-last-state");
+    let state_key = if view.access.is_paused() {
+        1_u64
+    } else if let Some(cat) = current {
+        if cat.query_error.is_some() {
+            3
+        } else if cat.rows.is_empty() {
+            if view.scanning_count().is_some() && cat.volumes.is_empty() {
+                2
+            } else {
+                4
+            }
+        } else {
+            100_u64.wrapping_add(list_exit::current_wholesale_epoch(ui.ctx(), v_id))
+        }
+    } else {
+        ui.ctx()
+            .data(|d| d.get_temp::<u64>(state_key_id))
+            .unwrap_or(if view.scanning_count().is_some() {
+                2
+            } else {
+                5
+            })
+    };
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(state_key_id, state_key));
+    c::animated_content_fade(
+        ui,
+        ui.id().with("search-body-stage"),
+        state_key,
+        stage,
+        |ui| {
+            ui_kit::layers::retained(ui, "search-rows", current.is_some(), |ui| {
+                results(view, ui, out, current);
+            });
+        },
+    );
     view.keep_open_menu(ui.ctx(), crate::commands::Panel::Search, out);
 }
 
@@ -107,6 +149,7 @@ fn search_context_hash(filter: &crate::engine::Filter) -> u64 {
     filter.options.case.hash(&mut h);
     filter.options.regex.hash(&mut h);
     filter.options.directories.hash(&mut h);
+    filter.options.fuzzy.hash(&mut h);
     (filter.column as u8).hash(&mut h);
     (filter.order as u8).hash(&mut h);
     let mut enabled: Vec<u16> = filter.enabled.iter().map(|v| v.0).collect();
@@ -291,7 +334,6 @@ fn prepare_v_scroll(
     if reset {
         ScalarTrack::cancel_scroll_spring(ui.ctx(), v_spring_id);
         c::forget_list_selection(ui.ctx(), l.v_id);
-        list_exit::forget(ui.ctx(), l.v_id);
         scroll = scroll.vertical_scroll_offset(0.);
         out.push(Op::Scrolled);
     } else if let Some(off) = marquee::list_auto_scroll_offset(

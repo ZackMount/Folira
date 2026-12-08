@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 mod atlas;
 mod paint;
 
-pub(crate) use atlas::{note_replayed_textures, release_retired, snapshot_textures};
+pub(crate) use atlas::{release_retired, snapshot_textures};
 pub use paint::{
     BaselineSpec, SizedSpec, paint_line, paint_line_sized, paint_line_sized_strikethrough,
     paint_line_strikethrough, paint_on_baseline, paint_truncated, paint_truncated_strikethrough,
@@ -25,21 +25,48 @@ pub use paint::{
 pub(super) const CAPTURE_ID: &str = "folira-coretext-capture";
 const EPOCH_ID: &str = "folira-coretext-atlas-epoch";
 const MIN_LIVE_EPOCH_ID: &str = "folira-coretext-atlas-min-live";
+const LAYOUT_ANIMATING_ID: &str = "folira-coretext-layout-animating";
+
+/// Mark whether the current tile/container width is actively springing so truncation widths can
+/// bucket cleanly during motion instead of thrashing CoreText on every 120 Hz frame.
+pub(crate) fn set_layout_animating(ctx: &Context, active: bool) -> bool {
+    let key = Id::new(LAYOUT_ANIMATING_ID);
+    let prev = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if prev != active {
+        ctx.data_mut(|d| d.insert_temp(key, active));
+    }
+    prev
+}
+
+pub(super) fn is_layout_animating(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new(LAYOUT_ANIMATING_ID)))
+        .unwrap_or(false)
+}
+
+pub(super) fn epoch_id(scale_bits: u32) -> Id {
+    Id::new((EPOCH_ID, scale_bits))
+}
+
+pub(super) fn min_live_epoch_id(scale_bits: u32) -> Id {
+    Id::new((MIN_LIVE_EPOCH_ID, scale_bits))
+}
 
 /// Monotonic epoch incremented only at start-of-frame atlas resets so retained paint caches
 /// never replay stale glyph UVs.
 #[must_use]
 pub fn atlas_epoch(ctx: &Context) -> u64 {
-    ctx.data(|d| d.get_temp::<u64>(Id::new(EPOCH_ID)))
+    let scale_bits = ctx.pixels_per_point().max(1.0).to_bits();
+    ctx.data(|d| d.get_temp::<u64>(epoch_id(scale_bits)))
         .unwrap_or(0)
 }
 
 /// Returns true if GPU textures from `saved_epoch` are still resident in memory.
 #[must_use]
 pub fn atlas_epoch_live(ctx: &Context, saved_epoch: u64) -> bool {
+    let scale_bits = ctx.pixels_per_point().max(1.0).to_bits();
     let current = atlas_epoch(ctx);
     let min_live = ctx
-        .data(|d| d.get_temp::<u64>(Id::new(MIN_LIVE_EPOCH_ID)))
+        .data(|d| d.get_temp::<u64>(min_live_epoch_id(scale_bits)))
         .unwrap_or(current);
     saved_epoch >= min_live && saved_epoch <= current
 }

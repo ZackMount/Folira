@@ -127,15 +127,19 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             [header.left_bottom(), header.right_bottom()],
             (theme::LINE, p.surface0),
         );
-        let mut sub = child(
-            ui,
-            id.with("body"),
-            content.shrink(match padding {
-                TilePadding::Panel => theme::PAD,
-                TilePadding::Flush => 0.,
-            }),
-            Layout::top_down(Align::Min),
+        let body_rect = content.shrink(match padding {
+            TilePadding::Panel => theme::PAD,
+            TilePadding::Flush => 0.,
+        });
+        let mut sub = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(id.with("body"))
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::Min)),
         );
+        // Clip to the full tile interior below the header divider rather than `body_rect` so
+        // `TilePadding::Panel` preserves `FOCUS_RING_BLEED` around edge controls.
+        sub.set_clip_rect(content.intersect(ui.clip_rect()));
 
         body(tile.active, &mut sub);
         if padding == TilePadding::Flush && l.rounding > l.border + 1. {
@@ -175,15 +179,18 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             vec2(control_width, header.height()),
         );
         if reveal.alive {
+            let ctx = ui.ctx().clone();
+            let layer = ui.layer_id();
+            let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
             let shifted = buttons.translate(vec2(reveal.slide_y, 0.));
+            let clip = header.intersect(ui.clip_rect());
             let mut controls_ui = child(
                 ui,
                 id.with("controls-ui"),
                 shifted,
                 Layout::right_to_left(Align::Center),
             );
-            controls_ui.set_clip_rect(header.intersect(ui.clip_rect()));
-            controls_ui.multiply_opacity(reveal.opacity);
+            controls_ui.set_clip_rect(clip);
             if !controls {
                 let op = controls_ui.opacity();
                 controls_ui.disable();
@@ -221,6 +228,16 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             .clicked()
             {
                 interaction.actions.push(Intent::Maximize(tile.active));
+            }
+            if reveal.opacity < 0.999 {
+                let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                crate::layers::blur_layer_range(
+                    &ctx,
+                    layer,
+                    start,
+                    end,
+                    crate::layers::BlurSpec::new(clip, reveal.blur_radius, reveal.opacity),
+                );
             }
         }
         if reveal.opacity > 0.001 {

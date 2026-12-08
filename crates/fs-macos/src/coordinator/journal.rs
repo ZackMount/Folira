@@ -225,7 +225,7 @@ impl IndexCoordinator {
                 self.index.remove(id);
             }
             if repairs.len() != pending_before {
-                if self.deferred.len() == fs_events::CAPACITY {
+                if self.deferred.len() == super::PENDING_EVENT_CAP {
                     self.deferred.pop_front();
                     self.lost_events += 1;
                 }

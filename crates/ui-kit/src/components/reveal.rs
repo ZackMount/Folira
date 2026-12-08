@@ -1,14 +1,10 @@
 use super::{Rect, ScalarTrack, Ui, Vec2, pos2, vec2};
 use crate::{
-    motion::{DurationPreset, Presence, Spring},
-    tokens::look,
+    layers::{BlurSpec, blur_cached_shapes, blur_layer_range, resolve_captured_shapes},
+    motion::{DurationPreset, Presence, Spring, fade_blur_radius},
+    tokens::{FOCUS_RING_BLEED, look},
 };
-use egui::{
-    Color32, Id,
-    emath::TSTransform,
-    epaint::{ClippedShape, shape_transform},
-    layers::ShapeIdx,
-};
+use egui::{Id, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx};
 use std::sync::Arc;
 
 /// Smoothly animates vertical height transitions when dynamic content expands or collapses,
@@ -23,7 +19,7 @@ pub fn animated_height_measured<R>(
     let origin = ui.cursor().min;
     let width = ui.available_width().max(1.);
     let layer = ui.layer_id();
-    let start_idx = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
 
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -33,38 +29,42 @@ pub fn animated_height_measured<R>(
     );
     let result = body(&mut child);
     let natural_h = (child.min_rect().max.y - origin.y).max(0.);
-    let (anim_h, settled) =
-        ScalarTrack::spring_tracked(&ctx, id, natural_h, natural_h, Spring::Scroll);
+    let l = look(&ctx);
+    let (anim_h, settled) = ScalarTrack::spring_tracked_if(
+        &ctx,
+        id,
+        natural_h,
+        natural_h,
+        Spring::Scroll,
+        l.motion.pages.reveals,
+    );
 
     if !settled || (anim_h - natural_h).abs() > 0.5 {
         let clip_rect = ui.clip_rect().intersect(Rect::from_min_size(
-            pos2(origin.x - 2., origin.y - 2.),
-            vec2(width + 4., (anim_h + 2.).max(0.)),
+            pos2(origin.x - FOCUS_RING_BLEED, origin.y - FOCUS_RING_BLEED),
+            vec2(
+                width + 2. * FOCUS_RING_BLEED,
+                (anim_h + FOCUS_RING_BLEED).max(0.),
+            ),
         ));
         let fade = if natural_h > 1. {
             (anim_h / natural_h.min(36.)).clamp(0., 1.)
         } else {
             1.
         };
-        ctx.graphics_mut(|g| {
-            let list = g.entry(layer);
-            let end_idx = list.next_idx().0;
-            for i in start_idx..end_idx {
-                list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
-                    item.clip_rect = item.clip_rect.intersect(clip_rect);
-                    if fade < 0.999 {
-                        egui::epaint::shape_transform::adjust_colors(
-                            &mut item.shape,
-                            move |color| {
-                                if *color != Color32::PLACEHOLDER {
-                                    *color = color.gamma_multiply(fade);
-                                }
-                            },
-                        );
-                    }
-                });
-            }
-        });
+        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+        let blur = if natural_h < anim_h {
+            fade_blur_radius(l, fade)
+        } else {
+            0.
+        };
+        blur_layer_range(
+            &ctx,
+            layer,
+            start,
+            end,
+            BlurSpec::new(clip_rect, blur, fade),
+        );
     }
 
     if anim_h > 0.5 || natural_h > 0.5 {
@@ -97,13 +97,22 @@ pub fn animated_flow_height<R>(
     );
     let result = body(&mut child);
     let natural_h = (child.min_rect().max.y - origin.y).max(0.);
-    let (anim_h, settled) =
-        ScalarTrack::spring_tracked_if(&ctx, id, natural_h, natural_h, Spring::Layout, animate);
+    let (anim_h, settled) = ScalarTrack::spring_tracked_if(
+        &ctx,
+        id,
+        natural_h,
+        natural_h,
+        Spring::Layout,
+        animate && look(&ctx).motion.pages.reveals,
+    );
 
     if !settled || (anim_h - natural_h).abs() > 0.5 {
         let clip_rect = ui.clip_rect().intersect(Rect::from_min_size(
-            pos2(origin.x - 2., origin.y - 2.),
-            vec2(width + 4., (anim_h + 2.).max(0.)),
+            pos2(origin.x - FOCUS_RING_BLEED, origin.y - FOCUS_RING_BLEED),
+            vec2(
+                width + 2. * FOCUS_RING_BLEED,
+                (anim_h + FOCUS_RING_BLEED).max(0.),
+            ),
         ));
         ctx.graphics_mut(|g| {
             let list = g.entry(layer);
@@ -147,14 +156,14 @@ pub fn animated_reveal(
 ) -> f32 {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(id_salt);
-    let frame = Presence::appear(&ctx, id.with("presence"), visible, Spring::Layout, 6.);
+    let frame = Presence::reveal(&ctx, id.with("presence"), visible, Spring::Layout, 6.);
     if !frame.alive {
         return 0.;
     }
     let origin = ui.cursor().min;
     let width = ui.available_width().max(1.);
     let layer = ui.layer_id();
-    let start_idx = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
     let child_origin = pos2(origin.x, origin.y - frame.slide_y);
 
     let mut child = ui.new_child(
@@ -175,29 +184,17 @@ pub fn animated_reveal(
 
     if !visible || frame.progress < 0.999 {
         let clip_rect = ui.clip_rect().intersect(Rect::from_min_size(
-            pos2(origin.x - 4., origin.y),
-            vec2(width + 8., shown_h),
+            pos2(origin.x - FOCUS_RING_BLEED, origin.y),
+            vec2(width + 2. * FOCUS_RING_BLEED, shown_h),
         ));
-        let alpha = frame.opacity;
-        ctx.graphics_mut(|g| {
-            let list = g.entry(layer);
-            let end_idx = list.next_idx().0;
-            for i in start_idx..end_idx {
-                list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
-                    item.clip_rect = item.clip_rect.intersect(clip_rect);
-                    if alpha < 0.999 {
-                        egui::epaint::shape_transform::adjust_colors(
-                            &mut item.shape,
-                            move |color| {
-                                if *color != Color32::PLACEHOLDER {
-                                    *color = color.gamma_multiply(alpha);
-                                }
-                            },
-                        );
-                    }
-                });
-            }
-        });
+        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+        blur_layer_range(
+            &ctx,
+            layer,
+            start,
+            end,
+            BlurSpec::new(clip_rect, frame.blur_radius, frame.opacity),
+        );
     }
 
     if shown_h > 0. {
@@ -211,6 +208,7 @@ pub fn animated_reveal(
 pub enum PageAxis {
     Horizontal,
     Vertical,
+    Fade,
 }
 
 #[derive(Clone)]
@@ -223,35 +221,43 @@ struct PageGhost {
 
 #[derive(Clone, Default)]
 struct PageSwitchState {
-    last_page: Option<usize>,
+    last_page: Option<u64>,
     last_origin: egui::Pos2,
     last_shapes: Arc<[ClippedShape]>,
+    last_switch_time: f64,
     ghost: Option<PageGhost>,
     arrival: Option<(Id, Vec2)>,
     epoch: u64,
 }
 
-fn replay_page_ghost(ui: &Ui, stage: Rect, ghost: &PageGhost) -> bool {
-    let frame = Presence::depart(ui.ctx(), ghost.id, DurationPreset::Fast, 1.0, 1.0);
+fn replay_page_ghost(ui: &Ui, stage_origin: egui::Pos2, clip: Rect, ghost: &PageGhost) -> bool {
+    let frame = Presence::crossfade_depart(ui.ctx(), ghost.id, DurationPreset::Normal, 1.0, 1.0);
     if !frame.alive {
         return false;
     }
-    let shift = (stage.min - ghost.origin_min) + ghost.travel * frame.slide_y;
-    let xform = TSTransform::from_translation(shift);
-    for original in ghost.shapes.iter() {
-        let mut shape = original.clone();
-        shape.transform(xform);
-        shape_transform::adjust_colors(&mut shape.shape, move |color| {
-            if *color != Color32::PLACEHOLDER {
-                *color = color.gamma_multiply(frame.opacity);
-            }
-        });
-        let clip = stage.intersect(shape.clip_rect);
-        if clip.is_positive() {
-            ui.painter().with_clip_rect(clip).add(shape.shape);
-        }
-    }
+    // Anchor translation to `stage_origin` (never the bleed-expanded `clip.min`), so cross-axis
+    // focus-ring expansion cannot shift the departing page left or upward by `FOCUS_RING_BLEED`.
+    let shift = (stage_origin - ghost.origin_min) + ghost.travel * frame.slide_y;
+    blur_cached_shapes(
+        ui,
+        &ghost.shapes,
+        BlurSpec::new(clip, frame.blur_radius, frame.opacity)
+            .with_transform(TSTransform::from_translation(shift)),
+    );
     true
+}
+
+fn page_clip_rect(outer: Rect, stage: Rect, axis: PageAxis, settled: bool) -> Rect {
+    let expanded = if settled || axis == PageAxis::Fade {
+        stage.expand(FOCUS_RING_BLEED)
+    } else {
+        match axis {
+            PageAxis::Horizontal => stage.expand2(vec2(0., FOCUS_RING_BLEED)),
+            PageAxis::Vertical => stage.expand2(vec2(FOCUS_RING_BLEED, 0.)),
+            PageAxis::Fade => stage.expand(FOCUS_RING_BLEED),
+        }
+    };
+    outer.intersect(expanded)
 }
 
 /// Directional, interruptible page transition matching the main workspace stage:
@@ -265,22 +271,58 @@ pub fn animated_page_switch<R>(
     stage_rect: Rect,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    animated_switch_keyed(ui, id, page_index as u64, axis, stage_rect, body)
+}
+
+/// Low-cost state crossfade for empty <-> content, filter switches, and Inspector target changes:
+/// the departing content fades out with optical blur (1 cached GPU pass, coalesced during rapid
+/// key-repeat switches) while arriving content enters sharply with a subtle vertical lift.
+pub fn animated_content_fade<R>(
+    ui: &mut Ui,
+    id: Id,
+    state_key: u64,
+    stage_rect: Rect,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    animated_switch_keyed(ui, id, state_key, PageAxis::Fade, stage_rect, body)
+}
+
+fn animated_switch_keyed<R>(
+    ui: &mut Ui,
+    id: Id,
+    page_index: u64,
+    axis: PageAxis,
+    stage_rect: Rect,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
     let mut state =
         ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<PageSwitchState>(id)));
-    let reduced = look(&ctx).reduce_motion;
+    let l = look(&ctx);
+    let instant = l.reduce_motion || !l.motion.pages.page_transitions;
 
     if let Some(prev) = state.last_page
         && prev != page_index
     {
-        if reduced {
+        let rapid_fade = axis == PageAxis::Fade && (now - state.last_switch_time) < 0.085;
+        state.last_switch_time = now;
+        if instant || rapid_fade {
             state.ghost = None;
             state.arrival = None;
         } else {
             let dir = if page_index > prev { 1.0 } else { -1.0 };
+            let scale = l.motion.pages.page_travel;
             let travel = match axis {
-                PageAxis::Horizontal => vec2((stage_rect.width() * 0.14).clamp(28., 76.) * dir, 0.),
-                PageAxis::Vertical => vec2(0., (stage_rect.height() * 0.085).clamp(22., 48.) * dir),
+                PageAxis::Horizontal => vec2(
+                    (stage_rect.width() * 0.14).clamp(28., 76.) * dir * scale,
+                    0.,
+                ),
+                PageAxis::Vertical => vec2(
+                    0.,
+                    (stage_rect.height() * 0.085).clamp(22., 48.) * dir * scale,
+                ),
+                PageAxis::Fade => vec2(0., 7. * scale),
             };
             state.epoch += 1;
             if !state.last_shapes.is_empty() {
@@ -296,32 +338,30 @@ pub fn animated_page_switch<R>(
     }
     state.last_page = Some(page_index);
 
-    let clip_stage = ui.clip_rect().intersect(stage_rect);
+    // Clip strictly along the travel axis while sliding so pages vanish cleanly behind dividers,
+    // while preserving `FOCUS_RING_BLEED` cross-axis (and on all 4 edges once settled).
+    let slide_clip = page_clip_rect(ui.clip_rect(), stage_rect, axis, false);
     if let Some(ghost) = &state.ghost
-        && !replay_page_ghost(ui, clip_stage, ghost)
+        && !replay_page_ghost(ui, stage_rect.min, slide_clip, ghost)
     {
         state.ghost = None;
     }
 
-    let (arrive_offset, arrive_opacity) = if let Some((enter_id, travel)) = state.arrival {
-        let frame = Presence::sample(
-            &ctx,
-            enter_id,
-            true,
-            DurationPreset::Normal,
-            DurationPreset::Normal,
-            1.0,
-            1.0,
-        );
-        if frame.progress >= 1.0 {
-            state.arrival = None;
-            (Vec2::ZERO, 1.0)
+    let (arrive_offset, arrive_opacity, arrive_blur) =
+        if let Some((enter_id, travel)) = state.arrival {
+            let frame = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Normal, 1.0);
+            if frame.progress >= 1.0 {
+                state.arrival = None;
+                (Vec2::ZERO, 1.0, 0.0)
+            } else {
+                (travel * frame.slide_y, frame.opacity, frame.blur_radius)
+            }
         } else {
-            (travel * frame.slide_y, frame.opacity)
-        }
-    } else {
-        (Vec2::ZERO, 1.0)
-    };
+            (Vec2::ZERO, 1.0, 0.0)
+        };
+
+    let settled = state.ghost.is_none() && state.arrival.is_none();
+    let clip_stage = page_clip_rect(ui.clip_rect(), stage_rect, axis, settled);
 
     let layer = ui.layer_id();
     let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
@@ -335,28 +375,23 @@ pub fn animated_page_switch<R>(
     let result = body(&mut child);
     ui.advance_cursor_after_rect(child.min_rect());
 
-    let captured: Arc<[ClippedShape]> = ctx.graphics_mut(|g| {
+    let (end, raw_captured): (ShapeIdx, Vec<ClippedShape>) = ctx.graphics_mut(|g| {
         let list = g.entry(layer);
         let end = list.next_idx();
-        if arrive_offset != Vec2::ZERO {
-            list.transform_range(start, end, TSTransform::from_translation(arrive_offset));
-        }
-        if arrive_offset != Vec2::ZERO || arrive_opacity < 0.999 {
-            for i in start.0..end.0 {
-                list.mutate_shape(ShapeIdx(i), |item| {
-                    item.clip_rect = item.clip_rect.intersect(clip_stage);
-                    if arrive_opacity < 0.999 {
-                        shape_transform::adjust_colors(&mut item.shape, move |color| {
-                            if *color != Color32::PLACEHOLDER {
-                                *color = color.gamma_multiply(arrive_opacity);
-                            }
-                        });
-                    }
-                });
-            }
-        }
-        list.all_entries().skip(start.0).cloned().collect()
+        let captured = list.all_entries().skip(start.0).cloned().collect();
+        (end, captured)
     });
+    let captured = resolve_captured_shapes(&ctx, raw_captured);
+    if arrive_offset != Vec2::ZERO || arrive_opacity < 0.999 {
+        blur_layer_range(
+            &ctx,
+            layer,
+            start,
+            end,
+            BlurSpec::new(clip_stage, arrive_blur, arrive_opacity)
+                .with_transform(TSTransform::from_translation(arrive_offset)),
+        );
+    }
 
     state.last_origin = stage_rect.min;
     state.last_shapes = captured;
@@ -419,5 +454,69 @@ mod tests {
         assert!(h1.len() > h0.len());
         let h_done = run(4.0, 1, PageAxis::Horizontal, "h-test");
         assert_eq!(h_done.len(), h0.len());
+    }
+
+    #[test]
+    fn page_switch_preserves_focus_ring_bleed_when_settled() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        crate::components::set_keyboard_focus_visible(&ctx, true);
+
+        let outer = Rect::from_min_size(Pos2::ZERO, vec2(400., 320.));
+        let stage = Rect::from_min_size(egui::pos2(20., 20.), vec2(300., 200.));
+        let mut btn_rect = Rect::NOTHING;
+
+        let out = ctx.run(
+            RawInput {
+                time: Some(1.0),
+                screen_rect: Some(outer),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    animated_page_switch(
+                        ui,
+                        egui::Id::new("focus-bleed-test"),
+                        0,
+                        PageAxis::Horizontal,
+                        stage,
+                        |ui| {
+                            let res = crate::components::secondary(ui, "Export");
+                            btn_rect = res.rect;
+                            crate::components::paint_focus_ring_if(
+                                ui,
+                                res.rect,
+                                crate::tokens::Radius::CONTROL,
+                                true,
+                            );
+                        },
+                    );
+                });
+            },
+        );
+
+        let expected_ring = btn_rect.expand(2.5);
+        let mut found = false;
+        for clipped in &out.shapes {
+            if let egui::Shape::Rect(shape) = &clipped.shape
+                && (shape.rect.min - expected_ring.min).length() <= 0.1
+                && (shape.rect.max - expected_ring.max).length() <= 0.1
+            {
+                found = true;
+                assert!(
+                    clipped.clip_rect.left() <= expected_ring.left() - 1.0
+                        && clipped.clip_rect.top() <= expected_ring.top() - 1.0
+                        && clipped.clip_rect.right() >= expected_ring.right() + 1.0
+                        && clipped.clip_rect.bottom() >= expected_ring.bottom() + 1.0,
+                    "focus ring {expected_ring:?} clipped by {:?}",
+                    clipped.clip_rect
+                );
+            }
+        }
+        assert!(
+            found,
+            "expected focus ring rect {expected_ring:?} in output"
+        );
     }
 }

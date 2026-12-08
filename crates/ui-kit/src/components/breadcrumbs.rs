@@ -1,10 +1,13 @@
 use crate::{
-    components::{Icon, icon_fitted_ink, icon_fitted_width, icon_on_baseline, tooltip},
+    components::{
+        Icon, icon_fitted_ink, icon_fitted_width, icon_on_baseline, paint_entry_icon, tooltip,
+    },
     motion::ScalarTrack,
     text,
-    tokens::{TextRole, Tone, mix, palette},
+    tokens::{FileIconStyle, TextRole, Tone, look, mix, palette},
 };
 use egui::{Align, Color32, CursorIcon, Rect, Response, Sense, StrokeKind, Ui, vec2};
+use std::path::{Path, PathBuf};
 
 /// Finder-style interactive folder breadcrumb bar with uniform segment clamping when long.
 fn breadcrumb_widths(natural: &[f32], avail: f32, total_chevrons: f32) -> Vec<f32> {
@@ -113,6 +116,7 @@ impl BreadcrumbMetrics {
 struct CrumbSegment<'a> {
     idx: usize,
     label: &'a str,
+    path: &'a Path,
     is_dir: bool,
     is_last: bool,
     width: f32,
@@ -143,20 +147,29 @@ fn draw_breadcrumb_segment(
     if hover > 0.01 {
         paint.rect_filled(r, 4., p.surface0.gamma_multiply(hover * 0.85));
     }
-    let (glyph, target_h, bottom_off) = m.icon_for(seg.idx, seg.is_dir);
-    icon_on_baseline(
-        paint,
-        r.left() + m.pad_x + seg.icon_w * 0.5,
-        baseline_y,
-        target_h,
-        bottom_off,
-        glyph,
-        mix(
-            if seg.is_dir { p.blue } else { p.subtext },
-            p.accent[0],
-            hover * 0.7,
-        ),
-    );
+    if look(&ctx).file_icons == FileIconStyle::System {
+        let side = (m.bar_h - 4.).clamp(12., 16.);
+        let icon_rect = Rect::from_center_size(
+            egui::pos2(r.left() + m.pad_x + seg.icon_w * 0.5, r.center().y),
+            egui::Vec2::splat(side),
+        );
+        paint_entry_icon(paint, icon_rect, seg.path, seg.is_dir, false);
+    } else {
+        let (glyph, target_h, bottom_off) = m.icon_for(seg.idx, seg.is_dir);
+        icon_on_baseline(
+            paint,
+            r.left() + m.pad_x + seg.icon_w * 0.5,
+            baseline_y,
+            target_h,
+            bottom_off,
+            glyph,
+            mix(
+                if seg.is_dir { p.blue } else { p.subtext },
+                p.accent[0],
+                hover * 0.7,
+            ),
+        );
+    }
     let text_left = r.left() + m.pad_x + seg.icon_w + m.icon_gap;
     let text_rect = Rect::from_min_max(
         egui::pos2(text_left, r.top()),
@@ -201,12 +214,18 @@ pub fn path_breadcrumbs_focused(
     let count = segments.len();
     let total_chevrons = m.chevron_w * count.saturating_sub(1) as f32;
     let avail = max_width.min(ui.available_width()).max(80.);
+    let native_icons = look(&ctx).file_icons == FileIconStyle::System;
+    let native_side = (m.bar_h - 4.).clamp(12., 16.);
     let icon_widths: Vec<f32> = segments
         .iter()
         .enumerate()
         .map(|(idx, &(_, is_dir))| {
-            let (glyph, target_h, _) = m.icon_for(idx, is_dir);
-            icon_fitted_width(&ctx, target_h, glyph)
+            if native_icons {
+                native_side
+            } else {
+                let (glyph, target_h, _) = m.icon_for(idx, is_dir);
+                icon_fitted_width(&ctx, target_h, glyph)
+            }
         })
         .collect();
     let natural: Vec<f32> = segments
@@ -226,7 +245,13 @@ pub fn path_breadcrumbs_focused(
     let mut clicked = None;
     let prev_spacing = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = 0.;
+    let mut accum = PathBuf::new();
     for (idx, &(label, is_dir)) in segments.iter().enumerate() {
+        if idx == 0 && label == "/" {
+            accum.push("/");
+        } else {
+            accum.push(label);
+        }
         if idx > 0 {
             let (chev_rect, _) = ui.allocate_exact_size(vec2(m.chevron_w, m.bar_h), Sense::hover());
             let baseline_y = m.baseline_y(chev_rect.center().y, scale);
@@ -245,6 +270,7 @@ pub fn path_breadcrumbs_focused(
             CrumbSegment {
                 idx,
                 label,
+                path: &accum,
                 is_dir,
                 is_last: idx + 1 == count,
                 width: widths[idx],

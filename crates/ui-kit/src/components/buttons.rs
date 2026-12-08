@@ -203,6 +203,91 @@ pub fn ghost(ui: &mut Ui, label: impl AsRef<str>) -> Response {
     )
 }
 
+/// Dropdown trigger button with left-aligned value text and a spring-rotated trailing chevron.
+pub fn select_button(ui: &mut Ui, label: impl AsRef<str>, open: bool, min_width: f32) -> Response {
+    let p = palette(ui.ctx());
+    let enabled = ui.is_enabled();
+    let label_str = label.as_ref();
+    let text_h = text::line_height(ui.ctx(), TextRole::Body, false).ceil();
+    let height = (text_h + 10.).max(28.);
+    let text_w = text::measure_line(ui.ctx(), label_str, TextRole::Body, false).width_pt;
+    let width = (text_w.ceil() + 38.)
+        .max(min_width)
+        .min(ui.available_width().max(60.));
+    let (r, res) = ui.allocate_exact_size(
+        vec2(width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let res = if enabled {
+        res.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        res
+    };
+    let hover = ScalarTrack::hover(
+        ui.ctx(),
+        res.id.with("hover"),
+        enabled && (res.hovered() || res.has_focus() || open),
+    );
+    let press = ScalarTrack::hover(
+        ui.ctx(),
+        res.id.with("press"),
+        enabled && res.is_pointer_button_down_on(),
+    );
+    let mut paint = ui.painter().clone();
+    if !enabled {
+        paint.multiply_opacity(0.5);
+    }
+    let bg = mix(mix(p.surface0, p.surface1, hover), p.surface2, press * 0.25);
+    let edge = if open {
+        p.accent[0]
+    } else {
+        mix(p.surface1, p.surface2, hover)
+    };
+    paint.rect(r, Radius::CONTROL, bg, (1., edge), egui::StrokeKind::Inside);
+    let chevron = Rect::from_center_size(r.right_center() - vec2(14., 0.), Vec2::splat(14.));
+    super::rotated_icon_on(
+        &paint,
+        res.id.with("chevron"),
+        chevron,
+        open,
+        Icon::ChevronDown,
+        mix(p.subtext, p.text, hover),
+        std::f32::consts::PI,
+    );
+    let content = Rect::from_min_max(
+        pos2(r.left() + 10., r.top()),
+        pos2((r.right() - 26.).max(r.left() + 12.), r.bottom()),
+    );
+    let clipped = paint.with_clip_rect(content.intersect(paint.clip_rect()));
+    if text_w > content.width() {
+        text::paint_truncated(
+            &clipped,
+            content,
+            Align::Min,
+            label_str,
+            TextRole::Body,
+            false,
+            p.text,
+        );
+        tooltip(res, label_str)
+    } else {
+        ink(
+            &clipped,
+            content,
+            Align::Min,
+            label_str,
+            TextRole::Body,
+            false,
+            p.text,
+        );
+        res
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct MenuItemSpec<'a> {
     pub icon: Option<Icon>,

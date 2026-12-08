@@ -1,15 +1,11 @@
 use super::{Placed, TileId};
 use crate::{
-    layers::transform,
+    layers::{BlurSpec, blur_cached_shapes, blur_layer_range, resolve_captured_shapes, transform},
     motion::{DurationPreset as D, Presence, RectTrack, Spring},
     tiles::WorkspaceTransition,
+    tokens::look,
 };
-use egui::{
-    Color32, Id, Rect, Ui, Vec2,
-    epaint::{ClippedShape, shape_transform},
-    layers::ShapeIdx,
-    vec2,
-};
+use egui::{Id, Rect, Ui, Vec2, epaint::ClippedShape, layers::ShapeIdx, vec2};
 use std::sync::Arc;
 
 // Retain paint commands only. Re-running a departing panel would also run its input handlers.
@@ -20,7 +16,7 @@ struct Picture {
     shapes: Arc<[ClippedShape]>,
     // Pin CoreText atlas textures referenced by `shapes` so rapid tile maximize/restore cycles
     // cannot free GPU glyph textures while a background ghost is still fading out.
-    _textures: Arc<[egui::TextureHandle]>,
+    textures: Arc<[egui::TextureHandle]>,
 }
 #[derive(Clone)]
 struct Ghost {
@@ -31,7 +27,7 @@ struct Ghost {
 }
 impl Ghost {
     fn replay(&self, ui: &Ui, stage: Rect) -> bool {
-        let frame = Presence::depart(
+        let frame = Presence::crossfade_depart(
             ui.ctx(),
             self.id,
             if self.behind { D::Smooth } else { D::Normal },
@@ -41,23 +37,16 @@ impl Ghost {
         if !frame.alive {
             return false;
         }
-        let transform = transform(
+        let xform = transform(
             self.picture.rect.center(),
             frame.scale,
             vec2(frame.slide_y, 0.),
         );
-        for original in self.picture.shapes.iter() {
-            let mut shape = original.clone();
-            shape.transform(transform);
-            shape_transform::adjust_colors(&mut shape.shape, move |c| {
-                if *c != Color32::PLACEHOLDER {
-                    *c = c.gamma_multiply(frame.opacity);
-                }
-            });
-            ui.painter()
-                .with_clip_rect(stage.intersect(shape.clip_rect))
-                .add(shape.shape);
-        }
+        blur_cached_shapes(
+            ui,
+            &self.picture.shapes,
+            BlurSpec::new(stage, frame.blur_radius, frame.opacity).with_transform(xform),
+        );
         true
     }
 }
@@ -86,13 +75,15 @@ impl Frames {
         maximized: bool,
     ) -> Self {
         let ctx = ui.ctx();
+        let l = look(ctx);
         let bounds = ui.clip_rect();
         let key = Self::key(ui);
         let mut state = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Self>(key)));
         let dragging = ctx
             .data_mut(|d| d.remove_temp::<bool>(Id::new("divider-active")))
             .is_some();
-        let continuous = dragging || state.stage != Some(bounds);
+        let continuous =
+            dragging || state.stage != Some(bounds) || !l.motion.pages.page_transitions;
         state.continuous = continuous;
         state.moving = !continuous && (topology || state.unfinished);
         state.unfinished = false;
@@ -103,33 +94,74 @@ impl Frames {
         }
         state.epoch += 1;
         let epoch = key.with(state.epoch);
-        let travel = transition.map_or(0., |t| bounds.width() * 0.18 * t.direction);
-        if transition.is_some() {
+        let travel = transition.map_or(0., |t| {
+            bounds.width() * 0.18 * t.direction * l.motion.pages.page_travel
+        });
+        if !continuous && transition.is_some() {
             state.arrival = Some((epoch.with("enter"), travel));
+            // Replace any superseded background workspace ghosts so rapid Cmd+1/2/3/4 switching
+            // transitions cleanly between the two latest workspaces without piling up 10+ full-
+            // screen offscreen blur passes on one frame.
+            state.ghosts.retain(|g| !g.behind);
         }
         state
             .ghosts
             .retain(|g| !placed.iter().any(|p| p.id == g.picture.tile));
-        for picture in state.pictures.drain(..) {
-            if !continuous && !placed.iter().any(|p| p.id == picture.tile) {
-                ctx.data_mut(|d| {
-                    d.remove::<crate::motion::ScalarTrack>(
-                        Id::new(("tile", picture.tile)).with("presence"),
-                    );
-                });
+        if !continuous && transition.is_some() {
+            // Merge all departing workspace tiles into one unified Ghost so switching workspaces
+            // executes a single Metal blur pass instead of 3–6 separate per-tile offscreen passes.
+            let mut merged_shapes = Vec::new();
+            let mut merged_textures: Vec<egui::TextureHandle> = Vec::new();
+            for picture in state.pictures.drain(..) {
+                if !placed.iter().any(|p| p.id == picture.tile) {
+                    ctx.data_mut(|d| {
+                        d.remove::<crate::motion::ScalarTrack>(
+                            Id::new(("tile", picture.tile)).with("presence"),
+                        );
+                    });
+                    merged_shapes.extend(picture.shapes.iter().cloned());
+                    for tex in picture.textures.iter() {
+                        if !merged_textures.iter().any(|t| t.id() == tex.id()) {
+                            merged_textures.push(tex.clone());
+                        }
+                    }
+                }
+            }
+            if !merged_shapes.is_empty() {
                 state.ghosts.push(Ghost {
-                    id: epoch.with(picture.tile),
-                    picture,
+                    id: epoch.with("workspace-ghost"),
+                    picture: Picture {
+                        tile: TileId(u64::MAX),
+                        rect: bounds,
+                        shapes: merged_shapes.into(),
+                        textures: merged_textures.into(),
+                    },
                     travel: -travel,
-                    behind: transition.is_some() || maximized,
+                    behind: true,
                 });
+            }
+        } else {
+            for picture in state.pictures.drain(..) {
+                if !continuous && !placed.iter().any(|p| p.id == picture.tile) {
+                    ctx.data_mut(|d| {
+                        d.remove::<crate::motion::ScalarTrack>(
+                            Id::new(("tile", picture.tile)).with("presence"),
+                        );
+                    });
+                    state.ghosts.push(Ghost {
+                        id: epoch.with(picture.tile),
+                        picture,
+                        travel: -travel,
+                        behind: maximized,
+                    });
+                }
             }
         }
         state.ghosts.retain(|g| !g.behind || g.replay(ui, bounds));
         state.offset = 0.;
         state.opacity = 1.;
         if let Some((id, distance)) = state.arrival {
-            let frame = Presence::sample(ctx, id, true, D::Smooth, D::Smooth, 1., distance);
+            let frame = Presence::crossfade_enter(ctx, id, D::Smooth, distance);
             state.offset = frame.slide_y;
             state.opacity = frame.opacity;
             if frame.progress >= 1. {
@@ -154,6 +186,7 @@ impl Frames {
         let layout =
             RectTrack::spring(&ctx, id.with("layout"), target, self.moving, Spring::Layout);
         self.unfinished |= layout != target;
+        let width_animating = (layout.width() - target.width()).abs() > 0.5;
         let rect = layout.translate(vec2(self.offset, 0.));
         let entry = Presence::arrive(
             &ctx,
@@ -172,12 +205,14 @@ impl Frames {
         }
         // Render at full opacity so captured `Picture` snapshots always retain crisp full-ink
         // colors even if the user immediately re-triggers maximize/restore mid-fade.
+        let prev_anim = crate::text::set_layout_animating(&ctx, width_animating);
         draw(&mut card, rect);
+        let _ = crate::text::set_layout_animating(&ctx, prev_anim);
         let capture = !self.continuous;
-        let shapes = ctx.graphics_mut(|g| {
+        let (end, raw_shapes): (ShapeIdx, Option<Vec<ClippedShape>>) = ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             let end = list.next_idx();
-            let captured: Option<Arc<[ClippedShape]>> = capture.then(|| {
+            let captured: Option<Vec<ClippedShape>> = capture.then(|| {
                 list.all_entries()
                     .skip(start.0)
                     .cloned()
@@ -187,36 +222,38 @@ impl Frames {
                     })
                     .collect()
             });
-            if entry.scale < 1. {
-                list.transform_range(
-                    start,
-                    end,
-                    transform(rect.center(), entry.scale, Vec2::ZERO),
-                );
-            }
-            for i in start.0..end.0 {
-                list.mutate_shape(ShapeIdx(i), |s| s.clip_rect = s.clip_rect.intersect(bounds));
-            }
-            if card_opacity < 1. {
-                for i in start.0..end.0 {
-                    list.mutate_shape(ShapeIdx(i), |s| {
-                        shape_transform::adjust_colors(&mut s.shape, move |c| {
-                            if *c != Color32::PLACEHOLDER {
-                                *c = c.gamma_multiply(card_opacity);
-                            }
-                        });
-                    });
-                }
-            }
-            captured
+            (end, captured)
         });
+        let shapes = raw_shapes.map(|raw| resolve_captured_shapes(&ctx, raw));
+        if card_opacity < 0.999 || entry.scale < 0.999 {
+            // Keep arriving workspace tiles razor-sharp; only departing ghosts carry optical blur.
+            let xform = if entry.scale < 0.999 {
+                transform(rect.center(), entry.scale, Vec2::ZERO)
+            } else {
+                egui::emath::TSTransform::IDENTITY
+            };
+            blur_layer_range(
+                &ctx,
+                layer,
+                start,
+                end,
+                BlurSpec::new(bounds, 0.0, card_opacity).with_transform(xform),
+            );
+        } else {
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                for i in start.0..end.0 {
+                    list.mutate_shape(ShapeIdx(i), |s| s.clip_rect = s.clip_rect.intersect(bounds));
+                }
+            });
+        }
         if let Some(shapes) = shapes {
             let textures = crate::text::snapshot_textures(&ctx, &shapes);
             self.pictures.push(Picture {
                 tile,
                 rect,
                 shapes,
-                _textures: textures,
+                textures,
             });
         }
     }

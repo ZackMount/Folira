@@ -5,7 +5,7 @@ mod store;
 pub use export::{Format, export, write};
 use serde::Serialize;
 use std::path::PathBuf;
-pub use store::{CAPACITY, EventStore, Filter, Source};
+pub use store::{DEFAULT_MAX_BYTES, EventStore, Filter, Source};
 #[derive(Debug, Clone)]
 pub struct RawFsEvent {
     pub id: u64,

@@ -121,52 +121,82 @@ pub fn text_input(ui: &mut Ui, text_value: &mut String, spec: TextInputSpec<'_>)
     let font_id = role.id(ui.ctx());
     let row_h = (text::line_height(ui.ctx(), role, false).ceil() + 8.).max(tokens::BUTTON);
     let tone_fg = spec.border_tone.map(|tone| p.tone(tone).fg);
-    let frame = egui::Frame::new()
-        .fill(p.crust)
-        .corner_radius(Radius::CONTROL)
-        .inner_margin(egui::Margin::symmetric(7, 0))
-        .show(ui, |ui| {
-            ui.set_width((width - 14.).max(24.));
-            ui.spacing_mut().interact_size.y = row_h;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = Space::XS;
-                if let Some(g) = spec.leading_icon {
-                    let idle = tone_fg.map_or(p.overlay, |c| mix(p.overlay, c, 0.7));
-                    let active = tone_fg.unwrap_or(p.accent[0]);
-                    glyph(ui, g, mix(idle, active, t * 0.7));
+    let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(outer_rect, Radius::CONTROL, p.crust);
+
+    let inner_rect = outer_rect.shrink2(egui::vec2(7., 0.));
+    let mut inner = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id.with("inner"))
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    inner.set_clip_rect(outer_rect.shrink(1.).intersect(ui.clip_rect()));
+    inner.spacing_mut().item_spacing.x = Space::XS;
+    inner.spacing_mut().interact_size.y = row_h;
+
+    if let Some(g) = spec.leading_icon {
+        let idle = tone_fg.map_or(p.overlay, |c| mix(p.overlay, c, 0.7));
+        let active = tone_fg.unwrap_or(p.accent[0]);
+        glyph(&mut inner, g, mix(idle, active, t * 0.7));
+    }
+    let clear = spec.clearable && !text_value.is_empty();
+    let clear_t = ScalarTrack::hover(ui.ctx(), id.with("clear-vis"), clear);
+    let clear_reserve = if clear || clear_t > 0.01 {
+        (tokens::BUTTON + Space::XS) * clear_t
+    } else {
+        0.
+    };
+    let edit_w = (inner.available_width() - clear_reserve).max(8.);
+    let edit_rect = Rect::from_min_size(
+        egui::pos2(inner.cursor().left(), inner_rect.top()),
+        egui::vec2(edit_w, row_h),
+    );
+    let mut edit_ui = inner.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id.with("edit-slot"))
+            .max_rect(edit_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    edit_ui.set_clip_rect(edit_rect.intersect(inner.clip_rect()));
+    edit_ui.spacing_mut().interact_size.y = row_h;
+
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+        let job = layout_highlighted_input(buf.as_str(), wrap_width, &font_id, p, spec.highlights);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let mut widget = egui::TextEdit::singleline(text_value)
+        .id(id)
+        .frame(false)
+        .margin(egui::Margin::symmetric(0, 4))
+        .clip_text(true)
+        .font(font_id.clone())
+        .password(spec.password)
+        .hint_text(spec.placeholder)
+        .desired_width(edit_w);
+    if !spec.highlights.is_empty() && !spec.password {
+        widget = widget.layouter(&mut layouter);
+    }
+    let mut edit = edit_ui.add(widget);
+    inner.advance_cursor_after_rect(edit_rect);
+
+    if clear_t > 0.01 {
+        let clicked = inner
+            .scope(|ui| {
+                ui.set_opacity(clear_t);
+                if !clear {
+                    ui.disable();
                 }
-                let clear = spec.clearable && !text_value.is_empty();
-                let width = (ui.available_width() - if clear { 30. } else { 0. }).max(8.);
-                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let job = layout_highlighted_input(
-                        buf.as_str(),
-                        wrap_width,
-                        &font_id,
-                        p,
-                        spec.highlights,
-                    );
-                    ui.fonts_mut(|f| f.layout_job(job))
-                };
-                let mut widget = egui::TextEdit::singleline(text_value)
-                    .id(id)
-                    .frame(false)
-                    .font(font_id.clone())
-                    .password(spec.password)
-                    .hint_text(spec.placeholder)
-                    .desired_width(width);
-                if !spec.highlights.is_empty() && !spec.password {
-                    widget = widget.layouter(&mut layouter);
-                }
-                let mut edit = ui.add(widget);
-                if clear && icon_button(ui, Icon::Close, "×", false).clicked() {
-                    text_value.clear();
-                    edit.mark_changed();
-                    edit.request_focus();
-                }
-                edit
+                icon_button(ui, Icon::Close, "", false).clicked()
             })
-            .inner
-        });
+            .inner;
+        if clear && clicked {
+            text_value.clear();
+            edit.mark_changed();
+            edit.request_focus();
+        }
+    }
     let (stroke_w, stroke_color) = if let Some(accent) = tone_fg {
         (
             1.25 + 0.35 * t,
@@ -176,13 +206,13 @@ pub fn text_input(ui: &mut Ui, text_value: &mut String, spec: TextInputSpec<'_>)
         (1. + 0.5 * t, mix(p.surface1, p.accent[0], t))
     };
     ui.painter().rect_stroke(
-        frame.response.rect,
+        outer_rect,
         Radius::CONTROL,
         (stroke_w, stroke_color),
         StrokeKind::Inside,
     );
-    record_text_input(ui.ctx(), id, frame.response.rect);
-    frame.inner
+    record_text_input(ui.ctx(), id, outer_rect);
+    edit
 }
 
 #[derive(Clone, Copy)]
@@ -315,6 +345,7 @@ pub fn text_input_frame_rect(ctx: &egui::Context, id: Id) -> Option<Rect> {
 /// Mark whether keyboard focus rings (`:focus-visible` style) should be rendered.
 pub fn set_keyboard_focus_visible(ctx: &egui::Context, visible: bool) {
     ctx.data_mut(|d| d.insert_temp(Id::new(KB_FOCUS_VISIBLE_KEY), visible));
+    crate::layers::set_keyboard_focus_active(ctx, visible);
 }
 
 #[must_use]
@@ -340,8 +371,9 @@ pub fn focus_ring(painter: &egui::Painter, rect: Rect, radius: f32, p: tokens::P
 /// Paint [`focus_ring`] when `focused` is true and keyboard navigation is active.
 pub fn paint_focus_ring_if(ui: &Ui, rect: Rect, radius: f32, focused: bool) {
     if focused && keyboard_focus_visible(ui.ctx()) {
-        // Expand clip slightly so full-width buttons flush with a ScrollArea keep all 4 ring edges even.
-        let paint = ui.painter().with_clip_rect(ui.clip_rect().expand(3.0));
-        focus_ring(&paint, rect, radius, palette(ui.ctx()));
+        // `Painter::with_clip_rect` only intersects (never expands) clip rects, so callers and
+        // scroll/transition containers must reserve `tokens::FOCUS_RING_BLEED` around controls.
+        focus_ring(ui.painter(), rect, radius, palette(ui.ctx()));
+        crate::layers::note_keyboard_focus_rect(ui.ctx(), rect);
     }
 }

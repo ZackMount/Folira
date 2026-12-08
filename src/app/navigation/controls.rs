@@ -245,7 +245,7 @@ impl App {
         };
         let seq = store.sequence(target);
         self.monitor.selected_seq = Some(seq);
-        self.monitor.follow = false;
+        self.monitor.follow = crate::app::events::Follow::Off;
         self.monitor.scroll_row = Some(target);
         ctx.request_repaint();
     }

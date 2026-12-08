@@ -100,13 +100,12 @@ impl ScalarTrack {
 
     #[must_use]
     pub fn hover(ctx: &Context, id: Id, on: bool) -> f32 {
-        Self::sample(
-            ctx,
-            id,
-            f32::from(on),
-            DurationPreset::Fast,
-            Easing::EaseOutCubic,
-        )
+        let l = look(ctx);
+        let target = f32::from(on);
+        if !l.motion.lists.hover_transitions {
+            return Self::snap(ctx, id, target);
+        }
+        Self::sample(ctx, id, target, DurationPreset::Fast, Easing::EaseOutCubic)
     }
 
     #[must_use]
@@ -250,7 +249,7 @@ impl ScalarTrack {
                 state.last_time = state.last_time.max(time - (1.0 / 60.0));
             }
             state.target = target64;
-            let settled = state.step(time, l.motion_speed, spring, eps);
+            let settled = state.step(time, l, spring, eps);
             (state.value as f32, settled)
         });
         if !settled {

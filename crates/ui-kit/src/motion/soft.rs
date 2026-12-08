@@ -28,16 +28,32 @@ impl SoftScalar {
     /// Advance toward `target` by `dt` scaled seconds. Snaps exactly onto `target` and
     /// returns `true` once displacement and velocity both fall within `eps`.
     pub fn step(&mut self, target: f32, dt: f32, spring: Spring, eps: f32) -> bool {
-        let (omega, zeta) = spring.params();
+        self.step_with(target, dt, spring, eps, crate::tokens::Look::default())
+    }
+
+    /// Advance toward `target` by `dt` scaled seconds with user-tuned spring stiffness and bounce.
+    pub fn step_with(
+        &mut self,
+        target: f32,
+        dt: f32,
+        spring: Spring,
+        eps: f32,
+        l: crate::tokens::Look,
+    ) -> bool {
+        let disp = self.value - target;
+        if disp == 0. && self.velocity == 0. {
+            return true;
+        }
+        let (omega, zeta) = spring.params_for(l);
         if dt > 0. {
-            let (disp, vel) = oscillate(
-                f64::from(self.value - target),
+            let (new_disp, vel) = oscillate(
+                f64::from(disp),
                 f64::from(self.velocity),
                 f64::from(dt),
                 f64::from(omega),
                 f64::from(zeta),
             );
-            self.value = target + disp as f32;
+            self.value = target + new_disp as f32;
             self.velocity = vel as f32;
         }
         let settled = (self.value - target).abs() <= eps && self.velocity.abs() <= eps * omega;

@@ -7,8 +7,8 @@ mod cells;
 pub use cells::{
     cell_role, column_edge, column_h_scrollbar, column_pan_edges, compact_cell, heading_cell,
     highlighted_cell, highlighted_cell_styled, icon_at, marquee_rect, marquee_rect_alpha,
-    progress_bar, share_at, share_at_animated, share_bar, swatch, table_cell,
-    table_cell_strikethrough, table_cell_untruncated, table_header,
+    paint_highlighted_text, paint_spotlight, progress_bar, share_at, share_at_animated, share_bar,
+    swatch, table_cell, table_cell_strikethrough, table_cell_untruncated, table_header,
 };
 
 fn row_pill_rect(r: Rect) -> Rect {

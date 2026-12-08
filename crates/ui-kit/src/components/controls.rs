@@ -1,6 +1,6 @@
 use super::{ink, tooltip};
 use crate::{
-    motion::{DurationPreset, Easing, RectTrack, ScalarTrack, Spring},
+    motion::{DurationPreset, Easing, KeyedFade, RectTrack, ScalarTrack, Spring},
     text,
     tokens::{self, Radius, Space, TextRole, Tone, mix, palette},
 };
@@ -16,6 +16,82 @@ pub fn mono_pill(ui: &mut Ui, label: &str, selected: bool) -> Response {
 
 pub fn accent_pill(ui: &mut Ui, label: &str, colors: [Color32; 2], selected: bool) -> Response {
     chip(ui, label, selected, TextRole::Body, Some(colors))
+}
+
+/// Fixed-width multi-state pill button that smoothly slides/crossfades between `labels[active]`
+/// without ever shifting adjacent toolbar layout.
+pub fn cycle_pill(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    labels: &[&str],
+    active: usize,
+    emphasized: bool,
+) -> Response {
+    let ctx = ui.ctx().clone();
+    let p = palette(&ctx);
+    let tone = p.tone(Tone::Accent);
+    let role = TextRole::Body;
+    let max_text_w = labels
+        .iter()
+        .map(|lbl| {
+            let reg = text::measure_line(&ctx, lbl, role, false).width_pt;
+            let bold = text::measure_line(&ctx, lbl, role, true).width_pt;
+            reg.max(bold)
+        })
+        .fold(0.0_f32, f32::max);
+    let w = (max_text_w.ceil() + 20.).min(ui.max_rect().width());
+    let h = (text::line_height(&ctx, role, true).ceil() + 8.).max(tokens::BUTTON);
+    let id = ui.make_persistent_id(id_salt);
+    let (r, res) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let on = ScalarTrack::hover(&ctx, id.with("selected"), emphasized);
+    let hover = ScalarTrack::hover(&ctx, id.with("hover"), res.hovered());
+    let press = ScalarTrack::hover(&ctx, id.with("press"), res.is_pointer_button_down_on());
+    let paint = ui.painter();
+    let radius = r.height() / 2.;
+    let idle = mix(p.surface0, p.surface1, hover);
+    paint.rect_filled(
+        r,
+        radius,
+        mix(mix(idle, tone.bg, on), p.surface2, press * 0.2),
+    );
+    paint.rect_stroke(
+        r,
+        radius,
+        (1., tone.border.gamma_multiply(on)),
+        StrokeKind::Inside,
+    );
+    let fg_base = mix(p.subtext, tone.fg, on);
+    let samples = KeyedFade::step(
+        &ctx,
+        id.with("cycle-label"),
+        Some((active as u64, r)),
+        true,
+        Spring::Snappy,
+        Spring::Snappy,
+    );
+    let clipped = paint.with_clip_rect(r.shrink(1.).intersect(paint.clip_rect()));
+    for sample in samples {
+        let Some(&lbl) = labels.get(sample.key as usize) else {
+            continue;
+        };
+        let dy = if sample.active {
+            (1.0 - sample.alpha) * 7.0
+        } else {
+            -(1.0 - sample.alpha) * 7.0
+        };
+        let label_rect = r.translate(vec2(0., dy));
+        let fg = fg_base.gamma_multiply(sample.alpha);
+        ink(
+            &clipped,
+            label_rect,
+            Align::Center,
+            lbl,
+            role,
+            emphasized,
+            fg,
+        );
+    }
+    res
 }
 
 fn chip(

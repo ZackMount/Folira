@@ -25,6 +25,8 @@ pub enum Action {
     Run(Command),
     Select(Option<u64>),
     Scrolled,
+    FollowJumped,
+    StopFollow,
     FilterFocused,
     Copy(PathBuf),
     Reveal(PathBuf),
@@ -39,10 +41,25 @@ pub enum FilterFocus {
     Focus,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Follow {
+    Off,
+    #[default]
+    Jump,
+    Active,
+}
+
+impl Follow {
+    #[must_use]
+    pub const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 pub struct Monitor {
     pub criteria: Criteria,
     pub invalid: Option<String>,
-    pub follow: bool,
+    pub follow: Follow,
     pub selected_seq: Option<u64>,
     pub scroll_row: Option<usize>,
     pub focus_filter: FilterFocus,
@@ -56,7 +73,7 @@ impl Default for Monitor {
         Self {
             criteria: Criteria::default(),
             invalid: None,
-            follow: true,
+            follow: Follow::Jump,
             selected_seq: None,
             scroll_row: None,
             focus_filter: FilterFocus::Idle,
@@ -103,7 +120,13 @@ impl Monitor {
             Command::EventPause => {
                 timeline.pause()?;
             }
-            Command::EventFollow => self.follow = !self.follow,
+            Command::EventFollow => {
+                self.follow = if self.follow.is_on() {
+                    Follow::Off
+                } else {
+                    Follow::Jump
+                };
+            }
             Command::EventClear => timeline.clear()?,
             Command::Deep => {
                 if let Some(session) = &self.session {
@@ -146,10 +169,16 @@ impl Monitor {
             Action::Select(seq) => {
                 self.selected_seq = seq;
                 if seq.is_some() {
-                    self.follow = false;
+                    self.follow = Follow::Off;
                 }
             }
             Action::Scrolled => self.scroll_row = None,
+            Action::FollowJumped => {
+                if self.follow == Follow::Jump {
+                    self.follow = Follow::Active;
+                }
+            }
+            Action::StopFollow => self.follow = Follow::Off,
             Action::FilterFocused => self.focus_filter = FilterFocus::Idle,
             Action::Copy(path) => ctx.copy_text(path.to_string_lossy().into_owned()),
             Action::Reveal(path) => actions::reveal_in_finder(&[path])?,

@@ -96,7 +96,7 @@ impl KeyedFadeStore {
     fn advance_and_collect(
         &mut self,
         time: f64,
-        speed: f32,
+        l: crate::tokens::Look,
         enter: Spring,
         exit: Spring,
         eps: f64,
@@ -105,7 +105,7 @@ impl KeyedFadeStore {
         let mut animating = false;
         for e in &mut self.entries {
             let spring = if e.active { enter } else { exit };
-            if !e.spring.step(time, speed, spring, eps) {
+            if !e.spring.step(time, l, spring, eps) {
                 animating = true;
             }
         }
@@ -166,7 +166,7 @@ impl KeyedFade {
         let l = look(ctx);
         let time = now(ctx);
         let key_slot = id.with("keyed-fade");
-        let effective_animate = animate && !l.reduce_motion;
+        let effective_animate = animate && !l.reduce_motion && l.motion.lists.selection_glide;
 
         let (samples, animating) = ctx.data_mut(|d| {
             let store = d.get_temp_mut_or_default::<KeyedFadeStore>(key_slot);
@@ -174,7 +174,7 @@ impl KeyedFade {
                 return (store.snap_to(active, time), false);
             }
             store.sync_active(active, time, EPS);
-            store.advance_and_collect(time, l.motion_speed, enter, exit, EPS)
+            store.advance_and_collect(time, l, enter, exit, EPS)
         });
 
         if animating {

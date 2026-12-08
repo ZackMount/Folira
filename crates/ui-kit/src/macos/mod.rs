@@ -40,7 +40,7 @@ use presentation::publish_presentation;
 pub use presentation::{
     Presentation, ensure_reopen_handler, observe_system, presentation, presented_windows,
 };
-pub(crate) use transition::set_window_motion;
+pub(crate) use transition::{dismiss_named_animated, present_named_animated, set_window_motion};
 
 fn set_hidden_state(hidden: bool) {
     APP_HIDDEN.store(hidden, Ordering::Release);
@@ -67,7 +67,7 @@ fn configure_instant_window(window: &NSWindow) {
 
 /// A window of this application by its title; the windows egui opens for detached panels have no other name.
 fn titled(title: &str) -> Option<Retained<NSWindow>> {
-    let main_thread = MainThreadMarker::new().expect("windows are drawn on the main thread");
+    let main_thread = MainThreadMarker::new()?;
     NSApplication::sharedApplication(main_thread)
         .windows()
         .iter()

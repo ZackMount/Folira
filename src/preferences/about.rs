@@ -1,5 +1,4 @@
-use super::Edit;
-use super::nav::PrefsNav;
+use super::{Edit, nav::PrefsNav, spotlight::SettingTarget as ST};
 use crate::{
     browser::bytes,
     i18n::Strings,
@@ -212,48 +211,52 @@ pub(super) fn show(
         ui.add_space(Space::LG);
 
         // Minimalist 4-row metadata card centered inside the content pane.
-        ui.allocate_ui_with_layout(vec2(card_w, 0.), Layout::top_down(Align::Min), |ui| {
-            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = Space::XS;
-                meta_row(ui, s.about_author, |ui| {
-                    ui.add_space(10.);
-                    c::strong(ui, AUTHOR);
-                });
-                meta_row(ui, s.about_version, |ui| {
-                    ui.add_space(10.);
-                    c::mono(ui, &version);
-                });
-                meta_row(ui, s.about_build_date, |ui| {
-                    ui.add_space(10.);
-                    c::mono(ui, BUILD_DATE);
-                });
-                meta_row(ui, s.about_repo, |ui| {
-                    let repo_btn = c::tooltip(
-                        c::button(
-                            ui,
-                            REPO_DISPLAY,
-                            c::ButtonSpec {
-                                variant: c::Variant::Ghost,
-                                size: c::Size::Sm,
-                                icon: Some(c::Icon::ExternalLink),
-                                monospace: true,
-                                ..c::ButtonSpec::default()
-                            },
-                        ),
-                        s.open_repo_tip,
-                    );
-                    if nav.click_res(ui, &repo_btn, Radius::CONTROL) {
-                        edits.push(Edit::OpenUrl(REPO_URL.into()));
-                    }
+        let card_resp =
+            ui.allocate_ui_with_layout(vec2(card_w, 0.), Layout::top_down(Align::Min), |ui| {
+                c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = Space::XS;
+                    meta_row(ui, s.about_author, |ui| {
+                        ui.add_space(10.);
+                        c::strong(ui, AUTHOR);
+                    });
+                    meta_row(ui, s.about_version, |ui| {
+                        ui.add_space(10.);
+                        c::mono(ui, &version);
+                    });
+                    meta_row(ui, s.about_build_date, |ui| {
+                        ui.add_space(10.);
+                        c::mono(ui, BUILD_DATE);
+                    });
+                    meta_row(ui, s.about_repo, |ui| {
+                        let repo_btn = c::tooltip(
+                            c::button(
+                                ui,
+                                REPO_DISPLAY,
+                                c::ButtonSpec {
+                                    variant: c::Variant::Ghost,
+                                    size: c::Size::Sm,
+                                    icon: Some(c::Icon::ExternalLink),
+                                    monospace: true,
+                                    ..c::ButtonSpec::default()
+                                },
+                            ),
+                            s.open_repo_tip,
+                        );
+                        if nav.click_res(ui, &repo_btn, Radius::CONTROL) {
+                            edits.push(Edit::OpenUrl(REPO_URL.into()));
+                        }
+                    });
                 });
             });
-        });
+        nav.mark_spotlight(ui, ST::AboutInfo, card_resp.response.rect);
 
         ui.add_space(Space::LG);
         let before_update_y = ui.cursor().min.y;
         let ((), update_h) = c::animated_height_measured(ui, "about-update-section", |ui| {
-            update_section(ui, s, update, card_w, nav, edits);
+            nav.spot_row(ui, ST::AboutUpdates, |ui, nav| {
+                update_section(ui, s, update, card_w, nav, edits);
+            });
         });
         ui.add_space(Space::LG);
         natural_height = (before_update_y - start_y) + update_h + Space::LG;

@@ -1,13 +1,14 @@
+use super::spotlight::SettingTarget as ST;
 use super::{Edit, Preferences, Settings, nav, toggle};
 use crate::i18n::Strings;
 use egui::{Align, Layout, Ui};
 use ui_kit::{
     components as c,
-    theme::{self, BORDER, DIM, GAP, Look, MARGIN, ROUND, TEXT, ThemeMode},
+    theme::{self, BORDER, DIM, FileIconStyle, GAP, Look, MARGIN, ROUND, TEXT, ThemeMode},
     tokens::Radius,
 };
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AppearanceTab {
     #[default]
     General,
@@ -18,6 +19,7 @@ pub(super) fn general_appearance_is_default(state: &Settings) -> bool {
     let def = Look::default();
     let l = state.look;
     l.mode == def.mode
+        && l.file_icons == def.file_icons
         && l.system_font == def.system_font
         && state.split_path_bar
         && (l.text_size - def.text_size).abs() < 1e-4
@@ -31,6 +33,7 @@ pub(super) fn general_appearance_is_default(state: &Settings) -> bool {
 pub(super) fn reset_general_appearance(state: &mut Settings) {
     let def = Look::default();
     state.look.mode = def.mode;
+    state.look.file_icons = def.file_icons;
     state.look.system_font = def.system_font;
     state.split_path_bar = true;
     state.look.text_size = def.text_size;
@@ -44,34 +47,64 @@ pub(super) fn reset_general_appearance(state: &mut Settings) {
 fn appearance(ui: &mut Ui, state: &mut Settings, s: &Strings, nav: &mut nav::PrefsNav) {
     c::small(ui, s.appearance_theme);
     let l = &mut state.look;
-    c::key_value_row(ui, s.mode, |ui| {
-        nav.segmented_slot(
-            ui,
-            &mut l.mode,
-            &[
-                (ThemeMode::System, s.system),
-                (ThemeMode::Dark, s.dark),
-                (ThemeMode::Light, s.light),
-            ],
-        )
+    nav.spot_row(ui, ST::AppearanceMode, |ui, nav| {
+        c::key_value_row(ui, s.mode, |ui| {
+            nav.segmented_slot(
+                ui,
+                &mut l.mode,
+                &[
+                    (ThemeMode::System, s.system),
+                    (ThemeMode::Dark, s.dark),
+                    (ThemeMode::Light, s.light),
+                ],
+            )
+        });
+    });
+    nav.spot_row(ui, ST::AppearanceFileIcons, |ui, nav| {
+        c::key_value_row(ui, s.file_icon_style, |ui| {
+            nav.segmented_slot(
+                ui,
+                &mut l.file_icons,
+                &[
+                    (FileIconStyle::System, s.file_icons_system),
+                    (FileIconStyle::Vector, s.file_icons_vector),
+                ],
+            )
+        });
     });
     ui.separator();
     c::small(ui, s.layout_geometry);
-    toggle(ui, s.fonts, &mut l.system_font, nav);
-    toggle(ui, s.split_path_bar, &mut state.split_path_bar, nav);
-    for (label, value, range) in [
-        (s.size, &mut l.text_size, TEXT),
-        (s.gap, &mut l.gap, GAP),
-        (s.margin, &mut l.margin, MARGIN),
-        (s.radius, &mut l.rounding, ROUND),
-        (s.border, &mut l.border, BORDER),
+    toggle(
+        ui,
+        s.fonts,
+        &mut l.system_font,
+        nav,
+        ST::AppearanceSystemFont,
+    );
+    toggle(
+        ui,
+        s.split_path_bar,
+        &mut state.split_path_bar,
+        nav,
+        ST::AppearanceSplitPathBar,
+    );
+    for (target, label, value, range) in [
+        (ST::AppearanceTextSize, s.size, &mut l.text_size, TEXT),
+        (ST::AppearanceGap, s.gap, &mut l.gap, GAP),
+        (ST::AppearanceMargin, s.margin, &mut l.margin, MARGIN),
+        (ST::AppearanceRounding, s.radius, &mut l.rounding, ROUND),
+        (ST::AppearanceBorder, s.border, &mut l.border, BORDER),
     ] {
-        c::key_value_row(ui, label, |ui| {
-            nav.slider_slot(ui, value, range, c::Unit::Points);
+        nav.spot_row(ui, target, |ui, nav| {
+            c::key_value_row(ui, label, |ui| {
+                nav.slider_slot(ui, value, range, c::Unit::Points);
+            });
         });
     }
-    c::key_value_row(ui, s.dim, |ui| {
-        nav.slider_slot(ui, &mut l.dim, DIM, c::Unit::Percent);
+    nav.spot_row(ui, ST::AppearanceDim, |ui, nav| {
+        c::key_value_row(ui, s.dim, |ui| {
+            nav.slider_slot(ui, &mut l.dim, DIM, c::Unit::Percent);
+        });
     });
 }
 
@@ -105,6 +138,7 @@ impl Preferences {
                             ..c::ButtonSpec::variant(c::Variant::Secondary)
                         },
                     );
+                    self.nav.mark_spotlight(ui, ST::AppearanceReset, reset.rect);
                     if modified && self.nav.click_res(ui, &reset, Radius::CONTROL) {
                         reset_general_appearance(state);
                     }

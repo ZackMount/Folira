@@ -239,6 +239,7 @@ fn desktop_modes_and_positive_highlights() -> Result<()> {
             case: true,
             regex: true,
             directories: Some(false),
+            fuzzy: false,
         },
     )?;
     let Matches::Filtered(rows) =
@@ -276,6 +277,7 @@ fn disabling_regex_case_is_a_broader_query() -> Result<()> {
                 case,
                 regex: true,
                 directories: None,
+                fuzzy: false,
             },
         )?;
         let Matches::Filtered(rows) =
@@ -410,6 +412,7 @@ fn bash_wildcard_globs_match_filenames_and_paths() -> Result<()> {
             case: true,
             regex: false,
             directories: None,
+            fuzzy: false,
         },
     )?;
     let Matches::Filtered(rows) =
@@ -673,5 +676,143 @@ fn parallel_dir_path_plans_match_exhaustive_path_evaluation() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn files_only_cached_view_toggles_and_updates_without_rescan() -> Result<()> {
+    use fs_index::EntryFlags;
+    use fs_query::parser::{Options, parse_with};
+    let dir_m = |inode| Metadata {
+        flags: EntryFlags::IS_DIR,
+        inode,
+        ..Metadata::default()
+    };
+    let file_m = |inode, size| Metadata {
+        logical: size,
+        allocated: size,
+        inode,
+        ..Metadata::default()
+    };
+    let mut idx = VolumeIndex::new(
+        fs_index::Volume {
+            id: fs_index::VolumeId(0),
+            mount: "/".into(),
+            uuid: "u".into(),
+            name: "Macintosh HD".into(),
+        },
+        dir_m(1),
+    )?;
+    let dir = idx.insert(Id::ROOT, b"Docs", dir_m(2))?;
+    let small = idx.insert(dir, b"small.txt", file_m(3, 100))?;
+    let big = idx.insert(dir, b"big.bin", file_m(4, 5000))?;
+
+    let g = Generation::default();
+    let mut search = Search::default();
+    let hide_dirs = parse_with(
+        "",
+        Options {
+            directories: Some(false),
+            ..Options::default()
+        },
+    )?;
+    let show_all = parse_with("", Options::default())?;
+    let mut run_cached = |idx: &VolumeIndex, q, order| -> Result<fs_index::sort::Rows> {
+        let Matches::Cached(rows) =
+            search.run(idx, q, SortColumn::AllocSize, order, &g, g.next())?
+        else {
+            panic!("expected cached rows");
+        };
+        Ok(rows)
+    };
+
+    let files_desc = run_cached(&idx, &hide_dirs, SortOrder::Desc)?;
+    assert_eq!(
+        (files_desc.len(), files_desc.at(0), files_desc.at(1)),
+        (2, big, small)
+    );
+    let all_desc = run_cached(&idx, &show_all, SortOrder::Desc)?;
+    assert_eq!(all_desc.len(), 4);
+    let files_again = run_cached(&idx, &hide_dirs, SortOrder::Asc)?;
+    assert!(std::sync::Arc::ptr_eq(
+        &files_desc.shared(),
+        &files_again.shared()
+    ));
+    assert_eq!((files_again.at(0), files_again.at(1)), (small, big));
+
+    let _new_dir = idx.insert(Id::ROOT, b"Temp", dir_m(5))?;
+    let huge = idx.insert(dir, b"huge.tar", file_m(6, 9000))?;
+    let updated = run_cached(&idx, &hide_dirs, SortOrder::Desc)?;
+    assert_eq!(
+        (updated.len(), updated.at(0), updated.at(1), updated.at(2)),
+        (3, huge, big, small)
+    );
+    Ok(())
+}
+
+#[test]
+fn pinyin_and_word_fuzzy_search_match_and_highlight_cleanly() -> Result<()> {
+    use fs_index::EntryFlags;
+    use fs_query::parser::{Options, parse_with};
+    let mut idx = VolumeIndex::new(
+        fs_index::Volume {
+            id: fs_index::VolumeId(0),
+            mount: "/".into(),
+            uuid: "u".into(),
+            name: "Macintosh HD".into(),
+        },
+        Metadata {
+            flags: EntryFlags::IS_DIR,
+            inode: 1,
+            ..Metadata::default()
+        },
+    )?;
+    let add = |idx: &mut VolumeIndex, name: &str, inode| -> Result<Id> {
+        Ok(idx.insert(
+            Id::ROOT,
+            name.as_bytes(),
+            Metadata {
+                inode,
+                logical: 100,
+                allocated: 100,
+                ..Metadata::default()
+            },
+        )?)
+    };
+    let report = add(&mut idx, "项目报告2026.pdf", 2)?;
+    let vsc = add(&mut idx, "Visual Studio Code.app", 3)?;
+    let noise = add(&mut idx, "cmake_cache.rs", 4)?;
+
+    let fuzzy_opts = Options {
+        fuzzy: true,
+        ..Options::default()
+    };
+    let g = Generation::default();
+    let mut search = Search::default();
+    let mut run = |text: &str, opts: Options| -> Result<Vec<Id>> {
+        let q = parse_with(text, opts)?;
+        let Matches::Filtered(ids) =
+            search.run(&idx, &q, SortColumn::Name, SortOrder::Asc, &g, g.next())?
+        else {
+            panic!("expected filtered");
+        };
+        Ok(ids.to_vec())
+    };
+
+    assert_eq!(run("xmbg", fuzzy_opts)?, vec![report]);
+    assert_eq!(run("xiangmu", fuzzy_opts)?, vec![report]);
+    // Quoted literal stays exact even with fuzzy enabled.
+    assert_eq!(run("\"xmbg\"", fuzzy_opts)?, Vec::<Id>::new());
+    // Narrowing across 2 -> 3 chars still discovers word-boundary fuzzy match `vsc`.
+    assert_eq!(run("vs", fuzzy_opts)?, Vec::<Id>::new());
+    assert_eq!(run("vsc", fuzzy_opts)?, vec![vsc]);
+    assert!(!run("mac", fuzzy_opts)?.contains(&noise));
+    // Disabling fuzzy immediately restores strict substring matching.
+    assert_eq!(run("xmbg", Options::default())?, Vec::<Id>::new());
+    assert_eq!(run("vsc", Options::default())?, Vec::<Id>::new());
+
+    let hl = parse_with("xmbg", fuzzy_opts)?.highlights()?;
+    let spans = hl.ranges("项目报告2026.pdf", false);
+    assert_eq!(spans, vec![0.."项目报告".len()]);
     Ok(())
 }

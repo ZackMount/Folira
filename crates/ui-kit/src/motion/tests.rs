@@ -499,3 +499,130 @@ fn keyed_fade_animates_switch_clear_reenter_and_resize_snap() {
     assert_eq!(snapped.len(), 1);
     assert!(snapped[0].active && (snapped[0].alpha - 1.0).abs() < f32::EPSILON);
 }
+
+#[test]
+fn fade_blur_curve_and_per_category_motion_switches_behave_accurately() {
+    let mut l = Look::default();
+    assert_eq!(fade_blur_radius(l, 0.0), 0.0);
+    assert_eq!(fade_blur_radius(l, 1.0), 0.0);
+    let mid = fade_blur_radius(l, 0.5);
+    let near_end = fade_blur_radius(l, 0.9);
+    assert!(mid > near_end && near_end > 0.0);
+
+    // Higher blur curve snaps sharper faster at the same mid opacity.
+    l.motion.blur.curve = 2.2;
+    assert!(fade_blur_radius(l, 0.5) < mid);
+
+    // Disabling fade blur or enabling reduce_motion zeroes blur immediately.
+    l.motion.blur.enabled = false;
+    assert_eq!(fade_blur_radius(l, 0.5), 0.0);
+    l.motion.blur.enabled = true;
+    l.reduce_motion = true;
+    assert_eq!(fade_blur_radius(l, 0.5), 0.0);
+
+    // Window transition switch gates Core Animation transitions independently.
+    let mut win_look = Look::default();
+    assert!(window_transition(win_look, true).is_some());
+    win_look.motion.overlays.windows = false;
+    assert!(window_transition(win_look, true).is_none());
+
+    // Spring stiffness & bounce modulate omega/zeta while preserving critically damped springs.
+    let def = Look::default();
+    let (def_w, def_z) = Spring::Smooth.params_for(def);
+    assert_eq!((def_w, def_z), Spring::Smooth.params());
+    let mut bouncy = Look::default();
+    bouncy.motion.spring_stiffness = 1.5;
+    bouncy.motion.spring_bounce = 0.9;
+    let (b_w, b_z) = Spring::Smooth.params_for(bouncy);
+    assert!(b_w > def_w && b_z < def_z);
+    let (s_w, s_z) = Spring::Scroll.params_for(bouncy);
+    assert!(s_w > Spring::Scroll.params().0 && (s_z - 1.0).abs() < 1e-5);
+
+    // Per-category switches snap overlays, reveals, hover, and selection immediately when off.
+    let ctx = Context::default();
+    let mut off = Look::default();
+    off.motion.overlays.overlays = false;
+    off.motion.pages.reveals = false;
+    off.motion.lists.hover_transitions = false;
+    off.motion.lists.smooth_scroll = false;
+    off.motion.lists.selection_glide = false;
+    apply(&ctx, off, Palette::new(true, off.accent));
+    time(&ctx, 1.0);
+    let ov = Presence::overlay(&ctx, Id::new("ov-off"), true, Spring::Smooth, 10.);
+    assert_eq!(ov.opacity, 1.0);
+    assert_eq!(ov.blur_radius, 0.0);
+    let rv = Presence::reveal(&ctx, Id::new("rv-off"), true, Spring::Layout, 6.);
+    assert_eq!(rv.progress, 1.0);
+    assert_eq!(ScalarTrack::hover(&ctx, Id::new("hov-off"), true), 1.0);
+
+    // Normalize clamps out-of-range and non-finite hand-edited values safely.
+    let mut dirty = crate::tokens::MotionSettings {
+        spring_stiffness: f32::NAN,
+        ..Default::default()
+    };
+    dirty.blur.radius = 999.0;
+    dirty.overlays.tooltip_delay = -5.0;
+    dirty.normalize();
+    assert!((dirty.spring_stiffness - 1.0).abs() < 1e-5);
+    assert!((dirty.blur.radius - 24.0).abs() < 1e-5);
+    assert!(dirty.overlays.tooltip_delay.abs() < 1e-5);
+}
+
+#[test]
+fn crossfade_and_overlays_blur_only_on_fade_out() {
+    let ctx = Context::default();
+    let look = Look::default();
+    apply(&ctx, look, Palette::new(false, look.accent));
+    let enter_id = Id::new("cf-enter");
+    let depart_id = Id::new("cf-depart");
+    let overlay_id = Id::new("ov-dir");
+    time(&ctx, 1.0);
+    let e0 = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Smooth, 180.0);
+    let d0 = Presence::crossfade_depart(&ctx, depart_id, DurationPreset::Smooth, 1.0, -180.0);
+    assert!((e0.opacity + d0.opacity - 1.0).abs() < 1e-4);
+    assert_eq!(e0.blur_radius, 0.0);
+
+    // Sample mid-transition: entering stays razor-sharp (blur == 0), departing melts into blur.
+    for dt in [0.09, 0.15] {
+        time(&ctx, 1.0 + dt);
+        let e = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Smooth, 180.0);
+        let d = Presence::crossfade_depart(&ctx, depart_id, DurationPreset::Smooth, 1.0, -180.0);
+        assert!(
+            (e.opacity + d.opacity - 1.0).abs() < 1e-4,
+            "dt={dt}: opacity sum {} != 1.0",
+            e.opacity + d.opacity
+        );
+        assert_eq!(e.blur_radius, 0.0, "dt={dt}: fade-in must never blur");
+        assert!(
+            d.blur_radius >= 3.0,
+            "dt={dt}: expected visible optical blur on departing frame, got {}",
+            d.blur_radius
+        );
+    }
+
+    // Overlays / popups: fade-in has 0 blur, fade-out blurs smoothly.
+    time(&ctx, 2.0);
+    let _ = Presence::overlay(&ctx, overlay_id, true, Spring::Smooth, -8.0);
+    time(&ctx, 2.04);
+    let ov_in = Presence::overlay(&ctx, overlay_id, true, Spring::Smooth, -8.0);
+    assert!(ov_in.opacity > 0.0 && ov_in.opacity < 1.0);
+    assert_eq!(ov_in.blur_radius, 0.0, "overlay fade-in must stay crisp");
+    time(&ctx, 3.0);
+    let _ = Presence::overlay(&ctx, overlay_id, true, Spring::Smooth, -8.0);
+    let mut ov_out = Presence::overlay(&ctx, overlay_id, false, Spring::Smooth, -8.0);
+    for step in 1..=3 {
+        time(&ctx, 3.0 + f64::from(step) * 0.04);
+        ov_out = Presence::overlay(&ctx, overlay_id, false, Spring::Smooth, -8.0);
+    }
+    assert!(
+        ov_out.alive && ov_out.blur_radius > 2.0,
+        "overlay fade-out must blur: {ov_out:?}"
+    );
+
+    time(&ctx, 4.0);
+    let e_done = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Smooth, 180.0);
+    let d_done = Presence::crossfade_depart(&ctx, depart_id, DurationPreset::Smooth, 1.0, -180.0);
+    assert_eq!(e_done.opacity, 1.0);
+    assert_eq!(e_done.blur_radius, 0.0);
+    assert!(!d_done.alive);
+}

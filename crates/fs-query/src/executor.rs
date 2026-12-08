@@ -1,7 +1,9 @@
 use crate::{
+    fuzzy,
     glob::Glob,
     parser::{Expr, Field, Query, Target},
     path_filter::{ParentDirPlan, PathDirPlan, PathScratch},
+    pinyin,
 };
 use fs_index::{
     EntryFlags, EntryId as Id, VolumeIndex as Index,
@@ -62,6 +64,9 @@ fn implies(new: &Expr, old: &Expr) -> bool {
     match (new, old) {
         (Expr::All(a), Expr::All(b)) => b.iter().all(|y| a.iter().any(|x| implies(x, y))),
         (Expr::All(a), b) => a.iter().any(|x| implies(x, b)),
+        (Expr::Text(Target::FuzzyName, a), Expr::Text(Target::FuzzyName, b)) => {
+            a.starts_with(b) && (b.len() >= fuzzy::FUZZY_MIN_LEN || a.len() < fuzzy::FUZZY_MIN_LEN)
+        }
         (Expr::Text(target, a), Expr::Text(u, b)) => target == u && a.starts_with(b),
         _ => false,
     }
@@ -84,6 +89,13 @@ enum Plan<'a> {
     Ext(Vec<u16>),
     Number(Field, i128, i128),
     Text(Target, Finder<'a>),
+    FuzzyName {
+        finder: Finder<'a>,
+        query: &'a [u8],
+        query_mask: u64,
+        ascii_query: bool,
+        word_fuzzy: bool,
+    },
     Glob(Target, &'a Glob),
     PathDir(PathDirPlan),
     ParentDir(ParentDirPlan),
@@ -153,6 +165,7 @@ impl<'a> Plan<'a> {
             | Self::Dup(_)
             | Self::ParentDir(_) => 1,
             Self::Text(Target::Name | Target::Case, _)
+            | Self::FuzzyName { .. }
             | Self::Glob(Target::Name | Target::Case, _)
             | Self::PathDir(_)
             | Self::PathGlob { .. } => 2,
@@ -177,7 +190,7 @@ impl<'a> Plan<'a> {
                         Expr::Ext(_)
                             | Expr::Number(..)
                             | Expr::Dup(_)
-                            | Expr::Text(Target::Name | Target::Case, _)
+                            | Expr::Text(Target::Name | Target::FuzzyName | Target::Case, _)
                             | Expr::Glob(Target::Name | Target::Case, _)
                             | Expr::Regex(_)
                     )
@@ -208,6 +221,13 @@ impl<'a> Plan<'a> {
             ),
             Expr::Number(f, low, high) => Self::Number(*f, *low, *high),
             Expr::Text(k, b) => match k {
+                Target::FuzzyName => Self::FuzzyName {
+                    finder: Finder::new(b),
+                    query: b,
+                    query_mask: fuzzy::ascii_mask(b),
+                    ascii_query: !b.is_empty() && b.is_ascii(),
+                    word_fuzzy: fuzzy::is_fuzzy_query(b),
+                },
                 Target::Path | Target::CasePath if use_dir_table && !b.is_empty() => {
                     Self::PathDir(PathDirPlan::build(
                         ctx.index,
@@ -296,9 +316,75 @@ impl<'a> Plan<'a> {
             Self::Text(k, f) => scratch
                 .target_bytes(index, id, *k, root)
                 .is_some_and(|b| f.find(b).is_some()),
+            Self::FuzzyName {
+                finder,
+                query,
+                query_mask,
+                ascii_query,
+                word_fuzzy,
+            } => {
+                if finder.find(index.lower(id)).is_some() {
+                    return true;
+                }
+                if *ascii_query {
+                    let orig = index.name(id);
+                    if pinyin::has_cjk(orig)
+                        && let Ok(name_str) = std::str::from_utf8(orig)
+                        && pinyin::matches(name_str, query)
+                    {
+                        return true;
+                    }
+                    if *word_fuzzy && fuzzy::matches_word_fuzzy(orig, query, *query_mask) {
+                        return true;
+                    }
+                }
+                false
+            }
         }
     }
 }
+fn is_files_only_query(expr: &Expr) -> bool {
+    match expr {
+        Expr::Dir(false) => true,
+        Expr::All(xs) if !xs.is_empty() => {
+            let mut saw_file = false;
+            for x in xs {
+                match x {
+                    Expr::Dir(false) => saw_file = true,
+                    Expr::All(inner) if inner.is_empty() => {}
+                    _ => return false,
+                }
+            }
+            saw_file
+        }
+        _ => false,
+    }
+}
+
+fn try_cached(
+    index: &Index,
+    expr: &Expr,
+    col: SortColumn,
+    order: SortOrder,
+    generation: &Generation,
+    ticket: u64,
+) -> Option<Result<Matches, Cancelled>> {
+    let files_only = if matches!(expr, Expr::All(xs) if xs.is_empty()) {
+        false
+    } else if is_files_only_query(expr) {
+        true
+    } else {
+        return None;
+    };
+    let cancel = || generation.check(ticket).is_err();
+    let res = if files_only {
+        index.try_sorted_files(col, order, &cancel)
+    } else {
+        index.try_sorted(col, order, &cancel)
+    };
+    Some(res.map(Matches::Cached).map_err(|_| Cancelled))
+}
+
 impl Search {
     /// # Errors
     /// Returns cancellation when another keystroke supersedes this generation.
@@ -312,12 +398,9 @@ impl Search {
         ticket: u64,
     ) -> Result<Matches, Cancelled> {
         generation.check(ticket)?;
-        if matches!(&query.0,Expr::All(xs) if xs.is_empty()) {
+        if let Some(cached) = try_cached(index, &query.0, col, order, generation, ticket) {
             self.previous = None;
-            return index
-                .try_sorted(col, order, &|| generation.check(ticket).is_err())
-                .map(Matches::Cached)
-                .map_err(|_| Cancelled);
+            return cached;
         }
         let dirty = self
             .previous

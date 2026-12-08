@@ -31,55 +31,67 @@ pub(super) fn scoped_tab_body(
         egui::scroll_area::ScrollBarVisibility::AlwaysHidden
     };
 
+    let bleed = ui_kit::theme::FOCUS_RING_BLEED;
+    let inner_w = (ui.available_width() - 2. * bleed).max(200.);
     egui::ScrollArea::vertical()
         .id_salt("perm-scoped-scroll")
         .max_height(max_body_h)
         .auto_shrink([false, true])
         .scroll_bar_visibility(vis)
         .show(ui, |ui| {
-            let start_y = ui.cursor().top();
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = Space::MD;
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(bleed as i8))
+                .show(ui, |ui| {
+                    let start_y = ui.cursor().top();
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = Space::MD;
 
-            protected_folders_section(ui, s, home, perms, guide, actions);
-            media_libraries_row(ui, s, perms, actions);
-            if !guide.external_volumes.is_empty() {
-                external_volumes_section(ui, s, perms, guide, actions);
-            }
-            custom_folders_section(ui, s, home, perms, actions);
-            content_h = (ui.min_rect().max.y - start_y).max(0.);
+                    protected_folders_section(ui, s, home, perms, guide, actions);
+                    media_libraries_row(ui, s, perms, actions);
+                    if !guide.external_volumes.is_empty() {
+                        external_volumes_section(ui, s, perms, guide, actions);
+                    }
+                    custom_folders_section(ui, s, home, perms, actions);
+                    content_h = (ui.min_rect().max.y - start_y).max(0.) + 2. * bleed;
+                });
         });
 
     let active_count = perms.active_scoped_roots().len();
-    ui.horizontal(|ui| {
-        let summary = if guide.is_busy() {
-            s.perm_waiting_system.to_owned()
-        } else if active_count == 0 {
-            s.perm_no_folders_selected.to_owned()
-        } else {
-            s.perm_selected_count_tpl
-                .replace("{count}", &active_count.to_string())
-        };
-        if guide.is_busy() {
-            c::status_dot(ui, Tone::Info);
-        }
-        c::colored_label(ui, p.subtext, summary);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if c::button(
-                ui,
-                s.perm_apply_scan,
-                c::ButtonSpec {
-                    variant: c::Variant::Primary,
-                    enabled: active_count > 0 && !guide.is_busy(),
-                    ..c::ButtonSpec::default()
-                },
-            )
-            .clicked()
-            {
-                actions.push(GuideAction::ApplyScoped);
-            }
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(bleed as i8, 0))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                let summary = if guide.is_busy() {
+                    s.perm_waiting_system.to_owned()
+                } else if active_count == 0 {
+                    s.perm_no_folders_selected.to_owned()
+                } else {
+                    s.perm_selected_count_tpl
+                        .replace("{count}", &active_count.to_string())
+                };
+                if guide.is_busy() {
+                    c::status_dot(ui, Tone::Info);
+                }
+                c::colored_label(ui, p.subtext, summary);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if c::button(
+                        ui,
+                        s.perm_apply_scan,
+                        c::ButtonSpec {
+                            variant: c::Variant::Primary,
+                            enabled: active_count > 0 && !guide.is_busy(),
+                            ..c::ButtonSpec::default()
+                        },
+                    )
+                    .clicked()
+                    {
+                        actions.push(GuideAction::ApplyScoped);
+                    }
+                });
+            });
         });
-    });
     content_h + Space::MD + footer_h
 }
 

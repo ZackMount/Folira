@@ -399,21 +399,40 @@ pub fn icon_transformed(
     }
     let ctx = p.ctx();
     let box_side = r.width().min(r.height()).max(8.);
-    let point_size = (box_side * 0.78).clamp(8., 32.);
+    let point_size = (box_side * 0.82).clamp(8., 32.);
     let scale = ctx.pixels_per_point().max(1.);
+    let static_draw = angle_rad.abs() < 0.001 && (draw_scale - 1.).abs() < 0.001;
     let key = Key {
         icon: which,
         pt_q: (point_size * 4.).round() as u16,
         scale_q: (scale * 100.).round() as u16,
         dark: palette(ctx).dark,
     };
-    let rendered = with_atlas(ctx, |atlas| {
+    let mut rendered = with_atlas(ctx, |atlas| {
         let entry = atlas.get_or_rasterize(key)?;
         Some((atlas.texture.id(), entry))
     });
+    if static_draw && let Some((_, entry)) = rendered {
+        let max_dim = entry.width_pt.max(entry.height_pt).max(1.);
+        if max_dim > box_side {
+            let shrunk_pt = (point_size * (box_side / max_dim)).clamp(8., 32.);
+            let shrunk_key = Key {
+                pt_q: (shrunk_pt * 4.).floor() as u16,
+                ..key
+            };
+            if shrunk_key != key {
+                rendered = with_atlas(ctx, |atlas| {
+                    let entry = atlas.get_or_rasterize(shrunk_key)?;
+                    Some((atlas.texture.id(), entry))
+                });
+            }
+        }
+    }
     if let Some((tex_id, entry)) = rendered {
         let max_dim = entry.width_pt.max(entry.height_pt).max(1.);
-        let fit = (box_side / max_dim).min(1.08) * draw_scale;
+        // Never upscale a rasterized SF Symbol past 1:1 texel resolution; bilinear upscaling
+        // smears 1px strokes (`info.circle`, `magnifyingglass`, `gearshape`) across pixels.
+        let fit = (box_side / max_dim).min(1.0) * draw_scale;
         let draw_w = entry.width_pt * fit;
         let draw_h = entry.height_pt * fit;
         // Anchor actual symbol ink midpoint to `r.center().y` so baseline-padded SF Symbols
@@ -421,7 +440,7 @@ pub fn icon_transformed(
         let left = r.center().x - draw_w * 0.5;
         let top = r.center().y - entry.ink_center_y_pt * fit;
         let quad = Rect::from_min_size(pos2(left, top), vec2(draw_w, draw_h));
-        let rect = if angle_rad.abs() < 0.001 && (draw_scale - 1.).abs() < 0.001 {
+        let rect = if static_draw {
             Rect::from_min_size(
                 pos2(
                     (quad.left() * scale).round() / scale,
@@ -547,7 +566,18 @@ mod tests {
         let scale = 2.0_f32;
         let target_center_y = 20.0_f32;
         for glyph in Icon::ALL {
-            let bmp = symbols::rasterize_sf_symbol(glyph.sf_symbol(), 16.0 * 0.78, scale).unwrap();
+            let mut pt = 16.0 * 0.82;
+            let mut bmp = symbols::rasterize_sf_symbol(glyph.sf_symbol(), pt, scale).unwrap();
+            let max_dim = bmp.width_pt.max(bmp.height_pt).max(1.);
+            if max_dim > 16.0 {
+                pt = ((pt * (16.0 / max_dim)).clamp(8., 32.) * 4.).floor() / 4.;
+                bmp = symbols::rasterize_sf_symbol(glyph.sf_symbol(), pt, scale).unwrap();
+            }
+            assert!(
+                (bmp.width_pt * scale - bmp.width_px as f32).abs() < 1e-3
+                    && (bmp.height_pt * scale - bmp.height_px as f32).abs() < 1e-3,
+                "SF Symbol {glyph:?} bitmap must map 1:1 to physical pixels"
+            );
             let (mut min_y, mut max_y) = (bmp.height_px, 0usize);
             let (mut wsum, mut ywsum) = (0.0_f64, 0.0_f64);
             for y in 0..bmp.height_px {
@@ -567,7 +597,7 @@ mod tests {
                 }
             }
             let max_dim = bmp.width_pt.max(bmp.height_pt).max(1.);
-            let fit = (16.0 / max_dim).min(1.08);
+            let fit = (16.0 / max_dim).min(1.0);
             let draw_top = ((target_center_y - bmp.ink_center_y_pt * fit) * scale).round() / scale;
             let bbox_mid_pt = f32::midpoint(min_y as f32, (max_y + 1) as f32) / scale;
             let centroid_pt = (ywsum / wsum) as f32 / scale;

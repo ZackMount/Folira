@@ -1727,3 +1727,51 @@ fn table_cell_strikethrough_draws_horizontal_line_over_text() {
     );
     assert!(line_stroke.width >= 1.0 && line_stroke.width <= 1.5);
 }
+
+#[test]
+fn text_input_width_stays_fixed_across_empty_short_and_long_text() {
+    let ctx = test_context(true, true);
+    let long = "ext:zip;dmg alloc:>500mb ".repeat(10);
+    let mut rects = Vec::new();
+    let mut trailing_xs = Vec::new();
+    for (idx, initial) in ["", "ee", long.as_str()].into_iter().enumerate() {
+        let mut buf = initial.to_owned();
+        let mut frame_rect = Rect::NOTHING;
+        let mut next_x = 0.0_f32;
+        let _ = ctx.run(screen(600., 2., idx as f64 * 0.1), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = Space::XS;
+                    let edit = text_input(
+                        ui,
+                        &mut buf,
+                        TextInputSpec {
+                            width: 240.0,
+                            leading_icon: Some(Icon::Search),
+                            clearable: true,
+                            ..TextInputSpec::new("fixed-width-input")
+                        },
+                    );
+                    frame_rect = text_input_frame_rect(ctx, edit.id).expect("frame rect");
+                    let tail = icon_button(ui, Icon::Help, "", false);
+                    next_x = tail.rect.left();
+                });
+            });
+        });
+        rects.push(frame_rect);
+        trailing_xs.push(next_x);
+    }
+    for (idx, r) in rects.iter().enumerate() {
+        assert!(
+            (r.width() - 240.0).abs() < 0.01,
+            "case {idx}: expected exact width 240.0, got {}",
+            r.width()
+        );
+    }
+    for (idx, &x) in trailing_xs.iter().enumerate() {
+        assert!(
+            (x - trailing_xs[0]).abs() < 0.01,
+            "case {idx}: trailing button shifted horizontally: {trailing_xs:?}"
+        );
+    }
+}

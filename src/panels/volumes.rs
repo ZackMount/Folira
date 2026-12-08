@@ -70,12 +70,20 @@ fn volume_card(
                 egui::vec2(inner_w, row_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    let glyph = if super::is_disk_mount(&card.mount.path) {
-                        c::Icon::HardDrive
+                    if theme::look(ui.ctx()).file_icons == theme::FileIconStyle::System {
+                        let (icon_rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(theme::ICON),
+                            egui::Sense::hover(),
+                        );
+                        c::paint_entry_icon(ui.painter(), icon_rect, &card.mount.path, true, false);
                     } else {
-                        c::Icon::Folder
-                    };
-                    c::glyph(ui, glyph, p.subtext);
+                        let glyph = if super::is_disk_mount(&card.mount.path) {
+                            c::Icon::HardDrive
+                        } else {
+                            c::Icon::Folder
+                        };
+                        c::glyph(ui, glyph, p.subtext);
+                    }
                     // Reserve exact space for switch (34) + rescan icon button + two item gaps so
                     // the row never stretches the Inset card past the ScrollArea clip rect.
                     let controls_w = 34. + theme::BUTTON + ui.spacing().item_spacing.x * 2.;
@@ -113,37 +121,55 @@ fn volume_card_footer(
     tip: &str,
 ) {
     let s = view.strings;
-    if let Some(progress) = &card.progress {
-        ui.horizontal(|ui| {
-            c::status_dot(ui, Tone::Info);
-            c::caption(
+    c::animated_reveal(ui, ("vol-scan", id), card.progress.is_some(), |ui| {
+        if let Some(progress) = &card.progress {
+            ui.horizontal(|ui| {
+                c::status_dot(ui, Tone::Info);
+                c::caption(
+                    ui,
+                    format!(
+                        "{} · {} {}",
+                        s.scanning,
+                        grouped(progress.files_scanned.load(Ordering::Relaxed) as usize),
+                        s.files
+                    ),
+                    true,
+                );
+            });
+        }
+    });
+    c::animated_reveal(ui, ("vol-err", id), card.failure.is_some(), |ui| {
+        if let Some(error) = &card.failure {
+            let callout = c::status_callout(
                 ui,
-                format!(
-                    "{} · {} {}",
-                    s.scanning,
-                    grouped(progress.files_scanned.load(Ordering::Relaxed) as usize),
-                    s.files
-                ),
-                true,
+                Tone::Danger,
+                c::Icon::AlertTriangle,
+                error.title(s),
+                error.description(s),
             );
-        });
-    }
-    if let Some(error) = &card.failure {
-        let callout = c::status_callout(
-            ui,
-            Tone::Danger,
-            c::Icon::AlertTriangle,
-            error.title(s),
-            error.description(s),
-        );
-        c::tooltip(callout, format!("{tip}\n{}", error.detail));
-    }
+            c::tooltip(callout, format!("{tip}\n{}", error.detail));
+        }
+    });
     if let Some(v) = view.catalog.and_then(|c| c.volumes.get(&id)) {
         status(ui, s, &v.coordinator);
     }
 }
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+    let stage = ui.available_rect_before_wrap();
+    let state_key = if view.access.is_paused() {
+        1_u64
+    } else if matches!(view.access, super::AccessState::ScopedActive(_)) {
+        2_u64
+    } else {
+        3_u64
+    };
+    c::animated_content_fade(ui, ui.id().with("volumes-stage"), state_key, stage, |ui| {
+        show_inner(view, ui, out);
+    });
+}
+
+fn show_inner(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let s = view.strings;
     let content_w = (ui.available_width() - 10.).floor().max(1.);
     let mut slots = ControlSlots::default();
@@ -151,7 +177,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::NONE
-                .inner_margin(egui::Margin::same(4))
+                .inner_margin(egui::Margin::same(theme::FOCUS_RING_BLEED as i8))
                 .show(ui, |ui| {
                     ui.set_width(content_w);
                     ui.set_max_width(content_w);
@@ -202,13 +228,15 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                         }
                     }
                     for (&id, card) in &view.model.cards {
-                        if !show
-                            && recovery(&card.mount.path)
-                            && !view.model.filter.enabled.contains(&id)
-                        {
-                            continue;
+                        let is_rec = recovery(&card.mount.path);
+                        let visible = show || !is_rec || view.model.filter.enabled.contains(&id);
+                        if is_rec {
+                            c::animated_reveal(ui, ("vol-rec", id), visible, |ui| {
+                                volume_card(view, ui, id, card, content_w, &mut slots, out);
+                            });
+                        } else {
+                            volume_card(view, ui, id, card, content_w, &mut slots, out);
                         }
-                        volume_card(view, ui, id, card, content_w, &mut slots, out);
                     }
                     presets(view, ui, &mut slots, out);
                 });
@@ -241,12 +269,17 @@ fn presets(view: &View, ui: &mut Ui, slots: &mut ControlSlots, out: &mut Vec<Op>
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(Space::XS, Space::XS);
             for &(label, query) in group {
-                let chip = c::filter_chip(
-                    ui,
-                    label,
-                    view.model.filter.text == query
-                        && view.model.filter.options == fs_query::parser::Options::default(),
-                );
+                let opts = view.model.filter.options;
+                let active = view.model.filter.text == query
+                    && !opts.case
+                    && !opts.regex
+                    && (!query.is_empty() || opts.directories != Some(true));
+                let chip = c::filter_chip(ui, label, active);
+                let chip = if query.is_empty() {
+                    chip
+                } else {
+                    c::tooltip(chip, query)
+                };
                 if chip.clicked()
                     || view.control_slot(
                         ui,

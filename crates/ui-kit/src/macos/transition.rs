@@ -3,7 +3,7 @@
 //! Animating `NSWindow.alphaValue` and `NSThemeFrame.layer.sublayerTransform` delegates the
 //! entire 120 Hz `ProMotion` interpolation to `WindowServer` without resizing `NSWindow.frame`,
 //! reallocating Metal swapchains, or running a per-frame Rust/egui redraw loop.
-use super::{OPEN_EPOCH, activate_immediately, configure_instant_window};
+use super::{OPEN_EPOCH, activate_immediately, configure_instant_window, titled};
 use crate::{
     motion::{WindowTransition, window_transition},
     tokens::Look,
@@ -17,10 +17,14 @@ use objc2::{
 };
 use objc2_app_kit::{NSAnimationContext, NSApplication, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSRect, NSString};
+use rustc_hash::FxHashMap;
 use std::{
     cell::Cell,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -29,25 +33,49 @@ unsafe extern "C" {
 }
 
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+static WINDOW_TRANSITIONS: AtomicBool = AtomicBool::new(true);
 static MOTION_SPEED_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static ENTER_SCALE_BITS: AtomicU32 = AtomicU32::new(0.95_f32.to_bits());
+
+fn aux_epochs() -> &'static Mutex<FxHashMap<isize, u64>> {
+    static EPOCHS: OnceLock<Mutex<FxHashMap<isize, u64>>> = OnceLock::new();
+    EPOCHS.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
+
+fn bump_aux_epoch(window_num: isize) -> u64 {
+    let mut map = aux_epochs().lock().expect("aux epochs");
+    let entry = map.entry(window_num).or_insert(0);
+    *entry = entry.wrapping_add(1);
+    *entry
+}
+
+fn current_aux_epoch(window_num: isize) -> u64 {
+    aux_epochs()
+        .lock()
+        .expect("aux epochs")
+        .get(&window_num)
+        .copied()
+        .unwrap_or(0)
+}
 
 const SCALE_ANIM_KEY: &str = "folira.window.scale";
 
 /// Lock-free mirror of motion tokens consumed by native window summon/dismiss transitions.
 pub(crate) fn set_window_motion(l: Look) {
     REDUCE_MOTION.store(l.reduce_motion, Ordering::Release);
+    WINDOW_TRANSITIONS.store(l.motion.overlays.windows, Ordering::Release);
     MOTION_SPEED_BITS.store(l.motion_speed.to_bits(), Ordering::Release);
     ENTER_SCALE_BITS.store(l.enter_scale.to_bits(), Ordering::Release);
 }
 
 fn current_transition(opening: bool) -> Option<WindowTransition> {
-    let look = Look {
+    let mut look = Look {
         reduce_motion: REDUCE_MOTION.load(Ordering::Acquire),
         motion_speed: f32::from_bits(MOTION_SPEED_BITS.load(Ordering::Acquire)),
         enter_scale: f32::from_bits(ENTER_SCALE_BITS.load(Ordering::Acquire)),
         ..Look::default()
     };
+    look.motion.overlays.windows = WINDOW_TRANSITIONS.load(Ordering::Acquire);
     window_transition(look, opening)
 }
 
@@ -309,6 +337,108 @@ pub(super) fn dismiss_animated(
             w.orderOut(None);
             reset_window_visuals(w);
         }
+        if let Some(done) = callback.take() {
+            done();
+        }
+    });
+    NSAnimationContext::runAnimationGroup_completionHandler(&changes, Some(&completion));
+}
+
+/// Animate a newly materialized or reopening auxiliary window (`Preferences`, `PermissionGuide`)
+/// into view using the same zero-CPU GPU fade + scale transition as the main window.
+/// Skips re-animating when `last_window` already matches the materialized window number.
+pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) -> Option<isize> {
+    let window = titled(title)?;
+    let win_num = window.windowNumber();
+    if last_window == Some(win_num) {
+        return Some(win_num);
+    }
+    configure_instant_window(&window);
+    let _ = bump_aux_epoch(win_num);
+    let Some(t) = current_transition(true) else {
+        reset_window_visuals(&window);
+        return Some(win_num);
+    };
+    let reversing = window.isVisible() && window.alphaValue() < 0.999;
+    if let Some(layer) = root_frame_layer(&window) {
+        let anim_key = NSString::from_str(SCALE_ANIM_KEY);
+        // SAFETY: `layer` is live on the main thread; resting model transform stays identity.
+        unsafe {
+            let from = if reversing {
+                live_sublayer_transform(layer)
+            } else {
+                layer_centered_scale(layer, f64::from(t.scale_from))
+            };
+            let _: () = msg_send![layer, removeAnimationForKey: &*anim_key];
+            set_layer_sublayer_transform_instant(layer, CATransform3D::IDENTITY);
+            if reversing || (1.0 - t.scale_from).abs() > 0.001 {
+                add_scale_animation(layer, from, CATransform3D::IDENTITY, t, false);
+            }
+        }
+    }
+    if !reversing {
+        window.setAlphaValue(0.0);
+    }
+    let win = window.retain();
+    let changes = RcBlock::new(move |ctx: NonNull<NSAnimationContext>| {
+        // SAFETY: Standard AppKit `NSAnimationContext` animation group on the main thread.
+        unsafe {
+            let ctx_ref = ctx.as_ref();
+            ctx_ref.setDuration(t.duration_secs);
+            let timing = timing_function(t.bezier);
+            let _: () = msg_send![ctx_ref, setTimingFunction: timing];
+            let anim: *mut AnyObject = msg_send![&*win, animator];
+            let _: () = msg_send![anim, setAlphaValue: 1.0_f64];
+        }
+    });
+    NSAnimationContext::runAnimationGroup(&changes);
+    Some(win_num)
+}
+
+/// Fade + scale out an auxiliary window on GPU, order it out while invisible so `eframe` destroys
+/// it with zero black flash, and run `on_complete` unless reopened mid-flight.
+pub(crate) fn dismiss_named_animated(title: &str, on_complete: impl FnOnce() + 'static) {
+    let Some(window) = titled(title).filter(|w| w.isVisible()) else {
+        on_complete();
+        return;
+    };
+    let win_num = window.windowNumber();
+    let epoch = bump_aux_epoch(win_num);
+    let Some(t) = current_transition(false) else {
+        window.orderOut(None);
+        reset_window_visuals(&window);
+        on_complete();
+        return;
+    };
+    if (1.0 - t.scale_from).abs() > 0.001
+        && let Some(layer) = root_frame_layer(&window)
+    {
+        // SAFETY: `layer` is live on the main thread; holding forwards prevents a 1-frame snap.
+        unsafe {
+            let from = live_sublayer_transform(layer);
+            let to = layer_centered_scale(layer, f64::from(t.scale_from));
+            add_scale_animation(layer, from, to, t, true);
+        }
+    }
+    let anim_win = window.retain();
+    let changes = RcBlock::new(move |ctx: NonNull<NSAnimationContext>| {
+        // SAFETY: Standard AppKit `NSAnimationContext` animation group on the main thread.
+        unsafe {
+            let ctx_ref = ctx.as_ref();
+            ctx_ref.setDuration(t.duration_secs);
+            let timing = timing_function(t.bezier);
+            let _: () = msg_send![ctx_ref, setTimingFunction: timing];
+            let anim: *mut AnyObject = msg_send![&*anim_win, animator];
+            let _: () = msg_send![anim, setAlphaValue: 0.0_f64];
+        }
+    });
+    let callback = Cell::new(Some(on_complete));
+    let completion = RcBlock::new(move || {
+        if current_aux_epoch(win_num) != epoch {
+            return;
+        }
+        window.orderOut(None);
+        reset_window_visuals(&window);
         if let Some(done) = callback.take() {
             done();
         }

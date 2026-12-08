@@ -349,3 +349,34 @@ fn zoom_never_folds_or_overlaps_cells_when_subdivision_changes() {
         }
     }
 }
+
+#[test]
+fn relocations_strip_grid_catches_overtakes_and_keeps_monotonic_slides() {
+    // Row 0: a and b swap left/right (overtake -> both relocate).
+    // Row 1: c and d slide right together without overtaking (neither relocates).
+    let moves = vec![
+        (
+            0,
+            Rect::from_min_size(pos2(0., 0.), vec2(50., 40.)),
+            Rect::from_min_size(pos2(80., 0.), vec2(50., 40.)),
+        ),
+        (
+            1,
+            Rect::from_min_size(pos2(60., 0.), vec2(50., 40.)),
+            Rect::from_min_size(pos2(0., 0.), vec2(50., 40.)),
+        ),
+        (
+            2,
+            Rect::from_min_size(pos2(0., 50.), vec2(50., 40.)),
+            Rect::from_min_size(pos2(40., 50.), vec2(50., 40.)),
+        ),
+        (
+            3,
+            Rect::from_min_size(pos2(60., 50.), vec2(50., 40.)),
+            Rect::from_min_size(pos2(100., 50.), vec2(50., 40.)),
+        ),
+    ];
+    let reloc = super::path::relocations(&moves);
+    assert!(reloc.contains(&0) && reloc.contains(&1));
+    assert!(!reloc.contains(&2) && !reloc.contains(&3));
+}

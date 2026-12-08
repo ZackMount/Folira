@@ -246,7 +246,7 @@ impl PathScratch {
         root: Option<Id>,
     ) -> Option<&'a [u8]> {
         Some(match target {
-            Target::Name => index.lower(id),
+            Target::Name | Target::FuzzyName => index.lower(id),
             Target::Case => index.name(id),
             Target::Path | Target::CasePath | Target::Parent => {
                 let fold = target != Target::CasePath;

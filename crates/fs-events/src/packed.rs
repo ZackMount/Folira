@@ -54,7 +54,18 @@ impl Block {
     pub fn len(&self) -> usize {
         self.rows.len()
     }
-    pub fn push(&mut self, event: LiveEvent) {
+    pub fn row_bytes(&self, i: usize) -> usize {
+        let start = self.rows[i].offset as usize;
+        let end = self
+            .rows
+            .get(i + 1)
+            .map_or(self.bytes.len(), |r| r.offset as usize);
+        let prefix = if i == 0 { self.prefix.len() } else { 0 };
+        size_of::<Row>() + (end - start) + prefix
+    }
+    pub fn push(&mut self, event: LiveEvent) -> usize {
+        let bytes_before = self.bytes.len();
+        let prefix_before = self.prefix.len();
         let out = &mut self.bytes;
         let offset = out.len() as u32;
         let path = event.path.as_os_str().as_encoded_bytes();
@@ -126,9 +137,15 @@ impl Block {
             kind: event.kind,
             tag: tag | u8::from(shared) << 1,
         });
+        let added = size_of::<Row>()
+            + (self.bytes.len() - bytes_before)
+            + (self.prefix.len() - prefix_before);
         if self.rows.len() == BLOCK {
             self.bytes.shrink_to_fit();
+            self.rows.shrink_to_fit();
+            self.prefix.shrink_to_fit();
         }
+        added
     }
     pub fn get(&self, i: usize) -> LiveEvent {
         let row = self.rows[i];

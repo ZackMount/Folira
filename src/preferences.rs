@@ -5,9 +5,13 @@ pub mod exclusions;
 mod general;
 mod layouts;
 mod model;
+mod motion;
 mod nav;
 pub mod permissions;
+mod search;
 mod shortcuts;
+mod sidebar;
+mod spotlight;
 
 pub use model::{
     DockSettings, DragBehavior, DragConfig, DragModifier, DragTransferMode, MiddleClickFileAction,
@@ -24,7 +28,7 @@ use egui::{Align, Layout, Ui};
 use std::path::{Path, PathBuf};
 use ui_kit::{
     components as c,
-    theme::{self, ENTER_SCALE, Look, SPEED, palette},
+    theme::{self, Look, palette},
     tokens::Radius,
 };
 
@@ -76,6 +80,7 @@ pub struct Preferences {
     shortcut_error: Option<String>,
     layouts: layouts::LayoutManager,
     colors: colors::ColorEditor,
+    sidebar: sidebar::SidebarSearch,
     nav: nav::PrefsNav,
     page_content_height: f32,
 }
@@ -144,9 +149,17 @@ pub enum Edit {
     RevealLog,
 }
 
-fn toggle(ui: &mut Ui, label: &str, value: &mut bool, nav: &mut nav::PrefsNav) {
-    c::key_value_row(ui, label, |ui| {
-        let _ = nav.switch_slot(ui, value, label);
+fn toggle(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut bool,
+    nav: &mut nav::PrefsNav,
+    target: spotlight::SettingTarget,
+) {
+    nav.spot_row(ui, target, |ui, nav| {
+        c::key_value_row(ui, label, |ui| {
+            let _ = nav.switch_slot(ui, value, label);
+        });
     });
 }
 
@@ -157,23 +170,25 @@ fn access(
     nav: &mut nav::PrefsNav,
     send: &mut impl FnMut(Command),
 ) {
-    let p = palette(ui.ctx());
-    c::strong(ui, s.access);
-    c::colored_label(ui, p.subtext, status);
-    ui.add_space(theme::Space::SM);
-    c::wrap_label(ui, s.privacy, p.text);
-    ui.add_space(theme::Space::SM);
-    ui.horizontal_wrapped(|ui| {
-        for (label, cmd) in [
-            (s.probe, Command::Probe),
-            (s.settings, Command::Privacy),
-            (s.fda_guide_title, Command::PermissionGuide),
-        ] {
-            let btn = c::secondary(ui, label);
-            if nav.click_res(ui, &btn, Radius::CONTROL) {
-                send(cmd);
+    nav.spot_row(ui, spotlight::SettingTarget::IndexingAccess, |ui, nav| {
+        let p = palette(ui.ctx());
+        c::strong(ui, s.access);
+        c::colored_label(ui, p.subtext, status);
+        ui.add_space(theme::Space::SM);
+        c::wrap_label(ui, s.privacy, p.text);
+        ui.add_space(theme::Space::SM);
+        ui.horizontal_wrapped(|ui| {
+            for (label, cmd) in [
+                (s.probe, Command::Probe),
+                (s.settings, Command::Privacy),
+                (s.fda_guide_title, Command::PermissionGuide),
+            ] {
+                let btn = c::secondary(ui, label);
+                if nav.click_res(ui, &btn, Radius::CONTROL) {
+                    send(cmd);
+                }
             }
-        }
+        });
     });
 }
 
@@ -200,27 +215,7 @@ impl Preferences {
             Page::General => general::show(ui, state, info.launch_at_login, &mut self.nav, edits),
             Page::Appearance => self.appearance_page(ui, state, edits),
             Page::Layouts => self.layouts.show(ui, state, &mut self.nav, edits),
-            Page::Motion => {
-                toggle(ui, s.reduce, &mut state.look.reduce_motion, &mut self.nav);
-                toggle(
-                    ui,
-                    s.loop_border,
-                    &mut state.look.loop_border,
-                    &mut self.nav,
-                );
-                c::key_value_row(ui, s.speed, |ui| {
-                    self.nav
-                        .slider_slot(ui, &mut state.look.motion_speed, SPEED, c::Unit::Speed);
-                });
-                c::key_value_row(ui, s.enter_scale, |ui| {
-                    self.nav.slider_slot(
-                        ui,
-                        &mut state.look.enter_scale,
-                        ENTER_SCALE,
-                        c::Unit::Percent,
-                    );
-                });
-            }
+            Page::Motion => motion::show(ui, state, s, &mut self.nav),
             Page::Indexing => {
                 access(ui, s, info.status, &mut self.nav, &mut |c| {
                     edits.push(Edit::Command(c));
@@ -246,6 +241,18 @@ impl Preferences {
         }
     }
 
+    fn apply_jump(&mut self, ctx: &egui::Context, jump: sidebar::JumpAction) {
+        self.page = jump.page;
+        if let Some(tab) = jump.appearance_tab {
+            self.appearance_tab = tab;
+        }
+        if let Some(slot) = jump.open_color_slot {
+            self.colors.open_slot(slot);
+        }
+        self.nav.on_page_changed(self.page);
+        self.nav.spotlight.trigger(jump.target, ctx);
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -259,19 +266,23 @@ impl Preferences {
             self.stop_recording();
         }
         let is_recording = self.is_recording();
+        let (search_consumed_esc, key_jump) = self.sidebar.handle_keys(ui.ctx(), is_recording);
+        if let Some(jump) = key_jump {
+            self.apply_jump(ui.ctx(), jump);
+        }
         let has_subpanel = (self.page == Page::Appearance
             && self.appearance_tab == AppearanceTab::Colors
             && self.colors.has_open_picker())
             || (self.page == Page::Layouts && self.layouts.is_renaming());
-        let close_win =
-            self.nav
+        let close_win = !search_consumed_esc
+            && self
+                .nav
                 .begin_frame(ui.ctx(), &mut self.page, is_recording, has_subpanel, || {
                     self.colors.close_picker();
                     self.layouts.cancel_rename();
                 });
         if close_win {
             self.open = false;
-            return edits;
         }
         let room = ui.available_rect_before_wrap();
         let height = room.height().max(240.);
@@ -279,7 +290,16 @@ impl Preferences {
         let content_w = (room.width() - nav_w - l.gap).max(200.);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = l.gap;
-            self.show_sidebar(ui, s, nav_w, height);
+            if let Some(jump) = self.sidebar.show(
+                ui,
+                state,
+                info,
+                &mut self.page,
+                &mut self.nav,
+                egui::vec2(nav_w, height),
+            ) {
+                self.apply_jump(ui.ctx(), jump);
+            }
             self.show_body(ui, state, info, content_w, height, &mut edits);
         });
         self.nav.end_frame();
@@ -347,7 +367,11 @@ impl Preferences {
             c::PageAxis::Vertical,
             scroll_area,
             |ui| {
-                let scroll_rect = scroll_area.shrink(theme::Space::MD);
+                // `ScrollArea::vertical` only applies `clip_rect_margin` on Y (0 pt on X), so split
+                // `Space::MD` across the outer inset and an inner `FOCUS_RING_BLEED` frame to keep
+                // visual margins unchanged while giving edge controls full 4-side focus-ring room.
+                let bleed = theme::FOCUS_RING_BLEED;
+                let scroll_rect = scroll_area.shrink(theme::Space::MD - bleed);
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("prefs-content", page as u8))
@@ -359,56 +383,22 @@ impl Preferences {
                     .id_salt(("prefs-scroll", page as u8))
                     .auto_shrink([false, false])
                     .show(&mut content_ui, |ui| {
-                        let w = scroll_rect.width().max(160.);
-                        let start_y = ui.cursor().top();
-                        ui.set_width(w);
-                        ui.set_max_width(w);
-                        self.content(ui, state, info, edits);
-                        if page != Page::About {
-                            self.page_content_height = (ui.min_rect().max.y - start_y).max(0.);
-                        }
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::same(bleed as i8))
+                            .show(ui, |ui| {
+                                let w = (scroll_rect.width() - 2. * bleed).max(160.);
+                                let start_y = ui.cursor().top();
+                                ui.set_width(w);
+                                ui.set_max_width(w);
+                                self.content(ui, state, info, edits);
+                                if page != Page::About {
+                                    self.page_content_height =
+                                        (ui.min_rect().max.y - start_y).max(0.);
+                                }
+                            });
                     });
             },
         );
-    }
-
-    fn show_sidebar(&mut self, ui: &mut Ui, s: &Strings, nav_w: f32, height: f32) {
-        let l = theme::look(ui.ctx());
-        let p = palette(ui.ctx());
-        let (nav_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, height), egui::Sense::hover());
-        theme::shadow(ui.painter(), nav_rect);
-        ui.painter().rect(
-            nav_rect,
-            l.rounding,
-            p.base,
-            (1., p.surface0),
-            egui::StrokeKind::Inside,
-        );
-        let mut nav_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("prefs-nav-tile")
-                .max_rect(nav_rect.shrink(theme::Space::SM))
-                .layout(Layout::top_down(Align::Min)),
-        );
-        nav_ui.set_clip_rect(nav_rect.shrink(1.));
-        if c::navigation_list_focused(
-            &mut nav_ui,
-            "prefs-nav",
-            &mut self.page,
-            &[
-                (Page::General, c::Icon::Settings, s.general),
-                (Page::Appearance, c::Icon::Sun, s.appearance),
-                (Page::Layouts, c::Icon::Stack, s.layouts),
-                (Page::Motion, c::Icon::Pulse, s.motion),
-                (Page::Indexing, c::Icon::HardDrive, s.indexing),
-                (Page::Shortcuts, c::Icon::Grid, s.shortcuts),
-                (Page::About, c::Icon::Info, s.about),
-            ],
-            self.nav.is_sidebar_focused(),
-        ) {
-            self.nav.zone = nav::PrefsZone::Sidebar;
-            self.nav.on_page_changed(self.page);
-        }
     }
 }
 
@@ -429,16 +419,16 @@ fn sidebar_width(ctx: &egui::Context, s: &Strings, room_width: f32) -> f32 {
             .ceil()
     })
     .fold(0_f32, f32::max);
-    (max_nav_label + 58.)
-        .max(176.)
-        .min((room_width * 0.30).max(140.))
+    (max_nav_label + 64.)
+        .max(204.)
+        .min((room_width * 0.32).max(168.))
 }
 
 #[cfg(test)]
 mod tests {
     use super::appearance::{general_appearance_is_default, reset_general_appearance};
     use super::{
-        DockSettings, DragModifier, Page, Preferences, PrefsContext, Settings,
+        AppearanceTab, DockSettings, DragModifier, Page, Preferences, PrefsContext, Settings,
         model::GeneralSettings, nav,
     };
     use crate::{
@@ -596,5 +586,414 @@ mod tests {
         assert_eq!(prefs.nav.zone, nav::PrefsZone::Sidebar);
         step(&mut prefs, &mut settings, Some(egui::Key::Escape));
         assert!(!prefs.open);
+    }
+
+    #[test]
+    fn preferences_focus_ring_is_unclipped_on_all_four_edges_across_pages() {
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look {
+            reduce_motion: true,
+            ..ui_kit::tokens::Look::default()
+        };
+        ui_kit::tokens::apply(&ctx, look, ui_kit::tokens::Palette::new(false, look.accent));
+        ui_kit::components::set_keyboard_focus_visible(&ctx, true);
+
+        let mut settings = Settings {
+            look,
+            ..Settings::default()
+        };
+        let table = crate::commands::table(Locale::EN, &settings.tiles, &settings.shortcuts, false);
+
+        let mut run_case = |page: Page, tab: AppearanceTab, slot_idx: usize, case_name: &str| {
+            let mut prefs = Preferences {
+                open: true,
+                page,
+                appearance_tab: tab,
+                ..Default::default()
+            };
+            let mut out = egui::FullOutput::default();
+            for frame in 0..2 {
+                if frame == 1 {
+                    prefs.nav.zone = nav::PrefsZone::Content(slot_idx);
+                }
+                out = ctx.run(
+                    egui::RawInput {
+                        time: Some(1.0 + f64::from(frame) * 0.5),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(760., 540.),
+                        )),
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let info = PrefsContext {
+                                table: &table,
+                                status: "",
+                                update: &crate::updater::UpdateStatus::Idle,
+                                registered: true,
+                                launch_at_login: false,
+                                home: std::path::Path::new("/Users/tester"),
+                                active_exclusions: &[],
+                            };
+                            let _ = prefs.show(ui, &mut settings, &info);
+                        });
+                    },
+                );
+            }
+            let rect = prefs
+                .nav
+                .focused_rect()
+                .unwrap_or_else(|| panic!("{case_name}: focused slot {slot_idx} missing"));
+            let ring = rect.expand(2.5);
+            let mut matched = 0usize;
+            for clipped in &out.shapes {
+                if let egui::Shape::Rect(shape) = &clipped.shape
+                    && (shape.rect.min - ring.min).length() <= 0.1
+                    && (shape.rect.max - ring.max).length() <= 0.1
+                {
+                    matched += 1;
+                    assert!(
+                        clipped.clip_rect.left() <= ring.left() - 1.0
+                            && clipped.clip_rect.top() <= ring.top() - 1.0
+                            && clipped.clip_rect.right() >= ring.right() + 1.0
+                            && clipped.clip_rect.bottom() >= ring.bottom() + 1.0,
+                        "{case_name}: focus ring {ring:?} clipped by {:?}",
+                        clipped.clip_rect
+                    );
+                }
+            }
+            assert!(
+                matched >= 1,
+                "{case_name}: expected focus ring {ring:?} in emitted shapes"
+            );
+        };
+
+        // Top-left segmented bar on Appearance -> Colors (flush top + left of ScrollArea).
+        run_case(
+            Page::Appearance,
+            AppearanceTab::Colors,
+            0,
+            "appearance-subtab",
+        );
+        // Top-left "Export..." button inside animated_page_switch (exact screenshot repro).
+        run_case(Page::Appearance, AppearanceTab::Colors, 1, "colors-export");
+        // Right-edge switch on Motion page (flush right of ScrollArea).
+        run_case(Page::Motion, AppearanceTab::General, 0, "motion-switch");
+        // Left-edge button on Layouts page (flush top + left of ScrollArea).
+        run_case(Page::Layouts, AppearanceTab::General, 0, "layouts-new");
+    }
+
+    fn step_prefs_aux_frame(
+        ctx: &egui::Context,
+        table: &[crate::commands::Spec],
+        prefs: &mut Preferences,
+        settings: &mut Settings,
+        time: f64,
+        key: Option<egui::Key>,
+    ) -> (egui::FullOutput, Vec<egui::Rect>) {
+        let events = key
+            .map(|k| egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .into_iter()
+            .collect();
+        let mut slots = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760., 540.),
+                )),
+                events,
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let l = ui_kit::theme::look(ctx);
+                        let bounds = ui.max_rect().shrink(l.margin);
+                        let (_, rest) = bounds.split_top_bottom_at_y(bounds.top() + l.bar_height());
+                        let content = egui::Rect::from_min_max(
+                            egui::pos2(rest.left(), rest.top() + l.gap),
+                            rest.max,
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("aux-body-test")
+                                .max_rect(content)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        child.set_clip_rect(content);
+                        let info = PrefsContext {
+                            table,
+                            status: "ok",
+                            update: &crate::updater::UpdateStatus::Idle,
+                            registered: true,
+                            launch_at_login: false,
+                            home: std::path::Path::new("/Users/tester"),
+                            active_exclusions: &[],
+                        };
+                        let _ = prefs.show(&mut child, settings, &info);
+                        slots = prefs.nav.last_slot_rects();
+                    });
+            },
+        );
+        (out, slots)
+    }
+
+    fn measure_prefs_right_bounds(
+        shapes: &[egui::epaint::ClippedShape],
+        head_bottom: f32,
+        body_left: f32,
+    ) -> (f32, f32) {
+        let mut head_min_x = f32::INFINITY;
+        let mut body_min_x = f32::INFINITY;
+        for cs in shapes {
+            let b = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
+            if !b.is_positive() || b.min.x <= body_left + 1.5 {
+                continue;
+            }
+            if b.max.y <= head_bottom - 0.5 {
+                head_min_x = head_min_x.min(b.min.x);
+            } else if b.min.y >= head_bottom - 0.1 && b.width() < 520.0 {
+                body_min_x = body_min_x.min(b.min.x);
+            }
+        }
+        (head_min_x, body_min_x)
+    }
+
+    #[test]
+    fn preferences_page_switch_has_zero_horizontal_shift_and_paints_closing_frame() {
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look::default();
+        ui_kit::tokens::apply(&ctx, look, ui_kit::tokens::Palette::new(false, look.accent));
+
+        let zh = Locale::by_code("zh-CN").expect("zh-CN");
+        let mut settings = Settings {
+            locale: Language::Fixed(zh),
+            look,
+            ..Settings::default()
+        };
+        let table = crate::commands::table(zh, &settings.tiles, &settings.shortcuts, false);
+        let mut prefs = Preferences {
+            open: true,
+            page: Page::General,
+            ..Default::default()
+        };
+        let head_bottom =
+            look.margin + look.bar_height() + look.gap + 1.0 + look.header_height() + 4.0;
+        let body_left = look.margin
+            + super::sidebar_width(&ctx, zh.strings(), 760. - 2. * look.margin)
+            + look.gap;
+
+        let mut time = 1.0_f64;
+        let mut prev_body_min = 0.0_f32;
+        for (idx, &p) in Page::ALL.iter().enumerate() {
+            prefs.page = p;
+            let mut frame_head_xs = Vec::new();
+            let mut frame_body_xs = Vec::new();
+            let mut frame_slots = Vec::new();
+            for step in 0..24 {
+                time += 0.016;
+                let (out, slots) =
+                    step_prefs_aux_frame(&ctx, &table, &mut prefs, &mut settings, time, None);
+                let (hx, bx) = measure_prefs_right_bounds(&out.shapes, head_bottom, body_left);
+                frame_head_xs.push(hx);
+                frame_body_xs.push(bx);
+                if step == 0 || step == 23 {
+                    frame_slots.push(slots);
+                }
+            }
+            let settled_head = *frame_head_xs.last().expect("settled head");
+            let settled_body = *frame_body_xs.last().expect("settled body");
+            let expected_min_body = if idx == 0 {
+                settled_body
+            } else {
+                prev_body_min.min(settled_body)
+            };
+            for (step, (&hx, &bx)) in frame_head_xs.iter().zip(&frame_body_xs).enumerate() {
+                assert!(
+                    (hx - settled_head).abs() <= 1.5,
+                    "page {p:?} frame {step}: header shifted ({hx} vs settled {settled_head})"
+                );
+                assert!(
+                    bx >= expected_min_body - 0.5,
+                    "page {p:?} frame {step}: right pane shifted left ({bx} < {expected_min_body})"
+                );
+            }
+            assert_eq!(frame_slots[0].len(), frame_slots[1].len());
+            for (slot_i, (s0, s_end)) in frame_slots[0].iter().zip(&frame_slots[1]).enumerate() {
+                assert!(
+                    (s0.min.x - s_end.min.x).abs() <= 0.5 && (s0.max.x - s_end.max.x).abs() <= 0.5,
+                    "page {p:?} slot {slot_i}: horizontal jump {s0:?} -> {s_end:?}"
+                );
+            }
+            prev_body_min = settled_body;
+        }
+
+        // Closing via Escape must still paint full UI on that frame (zero black flash).
+        time += 0.05;
+        let (steady_out, _) =
+            step_prefs_aux_frame(&ctx, &table, &mut prefs, &mut settings, time, None);
+        time += 0.016;
+        let (closing_out, _) = step_prefs_aux_frame(
+            &ctx,
+            &table,
+            &mut prefs,
+            &mut settings,
+            time,
+            Some(egui::Key::Escape),
+        );
+        assert!(!prefs.open);
+        assert!(
+            closing_out.shapes.len() >= steady_out.shapes.len().saturating_sub(4),
+            "closing frame dropped UI shapes ({} vs steady {})",
+            closing_out.shapes.len(),
+            steady_out.shapes.len()
+        );
+    }
+
+    #[test]
+    fn preferences_search_finds_builtin_pinyin_typos_and_custom_content_and_triggers_spotlight() {
+        use super::{colors::ActiveSlot, search::search_preferences, spotlight::SettingTarget};
+        use ui_kit::theme::{CustomTreemapCategory, HexColor};
+
+        let zh = Locale::by_code("zh-CN").expect("zh-CN");
+        let mut settings = Settings {
+            locale: Language::Fixed(zh),
+            ..Settings::default()
+        };
+        settings.tiles.rename_space(0, "剪辑工程");
+        settings.edit_active_colors(|c| {
+            c.treemap.custom_categories.push(CustomTreemapCategory {
+                name: "3D Models".into(),
+                color: HexColor(0x06, 0xB6, 0xD4),
+                extensions: ".blend .usd".into(),
+            });
+        });
+        settings.custom_colors[0].name = "暖阳自定义".into();
+        settings
+            .exclusions
+            .text
+            .push_str("\n~/Projects/my_secret_cache");
+
+        let table = crate::commands::table(zh, &settings.tiles, &settings.shortcuts, false);
+        let info = PrefsContext {
+            table: &table,
+            status: "ok",
+            update: &crate::updater::UpdateStatus::Idle,
+            registered: true,
+            launch_at_login: false,
+            home: std::path::Path::new("/Users/tester"),
+            active_exclusions: &[],
+        };
+
+        // Pinyin, typo-guess, icon style, custom layout, custom color, custom extension, custom exclusion.
+        let pinyin_hits = search_preferences(&settings, &info, "mohu");
+        assert!(
+            pinyin_hits
+                .iter()
+                .any(|h| h.entry.target == SettingTarget::MotionFadeBlurEnabled
+                    && !h.title_ranges.is_empty()),
+            "pinyin 'mohu' should match Fade Blur with highlight spans: {pinyin_hits:?}"
+        );
+        let typo_hits = search_preferences(&settings, &info, "blru");
+        assert!(typo_hits.iter().any(|h| h.entry.page == Page::Motion));
+        let icon_hits = search_preferences(&settings, &info, "tubiao");
+        assert!(
+            icon_hits
+                .iter()
+                .any(|h| h.entry.target == SettingTarget::AppearanceFileIcons)
+        );
+        let ws_hits = search_preferences(&settings, &info, "jianji");
+        assert!(
+            ws_hits
+                .iter()
+                .any(|h| h.entry.target == SettingTarget::LayoutsWorkspace(0))
+        );
+        let preset_hits = search_preferences(&settings, &info, "暖阳");
+        assert!(
+            preset_hits
+                .iter()
+                .any(|h| h.entry.target == SettingTarget::ColorsCustomPreset(0))
+        );
+        let ext_hits = search_preferences(&settings, &info, ".blend");
+        let ext_hit = ext_hits
+            .iter()
+            .find(|h| h.entry.target == SettingTarget::ColorsCustomTreemapCategory(0))
+            .expect("custom treemap extension hit");
+        assert_eq!(ext_hit.entry.appearance_tab, Some(AppearanceTab::Colors));
+        assert_eq!(
+            ext_hit.entry.open_color_slot,
+            Some(ActiveSlot::CustomTreemap(0))
+        );
+        let excl_hits = search_preferences(&settings, &info, "my_secret_cache");
+        assert!(
+            excl_hits
+                .iter()
+                .any(|h| h.entry.target == SettingTarget::IndexingExclusionsEditor)
+        );
+
+        assert_preferences_spotlight_jump(
+            &mut settings,
+            &table,
+            super::sidebar::JumpAction {
+                page: ext_hit.entry.page,
+                appearance_tab: ext_hit.entry.appearance_tab,
+                open_color_slot: ext_hit.entry.open_color_slot,
+                target: ext_hit.entry.target,
+            },
+        );
+    }
+
+    fn assert_preferences_spotlight_jump(
+        settings: &mut Settings,
+        table: &[crate::commands::Spec],
+        jump: super::sidebar::JumpAction,
+    ) {
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look::default();
+        ui_kit::tokens::apply(&ctx, look, ui_kit::tokens::Palette::new(false, look.accent));
+        let mut prefs = Preferences {
+            open: true,
+            ..Default::default()
+        };
+        prefs.sidebar.set_query_for_test("mohu");
+        let _ = step_prefs_aux_frame(&ctx, table, &mut prefs, settings, 1.0, None);
+        prefs.apply_jump(&ctx, jump);
+        let mut t = 1.0_f64;
+        let mut spot_out = egui::FullOutput::default();
+        for _ in 0..24 {
+            t += 0.02;
+            spot_out = step_prefs_aux_frame(&ctx, table, &mut prefs, settings, t, None).0;
+        }
+        assert_eq!(prefs.page, Page::Appearance);
+        assert_eq!(prefs.appearance_tab, AppearanceTab::Colors);
+        assert_eq!(prefs.nav.spotlight.active_target(), Some(&jump.target));
+        let has_yellow_spotlight = spot_out.shapes.iter().any(|cs| {
+            let egui::Shape::Rect(r) = &cs.shape else {
+                return false;
+            };
+            let [red, green, blue, alpha] = r.stroke.color.to_srgba_unmultiplied();
+            r.stroke.width >= 1.5
+                && alpha > 120
+                && red > 200
+                && green > 140
+                && blue < 40
+                && cs.clip_rect.intersects(r.rect)
+        });
+        assert!(
+            has_yellow_spotlight,
+            "expected visible luminous yellow spotlight rect in output"
+        );
+        let _ = step_prefs_aux_frame(&ctx, table, &mut prefs, settings, 4.5, None);
+        assert_eq!(prefs.nav.spotlight.active_target(), None);
     }
 }
