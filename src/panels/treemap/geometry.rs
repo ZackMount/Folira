@@ -100,16 +100,6 @@ impl ExtBlend {
     }
 }
 
-pub(super) fn shades(
-    index: &Index,
-    b: Block,
-    p: Palette,
-    colors: &TreemapColorTable,
-    extension: Option<u16>,
-) -> [egui::Color32; 4] {
-    shades_blended(index, b, p, colors, ExtBlend::settled(extension))
-}
-
 pub(super) fn shades_blended(
     index: &Index,
     b: Block,
@@ -192,7 +182,7 @@ fn clip_corner_arc(
     poly
 }
 
-fn to_color32(c: [f32; 4]) -> egui::Color32 {
+pub(super) fn to_color32(c: [f32; 4]) -> egui::Color32 {
     egui::Color32::from_rgba_premultiplied(
         c[0].clamp(0., 255.).round() as u8,
         c[1].clamp(0., 255.).round() as u8,

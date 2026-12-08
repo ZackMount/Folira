@@ -1,15 +1,16 @@
 use super::ffi::{
-    BITMAP_RGBA_PREMUL, CFArrayGetCount, CFAttributedStringCreate, CFDictionaryRef, CFRange,
-    CFStringRef, CGBitmapContextCreate, CGColorSpaceRef, CGContextRef, CGContextRelease,
-    CGContextScaleCTM, CGContextSetAllowsAntialiasing, CGContextSetAllowsFontSmoothing,
+    BITMAP_RGBA_PREMUL, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef,
+    CFAttributedStringCreate, CFDictionaryRef, CFRange, CFStringRef, CGBitmapContextCreate,
+    CGColorSpaceRef, CGContextRef, CGContextRelease, CGContextScaleCTM,
+    CGContextSetAllowsAntialiasing, CGContextSetAllowsFontSmoothing,
     CGContextSetAllowsFontSubpixelPositioning, CGContextSetGrayFillColor, CGContextSetRGBFillColor,
     CGContextSetShouldAntialias, CGContextSetShouldSmoothFonts,
     CGContextSetShouldSubpixelPositionFonts, CGContextSetTextMatrix, CGContextSetTextPosition,
     CGPathCreateWithRect, CGPathRelease, CGPoint, CGRect, CGSize, CTFrameDraw, CTFrameGetLines,
     CTFramesetterCreateFrame, CTFramesetterCreateWithAttributedString,
     CTFramesetterSuggestFrameSizeWithConstraints, CTLineCreateTruncatedLine,
-    CTLineCreateWithAttributedString, CTLineDraw, CfRef, IDENTITY, TRUNCATE_END, cf_string,
-    create_line, line_bounds, make_attrs,
+    CTLineCreateWithAttributedString, CTLineDraw, CTLineGetTrailingWhitespaceWidth, CfRef,
+    IDENTITY, TRUNCATE_END, cf_string, create_line, line_bounds, make_attrs,
 };
 use super::fonts::{AlignX, CACHE, FontMetrics, FontStyle, Pixels, Rasterized, WrapSpec};
 use std::ptr;
@@ -109,6 +110,7 @@ fn empty_rasterized(metrics: FontMetrics) -> Rasterized {
         pad_pt: 0.0,
         truncated: false,
         lines: 0,
+        line_widths: Vec::new(),
         pixels: Pixels::Gray(Vec::new()),
     }
 }
@@ -276,6 +278,7 @@ pub fn rasterize_line(
             pad_pt: pad_pt as f32,
             truncated,
             lines: 1,
+            line_widths: Vec::new(),
             pixels,
         }
     })
@@ -328,6 +331,21 @@ fn line_optical_mid_from_top(
         metrics.cap_height * 0.5
     };
     baseline_from_top_pt - mid_above_baseline
+}
+
+/// Inked width of every line in a `CTFrame` line array (trailing whitespace excluded).
+fn inked_line_widths(line_array: CFArrayRef, max_width: f32) -> Vec<f32> {
+    // SAFETY: `line_array` comes from `CTFrameGetLines` on a frame the caller keeps alive, and
+    // every index below its count holds a valid `CTLineRef`.
+    unsafe {
+        (0..CFArrayGetCount(line_array).max(0))
+            .map(|i| {
+                let line = CFArrayGetValueAtIndex(line_array, i);
+                let inked = line_bounds(line).0 - CTLineGetTrailingWhitespaceWidth(line);
+                (inked.max(0.) as f32).min(max_width.max(1.0))
+            })
+            .collect()
+    }
 }
 
 /// Rasterize multi-line wrapped text into an 8-bit grayscale or premultiplied RGBA bitmap via `CTFramesetter`.
@@ -412,8 +430,8 @@ pub fn rasterize_wrap(text: &str, spec: WrapSpec) -> Rasterized {
                 ptr::null(),
             ))
             .expect("CTFramesetterCreateFrame failed");
-            let lines = usize::try_from(CFArrayGetCount(CTFrameGetLines(frame.as_ptr())).max(0))
-                .expect("line count");
+            let line_widths = inked_line_widths(CTFrameGetLines(frame.as_ptr()), max_width);
+            let lines = line_widths.len();
             let pixels =
                 render_bitmap(cols, rows, scale, cache.gray, cache.rgb, color_rgb, |ctx| {
                     CTFrameDraw(frame.as_ptr(), ctx);
@@ -434,6 +452,7 @@ pub fn rasterize_wrap(text: &str, spec: WrapSpec) -> Rasterized {
                 pad_pt: pad_pt as f32,
                 truncated: false,
                 lines,
+                line_widths,
                 pixels,
             }
         }

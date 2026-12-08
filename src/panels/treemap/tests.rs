@@ -1,6 +1,6 @@
 use super::{
     Block, Index, Key,
-    geometry::{ExtBlend, mesh, shades},
+    geometry::{ExtBlend, mesh, shades_blended},
     highlights as hl,
 };
 use fs_index::{EntryFlags as F, EntryId, Metadata, Volume, VolumeId};
@@ -75,7 +75,7 @@ fn unexpanded_leaf_directories_do_not_render_as_gutter_voids() {
     for dark in [true, false] {
         let p = Palette::new(dark, Accent::Aurora);
         let table = default_table(p);
-        let colors = shades(&index, block, p, &table, None);
+        let colors = shades_blended(&index, block, p, &table, ExtBlend::settled(None));
         assert_ne!(colors[1], p.gutter());
         assert_ne!(colors[0], colors[2]);
     }

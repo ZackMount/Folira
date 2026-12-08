@@ -142,6 +142,16 @@ impl DiskHarness {
         self.model.hover = hover;
     }
 
+    /// The soft-body Treemap advances at most one 30 Hz step per frame; let it come to rest.
+    fn settle_frames(&mut self, t: &mut f64, frames: usize) -> egui::FullOutput {
+        for _ in 1..frames {
+            *t += 1. / 30.;
+            let _ = self.step(*t, vec![]);
+        }
+        *t += 1. / 30.;
+        self.step(*t, vec![])
+    }
+
     fn click_and_settle(&mut self, t: &mut f64, pos: egui::Pos2) -> egui::FullOutput {
         *t += 0.02;
         let _ = self.step(*t, vec![Event::PointerMoved(pos)]);
@@ -282,8 +292,7 @@ fn treemap_select_paints_selection_pill_in_disk_tree() {
     time += 0.1;
     let _ = harness.step(time, vec![]);
     std::thread::sleep(Duration::from_millis(80));
-    time += 0.6;
-    let out_probe = harness.step(time, vec![]);
+    let out_probe = harness.settle_frames(&mut time, 90);
 
     let blocks = harness
         .ctx

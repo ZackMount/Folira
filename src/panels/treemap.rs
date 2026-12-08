@@ -264,7 +264,7 @@ pub(crate) fn draw_blocks(
             blocks,
             static_mesh: &static_mesh,
             color_table: &color_table,
-            extension: model.extension,
+            ext_blend,
             bounds,
             bottom_radius,
             animate,
@@ -311,8 +311,6 @@ pub(crate) fn draw_blocks(
         &color_table,
         ext_blend,
     );
-
-    scene.overlay.paint(ui, bounds);
 
     highlights::paint_treemap_trash_contours(ui, index, blocks, chrome, trash_alpha);
     highlights::paint_treemap_multi_contours(ui, index, blocks, chrome, model);

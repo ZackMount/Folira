@@ -1,4 +1,4 @@
-use super::atlas::{Key, WrapMode, with_atlas};
+use super::atlas::{Entry, Key, WrapMode, with_atlas};
 use super::{CAPTURE_ID, resolve_role};
 use crate::{
     macos::text::{self as native, AlignX, FontStyle},
@@ -372,21 +372,31 @@ fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
     };
     emit_quad(paint, tex_id, quad, entry.uv, tint);
     if req.strikethrough && entry.content_width_pt > 0.0 {
-        let x0 = snap(quad.left() + entry.pad_pt, scale);
-        let x1 = snap(quad.left() + entry.pad_pt + entry.content_width_pt, scale);
-        let stroke_w = (req.size * 0.085).clamp(1.0, 1.5);
-        let lines = entry.lines.max(1);
-        let step_y = if lines > 1 {
-            (entry.height_pt - 2.0 * entry.pad_pt).max(req.size) / f32::from(lines)
-        } else {
-            0.0
-        };
-        for row in 0..lines {
-            let y_mid = snap(
-                quad.top() + entry.optical_mid_from_top_pt + f32::from(row) * step_y,
-                scale,
-            );
-            paint.line_segment([pos2(x0, y_mid), pos2(x1, y_mid)], (stroke_w, req.color));
-        }
+        paint_strikes(paint, quad, &entry, &req, scale);
+    }
+}
+
+/// Strike each wrapped line across its own ink only, not the widest line's.
+fn paint_strikes(paint: &Painter, quad: Rect, entry: &Entry, req: &DrawReq<'_>, scale: f32) {
+    let x0 = snap(quad.left() + entry.pad_pt, scale);
+    let stroke_w = (req.size * 0.085).clamp(1.0, 1.5);
+    let lines = entry.lines.max(1);
+    let step_y = if lines > 1 {
+        (entry.height_pt - 2.0 * entry.pad_pt).max(req.size) / f32::from(lines)
+    } else {
+        0.0
+    };
+    for row in 0..lines {
+        let y_mid = snap(
+            quad.top() + entry.optical_mid_from_top_pt + f32::from(row) * step_y,
+            scale,
+        );
+        let width = entry
+            .line_widths
+            .get(usize::from(row))
+            .copied()
+            .unwrap_or(entry.content_width_pt);
+        let x1 = snap(quad.left() + entry.pad_pt + width, scale);
+        paint.line_segment([pos2(x0, y_mid), pos2(x1, y_mid)], (stroke_w, req.color));
     }
 }

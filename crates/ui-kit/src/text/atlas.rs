@@ -29,7 +29,7 @@ pub(super) struct Key {
     pub(super) color_rgb: Option<[u8; 3]>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Entry {
     pub(super) page: usize,
     pub(super) uv: Rect,
@@ -40,6 +40,7 @@ pub(super) struct Entry {
     pub(super) optical_mid_from_top_pt: f32,
     pub(super) pad_pt: f32,
     pub(super) lines: u16,
+    pub(super) line_widths: Arc<[f32]>,
     pub(super) color_bitmap: bool,
 }
 
@@ -191,8 +192,8 @@ impl Atlas {
         size: f32,
         scale: f32,
     ) -> Option<(Entry, egui::TextureId)> {
-        if let Some(&entry) = self.entries.get(&key) {
-            return Some((entry, self.pages[entry.page].texture.id()));
+        if let Some(entry) = self.entries.get(&key) {
+            return Some((entry.clone(), self.pages[entry.page].texture.id()));
         }
         let raster = match key.mode {
             WrapMode::Line => native::rasterize_line(
@@ -241,9 +242,10 @@ impl Atlas {
                 optical_mid_from_top_pt: raster.optical_mid_from_top_pt,
                 pad_pt: 0.0,
                 lines: 0,
+                line_widths: Arc::from([]),
                 color_bitmap: false,
             };
-            self.entries.insert(key, entry);
+            self.entries.insert(key, entry.clone());
             return Some((entry, self.pages[0].texture.id()));
         }
 
@@ -281,10 +283,11 @@ impl Atlas {
             optical_mid_from_top_pt: raster.optical_mid_from_top_pt,
             pad_pt: raster.pad_pt,
             lines: raster.lines.min(u16::MAX as usize) as u16,
+            line_widths: raster.line_widths.into(),
             color_bitmap,
         };
         let tex_id = self.pages[page].texture.id();
-        self.entries.insert(key, entry);
+        self.entries.insert(key, entry.clone());
         Some((entry, tex_id))
     }
 }

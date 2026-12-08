@@ -14,6 +14,11 @@ pub enum Spring {
     Bouncy,
     /// Whisper-soft settle spring (~0.5% overshoot) for spatial folder transitions and reflows.
     BouncySoft,
+    /// Soft-body cell spring (~2% overshoot): packed cells squeeze and settle with a
+    /// restrained rebound. Shared edges use the same spring so a tiling stays watertight.
+    Jelly,
+    /// Bubble pop spring (~4% overshoot) for cells inflating into or bursting out of a packing.
+    Pop,
 }
 
 impl Spring {
@@ -26,6 +31,8 @@ impl Spring {
             Self::ListSelection => (28., 1.0),
             Self::Bouncy => (22., 0.77),
             Self::BouncySoft => (19., 0.80),
+            Self::Jelly => (15., 0.78),
+            Self::Pop => (17., 0.72),
         }
     }
 }
@@ -50,26 +57,9 @@ impl SpringState {
             return (self.value - self.target).abs() <= eps
                 && self.velocity.abs() <= eps * omega.max(10.);
         }
-        let disp = self.value - self.target;
-        if zeta >= 0.999 {
-            let decay = (-omega * dt).exp();
-            let b = self.velocity + omega * disp;
-            let new_disp = (disp + b * dt) * decay;
-            let new_vel = (self.velocity - b * omega * dt) * decay;
-            self.value = self.target + new_disp;
-            self.velocity = new_vel;
-        } else {
-            let wd = omega * (1. - zeta * zeta).sqrt();
-            let decay = (-zeta * omega * dt).exp();
-            let cos = (wd * dt).cos();
-            let sin = (wd * dt).sin();
-            let b = (self.velocity + zeta * omega * disp) / wd;
-            let new_disp = decay * (disp * cos + b * sin);
-            let new_vel = decay
-                * ((b * wd - disp * zeta * omega) * cos - (disp * wd + b * zeta * omega) * sin);
-            self.value = self.target + new_disp;
-            self.velocity = new_vel;
-        }
+        let (disp, vel) = oscillate(self.value - self.target, self.velocity, dt, omega, zeta);
+        self.value = self.target + disp;
+        self.velocity = vel;
         if (self.value - self.target).abs() <= eps && self.velocity.abs() <= eps * omega {
             self.value = self.target;
             self.velocity = 0.;
@@ -77,5 +67,24 @@ impl SpringState {
         } else {
             false
         }
+    }
+}
+
+/// Closed-form damped oscillator: advances `(displacement, velocity)` by `dt` seconds.
+/// Unconditionally stable for any `dt >= 0`.
+pub(super) fn oscillate(disp: f64, vel: f64, dt: f64, omega: f64, zeta: f64) -> (f64, f64) {
+    if zeta >= 0.999 {
+        let decay = (-omega * dt).exp();
+        let b = vel + omega * disp;
+        ((disp + b * dt) * decay, (vel - b * omega * dt) * decay)
+    } else {
+        let wd = omega * (1. - zeta * zeta).sqrt();
+        let decay = (-zeta * omega * dt).exp();
+        let (sin, cos) = (wd * dt).sin_cos();
+        let b = (vel + zeta * omega * disp) / wd;
+        (
+            decay * (disp * cos + b * sin),
+            decay * ((b * wd - disp * zeta * omega) * cos - (disp * wd + b * zeta * omega) * sin),
+        )
     }
 }

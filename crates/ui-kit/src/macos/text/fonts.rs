@@ -70,6 +70,8 @@ pub struct Rasterized {
     pub pad_pt: f32,
     pub truncated: bool,
     pub lines: usize,
+    /// Inked width of each wrapped line (trailing whitespace excluded); empty for single lines.
+    pub line_widths: Vec<f32>,
     pub pixels: Pixels,
 }
 

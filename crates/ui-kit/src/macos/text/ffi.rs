@@ -112,6 +112,7 @@ unsafe extern "C" {
         attributes: CFDictionaryRef,
     ) -> CFAttributedStringRef;
     pub(super) fn CFArrayGetCount(array: CFArrayRef) -> isize;
+    pub(super) fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> *const c_void;
     pub(super) fn CFURLCopyFileSystemPath(url: CFURLRef, path_style: isize) -> CFStringRef;
 }
 
@@ -158,6 +159,7 @@ unsafe extern "C" {
         secondary_offset: *mut f64,
     ) -> f64;
     pub(super) fn CTLineDraw(line: CTLineRef, ctx: CGContextRef);
+    pub(super) fn CTLineGetTrailingWhitespaceWidth(line: CTLineRef) -> f64;
     pub(super) fn CTFramesetterCreateWithAttributedString(
         attr_str: CFAttributedStringRef,
     ) -> CTFramesetterRef;

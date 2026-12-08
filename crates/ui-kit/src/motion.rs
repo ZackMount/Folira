@@ -5,6 +5,7 @@ mod keyed_fade;
 mod presence;
 mod scroll;
 mod selection;
+mod soft;
 mod spring;
 mod tracks;
 mod wave;
@@ -15,6 +16,7 @@ mod tests;
 pub use keyed_fade::{KeyedFade, KeyedFadeSample};
 pub use presence::{Presence, PresenceFrame};
 pub use selection::{SelectionPresence, SelectionPresenceSample, SingleHandoff};
+pub use soft::{SoftClock, SoftScalar};
 pub use spring::Spring;
 pub use tracks::{ListSelectionFrame, RectTrack, ScalarTrack};
 pub use wave::{
