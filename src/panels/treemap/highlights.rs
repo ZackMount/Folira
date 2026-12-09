@@ -7,12 +7,13 @@ pub(super) use contours::{
     trash_overlay_alpha,
 };
 
-use super::geometry::{
-    clip_concentric_bottom_corners, fill_concentric_block, stroke_concentric_block,
+use super::{
+    geometry::{clip_concentric_bottom_corners, fill_concentric_block, stroke_concentric_block},
+    viewport::CameraView,
 };
 use crate::{map::Block, panels::entry_presence_key};
 use egui::{Mesh, Rect, Shape, Stroke, Ui, Vec2};
-use fs_index::{GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
+use fs_index::{GlobalEntryId as Key, VolumeId};
 use std::sync::Arc;
 use ui_kit::{
     motion::{KeyedFade, KeyedFadeSample, RectTrack, ScalarTrack, SelectionPresence, Spring},
@@ -22,6 +23,7 @@ use ui_kit::{
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CanvasChrome {
     pub bounds: Rect,
+    pub camera: CameraView,
     pub bottom_radius: f32,
     pub panel_focused: bool,
     pub animate: bool,
@@ -61,6 +63,9 @@ pub(super) fn resolve_highlight_rects(
     let mut selected_fallback = None;
     let mut cross_hovered = None;
     for b in blocks {
+        if b.aggregate && b.expanded {
+            continue;
+        }
         let key = Key {
             volume,
             entry: b.id,
@@ -231,7 +236,7 @@ pub(super) fn step_single_selection(
 
 pub(super) fn paint_treemap_hover_wash(
     ui: &Ui,
-    bounds: Rect,
+    cam: CameraView,
     bottom_radius: f32,
     tracked_hover: Option<TrackedHover>,
 ) {
@@ -241,11 +246,16 @@ pub(super) fn paint_treemap_hover_wash(
     if tracked.alpha <= 0.002 {
         return;
     }
+    let bounds = cam.bounds;
+    let screen_rect = cam.rect_to_screen(tracked.rect.translate(-bounds.min.to_vec2()));
+    if !screen_rect.intersects(bounds) {
+        return;
+    }
     let style = treemap_hover_style(palette(ui.ctx()));
     let painter = ui.painter().with_clip_rect(bounds);
     fill_concentric_block(
         &painter,
-        tracked.rect,
+        screen_rect,
         bounds,
         bottom_radius,
         style.wash.gamma_multiply(tracked.alpha),
@@ -294,16 +304,15 @@ fn append_wash_quad(mesh: &mut Mesh, rect: Rect, bounds: Rect, corner_r: f32, in
 /// and single-selected blocks (via `KeyedFade`) underneath block labels.
 pub(super) fn paint_treemap_selection_washes(
     ui: &Ui,
-    index: &Index,
     blocks: &[Block],
-    bounds: Rect,
+    cam: CameraView,
     bottom_radius: f32,
     model: &crate::browser::Model,
     single_samples: &[KeyedFadeSample],
 ) {
+    let bounds = cam.bounds;
     let p = palette(ui.ctx());
     let disk = model.disk.as_ref().expect("active disk");
-    let origin = bounds.min.to_vec2();
     let multi_active = model.selected.len() > 1;
     let mut presence = SelectionPresence::begin(
         ui.ctx(),
@@ -315,8 +324,7 @@ pub(super) fn paint_treemap_selection_washes(
     let multi_alpha = if p.dark { 0.15 } else { 0.11 };
     let mut wash_mesh = Mesh::default();
     for b in blocks {
-        let is_leaf = b.aggregate || !index.is_dir(b.id) || !b.expanded;
-        if !is_leaf {
+        if b.expanded {
             continue;
         }
         let key = Key {
@@ -329,7 +337,10 @@ pub(super) fn paint_treemap_selection_washes(
         if !sample.visible() {
             continue;
         }
-        let mut rect = b.rect.translate(origin);
+        let mut rect = cam.rect_to_screen(b.rect);
+        if !rect.intersects(bounds) {
+            continue;
+        }
         if !sample.entering && rect.width() >= 8. && rect.height() >= 8. {
             rect = rect.shrink((1. - sample.progress) * 1.5);
         }
@@ -351,7 +362,10 @@ pub(super) fn paint_treemap_selection_washes(
         if s.alpha <= 0.002 {
             continue;
         }
-        let mut rect = s.rect.translate(origin);
+        let mut rect = cam.rect_to_screen(s.rect);
+        if !rect.intersects(bounds) {
+            continue;
+        }
         if !s.active && rect.width() >= 8. && rect.height() >= 8. {
             rect = rect.shrink((1. - s.alpha) * 1.5);
         }
@@ -383,7 +397,6 @@ fn paint_treemap_single_selection(
     monochrome: bool,
 ) {
     let p = palette(ui.ctx());
-    let origin = chrome.bounds.min.to_vec2();
     let hovered_key = highlights.hover.map(|(k, _)| entry_presence_key(k));
     let (base_halo_w, base_core_w) = if chrome.panel_focused {
         (3.0_f32, 2.0_f32)
@@ -394,7 +407,10 @@ fn paint_treemap_single_selection(
         if s.alpha <= 0.002 {
             continue;
         }
-        let base_rect = s.rect.translate(origin);
+        let base_rect = chrome.camera.rect_to_screen(s.rect);
+        if !base_rect.intersects(chrome.bounds) {
+            continue;
+        }
         let inset = if s.active {
             if base_rect.width() >= 14. && base_rect.height() >= 14. {
                 (1. - s.alpha) * 1.8
@@ -466,6 +482,10 @@ pub(super) fn paint_treemap_highlights(
     );
 
     if let Some(tracked) = tracked_hover {
+        let origin = chrome.bounds.min.to_vec2();
+        let tracked_screen = chrome
+            .camera
+            .rect_to_screen(tracked.rect.translate(-origin));
         let active_sel_alpha = single_samples
             .iter()
             .rev()
@@ -473,18 +493,19 @@ pub(super) fn paint_treemap_highlights(
             .map_or(0., |s| s.alpha);
         let overlap_alpha = if let Some((_, sel_rect)) = highlights.selected.filter(|_| same_target)
         {
-            let dist = (tracked.rect.min - sel_rect.min)
+            let sel_screen = chrome.camera.rect_to_screen(sel_rect.translate(-origin));
+            let dist = (tracked_screen.min - sel_screen.min)
                 .length()
-                .max((tracked.rect.max - sel_rect.max).length());
+                .max((tracked_screen.max - sel_screen.max).length());
             ((dist - 0.5) / 6.).clamp(0., 1.).max(1. - active_sel_alpha)
         } else {
             1.
         };
         let alpha = tracked.alpha * overlap_alpha;
-        if alpha > 0.02 {
+        if alpha > 0.02 && tracked_screen.intersects(chrome.bounds) {
             stroke_concentric_block(
                 &painter,
-                tracked.rect,
+                tracked_screen,
                 chrome.bounds,
                 chrome.bottom_radius,
                 0.,
@@ -492,7 +513,7 @@ pub(super) fn paint_treemap_highlights(
             );
             stroke_concentric_block(
                 &painter,
-                tracked.rect,
+                tracked_screen,
                 chrome.bounds,
                 chrome.bottom_radius,
                 0.5,

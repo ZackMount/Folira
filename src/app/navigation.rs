@@ -1,6 +1,6 @@
 mod controls;
 mod disk;
-mod list;
+pub(crate) mod list;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -146,6 +146,13 @@ impl App {
             Command::JumpTop
             | Command::JumpBottom
             | Command::ExpandSubtree
+            | Command::MapZoomIn
+            | Command::MapZoomOut
+            | Command::MapZoomReset
+            | Command::MapPanUp
+            | Command::MapPanDown
+            | Command::MapPanLeft
+            | Command::MapPanRight
             | Command::FocusPaneUp
             | Command::FocusPaneDown
             | Command::FocusPaneLeft
@@ -292,12 +299,16 @@ impl App {
                 self.error(ctx, &e);
             }
         }
+        if self.nav.active_panel != Some(Panel::Map) {
+            treemap::release_treemap_key_pan(ctx);
+        }
         if self.overlays.host.active().is_some()
             || self.confirmation().is_some()
             || self.prefs.is_recording()
             || egui::Popup::is_any_open(ctx)
         {
             clear_list_accel(ctx);
+            treemap::release_treemap_key_pan(ctx);
             return;
         }
         // Disarm egui's built-in Focus::begin_pass Tab/Arrow focus traversal in the main

@@ -43,6 +43,7 @@ pub(super) struct Entry {
     pub(super) lines: u16,
     pub(super) line_widths: Arc<[f32]>,
     pub(super) color_bitmap: bool,
+    pub(super) truncated: bool,
 }
 
 struct AtlasPage {
@@ -264,6 +265,7 @@ impl Atlas {
                 lines: 0,
                 line_widths: Arc::from([]),
                 color_bitmap: false,
+                truncated: raster.truncated,
             };
             self.entries.insert(key, entry.clone());
             return Some((entry, self.pages[0].texture.id()));
@@ -305,6 +307,7 @@ impl Atlas {
             lines: raster.lines.min(u16::MAX as usize) as u16,
             line_widths: raster.line_widths.into(),
             color_bitmap,
+            truncated: raster.truncated,
         };
         let tex_id = self.pages[page].texture.id();
         self.entries.insert(key, entry.clone());

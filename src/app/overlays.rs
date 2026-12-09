@@ -1,7 +1,7 @@
-use super::{Action, App, Context, commands::Spec, events, sharing};
+use super::{Action, App, Context, commands::Spec, denials, events, frame_read, sharing};
 use crate::{
     browser::Op,
-    notifications::{NoticeAction, ScanActivity},
+    notifications::{Message, NoticeAction, ScanActivity},
 };
 use ui_kit::{
     components as c,
@@ -21,6 +21,7 @@ pub(super) enum Kind {
 pub(super) struct Overlays {
     pub host: OverlayHost<Kind>,
     pub permission_guide: super::permission_guide::PermissionGuideState,
+    pub denials: denials::DenialsWindow,
     open_after: Option<Kind>,
     after: Option<Action>,
 }
@@ -114,6 +115,82 @@ impl App {
             self.edit(ctx, edit, table);
         }
     }
+    pub(super) fn show_denials_window(&mut self, ctx: &Context) {
+        if ui_kit::macos::is_hidden()
+            || (!self.overlays.denials.open
+                && !ui_kit::viewport::is_auxiliary_closing(ctx, "denied-events"))
+        {
+            return;
+        }
+        let was_open = self.overlays.denials.open;
+        let s = self.state.locale.strings();
+        let title = self.denials_dialog_title(s);
+        let window_title = format!("{} — {}", s.denied_events, crate::NAME);
+        let mut open = self.overlays.denials.open;
+        let mut action = None;
+        let catalog_arc = self.files.engine.catalog.clone();
+        let catalog_read = frame_read(ctx, &catalog_arc);
+        let target_height = self.overlays.denials.desired_window_height(self.state.look);
+        auxiliary_window(
+            ctx,
+            AuxiliarySpec {
+                id_salt: "denied-events",
+                title: &title,
+                window_title: &window_title,
+                icon: c::Icon::Shield,
+                default_size: denials::DEFAULT_WINDOW_SIZE,
+                min_size: denials::MIN_WINDOW_SIZE,
+                target_height,
+                resizable: true,
+                floating: false,
+                capture_keys: true,
+            },
+            &mut open,
+            |ui, keep_open| {
+                let Some(vid) = self.overlays.denials.volume else {
+                    *keep_open = false;
+                    return;
+                };
+                let Some(cat) = catalog_read.as_deref() else {
+                    return;
+                };
+                let Some(vol) = cat.volumes.get(&vid) else {
+                    *keep_open = false;
+                    return;
+                };
+                if vol.coordinator.denials.is_empty() {
+                    *keep_open = false;
+                    return;
+                }
+                action = denials::window_body(
+                    ui,
+                    vid,
+                    &vol.coordinator.denials,
+                    &mut self.overlays.denials,
+                    s,
+                );
+            },
+        );
+        drop(catalog_read);
+        if open && self.overlays.denials.desired_window_height(self.state.look) != target_height {
+            ctx.request_repaint();
+        }
+        self.overlays.denials.open = open;
+        if let Some(da) = action
+            && self.handle_denials_action(ctx, da)
+        {
+            self.overlays.denials.open = false;
+        }
+        if was_open && !self.overlays.denials.open {
+            self.overlays.denials.on_closed();
+        }
+        if !self.overlays.denials.open
+            && !ui_kit::viewport::is_auxiliary_closing(ctx, "denied-events")
+        {
+            ui_kit::macos::sync_after_auxiliary_close();
+            ctx.request_repaint();
+        }
+    }
     pub(super) fn show_overlays(&mut self, ctx: &Context, scan: Option<&ScanActivity>) {
         let s = self.state.locale.strings();
         if let Some(notice_action) = self.notices.toasts(ctx, s, scan) {
@@ -149,27 +226,7 @@ impl App {
                     .monitor
                     .dialog(ui, s)
                     .map(|a| Action::Browse(Op::Event(a))),
-                Kind::Share => self.sharing.pending.as_ref().and_then(|(root, volume)| {
-                    ui.set_width(440.);
-
-                    if *volume {
-                        c::banner(ui, Tone::Danger, s.whole_disk, None, false);
-                    }
-                    c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                        c::wrap_label(
-                            ui,
-                            root.path().display().to_string(),
-                            ui_kit::tokens::palette(ui.ctx()).text,
-                        );
-                    });
-                    c::confirm_buttons(ui, s.cancel, s.add_share, *volume).map(|yes| {
-                        Action::Browse(Op::Share(if yes {
-                            sharing::Action::Confirm
-                        } else {
-                            sharing::Action::Cancel
-                        }))
-                    })
-                }),
+                Kind::Share => share_confirmation_body(ui, self.sharing.pending.as_ref(), s),
                 Kind::Update => {
                     update_action = crate::updater::ui::dialog_body(ui, s, self.updater.status());
                     None
@@ -231,6 +288,82 @@ impl App {
         }
         false
     }
+
+    fn denials_dialog_title(&self, s: &crate::i18n::Strings) -> String {
+        let Some(vid) = self.overlays.denials.volume else {
+            return s.denied_events.to_owned();
+        };
+        let Some(card) = self.files.model.cards.get(&vid) else {
+            return s.denied_events.to_owned();
+        };
+        let path = card.mount.path.display().to_string();
+        let name = card
+            .mount
+            .path
+            .file_name()
+            .map_or(path, |n| n.to_string_lossy().into_owned());
+        format!("{} · {name}", s.denied_events)
+    }
+
+    fn handle_denials_action(&mut self, ctx: &Context, da: denials::DenialsAction) -> bool {
+        match da {
+            denials::DenialsAction::Close => return true,
+            denials::DenialsAction::OpenFullDiskSettings => {
+                if let Err(e) = fs_macos::permissions::open_settings() {
+                    self.error_with(ctx, "permission", &e.into());
+                } else {
+                    self.probe_on_focus = true;
+                }
+            }
+            denials::DenialsAction::OpenFilesAndFoldersSettings => {
+                if let Err(e) = fs_macos::permissions::open_files_and_folders_settings() {
+                    self.error_with(ctx, "permission", &e.into());
+                } else {
+                    self.probe_on_focus = true;
+                }
+            }
+            denials::DenialsAction::RevealPath(path) => {
+                if let Err(e) = fs_macos::actions::reveal_existing_or_ancestor(&path) {
+                    self.error_with(ctx, "app", &e.into());
+                }
+            }
+            denials::DenialsAction::CopyText(text) => {
+                ctx.copy_text(text);
+                self.notices.push(ctx, Message::Copied);
+            }
+            denials::DenialsAction::RescanVolume(vid) => {
+                self.dispatch(ctx, Action::Browse(Op::Rescan(vid)));
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn share_confirmation_body(
+    ui: &mut egui::Ui,
+    pending: Option<&(fs_http::SharedRoot, bool)>,
+    s: &crate::i18n::Strings,
+) -> Option<Action> {
+    let (root, volume) = pending?;
+    ui.set_width(440.);
+    if *volume {
+        c::banner(ui, Tone::Danger, s.whole_disk, None, false);
+    }
+    c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+        c::wrap_label(
+            ui,
+            root.path().display().to_string(),
+            ui_kit::tokens::palette(ui.ctx()).text,
+        );
+    });
+    c::confirm_buttons(ui, s.cancel, s.add_share, *volume).map(|yes| {
+        Action::Browse(Op::Share(if yes {
+            sharing::Action::Confirm
+        } else {
+            sharing::Action::Cancel
+        }))
+    })
 }
 
 fn consume_fresh_enter(ctx: &Context) -> bool {

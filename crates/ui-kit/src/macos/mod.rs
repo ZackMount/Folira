@@ -12,7 +12,7 @@ use block2::RcBlock;
 use objc2::{MainThreadMarker, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWindow,
-    NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowCollectionBehavior,
 };
 use objc2_foundation::{NSOperationQueue, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use std::{
@@ -53,7 +53,7 @@ pub use presentation::{
     Presentation, ensure_reopen_handler, observe_system, presentation, presented_windows,
 };
 pub(crate) use transition::{
-    dismiss_named_animated, is_named_presenting, present_named_animated, set_window_motion,
+    is_named_presenting, prepare_named_close, present_named_animated, set_window_motion,
 };
 
 fn set_hidden_state(hidden: bool) {
@@ -97,7 +97,7 @@ fn bring_window_front_now(app: &NSApplication, title: &str) {
     }
     activate_immediately(app);
     if let Some(w) = titled(title) {
-        configure_instant_window(&w);
+        configure_window_spaces(&w);
         if w.isMiniaturized() {
             w.deminiaturize(None);
         }
@@ -112,8 +112,7 @@ fn bring_window_front_now(app: &NSApplication, title: &str) {
     presentation::request_root_repaint();
 }
 
-fn configure_instant_window(window: &NSWindow) {
-    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+fn configure_window_spaces(window: &NSWindow) {
     let mut behavior = window.collectionBehavior();
     behavior.remove(NSWindowCollectionBehavior::CanJoinAllSpaces);
     behavior.insert(NSWindowCollectionBehavior::MoveToActiveSpace);
@@ -246,8 +245,8 @@ pub(super) fn confirm_focus_after_policy_promotion(was_active: bool) {
     }
 }
 
-/// Close/dismiss the main window with a GPU fade + scale transition; if no other titled windows
-/// remain open, yield focus to the previous app and update Dock presence per `hide_on_close`.
+/// Close/dismiss the main window letting macOS own native window closing; if no other titled
+/// windows remain open, yield focus to the previous app and update Dock presence per `hide_on_close`.
 pub fn hide_main(title: &str) {
     let app = app();
     let has_other_visible = app.windows().iter().any(|w| {
@@ -263,62 +262,19 @@ pub fn hide_main(title: &str) {
         return;
     }
     cancel_reopen_confirm();
-    let target = titled(title).filter(|w| w.isVisible());
-    if target.is_none() {
-        MAIN_DISMISSING.store(false, Ordering::Release);
-        if !has_other_visible {
-            set_hidden_state(true);
-            app.hide(None);
-            dock::request_policy(
-                &app,
-                desired_dock_visible(true),
-                dock::PolicyTiming::Debounced,
-            );
-            publish_presentation();
-        }
-        return;
-    }
-    let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let _ = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let windows: Vec<_> = titled(title)
+        .filter(|w| w.isVisible())
+        .into_iter()
+        .collect();
     if !has_other_visible {
         set_hidden_state(true);
     }
-    let windows: Vec<_> = target.into_iter().collect();
-    transition::dismiss_animated(windows, epoch, move || {
-        MAIN_DISMISSING.store(false, Ordering::Release);
-        let app = self::app();
-        if has_visible_window(&app) {
-            publish_presentation();
-        } else {
-            app.hide(None);
-            dock::request_policy(
-                &app,
-                desired_dock_visible(true),
-                dock::PolicyTiming::Debounced,
-            );
-            publish_presentation();
-        }
-    });
-}
-
-pub fn hide() {
-    // Pressing `⌘W` or the global hotkey rapidly while a fade-out is already in flight (or
-    // when already hidden) must be strictly idempotent so we never restart `dismiss_animated`
-    // or churn AppKit hide / Dock activation-policy transitions.
-    if APP_HIDDEN.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    cancel_reopen_confirm();
+    transition::dismiss_native(&windows);
     MAIN_DISMISSING.store(false, Ordering::Release);
-    publish_presentation();
-    let app = app();
-    let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let windows: Vec<_> = app
-        .windows()
-        .iter()
-        .filter(|w| w.isVisible() && !w.title().to_string().is_empty())
-        .collect();
-    transition::dismiss_animated(windows, epoch, move || {
-        let app = self::app();
+    if has_visible_window(&app) {
+        publish_presentation();
+    } else {
         app.hide(None);
         dock::request_policy(
             &app,
@@ -326,7 +282,30 @@ pub fn hide() {
             dock::PolicyTiming::Debounced,
         );
         publish_presentation();
-    });
+    }
+}
+
+pub fn hide() {
+    if APP_HIDDEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    cancel_reopen_confirm();
+    MAIN_DISMISSING.store(false, Ordering::Release);
+    let _ = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let app = app();
+    let windows: Vec<_> = app
+        .windows()
+        .iter()
+        .filter(|w| w.isVisible() && !w.title().to_string().is_empty())
+        .collect();
+    transition::dismiss_native(&windows);
+    app.hide(None);
+    dock::request_policy(
+        &app,
+        desired_dock_visible(true),
+        dock::PolicyTiming::Debounced,
+    );
+    publish_presentation();
 }
 
 /// After an auxiliary window (Preferences / FDA Guide) closes, sync hidden and Dock state when

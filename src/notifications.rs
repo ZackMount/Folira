@@ -35,6 +35,7 @@ pub enum Message {
         version: String,
     },
     Saved,
+    Copied,
     Cut(usize),
     Pasted {
         count: usize,
@@ -70,6 +71,7 @@ impl Message {
             Self::AccessDenied => s.fda_denied_notice.into(),
             Self::Cancelled => s.auth_cancelled.into(),
             Self::Saved => s.saved.into(),
+            Self::Copied => s.copied.into(),
             Self::Cut(n) => format!("{} · {} {}", s.cut_ready, grouped(*n), s.items),
             Self::Pasted { count, moved } => {
                 let verb = if *moved {

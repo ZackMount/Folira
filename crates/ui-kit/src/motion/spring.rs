@@ -8,6 +8,8 @@ pub enum Spring {
     Smooth,
     /// Critically damped spring (zero overshoot) for scroll-to-target and window height.
     Scroll,
+    /// Gentle critically damped spring (zero overshoot) for elastic viewport edge bounce-back.
+    Boundary,
     /// Critically damped spring (zero overshoot) for tile layout and keyboard split resizes.
     Layout,
     /// Fast critically damped spring (zero overshoot) for list row selection glide.
@@ -29,6 +31,7 @@ impl Spring {
             Self::Snappy => (24., 0.90),
             Self::Smooth => (17., 0.92),
             Self::Scroll => (16., 1.0),
+            Self::Boundary => (10.5, 1.0),
             Self::Layout => (19., 1.0),
             Self::ListSelection => (28., 1.0),
             Self::Bouncy => (22., 0.77),

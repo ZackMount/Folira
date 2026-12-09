@@ -1,5 +1,8 @@
 use super::{CanvasChrome, append_wash_quad};
-use crate::{map::Block, panels::treemap::union};
+use crate::{
+    map::Block,
+    panels::treemap::{union, viewport::CameraView},
+};
 use egui::{Mesh, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 use fs_index::{GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
 use std::sync::Arc;
@@ -102,10 +105,7 @@ pub(super) fn trash_overlay_cached(
         Arc::new(
             blocks
                 .iter()
-                .filter(|b| {
-                    (b.aggregate || !index.is_dir(b.id) || !b.expanded)
-                        && crate::browser::is_in_trash(index, b.id)
-                })
+                .filter(|b| !b.expanded && crate::browser::is_in_trash(index, b.id))
                 .map(|b| b.rect)
                 .collect(),
         )
@@ -140,13 +140,14 @@ pub(in crate::panels::treemap) fn paint_treemap_trash_washes(
     ui: &Ui,
     index: &Index,
     blocks: &Arc<Vec<Block>>,
-    bounds: Rect,
+    cam: CameraView,
     bottom_radius: f32,
     alpha: f32,
 ) {
     if alpha <= 0.002 {
         return;
     }
+    let bounds = cam.bounds;
     let cache = trash_overlay_cached(ui, blocks, index, bounds, bottom_radius);
     let leaf_rects = if cache.leaf_rects.is_empty() {
         &cache.fade_leaf_rects
@@ -157,15 +158,14 @@ pub(in crate::panels::treemap) fn paint_treemap_trash_washes(
         return;
     }
     let p = palette(ui.ctx());
-    let origin = bounds.min.to_vec2();
     let corner_r = bottom_radius.clamp(0., bounds.width().min(bounds.height()) * 0.5);
     let wash = p
         .red
         .gamma_multiply((if p.dark { 0.09 } else { 0.065 }) * alpha);
     let mut mesh = Mesh::default();
     for r in leaf_rects.iter() {
-        let rect = r.translate(origin);
-        if rect.is_positive() {
+        let rect = cam.rect_to_screen(*r);
+        if rect.is_positive() && rect.intersects(bounds) {
             append_wash_quad(&mut mesh, rect, bounds, corner_r, wash);
         }
     }
@@ -219,11 +219,10 @@ pub(in crate::panels::treemap) fn paint_treemap_trash_contours(
         return;
     }
     let p = palette(ui.ctx());
-    let origin = chrome.bounds.min.to_vec2();
     let painter = ui.painter().with_clip_rect(chrome.bounds);
     let red = p.red.gamma_multiply(alpha);
     let halo = theme::contrast_ink(p.red).gamma_multiply(0.75 * alpha);
-    paint_contour_loops(&painter, contours, origin, 2.75, 1.75, halo, red);
+    paint_contour_loops(&painter, contours, chrome.camera, 2.75, 1.75, halo, red);
 }
 
 fn multi_select_local_contours(
@@ -273,14 +272,14 @@ fn multi_select_local_contours(
 fn paint_contour_loops(
     painter: &egui::Painter,
     contours: &[Vec<Pos2>],
-    origin: Vec2,
+    cam: CameraView,
     halo_w: f32,
     core_w: f32,
     halo: egui::Color32,
     accent: egui::Color32,
 ) {
     for pts in contours {
-        let translated: Vec<Pos2> = pts.iter().map(|p| *p + origin).collect();
+        let translated: Vec<Pos2> = pts.iter().map(|p| cam.canvas_to_screen(*p)).collect();
         painter.add(Shape::closed_line(
             translated.clone(),
             Stroke::new(halo_w, halo),
@@ -367,7 +366,7 @@ fn paint_departing_contours(
     ui: &Ui,
     painter: &egui::Painter,
     state: &mut MultiContourState,
-    origin: Vec2,
+    cam: CameraView,
     halo_w: f32,
     core_w: f32,
     palette_values: Palette,
@@ -386,15 +385,7 @@ fn paint_departing_contours(
         let alpha = (1.0 - t).powf(1.2);
         let accent = palette_values.accent[0].gamma_multiply(alpha);
         let halo = theme::contrast_ink(palette_values.accent[0]).gamma_multiply(0.85 * alpha);
-        paint_contour_loops(
-            painter,
-            &ghost.contours,
-            origin,
-            halo_w,
-            core_w,
-            halo,
-            accent,
-        );
+        paint_contour_loops(painter, &ghost.contours, cam, halo_w, core_w, halo, accent);
         true
     });
     if ghost_animating {
@@ -411,7 +402,6 @@ pub(in crate::panels::treemap) fn paint_treemap_multi_contours(
 ) {
     let disk = model.disk.as_ref().expect("active disk");
     let multi_active = model.selected.len() > 1;
-    let origin = chrome.bounds.min.to_vec2();
     let state_id = ui.id().with("map-multi-contour-state");
     let alpha_id = ui.id().with("map-multi-contour-alpha");
 
@@ -451,7 +441,7 @@ pub(in crate::panels::treemap) fn paint_treemap_multi_contours(
         ui,
         &painter,
         &mut state,
-        origin,
+        chrome.camera,
         base_halo_w,
         base_core_w,
         palette_values,
@@ -483,7 +473,7 @@ pub(in crate::panels::treemap) fn paint_treemap_multi_contours(
         paint_contour_loops(
             &painter,
             &contours,
-            origin,
+            chrome.camera,
             base_halo_w * boost,
             base_core_w * boost,
             halo,

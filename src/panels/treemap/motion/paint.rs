@@ -63,6 +63,50 @@ pub(in crate::panels::treemap) fn step_and_paint_scene(
     let labels = if scene.active {
         request_repaint_if_visible(ui.ctx());
         Some(paint_scene(ui, &mut scene, input))
+    } else if input.camera.is_identity() {
+        ui.painter().add(Shape::Mesh(input.static_mesh.clone()));
+        if let Some(lod) = input.lod
+            && !lod.departing.is_empty()
+        {
+            let departing = geometry::mesh_departing_lod(&geometry::ZoomMeshCtx {
+                index: input.index,
+                lod,
+                palette: palette(ui.ctx()),
+                colors: input.color_table,
+                blend: input.ext_blend,
+                cam: input.camera,
+                bottom_radius: input.bottom_radius,
+            });
+            if !departing.vertices.is_empty() {
+                ui.painter()
+                    .with_clip_rect(input.bounds)
+                    .add(Shape::Mesh(Arc::new(departing)));
+            }
+        }
+        None
+    } else if let Some(lod) = input.lod {
+        let pal = palette(ui.ctx());
+        let painter = ui.painter().with_clip_rect(input.bounds);
+        geometry::fill_concentric_block(
+            &painter,
+            input.bounds,
+            input.bounds,
+            input.bottom_radius,
+            pal.gutter(),
+        );
+        let transformed = geometry::mesh_transformed(&geometry::ZoomMeshCtx {
+            index: input.index,
+            lod,
+            palette: pal,
+            colors: input.color_table,
+            blend: input.ext_blend,
+            cam: input.camera,
+            bottom_radius: input.bottom_radius,
+        });
+        if !transformed.vertices.is_empty() {
+            painter.add(Shape::Mesh(Arc::new(transformed)));
+        }
+        None
     } else {
         ui.painter().add(Shape::Mesh(input.static_mesh.clone()));
         None
@@ -136,12 +180,13 @@ fn paint_scene(ui: &Ui, scene: &mut TreemapScene, input: &SceneInput<'_>) -> Vec
     if let Some(zoom) = scene.zoom {
         return paint_zoom(ui, &painter, scene, zoom, input, style);
     }
-    paint_beds(&painter, scene, bounds, corner_r, pal);
+    let cam_view = zoom::View::from_camera(input.camera);
+    paint_beds(&painter, scene, bounds, corner_r, pal, cam_view);
     paint_departing(
         ui,
         &painter,
         &scene.departing,
-        None,
+        cam_view,
         1.,
         bounds,
         input.bottom_radius,
@@ -152,7 +197,7 @@ fn paint_scene(ui: &Ui, scene: &mut TreemapScene, input: &SceneInput<'_>) -> Vec
         input,
         style,
         LivePass {
-            view: None,
+            view: cam_view,
             fade: 1.,
             occluded: None,
         },
@@ -330,6 +375,7 @@ fn paint_beds(
     bounds: Rect,
     corner_r: f32,
     pal: Palette,
+    view: Option<View>,
 ) {
     if scene.beds.is_empty() {
         return;
@@ -341,7 +387,8 @@ fn paint_beds(
     mesh.reserve_triangles(scene.beds.len() * 2);
     for bed in &scene.beds {
         let alpha = bed.alpha(scene.time);
-        let rect = bed.rect.translate(origin);
+        let mapped = view.map_or(bed.rect, |v| v.map(bed.rect));
+        let rect = mapped.translate(origin);
         if alpha <= 0. || !rect.intersects(bounds) {
             continue;
         }

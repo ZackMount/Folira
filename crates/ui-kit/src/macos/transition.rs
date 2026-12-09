@@ -7,7 +7,7 @@
 mod scale;
 
 use super::{
-    OPEN_EPOCH, activate_immediately, configure_instant_window, is_hidden, presentation, titled,
+    OPEN_EPOCH, activate_immediately, configure_window_spaces, is_hidden, presentation, titled,
 };
 use crate::{
     motion::{WindowTransition, window_transition},
@@ -19,13 +19,13 @@ use objc2::{
     rc::Retained,
     runtime::{NSObjectProtocol, ProtocolObject},
 };
-use objc2_app_kit::{NSApplication, NSWindow};
+use objc2_app_kit::{NSApplication, NSWindow, NSWindowAnimationBehavior};
 use objc2_foundation::{
     NSActivityOptions, NSOperationQueue, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString,
     NSTimer,
 };
 use rustc_hash::FxHashMap;
-use scale::{clear_scale_animation, start_scale_in, start_scale_out};
+use scale::{clear_scale_animation, start_scale_in};
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
@@ -83,8 +83,6 @@ thread_local! {
         RefCell::new(FxHashMap::default());
     static PENDING_PRESENTS: RefCell<FxHashMap<isize, u64>> =
         RefCell::new(FxHashMap::default());
-    static GROUP_DISMISS_TIMER: RefCell<Option<(u64, Retained<NSTimer>, LatencyGuard)>> =
-        const { RefCell::new(None) };
 }
 
 fn aux_epochs() -> &'static Mutex<FxHashMap<isize, u64>> {
@@ -139,13 +137,6 @@ pub(super) fn cancel_window(window_num: isize) {
     }
 }
 
-fn cancel_group_dismiss() {
-    let existing = GROUP_DISMISS_TIMER.with(|slot| slot.borrow_mut().take());
-    if let Some((_, timer, _)) = existing {
-        timer.invalidate();
-    }
-}
-
 fn is_window_presenting(window_num: isize) -> bool {
     PENDING_PRESENTS.with(|m| m.borrow().contains_key(&window_num))
         || ACTIVE_TIMERS.with(|m| m.borrow().get(&window_num).is_some_and(|a| a.opening))
@@ -161,6 +152,7 @@ pub(crate) fn is_named_presenting(title: &str) -> bool {
 pub(super) fn reset_window_visuals(window: &NSWindow) {
     clear_scale_animation(window);
     window.setAlphaValue(1.0);
+    window.setAnimationBehavior(NSWindowAnimationBehavior::Default);
 }
 
 fn schedule_common_timer(block: &RcBlock<dyn Fn(NonNull<NSTimer>)>) -> Retained<NSTimer> {
@@ -264,8 +256,7 @@ where
 /// Present `window` immediately with keyboard focus and run a non-blocking fade + scale entrance
 /// when opening from hidden/closed or reversing an in-flight dismiss.
 pub(super) fn present_animated(app: &NSApplication, window: &NSWindow, was_hidden: bool) {
-    configure_instant_window(window);
-    cancel_group_dismiss();
+    configure_window_spaces(window);
     let win_num = window.windowNumber();
     cancel_window(win_num);
     if window.isMiniaturized() {
@@ -288,6 +279,8 @@ pub(super) fn present_animated(app: &NSApplication, window: &NSWindow, was_hidde
         activate_immediately(app);
         return;
     };
+
+    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
 
     let epoch = OPEN_EPOCH.load(Ordering::Acquire);
     let reversing = !off_space && window.isVisible() && window.alphaValue() < 0.999;
@@ -318,81 +311,14 @@ pub(super) fn present_animated(app: &NSApplication, window: &NSWindow, was_hidde
     });
 }
 
-/// Run a non-blocking fade + scale dismiss across `windows`, then order them out and invoke
-/// `on_complete` unless a newer `OPEN_EPOCH` interrupted the close.
-pub(super) fn dismiss_animated(
-    windows: Vec<Retained<NSWindow>>,
-    epoch: u64,
-    on_complete: impl FnOnce() + 'static,
-) {
-    cancel_group_dismiss();
-    for w in &windows {
+/// Restore native macOS window animation behavior and order `windows` out directly without
+/// running a competing custom fade/scale exit animation.
+pub(super) fn dismiss_native(windows: &[Retained<NSWindow>]) {
+    for w in windows {
         cancel_window(w.windowNumber());
+        reset_window_visuals(w);
+        w.orderOut(None);
     }
-    let Some(t) = (!windows.is_empty())
-        .then(|| current_transition(false))
-        .flatten()
-    else {
-        for w in &windows {
-            w.orderOut(None);
-            reset_window_visuals(w);
-        }
-        on_complete();
-        return;
-    };
-
-    let entries: Vec<(Retained<NSWindow>, f64)> = windows
-        .into_iter()
-        .map(|w| {
-            let alpha = w.alphaValue().clamp(0.0, 1.0);
-            start_scale_out(&w, t);
-            (w, alpha)
-        })
-        .collect();
-    let latency = LatencyGuard::begin();
-    let start = Instant::now();
-    let callback = Cell::new(Some(on_complete));
-    let block = RcBlock::new(move |timer_ptr: NonNull<NSTimer>| {
-        let remove_if_current = || {
-            GROUP_DISMISS_TIMER.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                if guard.as_ref().is_some_and(|(e, _, _)| *e == epoch) {
-                    guard.take()
-                } else {
-                    None
-                }
-            })
-        };
-        if OPEN_EPOCH.load(Ordering::Acquire) != epoch {
-            let _keep = remove_if_current();
-            // SAFETY: `timer_ptr` is the live `NSTimer` invoking this block on the main thread.
-            unsafe { timer_ptr.as_ref().invalidate() };
-            return;
-        }
-        let elapsed = start.elapsed().as_secs_f64();
-        let mut done = true;
-        for (w, from_alpha) in &entries {
-            let (alpha, step_done) = t.sample_alpha(*from_alpha, 0.0, elapsed);
-            w.setAlphaValue(alpha);
-            done &= step_done;
-        }
-        if done {
-            let _keep = remove_if_current();
-            // SAFETY: `timer_ptr` is the live `NSTimer` invoking this block on the main thread.
-            unsafe { timer_ptr.as_ref().invalidate() };
-            for (w, _) in &entries {
-                w.orderOut(None);
-                reset_window_visuals(w);
-            }
-            if let Some(cb) = callback.take() {
-                cb();
-            }
-        }
-    });
-    let timer = schedule_common_timer(&block);
-    GROUP_DISMISS_TIMER.with(|slot| {
-        *slot.borrow_mut() = Some((epoch, timer, latency));
-    });
 }
 
 /// Animate a newly materialized or reopening auxiliary window (`Preferences`, `PermissionGuide`,
@@ -404,13 +330,14 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
     if last_window == Some(win_num) {
         return Some(win_num);
     }
-    configure_instant_window(&window);
+    configure_window_spaces(&window);
     let epoch = bump_aux_epoch(win_num);
     cancel_window(win_num);
     let Some(t) = current_transition(true) else {
         reset_window_visuals(&window);
         return Some(win_num);
     };
+    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
     let reversing = window.isVisible() && window.alphaValue() < 0.999;
     if reversing {
         let from_alpha = window.alphaValue().clamp(OPEN_MIN_ALPHA, 1.0);
@@ -471,42 +398,16 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
     Some(win_num)
 }
 
-/// Fade + scale out an auxiliary window, order it out while invisible so `eframe` destroys it with
-/// zero black flash, and run `on_complete` unless reopened mid-flight.
-pub(crate) fn dismiss_named_animated(title: &str, on_complete: impl FnOnce() + 'static) {
-    let Some(window) = titled(title).filter(|w| w.isVisible()) else {
-        on_complete();
+/// Cancel any in-flight open transition on a named auxiliary window and restore macOS's native
+/// `NSWindowAnimationBehavior::Default` so `AppKit` owns the close transition without conflict.
+pub(crate) fn prepare_named_close(title: &str) {
+    let Some(window) = titled(title) else {
         return;
     };
     let win_num = window.windowNumber();
-    let epoch = bump_aux_epoch(win_num);
+    let _ = bump_aux_epoch(win_num);
     cancel_window(win_num);
-    let from_alpha = window.alphaValue().clamp(0.0, 1.0);
-    let Some(t) = (from_alpha > 0.001)
-        .then(|| current_transition(false))
-        .flatten()
-    else {
-        window.orderOut(None);
-        reset_window_visuals(&window);
-        on_complete();
-        return;
-    };
-    start_scale_out(&window, t);
-    start_window_alpha_timer(AlphaTimerSpec {
-        window,
-        epoch,
-        from_alpha,
-        to_alpha: 0.0,
-        transition: t,
-        opening: false,
-        abort_if_hidden: false,
-        is_current: move || current_aux_epoch(win_num) == epoch,
-        on_complete: move |w: Retained<NSWindow>| {
-            w.orderOut(None);
-            reset_window_visuals(&w);
-            on_complete();
-        },
-    });
+    reset_window_visuals(&window);
 }
 
 #[cfg(test)]

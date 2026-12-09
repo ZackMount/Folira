@@ -108,7 +108,7 @@ fn volume_card(
                 ui.horizontal(controls);
             }
             capacity(ui, id, &card.mount, s);
-            volume_card_footer(view, ui, id, card, &tip);
+            volume_card_footer(view, ui, id, card, &tip, slots, out);
         });
     });
 }
@@ -119,6 +119,8 @@ fn volume_card_footer(
     id: fs_index::VolumeId,
     card: &crate::browser::Card,
     tip: &str,
+    slots: &mut ControlSlots,
+    out: &mut Vec<Op>,
 ) {
     let s = view.strings;
     c::animated_reveal(ui, ("vol-scan", id), card.progress.is_some(), |ui| {
@@ -151,7 +153,7 @@ fn volume_card_footer(
         }
     });
     if let Some(v) = view.catalog.and_then(|c| c.volumes.get(&id)) {
-        status(ui, s, &v.coordinator);
+        status(view, ui, id, s, &v.coordinator, slots, out);
     }
 }
 
@@ -296,34 +298,63 @@ fn presets(view: &View, ui: &mut Ui, slots: &mut ControlSlots, out: &mut Vec<Op>
     }
 }
 
-fn status(ui: &mut Ui, s: &crate::i18n::Strings, c: &fs_macos::coordinator::IndexCoordinator) {
-    let (label, tone) = match c.state {
+fn status(
+    view: &View<'_>,
+    ui: &mut Ui,
+    id: fs_index::VolumeId,
+    s: &crate::i18n::Strings,
+    coord: &fs_macos::coordinator::IndexCoordinator,
+    slots: &mut ControlSlots,
+    out: &mut Vec<Op>,
+) {
+    let (label, tone) = match coord.state {
         State::Live => (
-            format!("{} {}", grouped(c.index.count()), s.items),
+            format!("{} {}", grouped(coord.index.count()), s.items),
             Tone::Neutral,
         ),
         State::CatchingUp => (
-            format!("{} {} · {}", grouped(c.index.count()), s.items, s.catching),
+            format!(
+                "{} {} · {}",
+                grouped(coord.index.count()),
+                s.items,
+                s.catching
+            ),
             Tone::Warning,
         ),
         State::NeedsRescan => (
-            format!("{} {} · {}", grouped(c.index.count()), s.items, s.stale),
+            format!("{} {} · {}", grouped(coord.index.count()), s.items, s.stale),
             Tone::Warning,
         ),
     };
     c::badge(ui, label, tone);
-    if let Some(path) = &c.last_denial {
-        let badge = c::badge(
-            ui,
-            format!(
-                "{} · {}",
-                s.denied_events,
-                grouped(c.denied_events as usize)
-            ),
-            Tone::Warning,
+    let has_denials = !coord.denials.is_empty();
+    let label_key = ui.id().with(("vol-denied-label", id));
+    if has_denials {
+        let label = format!(
+            "{} · {}",
+            s.denied_events,
+            grouped(coord.denials.total_events() as usize)
         );
-        c::tooltip(badge, path.display().to_string());
+        ui.ctx().data_mut(|d| d.insert_temp(label_key, label));
     }
+    c::animated_reveal(ui, ("vol-denied", id), has_denials, |ui| {
+        let label = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(label_key))
+            .unwrap_or_else(|| s.denied_events.to_owned());
+        let btn = c::badge_button(ui, &label, Some(c::Icon::ChevronRight), Tone::Warning);
+        if has_denials {
+            let kb_act =
+                view.control_slot(ui, Panel::Volumes, slots, btn.rect, btn.rect.height() * 0.5);
+            let salt = (u64::from(id.0) << 48) ^ coord.denials.revision();
+            let btn = c::tooltip_card(btn, salt, || {
+                crate::app::denials::hover_card(&coord.denials, s)
+            });
+            if btn.clicked() || kb_act {
+                out.push(Op::InspectDenials(id));
+            }
+        }
+    });
 }
 
 fn mount_tooltip(mount: &fs_macos::volumes::Mount, path: &str, s: &crate::i18n::Strings) -> String {
@@ -468,5 +499,145 @@ mod tests {
                 "{locale:?}: raw OS error leaked into card UI: {captured}"
             );
         }
+    }
+
+    fn denied_fixture() -> anyhow::Result<(tempfile::TempDir, crate::engine::Catalog, Model)> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let mut coordinator = fs_macos::coordinator::IndexCoordinator::rescan_volume(
+            fs_macos::apfs::volume(VolumeId(0), &root)?,
+            &fs_macos::scanner::ScanProgress::default(),
+        )?;
+        for i in 0..8 {
+            coordinator
+                .denials
+                .record_entry(fs_macos::denials::DeniedEntry {
+                    path: std::path::PathBuf::from(format!("/private/var/root/item_{i}")),
+                    reason: fs_macos::denials::DenialReason::RootOrDaemonOnly,
+                    missing: fs_macos::denials::MissingPermission::AdministratorRoot,
+                    source: fs_macos::denials::DenialSource::Journal,
+                    errno: Some(13),
+                    owner_uid: Some(0),
+                    mode: Some(0o700),
+                    sip_restricted: false,
+                    occurrences: 2,
+                    last_seen_us: 1_700_000_000_000_000 + i,
+                });
+        }
+        let mut catalog = crate::engine::Catalog::default();
+        catalog.volumes.insert(
+            VolumeId(0),
+            crate::engine::Loaded::for_test(coordinator, root.join("cache.idx")),
+        );
+        let mut model = Model::default();
+        model.cards.insert(
+            VolumeId(0),
+            Card {
+                mount: Mount {
+                    path: root,
+                    total: 100_000_000,
+                    available: 50_000_000,
+                    device: 1,
+                    fs_type: "apfs".into(),
+                    read_only: false,
+                },
+                progress: None,
+                failure: None,
+            },
+        );
+        Ok((tmp, catalog, model))
+    }
+
+    #[test]
+    fn denied_badge_hovers_preview_list_and_clicks_to_inspect() -> anyhow::Result<()> {
+        let (_tmp, catalog, model) = denied_fixture()?;
+        let ctx = egui::Context::default();
+        let look = ui_kit::theme::Look::default();
+        ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(true, look.accent));
+        let s = Locale::by_code("en").expect("en").strings();
+        let sharing = crate::app::sharing::Sharing::new();
+        let monitor = crate::app::events::Monitor::default();
+
+        let run_frame = |time: f64,
+                         events: Vec<egui::Event>|
+         -> (Vec<String>, Vec<crate::browser::Op>, Option<egui::Rect>) {
+            let mut out = vec![];
+            let mut badge_rect = None;
+            ui_kit::text::begin_capture(&ctx);
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480., 500.),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let view = View {
+                            sharing: &sharing,
+                            events: crate::panels::events::View {
+                                monitor: &monitor,
+                                store: None,
+                                drops: 0,
+                                exporting: false,
+                                strings: s,
+                                focused: false,
+                            },
+                            model: &model,
+                            widths: ui_kit::tokens::COLUMNS,
+                            tree_name_width: None,
+                            catalog: Some(&catalog),
+                            strings: s,
+                            table: &[],
+                            access: crate::panels::AccessState::FullDisk,
+                            focus: crate::app::navigation::PanelFocus::default(),
+                            drag: crate::preferences::DragConfig::default(),
+                            can_paste_files: false,
+                        };
+                        super::show(&view, ui, &mut out);
+                    });
+                    if let Some(slots) = ctx.data(|d| {
+                        d.get_temp::<crate::app::navigation::ControlSlots>(
+                            crate::app::navigation::panel_control_slots_key(
+                                crate::commands::Panel::Volumes,
+                            ),
+                        )
+                    }) {
+                        badge_rect = slots.rects.get(2).copied();
+                    }
+                    ui_kit::layers::show_tooltip(ctx);
+                },
+            );
+            (ui_kit::text::take_captured(&ctx), out, badge_rect)
+        };
+
+        let (_, _, rect) = run_frame(0.0, vec![]);
+        let pos = rect.expect("denied badge control slot rect").center();
+        let _ = run_frame(0.05, vec![egui::Event::PointerMoved(pos)]);
+        let (hovered_text, _, _) = run_frame(0.60, vec![egui::Event::PointerMoved(pos)]);
+        let joined = hovered_text.join(" ");
+        assert!(joined.contains("..."), "expected ellipsis row: {joined}");
+        assert!(
+            joined.contains("+2 more"),
+            "expected overflow count: {joined}"
+        );
+
+        let btn = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(0.65, vec![egui::Event::PointerMoved(pos), btn(true)]);
+        let (_, ops, _) = run_frame(0.70, vec![btn(false)]);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, crate::browser::Op::InspectDenials(VolumeId(0)))),
+            "clicking denied badge should emit Op::InspectDenials"
+        );
+        Ok(())
     }
 }

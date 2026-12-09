@@ -107,15 +107,12 @@ pub(super) fn shades_blended(
     colors: &TreemapColorTable,
     blend: ExtBlend,
 ) -> [egui::Color32; 4] {
-    if b.aggregate {
-        return p.cushion_muted(p.no_extension, blend.mute_for(None));
+    if b.expanded {
+        return [p.gutter(); 4];
     }
-    if index.is_dir(b.id) {
-        if b.expanded {
-            return [p.gutter(); 4];
-        }
-        // Unexpanded leaf directory (children below 2 px or budget reached): fill softly
-        // instead of painting an empty dark gutter hole.
+    if b.aggregate || index.is_dir(b.id) {
+        // Unexpanded leaf directory or aggregate tail: fill softly instead of painting a dark
+        // gutter hole.
         return p.cushion_muted(p.no_extension, blend.mute_for(None));
     }
     let ext = index.ext(b.id);
@@ -338,7 +335,7 @@ pub(super) fn mesh_blended(
     mesh.reserve_vertices(blocks.len() * 4);
     mesh.reserve_triangles(blocks.len() * 2);
     for &block in blocks {
-        let container = index.is_dir(block.id) && !block.aggregate && block.expanded;
+        let container = block.expanded;
         let seam = if container || block.rect.width() < 6. || block.rect.height() < 6. {
             0.
         } else {
@@ -349,6 +346,137 @@ pub(super) fn mesh_blended(
         append_block_to_mesh(&mut mesh, block_rect, bounds, corner_r, seam, colors);
     }
     mesh
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ZoomMeshCtx<'a> {
+    pub index: &'a Index,
+    pub lod: &'a super::lod::LodFrame,
+    pub palette: Palette,
+    pub colors: &'a TreemapColorTable,
+    pub blend: ExtBlend,
+    pub cam: super::viewport::CameraView,
+    pub bottom_radius: f32,
+}
+
+/// Build a viewport-culled Treemap mesh through the active zoom/pan camera using `f64` block
+/// coordinates and per-group LOD crossfade opacities so seams stay constant (`0.35 pt`) and
+/// newly unfolded or folded-back LOD groups crossfade seamlessly.
+pub(super) fn mesh_transformed(ctx: &ZoomMeshCtx<'_>) -> Mesh {
+    let bounds = ctx.cam.bounds;
+    let corner_r = ctx
+        .bottom_radius
+        .clamp(0., bounds.width().min(bounds.height()) * 0.5);
+    let mut mesh = Mesh::default();
+    let neutral_collapsed = ctx
+        .palette
+        .cushion_muted(ctx.palette.no_extension, ctx.blend.mute_for(None));
+    let gutter = [ctx.palette.gutter(); 4];
+
+    for lb in ctx.lod.blocks.iter() {
+        let screen_rect = ctx.cam.rect64_to_screen(lb.rect64);
+        if !screen_rect.intersects(bounds) {
+            continue;
+        }
+        let child_alpha = ctx.lod.alpha_for(lb.lod_group);
+        if child_alpha <= 0.005 {
+            continue;
+        }
+        let container = lb.block.expanded;
+        if !container && (screen_rect.width() < 1.2 || screen_rect.height() < 1.2) {
+            continue;
+        }
+        let seam = if container || screen_rect.width() < 6. || screen_rect.height() < 6. {
+            0.
+        } else {
+            0.35
+        };
+        if container {
+            let own_alpha = ctx.lod.alpha_for(lb.own_group);
+            if own_alpha < 0.995 {
+                // Keep the parent's collapsed neutral cushion visible underneath while its
+                // newly unfolded children crossfade in so no dark gutter void flashes.
+                let base_cols = if child_alpha < 0.995 {
+                    neutral_collapsed.map(|c| c.gamma_multiply(child_alpha))
+                } else {
+                    neutral_collapsed
+                };
+                append_block_to_mesh(&mut mesh, screen_rect, bounds, corner_r, 0., base_cols);
+                let g_alpha = child_alpha * own_alpha;
+                if g_alpha > 0.01 {
+                    let gut_cols = gutter.map(|c| c.gamma_multiply(g_alpha));
+                    append_block_to_mesh(&mut mesh, screen_rect, bounds, corner_r, 0., gut_cols);
+                }
+            } else {
+                let gut_cols = if child_alpha < 0.995 {
+                    gutter.map(|c| c.gamma_multiply(child_alpha))
+                } else {
+                    gutter
+                };
+                append_block_to_mesh(&mut mesh, screen_rect, bounds, corner_r, 0., gut_cols);
+            }
+            continue;
+        }
+        let mut cell_colors =
+            shades_blended(ctx.index, lb.block, ctx.palette, ctx.colors, ctx.blend);
+        if child_alpha < 0.995 {
+            cell_colors = cell_colors.map(|c| c.gamma_multiply(child_alpha));
+        }
+        append_block_to_mesh(&mut mesh, screen_rect, bounds, corner_r, seam, cell_colors);
+    }
+
+    append_departing_lod(&mut mesh, ctx, corner_r);
+    mesh
+}
+
+/// Build an overlay mesh for folded-back LOD children dissolving out on top of `1x` `static_mesh`.
+pub(super) fn mesh_departing_lod(ctx: &ZoomMeshCtx<'_>) -> Mesh {
+    let bounds = ctx.cam.bounds;
+    let corner_r = ctx
+        .bottom_radius
+        .clamp(0., bounds.width().min(bounds.height()) * 0.5);
+    let mut mesh = Mesh::default();
+    append_departing_lod(&mut mesh, ctx, corner_r);
+    mesh
+}
+
+fn append_departing_lod(mesh: &mut Mesh, ctx: &ZoomMeshCtx<'_>, corner_r: f32) {
+    let bounds = ctx.cam.bounds;
+    for &(lb, alpha) in &ctx.lod.departing {
+        if lb.block.expanded || alpha <= 0.005 {
+            continue;
+        }
+        let screen_rect = ctx.cam.rect64_to_screen(lb.rect64);
+        if !screen_rect.intersects(bounds)
+            || screen_rect.width() < 1.2
+            || screen_rect.height() < 1.2
+        {
+            continue;
+        }
+        let seam = if screen_rect.width() < 6. || screen_rect.height() < 6. {
+            0.
+        } else {
+            0.35
+        };
+        let cell_colors = shades_blended(ctx.index, lb.block, ctx.palette, ctx.colors, ctx.blend)
+            .map(|c| c.gamma_multiply(alpha));
+        append_block_to_mesh(mesh, screen_rect, bounds, corner_r, seam, cell_colors);
+    }
+}
+
+/// Remap a cached `1x` static mesh from `src_bounds` into a minimap `dst_rect` with zero layout
+/// or color recomputation.
+pub(super) fn remap_mesh_rect(src: &Mesh, src_bounds: Rect, dst_rect: Rect) -> Mesh {
+    let mut out = src.clone();
+    let sx = dst_rect.width() / src_bounds.width().max(1.);
+    let sy = dst_rect.height() / src_bounds.height().max(1.);
+    for v in &mut out.vertices {
+        v.pos = pos2(
+            dst_rect.min.x + (v.pos.x - src_bounds.min.x) * sx,
+            dst_rect.min.y + (v.pos.y - src_bounds.min.y) * sy,
+        );
+    }
+    out
 }
 
 #[derive(Clone)]

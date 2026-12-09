@@ -300,6 +300,22 @@ fn partial_repair_keeps_live_cursor_and_readable_siblings() -> Result<()> {
     result?;
     if denied {
         assert!(c.denied_events > 0);
+        assert!(!c.denials.is_empty());
+        let entry = c
+            .denials
+            .entries()
+            .iter()
+            .find(|e| e.path == locked)
+            .expect("locked path recorded in denial ledger");
+        assert_eq!(
+            entry.reason,
+            fs_macos::denials::DenialReason::RestrictedPermissions
+        );
+        assert_eq!(
+            entry.missing,
+            fs_macos::denials::MissingPermission::OwnerReadPermission
+        );
+        assert_eq!(entry.source, fs_macos::denials::DenialSource::Repair);
     }
     assert_eq!(c.state, State::Live);
     let dir = c.index.child(Id::ROOT, b"locked").unwrap();

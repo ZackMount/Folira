@@ -158,6 +158,7 @@ unsafe extern "C" {
         char_index: isize,
         secondary_offset: *mut f64,
     ) -> f64;
+    pub(super) fn CTLineGetStringRange(line: CTLineRef) -> CFRange;
     pub(super) fn CTLineDraw(line: CTLineRef, ctx: CGContextRef);
     pub(super) fn CTLineGetTrailingWhitespaceWidth(line: CTLineRef) -> f64;
     pub(super) fn CTFramesetterCreateWithAttributedString(
@@ -177,6 +178,7 @@ unsafe extern "C" {
         frame_attrs: CFDictionaryRef,
     ) -> CTFrameRef;
     pub(super) fn CTFrameGetLines(frame: CTFrameRef) -> CFArrayRef;
+    pub(super) fn CTFrameGetLineOrigins(frame: CTFrameRef, range: CFRange, origins: *mut CGPoint);
     pub(super) fn CTFrameDraw(frame: CTFrameRef, ctx: CGContextRef);
 }
 

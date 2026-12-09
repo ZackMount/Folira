@@ -7,7 +7,7 @@ use crate::{
     tokens::{self as theme, look, palette},
 };
 use adaptive::{
-    AuxGeometry, begin_aux_dismiss, build_aux_viewport, load_aux_geometry, prepare_aux_geometry,
+    AuxGeometry, build_aux_viewport, close_aux_native, load_aux_geometry, prepare_aux_geometry,
     step_adaptive_height, track_viewport_geometry,
 };
 use egui::{Align, Context, Id, Layout, Sense, Ui, Vec2, ViewportId};
@@ -46,15 +46,15 @@ struct DetachedSeed {
     presented_window: Option<isize>,
 }
 
-/// Returns `true` while an auxiliary window is still playing its close transition so callers
-/// keep driving [`auxiliary_window`] until `orderOut` finishes.
+/// Returns `true` when an auxiliary window still needs a final close cleanup pass after `open`
+/// flips to `false` externally.
 #[must_use]
 pub fn is_auxiliary_closing(ctx: &Context, id_salt: &str) -> bool {
     let geo_key = Id::new(("aux-window-geo", id_salt));
     ctx.data(|d| {
         d.get_temp::<Option<AuxGeometry>>(geo_key)
             .flatten()
-            .is_some_and(|g| g.closing.is_some() || g.was_open)
+            .is_some_and(|g| g.was_open)
     })
 }
 
@@ -66,21 +66,17 @@ fn render_aux_viewport(
     ctx: &Context,
     spec: AuxiliarySpec<'_>,
     geo: &mut AuxGeometry,
-    is_closing: bool,
     body: &mut impl FnMut(&mut Ui, &mut bool),
 ) -> AuxFrameOutcome {
-    let mut close_requested = !is_closing
-        && (ctx.input(|i| i.viewport().close_requested())
-            || (!spec.capture_keys
-                && !egui::Popup::is_any_open(ctx)
-                && !crate::components::is_text_input_focused(ctx)
-                && ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
-                })));
-    if !is_closing {
-        track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
-    }
+    let mut close_requested = ctx.input(|i| i.viewport().close_requested())
+        || (!spec.capture_keys
+            && !egui::Popup::is_any_open(ctx)
+            && !crate::components::is_text_input_focused(ctx)
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+            }));
+    track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
     let l = look(ctx);
     let bar_h = l.bar_height();
     let inset = macos::align_named(
@@ -92,7 +88,7 @@ fn render_aux_viewport(
     if spec.floating {
         macos::set_floating_named(spec.window_title);
     }
-    if !is_closing && !close_requested {
+    if !close_requested {
         geo.presented_window =
             macos::present_named_animated(spec.window_title, geo.presented_window);
         // Never resize an auxiliary window while its entrance transition is in flight: let Frame 1
@@ -101,8 +97,8 @@ fn render_aux_viewport(
             step_adaptive_height(ctx, spec, geo);
         }
     }
-    // Always paint full backdrop + UI even on the closing frame so eframe's black
-    // immediate-viewport clear color never flashes through during fade-out.
+    // Paint full backdrop + UI even on the closing frame so the last frame before macOS closes
+    // the window never flashes black.
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
@@ -134,7 +130,7 @@ fn render_aux_viewport(
                         .layout(Layout::top_down(Align::Min)),
                 );
                 child.set_clip_rect(content);
-                if is_closing || close_requested {
+                if close_requested {
                     let op = child.opacity();
                     child.disable();
                     child.set_opacity(op);
@@ -146,14 +142,14 @@ fn render_aux_viewport(
                 }
             }
         });
-    if !is_closing && !close_requested {
+    if !close_requested {
         layers::show_tooltip(ctx);
     }
     AuxFrameOutcome { close_requested }
 }
 
 /// Host an auxiliary native macOS window (such as Preferences) using real `AppKit`
-/// traffic-light buttons, native resizing, zero-flash open/close transitions, and the same
+/// traffic-light buttons, native resizing, native macOS close transitions, and the same
 /// Hyprland floating chrome as the main workspace window.
 pub fn auxiliary_window(
     ctx: &Context,
@@ -164,24 +160,16 @@ pub fn auxiliary_window(
     let geo_key = Id::new(("aux-window-geo", spec.id_salt));
     let mut geo = load_aux_geometry(ctx, geo_key, spec);
 
-    if *open && geo.closing.is_some() {
-        // Reopened while a close transition was still in flight: reverse smoothly back in.
-        geo.closing = None;
-        geo.presented_window = None;
-    }
     if *open {
         prepare_aux_geometry(&mut geo, spec);
     } else {
-        if !geo.was_open && geo.closing.is_none() {
-            return;
-        }
-        if begin_aux_dismiss(ctx, spec, &mut geo) {
+        if geo.was_open {
+            close_aux_native(ctx, spec, &mut geo);
             ctx.data_mut(|d| d.insert_temp(geo_key, Some(geo)));
-            return;
         }
+        return;
     }
 
-    let is_closing = geo.closing.is_some();
     let builder = build_aux_viewport(spec, &geo);
     let mut outcome = AuxFrameOutcome {
         close_requested: false,
@@ -190,12 +178,12 @@ pub fn auxiliary_window(
         ViewportId::from_hash_of(("aux-window", spec.id_salt)),
         builder,
         |ctx, _| {
-            outcome = render_aux_viewport(ctx, spec, &mut geo, is_closing, &mut body);
+            outcome = render_aux_viewport(ctx, spec, &mut geo, &mut body);
         },
     );
     if outcome.close_requested {
         *open = false;
-        let _ = begin_aux_dismiss(ctx, spec, &mut geo);
+        close_aux_native(ctx, spec, &mut geo);
     }
     ctx.data_mut(|d| d.insert_temp(geo_key, Some(geo)));
 }

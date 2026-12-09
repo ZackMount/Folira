@@ -1,3 +1,4 @@
+mod nav;
 mod ui;
 
 use super::App;
@@ -74,6 +75,7 @@ pub struct PermissionGuideState {
     pub(super) external_volumes: Vec<PathBuf>,
     last_volumes_refresh: Option<Instant>,
     pub(super) measured_body_height: f32,
+    nav: nav::GuideNav,
 }
 
 impl Default for PermissionGuideState {
@@ -90,6 +92,7 @@ impl Default for PermissionGuideState {
             external_volumes: Vec::new(),
             last_volumes_refresh: None,
             measured_body_height: 0.,
+            nav: nav::GuideNav::default(),
         }
     }
 }
@@ -107,6 +110,7 @@ impl PermissionGuideState {
                 PermissionTab::FullDisk
             };
         self.measured_body_height = 0.;
+        self.nav.reset();
         self.refresh_external_volumes();
     }
 
@@ -181,10 +185,12 @@ impl PermissionGuideState {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum GuideAction {
     Run(Command),
     OpenFilesSettings,
     DragApp,
+    RevealApp,
     PickFolders,
     ApplyScoped,
     SyncScope,
@@ -387,7 +393,7 @@ impl App {
                 target_height: Some(target_h),
                 resizable: false,
                 floating: true,
-                capture_keys: false,
+                capture_keys: true,
             },
             &mut open,
             |ui, keep_open| {
@@ -439,6 +445,11 @@ impl App {
                     if let Some(path) = bundle
                         && !ui_kit::macos::drag::begin_file_drag(window_title, path)
                     {
+                        ui_kit::macos::drag::reveal_in_finder(path);
+                    }
+                }
+                GuideAction::RevealApp => {
+                    if let Some(path) = bundle {
                         ui_kit::macos::drag::reveal_in_finder(path);
                     }
                 }
@@ -528,8 +539,12 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuideContext, PermissionGuideState, PermissionTab, ui};
-    use crate::{i18n::Locale, preferences::permissions::PermissionSettings};
+    use super::{GuideAction, GuideContext, GuideReason, PermissionGuideState, PermissionTab, ui};
+    use crate::{
+        commands::Command,
+        i18n::Locale,
+        preferences::permissions::{PermissionMode, PermissionSettings},
+    };
     use egui::{Pos2, RawInput, Rect, vec2};
 
     #[test]
@@ -649,6 +664,164 @@ mod tests {
         assert!(
             captured.contains(zh.select_all),
             "expected select-all header above protected folders: {captured}"
+        );
+    }
+
+    struct GuideTestRig {
+        ctx: egui::Context,
+        tmp: tempfile::TempDir,
+        perms: PermissionSettings,
+        guide: PermissionGuideState,
+        time: f64,
+    }
+
+    impl GuideTestRig {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let look = ui_kit::theme::Look::default();
+            ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(false, look.accent));
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir_all(tmp.path().join("Desktop")).expect("desktop");
+            std::fs::create_dir_all(tmp.path().join("Documents")).expect("docs");
+            let mut guide = PermissionGuideState::default();
+            guide.open_for(GuideReason::Normal, PermissionMode::FullDisk, false);
+            Self {
+                ctx,
+                tmp,
+                perms: PermissionSettings::default(),
+                guide,
+                time: 1.0,
+            }
+        }
+
+        fn step(
+            &mut self,
+            granted: bool,
+            key: Option<(egui::Key, egui::Modifiers)>,
+        ) -> Vec<GuideAction> {
+            self.time += 0.05;
+            let events = key
+                .map(|(k, modifiers)| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }]
+                })
+                .unwrap_or_default();
+            let mut out = Vec::new();
+            let s = Locale::EN.strings();
+            let _ = self.ctx.run(
+                RawInput {
+                    time: Some(self.time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(528., 640.))),
+                    events,
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let gctx = GuideContext {
+                            s,
+                            granted,
+                            home: self.tmp.path(),
+                            bundle: None,
+                            app_name: "Folira.app",
+                        };
+                        out = ui::body(ui, &gctx, &mut self.perms, &mut self.guide).0;
+                    });
+                },
+            );
+            out
+        }
+    }
+
+    #[test]
+    fn permission_guide_keyboard_navigation_covers_fda_controls_and_shortcuts() {
+        let mut rig = GuideTestRig::new();
+        let none = egui::Modifiers::NONE;
+        let cmd = egui::Modifiers::COMMAND;
+
+        // Initial FullDisk frame collects segmented control + Settings + Drag card + Recheck.
+        let _ = rig.step(false, None);
+        assert_eq!(rig.guide.nav.slot_count(), 4);
+        assert_eq!(rig.guide.nav.focused_visual_index(), 0);
+
+        // ArrowRight/ArrowLeft on segmented control switches FullDisk <-> Scoped.
+        let _ = rig.step(false, Some((egui::Key::ArrowRight, none)));
+        assert_eq!(rig.guide.tab, PermissionTab::Scoped);
+        let _ = rig.step(false, None);
+        assert!(rig.guide.nav.slot_count() >= 5);
+        let _ = rig.step(false, Some((egui::Key::ArrowLeft, none)));
+        assert_eq!(rig.guide.tab, PermissionTab::FullDisk);
+        let _ = rig.step(false, None);
+
+        // Tab through FullDisk controls and activate each via Enter / Space.
+        let _ = rig.step(false, Some((egui::Key::Tab, none)));
+        assert_eq!(rig.guide.nav.focused_visual_index(), 1);
+        let acts = rig.step(false, Some((egui::Key::Enter, none)));
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, GuideAction::Run(Command::Privacy)))
+        );
+
+        let _ = rig.step(false, Some((egui::Key::Tab, none)));
+        assert_eq!(rig.guide.nav.focused_visual_index(), 2);
+        let acts = rig.step(false, Some((egui::Key::Enter, none)));
+        assert!(acts.iter().any(|a| matches!(a, GuideAction::RevealApp)));
+
+        let _ = rig.step(false, Some((egui::Key::Tab, none)));
+        assert_eq!(rig.guide.nav.focused_visual_index(), 3);
+        let acts = rig.step(false, Some((egui::Key::Space, none)));
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, GuideAction::Run(Command::Probe)))
+        );
+
+        // Cmd+R probes; Esc and Cmd+W close.
+        let acts = rig.step(false, Some((egui::Key::R, cmd)));
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, GuideAction::Run(Command::Probe)))
+        );
+        let acts = rig.step(false, Some((egui::Key::Escape, none)));
+        assert!(acts.iter().any(|a| matches!(a, GuideAction::Close)));
+        let acts = rig.step(false, Some((egui::Key::W, cmd)));
+        assert!(acts.iter().any(|a| matches!(a, GuideAction::Close)));
+    }
+
+    #[test]
+    fn permission_guide_keyboard_navigation_covers_scoped_and_granted_views() {
+        let mut rig = GuideTestRig::new();
+        let none = egui::Modifiers::NONE;
+        let cmd = egui::Modifiers::COMMAND;
+
+        let _ = rig.step(false, None);
+        // Cmd+2 jumps to Scoped tab, Tab focuses Select All tristate, Space toggles batch selection.
+        let _ = rig.step(false, Some((egui::Key::Num2, cmd)));
+        assert_eq!(rig.guide.tab, PermissionTab::Scoped);
+        let _ = rig.step(false, None);
+        let _ = rig.step(false, Some((egui::Key::Tab, none)));
+        let before = rig.guide.selected_for_batch.len();
+        let _ = rig.step(false, Some((egui::Key::Space, none)));
+        assert_ne!(
+            rig.guide.selected_for_batch.len(),
+            before,
+            "Space on select-all checkbox must toggle batch selection"
+        );
+        let _ = rig.step(false, Some((egui::Key::Num1, cmd)));
+        assert_eq!(rig.guide.tab, PermissionTab::FullDisk);
+
+        // Granted view: Tab + Enter activates Done -> Close.
+        rig.guide.nav.reset();
+        let _ = rig.step(true, None);
+        assert_eq!(rig.guide.nav.slot_count(), 2);
+        let _ = rig.step(true, Some((egui::Key::Tab, none)));
+        let acts = rig.step(true, Some((egui::Key::Enter, none)));
+        assert!(
+            acts.iter().any(|a| matches!(a, GuideAction::Close)),
+            "expected Close from Done button in granted view: {acts:?}"
         );
     }
 }

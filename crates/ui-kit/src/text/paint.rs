@@ -5,7 +5,116 @@ use crate::{
     tokens::{TextRole, look},
 };
 use egui::{Align, Color32, Id, Mesh, Painter, Rect, Shape, pos2, vec2};
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
+
+/// Layout kind recorded alongside a painted CoreText quad so diff transitions can slice exact
+/// character/line sub-quads without re-rasterizing text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TextLayoutKind {
+    Line { baseline_from_top_pt: f32 },
+    Wrap { max_width: f32, align: AlignX },
+}
+
+/// Metadata for a single untruncated CoreText quad painted during an active text-record scope.
+#[derive(Clone, Debug)]
+pub(crate) struct TextQuadMeta {
+    pub tex_id: egui::TextureId,
+    pub quad: Rect,
+    pub uv: Rect,
+    pub tint: Color32,
+    pub ink_color: Color32,
+    pub text: String,
+    pub style: FontStyle,
+    pub size: f32,
+    pub system: bool,
+    pub pad_pt: f32,
+    pub layout: TextLayoutKind,
+}
+
+thread_local! {
+    static TEXT_RECORD_STACK: RefCell<Vec<Vec<TextQuadMeta>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII scope capturing every untruncated CoreText quad emitted within a closure.
+pub(crate) struct TextRecordGuard {
+    active: bool,
+}
+
+impl TextRecordGuard {
+    pub(crate) fn finish(mut self) -> Vec<TextQuadMeta> {
+        self.active = false;
+        TEXT_RECORD_STACK.with(|s| s.borrow_mut().pop().unwrap_or_default())
+    }
+}
+
+impl Drop for TextRecordGuard {
+    fn drop(&mut self) {
+        if self.active {
+            TEXT_RECORD_STACK.with(|s| {
+                let _ = s.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+pub(crate) fn begin_text_record() -> TextRecordGuard {
+    TEXT_RECORD_STACK.with(|s| s.borrow_mut().push(Vec::new()));
+    TextRecordGuard { active: true }
+}
+
+fn record_text_quad(
+    req: &DrawReq<'_>,
+    mode: WrapMode,
+    entry: &Entry,
+    tex_id: egui::TextureId,
+    quad: Rect,
+    tint: Color32,
+) {
+    if entry.truncated || req.strikethrough || req.text.is_empty() {
+        return;
+    }
+    TEXT_RECORD_STACK.with(|s| {
+        let mut stack = s.borrow_mut();
+        if stack.is_empty() {
+            return;
+        }
+        let layout = match mode {
+            WrapMode::Line | WrapMode::Truncate(_) => TextLayoutKind::Line {
+                baseline_from_top_pt: entry.baseline_from_top_pt,
+            },
+            WrapMode::Wrap(w, align) => TextLayoutKind::Wrap {
+                max_width: if w == u32::MAX {
+                    16384.0
+                } else {
+                    f32::from_bits(w)
+                },
+                align,
+            },
+        };
+        let meta = TextQuadMeta {
+            tex_id,
+            quad,
+            uv: entry.uv,
+            tint,
+            ink_color: req.color,
+            text: req.text.to_owned(),
+            style: req.style,
+            size: req.size,
+            system: req.system,
+            pad_pt: entry.pad_pt,
+            layout,
+        };
+        if let Some((last, rest)) = stack.split_last_mut() {
+            for frame in rest {
+                frame.push(meta.clone());
+            }
+            last.push(meta);
+        }
+    });
+}
 
 fn emit_quad(paint: &Painter, texture_id: egui::TextureId, quad: Rect, uv: Rect, color: Color32) {
     let mut mesh = Mesh::with_texture(texture_id);
@@ -433,6 +542,7 @@ fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
         paint
     };
     emit_quad(target, tex_id, quad, entry.uv, tint);
+    record_text_quad(&req, mode, &entry, tex_id, quad, tint);
     if req.strikethrough && entry.content_width_pt > 0.0 {
         paint_strikes(target, quad, &entry, &req, scale);
     }

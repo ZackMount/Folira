@@ -6,14 +6,91 @@ use crate::{
     app::{Action, App, Command, Context, Panel},
     browser::Op,
     map::Block,
+    panels::treemap::viewport::{self, CameraCommand},
 };
-use egui::{Id, Key, Modifiers, Rect};
+use egui::{Id, Key, Modifiers, Rect, Vec2};
 use fs_index::GlobalEntryId as KeyId;
 use std::sync::Arc;
 use ui_kit::{components as c, tiles::NavDir};
 
+const TREEMAP_KEY_PAN_ACTIVE: &str = "folira-treemap-key-pan-active";
+
+pub(super) fn release_treemap_key_pan(ctx: &Context) {
+    let key = Id::new(TREEMAP_KEY_PAN_ACTIVE);
+    let was_active = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if was_active {
+        ctx.data_mut(|d| d.insert_temp(key, false));
+        viewport::push_camera_command(ctx, CameraCommand::KeyPanRelease);
+        ctx.request_repaint();
+    }
+}
+
+fn handle_treemap_camera_keys(ctx: &Context, table: &[crate::commands::Spec]) -> bool {
+    let zoom_in_spec = crate::commands::spec_for(table, Command::MapZoomIn);
+    let zoom_in_default = zoom_in_spec.is_some_and(|s| !s.customized());
+    let zoom_in = crate::commands::consume_command(ctx, table, Command::MapZoomIn, true)
+        || (zoom_in_default
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::SHIFT, Key::Equals)
+                    || i.consume_key(Modifiers::NONE, Key::Plus)
+                    || i.consume_key(Modifiers::SHIFT, Key::Plus)
+            }));
+    if zoom_in {
+        viewport::push_camera_command(ctx, CameraCommand::ZoomStep(1.0));
+        ctx.request_repaint();
+        return true;
+    }
+    if crate::commands::consume_command(ctx, table, Command::MapZoomOut, true) {
+        viewport::push_camera_command(ctx, CameraCommand::ZoomStep(-1.0));
+        ctx.request_repaint();
+        return true;
+    }
+    if crate::commands::consume_command(ctx, table, Command::MapZoomReset, false) {
+        viewport::push_camera_command(ctx, CameraCommand::Reset);
+        ctx.request_repaint();
+        return true;
+    }
+
+    // Customizable hold-to-pan bindings (default Shift + Arrow keys) smoothly pan the zoomed
+    // camera in 8 directions with inertial coasting on release.
+    let pan_bindings = [
+        (Command::MapPanLeft, Vec2::new(-1.0, 0.0)),
+        (Command::MapPanRight, Vec2::new(1.0, 0.0)),
+        (Command::MapPanUp, Vec2::new(0.0, -1.0)),
+        (Command::MapPanDown, Vec2::new(0.0, 1.0)),
+    ]
+    .map(|(cmd, axis)| {
+        (
+            crate::commands::spec_for(table, cmd).and_then(|s| s.binding),
+            axis,
+        )
+    });
+    let (pan_dir, dt) = ctx.input_mut(|i| {
+        let mut dir = Vec2::ZERO;
+        for (binding, axis) in pan_bindings {
+            if let Some(b) = binding
+                && b.is_held_and_consume(i)
+            {
+                dir += axis;
+            }
+        }
+        (dir, i.unstable_dt)
+    });
+    if pan_dir != Vec2::ZERO && viewport::is_zoomed(ctx) {
+        ctx.data_mut(|d| d.insert_temp(Id::new(TREEMAP_KEY_PAN_ACTIVE), true));
+        viewport::push_camera_command(ctx, CameraCommand::KeyPan { dir: pan_dir, dt });
+        ctx.request_repaint();
+        return true;
+    }
+    release_treemap_key_pan(ctx);
+    false
+}
+
 impl App {
     pub(super) fn handle_treemap_keys(&mut self, ctx: &Context, table: &[crate::commands::Spec]) {
+        if handle_treemap_camera_keys(ctx, table) {
+            return;
+        }
         if let Some(reverse) = consume_tab(ctx) {
             c::set_keyboard_focus_visible(ctx, true);
             self.cycle_treemap_block(ctx, reverse);
@@ -43,6 +120,9 @@ impl App {
         if esc {
             if self.files.model.extension.is_some() {
                 self.dispatch(ctx, Action::Browse(Op::Extension(None)));
+            } else if viewport::is_zoomed(ctx) {
+                viewport::push_camera_command(ctx, CameraCommand::Reset);
+                ctx.request_repaint();
             } else {
                 self.files.model.selected.clear();
                 ctx.request_repaint();
@@ -79,14 +159,10 @@ impl App {
         let Ok(c) = catalog.try_read() else {
             return;
         };
-        let Some(v) = c.index(vol) else {
+        if c.index(vol).is_none() {
             return;
-        };
-        let leaves: Vec<Block> = blocks
-            .iter()
-            .copied()
-            .filter(|b| b.aggregate || !v.is_dir(b.id) || !b.expanded)
-            .collect();
+        }
+        let leaves: Vec<Block> = blocks.iter().copied().filter(|b| !b.expanded).collect();
         if leaves.is_empty() {
             return;
         }
@@ -120,14 +196,10 @@ impl App {
         let Ok(c) = catalog.try_read() else {
             return;
         };
-        let Some(v) = c.index(vol) else {
+        if c.index(vol).is_none() {
             return;
-        };
-        let leaves: Vec<Block> = blocks
-            .iter()
-            .copied()
-            .filter(|b| b.aggregate || !v.is_dir(b.id) || !b.expanded)
-            .collect();
+        }
+        let leaves: Vec<Block> = blocks.iter().copied().filter(|b| !b.expanded).collect();
         if leaves.is_empty() {
             return;
         }
@@ -167,6 +239,7 @@ impl App {
         {
             self.error(ctx, &e);
         }
+        viewport::push_camera_command(ctx, CameraCommand::FollowBlock(picked.id));
         ctx.request_repaint();
     }
 

@@ -2,12 +2,13 @@ mod scoped;
 
 use super::{
     GUIDE_MAX_HEIGHT, GuideAction, GuideContext, GuideReason, PermissionGuideState, PermissionTab,
+    nav::{GuideNav, GuideNavCommand},
 };
 use crate::{commands::Command, i18n::Strings, preferences::permissions::PermissionSettings};
 use egui::{Align, Id, Layout, Rect, Ui, pos2, vec2};
 use ui_kit::{
     components::{self as c, PageAxis},
-    theme::{Space, Tone, palette},
+    theme::{Radius, Space, Tone, palette},
 };
 
 pub(super) fn body(
@@ -17,6 +18,17 @@ pub(super) fn body(
     guide: &mut PermissionGuideState,
 ) -> (Vec<GuideAction>, f32) {
     let mut actions = Vec::new();
+    let busy = guide.is_busy();
+    if let Some(cmd) = guide
+        .nav
+        .begin_frame(ui.ctx(), &mut guide.tab, gctx.granted, busy)
+    {
+        match cmd {
+            GuideNavCommand::Close => actions.push(GuideAction::Close),
+            GuideNavCommand::Probe => actions.push(GuideAction::Run(Command::Probe)),
+        }
+    }
+
     let l = ui_kit::theme::look(ui.ctx());
     let p = palette(ui.ctx());
     let card_rect = ui.available_rect_before_wrap();
@@ -43,26 +55,26 @@ pub(super) fn body(
 
     if gctx.granted {
         let top = inner.cursor().top();
-        granted_view(&mut inner, gctx.s, &mut actions);
+        granted_view(&mut inner, gctx.s, &mut guide.nav, &mut actions);
         let natural_h = (inner.min_rect().max.y - top).max(0.);
+        guide.nav.end_frame();
         return (actions, natural_h);
     }
 
     let top = inner.cursor().top();
-    inner.add_enabled_ui(!guide.is_busy(), |ui| {
-        let mut tab = guide.tab;
-        c::segmented(
-            ui,
-            &mut tab,
-            &[
-                (PermissionTab::FullDisk, gctx.s.perm_mode_full),
-                (PermissionTab::Scoped, gctx.s.perm_mode_scoped),
-            ],
-        );
-        if tab != guide.tab {
-            guide.tab = tab;
-        }
-    });
+    let mut tab = guide.tab;
+    guide.nav.segmented_slot(
+        &mut inner,
+        &mut tab,
+        &[
+            (PermissionTab::FullDisk, gctx.s.perm_mode_full),
+            (PermissionTab::Scoped, gctx.s.perm_mode_scoped),
+        ],
+        !busy,
+    );
+    if tab != guide.tab {
+        guide.tab = tab;
+    }
     let header_h = (inner.cursor().top() - top).max(0.);
 
     let bleed = ui_kit::theme::FOCUS_RING_BLEED;
@@ -93,10 +105,11 @@ pub(super) fn body(
         },
     );
 
+    guide.nav.end_frame();
     (actions, header_h + page_natural_h)
 }
 
-fn granted_view(ui: &mut Ui, s: &Strings, actions: &mut Vec<GuideAction>) {
+fn granted_view(ui: &mut Ui, s: &Strings, nav: &mut GuideNav, actions: &mut Vec<GuideAction>) {
     let p = palette(ui.ctx());
     c::surface(ui, c::SurfaceKind::Tinted(Tone::Success), Space::LG, |ui| {
         ui.set_width(ui.available_width());
@@ -116,14 +129,40 @@ fn granted_view(ui: &mut Ui, s: &Strings, actions: &mut Vec<GuideAction>) {
     });
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if c::button(ui, s.done, c::ButtonSpec::variant(c::Variant::Primary)).clicked() {
+            let done = c::button(ui, s.done, c::ButtonSpec::variant(c::Variant::Primary));
+            if nav.click_res(ui, &done, Radius::CONTROL) {
                 actions.push(GuideAction::Close);
             }
-            if c::secondary(ui, s.recheck_access).clicked() {
+            let recheck = c::secondary(ui, s.recheck_access);
+            if nav.click_res(ui, &recheck, Radius::CONTROL) {
                 actions.push(GuideAction::Run(Command::Probe));
             }
         });
     });
+}
+
+fn fda_reason_callout(ui: &mut Ui, reason: GuideReason, s: &Strings) {
+    match reason {
+        GuideReason::UpdatedReauth => {
+            c::status_callout(
+                ui,
+                Tone::Warning,
+                c::Icon::Refresh,
+                s.perm_updated_title,
+                s.perm_updated_body,
+            );
+        }
+        GuideReason::FdaRevoked => {
+            c::status_callout(
+                ui,
+                Tone::Warning,
+                c::Icon::AlertTriangle,
+                s.perm_revoked_title,
+                s.perm_revoked_body,
+            );
+        }
+        GuideReason::Normal | GuideReason::FirstLaunch => {}
+    }
 }
 
 fn fda_tab_body(
@@ -150,6 +189,7 @@ fn fda_tab_body(
     };
     let bleed = ui_kit::theme::FOCUS_RING_BLEED;
     let inner_w = (ui.available_width() - 2. * bleed).max(200.);
+    let reason = guide.reason;
     egui::ScrollArea::vertical()
         .id_salt("perm-fda-scroll")
         .max_height(max_body_h)
@@ -163,43 +203,22 @@ fn fda_tab_body(
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing.y = Space::MD;
-                    match guide.reason {
-                        GuideReason::UpdatedReauth => {
-                            c::status_callout(
-                                ui,
-                                Tone::Warning,
-                                c::Icon::Refresh,
-                                s.perm_updated_title,
-                                s.perm_updated_body,
-                            );
-                        }
-                        GuideReason::FdaRevoked => {
-                            c::status_callout(
-                                ui,
-                                Tone::Warning,
-                                c::Icon::AlertTriangle,
-                                s.perm_revoked_title,
-                                s.perm_revoked_body,
-                            );
-                        }
-                        GuideReason::Normal | GuideReason::FirstLaunch => {}
-                    }
+                    fda_reason_callout(ui, reason, s);
                     c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = Space::SM;
                         ui.horizontal(|ui| {
                             c::badge(ui, s.fda_step1_title, Tone::Info);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if c::button(
+                                let settings = c::button(
                                     ui,
                                     s.settings,
                                     c::ButtonSpec {
                                         size: c::Size::Sm,
                                         ..c::ButtonSpec::variant(c::Variant::Primary)
                                     },
-                                )
-                                .clicked()
-                                {
+                                );
+                                if guide.nav.click_res(ui, &settings, Radius::CONTROL) {
                                     actions.push(GuideAction::Run(Command::Privacy));
                                 }
                             });
@@ -213,8 +232,11 @@ fn fda_tab_body(
                         c::wrap_label(ui, s.fda_step2_desc, p.text);
                         let drag =
                             c::drag_app_card(ui, icon_tex.as_ref(), gctx.app_name, s.fda_drag_hint);
+                        let kb_reveal = guide.nav.drag_card_slot(ui, &drag);
                         if drag.drag_started() {
                             actions.push(GuideAction::DragApp);
+                        } else if drag.clicked() || kb_reveal {
+                            actions.push(GuideAction::RevealApp);
                         }
                     });
                     content_h = (ui.min_rect().max.y - start_y).max(0.) + 2. * bleed;
@@ -227,7 +249,8 @@ fn fda_tab_body(
             ui.set_width(inner_w);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if c::secondary(ui, s.recheck_access).clicked() {
+                    let recheck = c::secondary(ui, s.recheck_access);
+                    if guide.nav.click_res(ui, &recheck, Radius::CONTROL) {
                         actions.push(GuideAction::Run(Command::Probe));
                     }
                 });

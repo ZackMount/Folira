@@ -1,6 +1,7 @@
 use crate::tokens::Look;
 use egui::Context;
 
+mod camera;
 mod keyed_fade;
 mod presence;
 mod scroll;
@@ -13,6 +14,10 @@ mod wave;
 #[cfg(test)]
 mod tests;
 
+pub use camera::{
+    Glide2D, ViewportMotion, clamp_center, rubber_band, rubber_band_center, rubber_band_log_zoom,
+    unrubber_band,
+};
 pub use keyed_fade::{KeyedFade, KeyedFadeSample};
 pub use presence::{Presence, PresenceFrame};
 pub use selection::{SelectionPresence, SelectionPresenceSample, SingleHandoff};

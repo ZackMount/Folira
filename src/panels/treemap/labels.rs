@@ -1,34 +1,52 @@
 use super::{
     geometry::{ExtBlend, shades_blended},
     motion,
+    viewport::CameraView,
 };
 use crate::{
     browser::{bytes, name},
     map::Block,
 };
-use egui::Ui;
+use egui::{Rect, Ui};
 use fs_index::VolumeIndex as Index;
 use ui_kit::{
     text,
     theme::{self, TreemapColorTable, palette},
 };
 
-pub(super) fn paint_leaf_labels(
-    ui: &Ui,
-    index: &Index,
-    blocks: &[Block],
-    bounds: egui::Rect,
-    animated: Option<Vec<motion::AnimatedLabel>>,
-    color_table: &TreemapColorTable,
-    ext_blend: ExtBlend,
-) {
+fn label_reveal_alpha(rect: Rect) -> f32 {
+    let w = ((rect.width() - 34.) / 12.).clamp(0., 1.);
+    let h = ((rect.height() - 14.) / 6.).clamp(0., 1.);
+    w.min(h)
+}
+
+pub(super) struct LabelPass<'a> {
+    pub index: &'a Index,
+    pub base_blocks: &'a [Block],
+    pub lod: &'a super::lod::LodFrame,
+    pub cam: CameraView,
+    pub animated: Option<Vec<motion::AnimatedLabel>>,
+    pub color_table: &'a TreemapColorTable,
+    pub ext_blend: ExtBlend,
+}
+
+pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
+    let LabelPass {
+        index,
+        base_blocks,
+        lod,
+        cam,
+        animated,
+        color_table,
+        ext_blend,
+    } = pass;
+    let bounds = cam.bounds;
     let palette_values = palette(ui.ctx());
-    let origin = bounds.min.to_vec2();
     let bounds_painter = ui.painter().with_clip_rect(bounds);
     if let Some(animated_labels) = animated {
         for al in animated_labels {
-            let b = blocks[al.block_index];
-            let settled_rect = b.rect.translate(origin);
+            let b = base_blocks[al.block_index];
+            let settled_rect = cam.rect_to_screen(b.rect);
             let label = name(index, b.id);
             let in_trash = crate::browser::is_in_trash(index, b.id);
             let spec = LeafLabelSpec {
@@ -47,27 +65,46 @@ pub(super) fn paint_leaf_labels(
             }
         }
     } else {
-        for b in blocks {
-            let rect = b.rect.translate(origin);
-            let is_leaf = b.aggregate || !index.is_dir(b.id) || !b.expanded;
-            if rect.width() >= 34. && rect.height() >= 14. && is_leaf {
-                let label = name(index, b.id);
-                let corners = shades_blended(index, *b, palette_values, color_table, ext_blend);
-                let block_ext = (!b.aggregate && !index.is_dir(b.id)).then(|| index.ext(b.id));
-                let alpha = 1.0 - 0.30 * ext_blend.mute_for(block_ext);
-                leaf_label(
-                    &bounds_painter,
-                    &label,
-                    LeafLabelSpec {
-                        rect,
-                        layout_rect: rect,
-                        weight: b.weight,
-                        body_fill: corners[1],
-                        alpha,
-                        in_trash: crate::browser::is_in_trash(index, b.id),
-                    },
-                );
+        let zoomed = !cam.is_identity();
+        for lb in lod.blocks.iter() {
+            let b = lb.block;
+            if b.expanded {
+                continue;
             }
+            let rect = cam.rect64_to_screen(lb.rect64);
+            if !rect.intersects(bounds) {
+                continue;
+            }
+            // When zoomed deep inside a large block, pin its label cleanly inside the visible
+            // slice of the viewport so the user can still read what block they are inspecting.
+            let vis = if zoomed { rect.intersect(bounds) } else { rect };
+            if vis.width() < 34. || vis.height() < 14. {
+                continue;
+            }
+            let lod_alpha = lod.alpha_for(lb.lod_group);
+            if lod_alpha <= 0.02 {
+                continue;
+            }
+            let label = name(index, b.id);
+            let corners = shades_blended(index, b, palette_values, color_table, ext_blend);
+            let block_ext = (!b.aggregate && !index.is_dir(b.id)).then(|| index.ext(b.id));
+            let reveal = if zoomed { label_reveal_alpha(vis) } else { 1.0 };
+            let alpha = (1.0 - 0.30 * ext_blend.mute_for(block_ext)) * reveal * lod_alpha;
+            if alpha <= 0.02 {
+                continue;
+            }
+            leaf_label(
+                &bounds_painter,
+                &label,
+                LeafLabelSpec {
+                    rect: vis,
+                    layout_rect: vis,
+                    weight: b.weight,
+                    body_fill: corners[1],
+                    alpha,
+                    in_trash: crate::browser::is_in_trash(index, b.id),
+                },
+            );
         }
     }
 }

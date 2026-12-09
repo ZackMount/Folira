@@ -14,8 +14,11 @@ mod zoom;
 
 pub(super) use paint::{paint_empty_transition, step_and_paint_scene};
 
-use super::geometry::ExtBlend;
-use crate::{disk::Request, map::Block};
+use super::{geometry::ExtBlend, lod::LodFrame, viewport::CameraView};
+use crate::{
+    disk::Request,
+    map::{Block, LodBlock},
+};
 use body::Body;
 use egui::{Color32, Pos2, Rect, Vec2};
 use fs_index::{EntryId, VolumeId, VolumeIndex as Index};
@@ -119,12 +122,18 @@ pub(super) struct SceneInput<'a> {
     /// Packing canvas size used to compute `blocks` (differs from `bounds.size()` while stretched).
     pub layout_size: Vec2,
     pub blocks: &'a Arc<Vec<Block>>,
+    /// Zoom-refined LOD frame used for zoomed painting, crossfade transitions, and deep anchors.
+    pub lod: Option<&'a LodFrame>,
     pub static_mesh: &'a Arc<egui::Mesh>,
     pub color_table: &'a TreemapColorTable,
     pub ext_blend: ExtBlend,
     pub bounds: Rect,
     pub bottom_radius: f32,
     pub animate: bool,
+    pub camera: CameraView,
+    /// Previous zoomed view handed off on a root change so Drill-In / Drill-Out flies straight
+    /// from the zoomed pixels on screen without flashing back to `1x`.
+    pub prev_camera: Option<CameraView>,
 }
 
 /// Affine map between two canvas-local spaces (`from` -> `to`).
@@ -171,6 +180,8 @@ struct TreemapScene {
     layout_size: Option<Vec2>,
     metric: Option<crate::disk::Metric>,
     blocks: Arc<Vec<Block>>,
+    /// Latest zoom-refined LOD block slice, used to anchor drill-in directly on deep folders.
+    last_display: Arc<Vec<LodBlock>>,
     /// Aligned 1:1 with `blocks`.
     live: Vec<Body>,
     departing: Vec<Body>,
@@ -249,14 +260,30 @@ impl TreemapScene {
             return Plan::Swap;
         }
         if is_descendant(input.index, root.root, prev.root) {
-            let zoom_cam = anchor_rect(
-                input.index,
-                &self.blocks,
-                |i| self.shown(i),
-                root.root,
-                prev.root,
-            )
-            .and_then(|anchor| Camera::new(zoom::clamp_anchor(anchor, local), local));
+            let anchor = input
+                .prev_camera
+                .and_then(|cam| {
+                    let origin = cam.bounds.min.to_vec2();
+                    ancestor_path(input.index, root.root, prev.root)?
+                        .into_iter()
+                        .find_map(|step| {
+                            self.last_display
+                                .iter()
+                                .rev()
+                                .find(|lb| lb.block.id == step && !lb.block.aggregate)
+                                .map(|lb| cam.rect64_to_screen(lb.rect64).translate(-origin))
+                        })
+                })
+                .or_else(|| {
+                    anchor_rect(
+                        input.index,
+                        &self.blocks,
+                        |i| self.shown(i),
+                        root.root,
+                        prev.root,
+                    )
+                });
+            let zoom_cam = anchor.and_then(|a| Camera::new(zoom::clamp_anchor(a, local), local));
             return zoom_cam.map_or(Plan::Swap, |c| Plan::Zoom(zoom::Direction::In, c));
         }
         if is_descendant(input.index, prev.root, root.root) {
@@ -281,6 +308,9 @@ impl TreemapScene {
         let resized = self.size.is_some_and(|s| (s - size).length_sq() > 0.25);
         if !root_changed && !resized {
             if Arc::ptr_eq(&self.blocks, input.blocks) {
+                if let Some(lod) = input.lod {
+                    self.last_display = lod.blocks.clone();
+                }
                 return false;
             }
             if self.zoom.is_some() {
@@ -290,10 +320,21 @@ impl TreemapScene {
                 self.layout_size = Some(input.layout_size);
                 self.metric = Some(input.disk.metric);
                 self.blocks = input.blocks.clone();
+                if let Some(lod) = input.lod {
+                    self.last_display = lod.blocks.clone();
+                }
                 return false;
             }
         }
         let local = Rect::from_min_size(Pos2::ZERO, size);
+        if root_changed && let Some(prev_cam) = input.prev_camera {
+            self.bake();
+            if let Some(view) = zoom::View::from_camera(prev_cam) {
+                for body in self.live.iter_mut().chain(self.departing.iter_mut()) {
+                    body.bake(view);
+                }
+            }
+        }
         let plan = if animate && !resized {
             Some(self.plan(input, root, local))
         } else {
@@ -315,6 +356,9 @@ impl TreemapScene {
         self.metric = Some(input.disk.metric);
         self.palette_base = pal.base;
         self.blocks = input.blocks.clone();
+        if let Some(lod) = input.lod {
+            self.last_display = lod.blocks.clone();
+        }
         if plan.is_none() {
             self.snap();
         } else {

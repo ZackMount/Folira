@@ -140,6 +140,7 @@ pub fn table(
     add(Reset, Window, s.reset.into(), opt_shift_cmd(Key::R));
     rows.extend(nav_commands(s, overrides, tiles.len() > 1));
     rows.extend(pane_nav_commands(s, overrides));
+    rows.extend(map_commands(s, overrides));
     rows.extend(file_commands(s, overrides, selected));
     rows.extend(event_commands(s, overrides));
     rows
@@ -292,6 +293,34 @@ fn pane_nav_commands(s: &Strings, overrides: &ShortcutMap) -> impl Iterator<Item
     .map(move |(command, label, default_binding)| Spec {
         command,
         group: Group::Navigation,
+        label: label.into(),
+        binding: resolve_binding(command, Some(default_binding), overrides),
+        default_binding: Some(default_binding),
+        alternate: None,
+        enabled: true,
+    })
+}
+
+fn map_commands(s: &Strings, overrides: &ShortcutMap) -> impl Iterator<Item = Spec> {
+    use Command::{
+        MapPanDown, MapPanLeft, MapPanRight, MapPanUp, MapZoomIn, MapZoomOut, MapZoomReset,
+    };
+    use egui::Key;
+    let bare = |key| binding(key, false, false);
+    let shift = |key| binding(key, true, false);
+    [
+        (MapZoomIn, s.map_zoom_in, bare(Key::Equals)),
+        (MapZoomOut, s.map_zoom_out, bare(Key::Minus)),
+        (MapZoomReset, s.map_zoom_reset, bare(Key::Num0)),
+        (MapPanUp, s.map_pan_up, shift(Key::ArrowUp)),
+        (MapPanDown, s.map_pan_down, shift(Key::ArrowDown)),
+        (MapPanLeft, s.map_pan_left, shift(Key::ArrowLeft)),
+        (MapPanRight, s.map_pan_right, shift(Key::ArrowRight)),
+    ]
+    .into_iter()
+    .map(move |(command, label, default_binding)| Spec {
+        command,
+        group: Group::Map,
         label: label.into(),
         binding: resolve_binding(command, Some(default_binding), overrides),
         default_binding: Some(default_binding),

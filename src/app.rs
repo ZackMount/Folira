@@ -1,4 +1,5 @@
 mod actions;
+pub(crate) mod denials;
 mod dialogs;
 pub(crate) mod events;
 mod files;
@@ -237,6 +238,18 @@ impl App {
                 self.state.permissions.mode,
                 self.access == Access::LikelyGranted,
             );
+        }
+    }
+    pub(super) fn open_denials_window(&mut self, volume: fs_index::VolumeId) {
+        let already_open = self.overlays.denials.open;
+        self.overlays.denials.open_for(volume);
+        if already_open {
+            let title = format!(
+                "{} — {}",
+                self.state.locale.strings().denied_events,
+                crate::NAME
+            );
+            macos::focus_named(&title);
         }
     }
     pub(super) fn sync_index_target(&mut self) -> Result<()> {

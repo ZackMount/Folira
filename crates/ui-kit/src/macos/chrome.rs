@@ -1,4 +1,4 @@
-use super::{configure_instant_window, sync_after_auxiliary_close, titled, transition};
+use super::{configure_window_spaces, sync_after_auxiliary_close, titled, transition};
 use block2::RcBlock;
 use objc2::{MainThreadMarker, Message, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
@@ -268,7 +268,7 @@ fn configure_window(window: &NSWindow, center: f64, inset: f64) -> f64 {
         if !window.hasShadow() {
             window.setHasShadow(true);
         }
-        configure_instant_window(window);
+        configure_window_spaces(window);
         anchor_metal_layers(window);
     }
     place_buttons(window, center, inset)

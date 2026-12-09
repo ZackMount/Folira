@@ -1,6 +1,6 @@
-use crate::{map::Block, preferences::DragConfig};
+use crate::{map::Block, panels::treemap::viewport::CameraView, preferences::DragConfig};
 use egui::{Context, Id, Pos2, Rect, Ui, pos2};
-use fs_index::{EntryId, VolumeIndex};
+use fs_index::EntryId;
 use ui_kit::{
     components as c, layers,
     motion::{DurationPreset, Presence, ScalarTrack},
@@ -350,11 +350,12 @@ fn row_range_for_span(
 #[derive(Clone)]
 enum TreemapMarqueeState {
     Pending {
-        origin: Pos2,
+        screen_origin: Pos2,
+        canvas_origin: Pos2,
         additive: bool,
     },
     Active {
-        origin: Pos2,
+        canvas_origin: Pos2,
         additive: bool,
         last_entries: Vec<EntryId>,
         last_rect: Rect,
@@ -385,28 +386,55 @@ pub(super) fn is_treemap_marquee_active(ctx: &Context, id: Id) -> bool {
     })
 }
 
-/// Track and paint rubber-band area selection over the Treemap canvas.
+fn collect_treemap_marquee_entries(
+    cam: CameraView,
+    drag_rect: Rect,
+    cur_pos: Pos2,
+    blocks: &[Block],
+) -> (Vec<EntryId>, Option<EntryId>) {
+    let local_rect = Rect::from_two_pos(
+        cam.screen_to_canvas_local(drag_rect.min),
+        cam.screen_to_canvas_local(drag_rect.max),
+    );
+    let cur_local = cam.screen_to_canvas_local(cur_pos);
+    let mut entries = Vec::new();
+    let mut primary = None;
+    for b in blocks {
+        if !b.expanded && b.rect.intersects(local_rect) {
+            entries.push(b.id);
+            if b.rect.contains(cur_local) {
+                primary = Some(b.id);
+            }
+        }
+    }
+    let primary = primary.or_else(|| entries.last().copied());
+    (entries, primary)
+}
+
+/// Track and paint rubber-band area selection over the Treemap canvas (camera-aware).
 pub(super) fn update_treemap_marquee(
     ui: &mut Ui,
     id: Id,
-    bounds: Rect,
+    cam: CameraView,
     blocks: &[Block],
-    index: &VolumeIndex,
     drag: DragConfig,
+    blocked: bool,
 ) -> Option<TreemapMarqueeEvent> {
+    let bounds = cam.bounds;
     let ctx = ui.ctx().clone();
     let key = map_key(id);
     let (pressed, down, pos, mods) = pointer_snapshot(&ctx);
     let popup_open = egui::Popup::is_any_open(&ctx);
     let mut state = ctx.data(|d| d.get_temp::<TreemapMarqueeState>(key));
 
-    if pressed && !popup_open {
+    if pressed && !popup_open && !blocked {
         state = pos.and_then(|p| {
             (bounds.contains(p)
                 && ctx.layer_id_at(p) == Some(ui.layer_id())
                 && !drag.wants_file_drag(mods))
             .then_some(TreemapMarqueeState::Pending {
-                origin: p,
+                screen_origin: p,
+                canvas_origin: cam.screen_to_canvas_local(p),
                 additive: drag.additive_marquee(mods),
             })
         });
@@ -431,8 +459,13 @@ pub(super) fn update_treemap_marquee(
         return None;
     };
     let mut begin = false;
-    if let Some(TreemapMarqueeState::Pending { origin, additive }) = state {
-        if (cur_pos - origin).length() < DRAG_THRESHOLD {
+    if let Some(TreemapMarqueeState::Pending {
+        screen_origin,
+        canvas_origin,
+        additive,
+    }) = state
+    {
+        if (cur_pos - screen_origin).length() < DRAG_THRESHOLD {
             ctx.data_mut(|d| d.insert_temp(key, state.expect("pending")));
             paint_marquee_fade(ui, key, bounds);
             return None;
@@ -440,14 +473,14 @@ pub(super) fn update_treemap_marquee(
         begin = true;
         clear_marquee_fade(&ctx, key);
         state = Some(TreemapMarqueeState::Active {
-            origin,
+            canvas_origin,
             additive,
             last_entries: Vec::new(),
             last_rect: Rect::NOTHING,
         });
     }
     let Some(TreemapMarqueeState::Active {
-        origin,
+        canvas_origin,
         additive,
         mut last_entries,
         ..
@@ -457,22 +490,10 @@ pub(super) fn update_treemap_marquee(
         return None;
     };
     layers::suppress_tooltips(&ctx);
-    let drag_rect = Rect::from_two_pos(origin, cur_pos).intersect(bounds);
+    let drag_rect =
+        Rect::from_two_pos(cam.canvas_to_screen(canvas_origin), cur_pos).intersect(bounds);
     paint_clipped_marquee(ui, bounds, drag_rect);
-
-    let local_rect = drag_rect.translate(-bounds.min.to_vec2());
-    let cur_local = cur_pos - bounds.min.to_vec2();
-    let mut entries = Vec::new();
-    let mut primary = None;
-    for b in blocks {
-        if (b.aggregate || !index.is_dir(b.id) || !b.expanded) && b.rect.intersects(local_rect) {
-            entries.push(b.id);
-            if b.rect.contains(cur_local) {
-                primary = Some(b.id);
-            }
-        }
-    }
-    let primary = primary.or_else(|| entries.last().copied());
+    let (entries, primary) = collect_treemap_marquee_entries(cam, drag_rect, cur_pos, blocks);
     let changed = begin || entries != last_entries;
     if changed {
         last_entries.clone_from(&entries);
@@ -481,7 +502,7 @@ pub(super) fn update_treemap_marquee(
         d.insert_temp(
             key,
             TreemapMarqueeState::Active {
-                origin,
+                canvas_origin,
                 additive,
                 last_entries,
                 last_rect: drag_rect,

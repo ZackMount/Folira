@@ -1,5 +1,6 @@
 use super::{IndexCoordinator, Policy, same_object};
 use crate::{
+    denials::DenialSource,
     fsevents::WakeCallback,
     scanner::{
         PAGE, ScanProgress,
@@ -316,7 +317,7 @@ impl Merge {
             }
             Part::Failed(issue) => {
                 let (path, error) = issue.take().expect("one commit per issue");
-                c.issue(path, error);
+                c.record_issue(path, error, DenialSource::Repair);
             }
         }
         Ok(true)

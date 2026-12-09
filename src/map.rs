@@ -1,11 +1,14 @@
+mod lod;
+pub use lod::{LodBlock, LodGroupKey, Rect64, hit_lod, refine_for_viewport};
+
 use crate::disk::{Metric, Ordering};
 use egui::Rect;
 use fs_index::{EntryId as Id, VolumeIndex as Index};
 use std::{cmp::Ordering as Cmp, collections::BinaryHeap};
 
-const MIN: f32 = 2.;
+pub(super) const MIN: f32 = 2.;
 const LIMIT: usize = 8192;
-const RESCUE_LIMIT: usize = 12;
+pub(super) const RESCUE_LIMIT: usize = 12;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Block {
@@ -15,7 +18,7 @@ pub struct Block {
     pub expanded: bool,
     pub weight: u64,
 }
-fn drawable(r: Rect) -> bool {
+pub(super) fn drawable(r: Rect) -> bool {
     r.width() >= MIN && r.height() >= MIN
 }
 fn worst(side: f64, sum: f64, large: f64, small: f64) -> f64 {
@@ -37,11 +40,11 @@ fn cell(r: Rect, vertical: bool, fraction: f32) -> (Rect, Rect) {
     }
 }
 #[derive(Clone, Copy)]
-struct Item {
-    id: Id,
-    weight: u64,
-    layout_weight: f64,
-    aggregate: bool,
+pub(super) struct Item {
+    pub(super) id: Id,
+    pub(super) weight: u64,
+    pub(super) layout_weight: f64,
+    pub(super) aggregate: bool,
 }
 
 fn rescue_small_children(
@@ -89,7 +92,7 @@ fn rescue_small_children(
 
 /// Keep the tail's exact byte weight while rescuing small individual siblings when a huge file
 /// coexists with a modest number of tiny files/folders so users can still find and click them.
-fn items(
+pub(super) fn items(
     v: &Index,
     parent: Id,
     metric: Metric,
@@ -148,7 +151,7 @@ fn items(
 /// Guarantee a minimum visible visual share when extreme size ratios (e.g. a multi-GB video
 /// beside KB-sized files) would otherwise crush tiny items below 2 px and make them vanish.
 /// Normal size ratios stay 100% untouched (`layout_weight == weight as f64`).
-fn apply_visual_floor(items: &mut [Item], inner: Rect, is_root: bool) -> f64 {
+pub(super) fn apply_visual_floor(items: &mut [Item], inner: Rect, is_root: bool) -> f64 {
     let total: f64 = items.iter().map(|x| x.layout_weight).sum();
     let eligible = is_root || (inner.width() >= 96. && inner.height() >= 64.);
     if !eligible || items.len() < 2 || inner.width() < 24. || inner.height() < 24. || total <= 0. {
@@ -224,7 +227,7 @@ fn apply_visual_floor(items: &mut [Item], inner: Rect, is_root: bool) -> f64 {
     items.iter().map(|x| x.layout_weight).sum()
 }
 
-fn squarify(mut r: Rect, mut remaining: f64, mut items: &[Item], out: &mut Vec<Block>) {
+pub(super) fn squarify(mut r: Rect, mut remaining: f64, mut items: &[Item], out: &mut Vec<Block>) {
     while drawable(r) && !items.is_empty() && remaining > 0. {
         let side = f64::from(r.width().min(r.height()));
         let scale = f64::from(r.area()) / remaining;
@@ -394,6 +397,7 @@ pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Order
     }
     blocks
 }
+#[cfg(test)]
 pub fn hit(blocks: &[Block], pos: egui::Pos2) -> Option<Block> {
     blocks.iter().rev().find(|b| b.rect.contains(pos)).copied()
 }

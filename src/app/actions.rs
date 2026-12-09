@@ -59,7 +59,14 @@ impl App {
             | Command::SelectAll
             | Command::ZoomIn
             | Command::ZoomOut
-            | Command::ZoomReset => self.run_nav_command(ctx, cmd),
+            | Command::ZoomReset
+            | Command::MapZoomIn
+            | Command::MapZoomOut
+            | Command::MapZoomReset
+            | Command::MapPanUp
+            | Command::MapPanDown
+            | Command::MapPanLeft
+            | Command::MapPanRight => self.run_nav_command(ctx, cmd),
             Command::PasteFiles
             | Command::Rescan
             | Command::OpenItem
@@ -72,6 +79,32 @@ impl App {
             | Command::RestoreFromTrash
             | Command::Trash
             | Command::Analyze => self.run_file_command(ctx, cmd)?,
+            Command::Workspace(_)
+            | Command::NewWorkspace
+            | Command::Open(_)
+            | Command::Maximize
+            | Command::Detach
+            | Command::Close
+            | Command::DockAll
+            | Command::Reset => self.run_tile_command(ctx, cmd),
+            Command::Summon
+            | Command::Hide
+            | Command::Quit
+            | Command::About
+            | Command::CheckUpdates
+            | Command::Preferences
+            | Command::Theme
+            | Command::Notifications
+            | Command::Clear
+            | Command::Probe
+            | Command::Privacy
+            | Command::PermissionGuide => self.run_app_command(ctx, cmd)?,
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
+    fn run_app_command(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
+        match cmd {
             Command::Summon => self.toggle_summon(),
             Command::Hide => self.hide_key_window(ctx),
             Command::Quit => {
@@ -95,22 +128,14 @@ impl App {
             }
             Command::Notifications => self.open_overlay(ctx, overlays::Kind::Drawer),
             Command::Clear => self.notices.clear(),
-            Command::Workspace(_)
-            | Command::NewWorkspace
-            | Command::Open(_)
-            | Command::Maximize
-            | Command::Detach
-            | Command::Close
-            | Command::DockAll
-            | Command::Reset => self.run_tile_command(ctx, cmd),
             Command::Probe => self.refresh_access(ctx, true)?,
             Command::Privacy => {
                 permissions::open_settings()?;
                 self.probe_on_focus = true;
             }
             Command::PermissionGuide => self.open_fda_guide(),
+            _ => unreachable!("app command"),
         }
-        ctx.request_repaint();
         Ok(())
     }
     fn run_file_command(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
@@ -155,6 +180,11 @@ impl App {
         let fda_title = format!("{} — {}", s.fda_guide_title, crate::NAME);
         if self.overlays.permission_guide.open && macos::is_key_window(&fda_title) {
             self.overlays.permission_guide.open = false;
+            return;
+        }
+        let denials_title = format!("{} — {}", s.denied_events, crate::NAME);
+        if self.overlays.denials.open && macos::is_key_window(&denials_title) {
+            self.overlays.denials.open = false;
             return;
         }
         macos::quicklook::close();
@@ -255,6 +285,10 @@ impl App {
                     crate::preferences::MiddleClickFileAction::Reveal => Command::Reveal,
                 };
                 self.dispatch(ctx, Action::Browse(crate::browser::Op::Context(key, cmd)));
+            }
+            crate::browser::Op::InspectDenials(volume) => {
+                self.open_denials_window(volume);
+                ctx.request_repaint();
             }
             crate::browser::Op::DragFiles(key) => {
                 let paths = self.files.drag_paths(key);

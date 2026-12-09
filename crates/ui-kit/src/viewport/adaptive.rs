@@ -4,10 +4,6 @@ use crate::{
     motion::{ScalarTrack, Spring},
 };
 use egui::{Context, Id, ViewportId};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 #[derive(Clone)]
 pub(super) struct AuxGeometry {
@@ -27,9 +23,6 @@ pub(super) struct AuxGeometry {
     pub(super) auto_height_active: bool,
     pub(super) was_open: bool,
     pub(super) presented_window: Option<isize>,
-    /// Set while a close transition is in flight so the viewport stays painted until `orderOut`
-    /// completes (zero black flash).
-    pub(super) closing: Option<Arc<AtomicBool>>,
 }
 
 fn size_changed(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -205,7 +198,6 @@ pub(super) fn load_aux_geometry(
             auto_height_active: false,
             was_open: false,
             presented_window: None,
-            closing: None,
         })
 }
 
@@ -222,7 +214,6 @@ pub(super) fn prepare_aux_geometry(geo: &mut AuxGeometry, spec: AuxiliarySpec<'_
         geo.auto_height_active = false;
         geo.was_open = true;
         geo.presented_window = None;
-        geo.closing = None;
     } else if !spec.resizable
         && spec.target_height.is_none()
         && size_changed(geo.builder_size, spec.default_size)
@@ -232,36 +223,9 @@ pub(super) fn prepare_aux_geometry(geo: &mut AuxGeometry, spec: AuxiliarySpec<'_
     }
 }
 
-pub(super) fn finish_aux_close(ctx: &Context, id_salt: &str, geo: &mut AuxGeometry) {
-    reset_adaptive_height(ctx, id_salt, geo);
+pub(super) fn close_aux_native(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeometry) {
+    macos::prepare_named_close(spec.window_title);
+    reset_adaptive_height(ctx, spec.id_salt, geo);
     geo.was_open = false;
     geo.presented_window = None;
-    geo.closing = None;
-}
-
-pub(super) fn begin_aux_dismiss(
-    ctx: &Context,
-    spec: AuxiliarySpec<'_>,
-    geo: &mut AuxGeometry,
-) -> bool {
-    if let Some(done) = &geo.closing {
-        if done.load(Ordering::Acquire) {
-            finish_aux_close(ctx, spec.id_salt, geo);
-            return true;
-        }
-        return false;
-    }
-    let done = Arc::new(AtomicBool::new(false));
-    let done_cb = done.clone();
-    let root_ctx = ctx.clone();
-    macos::dismiss_named_animated(spec.window_title, move || {
-        done_cb.store(true, Ordering::Release);
-        root_ctx.request_repaint_of(ViewportId::ROOT);
-    });
-    if done.load(Ordering::Acquire) {
-        finish_aux_close(ctx, spec.id_salt, geo);
-        return true;
-    }
-    geo.closing = Some(done);
-    false
 }

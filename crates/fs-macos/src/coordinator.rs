@@ -4,6 +4,7 @@ mod trash;
 use crate::{
     actions::TrashedItem,
     apfs::{self, Policy},
+    denials::{DenialLedger, DenialSource},
     fsevents::{WakeCallback, Watch, current_id},
     scanner::{ScanProgress, scan_with},
 };
@@ -37,6 +38,7 @@ pub struct IndexCoordinator {
     pub state: State,
     pub discarded: Option<String>,
     pub scan_errors: Vec<(PathBuf, io::Error)>,
+    pub denials: DenialLedger,
     pub denied_events: u64,
     pub local_errors: u64,
     pub vanished: u64,
@@ -194,16 +196,30 @@ impl IndexCoordinator {
                 (scan.index, reason, scan.errors, scan.vanished)
             }
         };
+        let mut denials = DenialLedger::default();
+        for (err_path, err) in &scan_errors {
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                denials.record(
+                    err_path.clone(),
+                    err,
+                    DenialSource::Scan,
+                    policy.full_disk_access(),
+                );
+            }
+        }
+        let denied_events = denials.total_events();
+        let last_denial = denials.last_path().map(Path::to_path_buf);
         let watch = Watch::start_with_wake(&index.volume.mount, index.last_fsevent_id, wake)?;
 
         Ok(Self {
             index,
             discarded,
             scan_errors,
-            denied_events: 0,
+            denials,
+            denied_events,
             local_errors: 0,
             vanished,
-            last_denial: None,
+            last_denial,
             policy,
             watch,
             state: State::CatchingUp,
@@ -437,10 +453,12 @@ impl IndexCoordinator {
         self.index.last_fsevent_id = 0;
         io::Error::other(why)
     }
-    fn issue(&mut self, path: PathBuf, error: io::Error) {
+    pub(super) fn record_issue(&mut self, path: PathBuf, error: io::Error, source: DenialSource) {
         self.local_errors += 1;
         if error.kind() == io::ErrorKind::PermissionDenied {
-            self.denied_events += 1;
+            self.denials
+                .record(path.clone(), &error, source, self.policy.full_disk_access());
+            self.denied_events = self.denials.total_events();
             self.last_denial = Some(path.clone());
         }
         if self.scan_errors.len() < 1024 {

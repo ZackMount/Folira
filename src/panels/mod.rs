@@ -331,14 +331,14 @@ fn emit_debounced_map_size(ui: &Ui, current_request_size: egui::Vec2, out: &mut 
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ScrollMetrics {
+pub(crate) struct ScrollMetrics {
     pub offset: f64,
     pub viewport: f32,
     pub rect: Rect,
 }
 
 impl ScrollMetrics {
-    pub(super) fn load(ctx: &Context, key: Id, fallback_viewport: f32) -> Self {
+    pub(crate) fn load(ctx: &Context, key: Id, fallback_viewport: f32) -> Self {
         ctx.data(|d| d.get_temp::<Self>(key)).unwrap_or(Self {
             offset: 0.,
             viewport: fallback_viewport,
@@ -346,14 +346,14 @@ impl ScrollMetrics {
         })
     }
 
-    pub(super) fn store(self, ctx: &Context, key: Id) {
+    pub(crate) fn store(self, ctx: &Context, key: Id) {
         ctx.data_mut(|d| d.insert_temp(key, self));
     }
 }
 
 /// Cancel an active vertical scroll spring immediately when the user takes over manually
 /// with a mouse wheel, trackpad swipe, or scrollbar drag.
-pub(super) fn cancel_scroll_on_manual_input(
+pub(crate) fn cancel_scroll_on_manual_input(
     ctx: &Context,
     spring_id: Id,
     scroll_rect: Rect,
@@ -376,7 +376,7 @@ pub(super) fn cancel_scroll_on_manual_input(
 
 /// Chase `target_row` smoothly into view using `Spring::ListSelection`, inheriting live momentum
 /// from the gliding selection pill so viewport scrolling and the selection box stay seamlessly in sync.
-pub(super) fn chase_row_scroll(
+pub(crate) fn chase_row_scroll(
     ctx: &Context,
     list_id: Id,
     spring_id: Id,
@@ -402,7 +402,7 @@ pub(super) fn chase_row_scroll(
 
 /// Step the list's scroll spring while keeping the smoothly gliding selection highlight locked
 /// inside `[offset, offset + viewport]` even at maximum arrow-hold acceleration.
-pub(super) fn step_row_scroll(
+pub(crate) fn step_row_scroll(
     ctx: &Context,
     list_id: Id,
     spring_id: Id,

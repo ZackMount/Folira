@@ -35,14 +35,17 @@ fn matching_block_rects(
     let mut expanded_dirs = HashMap::new();
     let mut aggregate_dirs = std::collections::HashSet::new();
     for b in blocks {
-        if b.aggregate {
+        if b.aggregate && !b.expanded {
             aggregate_dirs.insert(b.id);
-        } else if index.is_dir(b.id) && b.expanded {
+        } else if !b.aggregate && index.is_dir(b.id) && b.expanded {
             expanded_dirs.insert(b.id, b.rect);
         }
     }
     let mut out = Vec::new();
     for b in blocks {
+        if b.aggregate && b.expanded {
+            continue;
+        }
         if !pred(b) {
             continue;
         }

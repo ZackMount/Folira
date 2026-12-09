@@ -60,6 +60,22 @@ pub fn reveal_in_finder(paths: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
+/// Reveal `path` in Finder, falling back to the nearest readable ancestor when `path`
+/// itself sits inside an unreadable parent directory.
+///
+/// # Errors
+/// Reports invalid file URLs.
+pub fn reveal_existing_or_ancestor(path: &Path) -> io::Result<()> {
+    let mut candidate = path;
+    while fs::symlink_metadata(candidate).is_err() {
+        let Some(parent) = candidate.parent() else {
+            break;
+        };
+        candidate = parent;
+    }
+    reveal_in_finder(&[candidate.to_path_buf()])
+}
+
 fn split_copy_name(file_name: &str, is_dir: bool) -> (&str, Option<&str>) {
     if is_dir {
         return (file_name, None);

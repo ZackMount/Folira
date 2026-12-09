@@ -135,6 +135,7 @@ pub enum Op {
     ExtScrolled,
     Enable(VolumeId, bool),
     Rescan(VolumeId),
+    InspectDenials(VolumeId),
     Choose(VolumeId),
     Metric(Metric),
     TreeSort(TreeSort),

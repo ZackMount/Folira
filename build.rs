@@ -102,6 +102,10 @@ fn validate_locales(locales: &[LocaleFile]) -> Vec<&str> {
             ("perm_selected_count_tpl", "{count}"),
             ("perm_start_guided_tpl", "{count}"),
             ("perm_status_scoped_tpl", "{count}"),
+            ("denied_more_tpl", "{count}"),
+            ("denied_summary_tpl", "{paths}"),
+            ("denied_summary_tpl", "{events}"),
+            ("denied_occurrences_tpl", "{count}"),
         ] {
             let value = locale
                 .strings

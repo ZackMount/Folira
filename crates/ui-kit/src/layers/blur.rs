@@ -169,6 +169,25 @@ fn flatten_shape(
     shape.clip_rect.is_positive().then_some(shape)
 }
 
+fn record_blur_fallback(
+    ctx: &Context,
+    callback: &egui::PaintCallback,
+    shapes: Arc<[ClippedShape]>,
+    spec: BlurSpec,
+) {
+    let pass = ctx.cumulative_pass_nr();
+    let cb_key = Arc::as_ptr(&callback.callback).cast::<()>() as usize;
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new(BLUR_ACTIVE_PASS_KEY), pass);
+        let map = d.get_temp_mut_or_default::<BlurFallbackMap>(Id::new(BLUR_FALLBACK_MAP_KEY));
+        if map.pass != pass {
+            map.pass = pass;
+            map.entries.clear();
+        }
+        map.entries.insert(cb_key, (shapes, spec));
+    });
+}
+
 /// Composite shapes emitted into `layer` in `start..end` with unified GPU fade blur, opacity,
 /// and transform — falling back cleanly to pure egui shape mutation when blur is inactive,
 /// running headless, or on a texture's first birth frame.
@@ -196,18 +215,7 @@ pub fn blur_layer_range(
         if let Some((_callback_rect, cb_clip, callback)) =
             build_callback(ctx, &flat_shapes, spec, false)
         {
-            let pass = ctx.cumulative_pass_nr();
-            let cb_key = Arc::as_ptr(&callback.callback).cast::<()>() as usize;
-            ctx.data_mut(|d| {
-                d.insert_temp(Id::new(BLUR_ACTIVE_PASS_KEY), pass);
-                let map =
-                    d.get_temp_mut_or_default::<BlurFallbackMap>(Id::new(BLUR_FALLBACK_MAP_KEY));
-                if map.pass != pass {
-                    map.pass = pass;
-                    map.entries.clear();
-                }
-                map.entries.insert(cb_key, (flat_shapes, spec));
-            });
+            record_blur_fallback(ctx, &callback, flat_shapes, spec);
             ctx.graphics_mut(|g| {
                 let list = g.entry(layer);
                 list.set(start, cb_clip, Shape::Callback(callback));
@@ -232,8 +240,7 @@ pub fn blur_cached_shapes(ui: &Ui, shapes: &Arc<[ClippedShape]>, spec: BlurSpec)
     if spec.blur_radius >= 0.15
         && let Some((_, cb_clip, callback)) = build_callback(ctx, shapes, spec, true)
     {
-        let pass = ctx.cumulative_pass_nr();
-        ctx.data_mut(|d| d.insert_temp(Id::new(BLUR_ACTIVE_PASS_KEY), pass));
+        record_blur_fallback(ctx, &callback, shapes.clone(), spec);
         ui.painter()
             .with_clip_rect(cb_clip)
             .add(Shape::Callback(callback));
@@ -252,8 +259,7 @@ pub fn blur_shapes(ui: &Ui, shapes: &[ClippedShape], spec: BlurSpec) {
     if spec.blur_radius >= 0.15 {
         let owned: Arc<[ClippedShape]> = shapes.to_vec().into();
         if let Some((_, cb_clip, callback)) = build_callback(ctx, &owned, spec, false) {
-            let pass = ctx.cumulative_pass_nr();
-            ctx.data_mut(|d| d.insert_temp(Id::new(BLUR_ACTIVE_PASS_KEY), pass));
+            record_blur_fallback(ctx, &callback, owned, spec);
             ui.painter()
                 .with_clip_rect(cb_clip)
                 .add(Shape::Callback(callback));
@@ -1262,6 +1268,26 @@ mod tests {
             buf.unmap();
             (min_x <= max_x).then_some((min_x, max_x))
         }
+
+        fn pixel_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+            let (buf, bytes_per_row) = self.readback.as_ref()?;
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            rx.recv().expect("map").expect("ok");
+            let data = slice.get_mapped_range();
+            let off = (y * bytes_per_row + x * 4) as usize;
+            let px = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+            drop(data);
+            buf.unmap();
+            Some(px)
+        }
     }
 
     #[test]
@@ -1565,6 +1591,150 @@ mod tests {
         assert_eq!(
             expired_cbs, 0,
             "freed texture must never produce a BlurFadeCallback referencing a destroyed texture"
+        );
+        let _ = rig.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
+    #[test]
+    fn content_fade_diff_keeps_static_pixels_unblurred_on_metal() {
+        let Some(rig) = RetinaMetalRig::new(400.0, 320.0, 2.0, true) else {
+            return;
+        };
+        let stage = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 320.0));
+        let static_bar = Rect::from_min_size(pos2(40.0, 40.0), egui::vec2(120.0, 32.0));
+        let dynamic_bar = Rect::from_min_size(pos2(40.0, 160.0), egui::vec2(120.0, 32.0));
+
+        let run = |t: f64, key: u64, dyn_col: Color32| {
+            rig.run(t, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        crate::components::animated_content_fade(
+                            ui,
+                            egui::Id::new("metal-diff-fade"),
+                            key,
+                            stage,
+                            |ui| {
+                                ui.painter().rect_filled(
+                                    static_bar,
+                                    0.0,
+                                    Color32::from_rgb(255, 0, 0),
+                                );
+                                ui.painter().rect_filled(dynamic_bar, 0.0, dyn_col);
+                            },
+                        );
+                    });
+            })
+        };
+
+        let _ = run(1.0, 1, Color32::from_rgb(0, 0, 255));
+        let _ = run(1.02, 1, Color32::from_rgb(0, 0, 255));
+
+        let mut blur_cbs = 0usize;
+        for step in 0..8u32 {
+            blur_cbs += run(
+                1.04 + f64::from(step) * 0.02,
+                2,
+                Color32::from_rgb(0, 255, 0),
+            );
+            // Static red bar at y=40..72pt (80..144px at 2x Retina) must stay razor-sharp
+            // solid red with zero ghost drift or blur halo above y=40pt (74px).
+            let inside = rig.pixel_rgba(200, 112).expect("inside static bar");
+            assert_eq!(
+                inside,
+                [255, 0, 0, 255],
+                "step={step}: static red bar must remain full-opacity unblurred red, got {inside:?}"
+            );
+            let above = rig.pixel_rgba(200, 74).expect("above static bar");
+            assert_eq!(
+                above[3], 0,
+                "step={step}: static bar must not emit blurred ghost halo above its top edge, got {above:?}"
+            );
+        }
+        assert!(
+            blur_cbs >= 3,
+            "changing bar must still emit live Metal blur callbacks, got {blur_cbs}"
+        );
+        let _ = rig.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
+    #[test]
+    fn content_fade_char_diff_keeps_static_prefix_pixels_identical_on_metal() {
+        let Some(rig) = RetinaMetalRig::new(480.0, 160.0, 2.0, true) else {
+            return;
+        };
+        let stage = Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 160.0));
+        let line_rect = Rect::from_min_size(pos2(24.0, 56.0), egui::vec2(420.0, 24.0));
+
+        let run = |t: f64, key: u64, label: &str| {
+            rig.run(t, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        crate::components::animated_content_fade(
+                            ui,
+                            egui::Id::new("metal-char-diff-fade"),
+                            key,
+                            stage,
+                            |ui| {
+                                crate::text::paint_line(
+                                    ui.painter(),
+                                    line_rect,
+                                    egui::Align::Min,
+                                    label,
+                                    crate::tokens::TextRole::Mono,
+                                    false,
+                                    Color32::WHITE,
+                                );
+                            },
+                        );
+                    });
+            })
+        };
+
+        let _ = run(1.0, 1, "/System/Library/postfix/trace");
+        let _ = run(1.02, 1, "/System/Library/postfix/trace");
+        // Snapshot pixels covering the unchanged prefix `/System/Library/` (x = 48..260 px, y = 96..172 px).
+        let mut prefix_baseline = Vec::new();
+        let mut prefix_ink = 0usize;
+        for py in 96..172u32 {
+            for px in 48..260u32 {
+                let rgba = rig.pixel_rgba(px, py).expect("baseline prefix pixel");
+                if rgba[3] > 200 {
+                    prefix_ink += 1;
+                }
+                prefix_baseline.push((px, py, rgba));
+            }
+        }
+        assert!(
+            prefix_ink > 200,
+            "expected real rasterized prefix glyphs, got {prefix_ink}"
+        );
+
+        let mut blur_cbs = 0usize;
+        for step in 0..8u32 {
+            blur_cbs += run(
+                1.04 + f64::from(step) * 0.02,
+                2,
+                "/System/Library/postfix/saved",
+            );
+            for &(px, py, expected) in &prefix_baseline {
+                let actual = rig.pixel_rgba(px, py).expect("transition prefix pixel");
+                assert_eq!(
+                    actual, expected,
+                    "step={step}: static prefix pixel ({px},{py}) drifted/blurred during suffix transition: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+        assert!(
+            blur_cbs >= 3,
+            "changed suffix must emit live Metal blur callbacks, got {blur_cbs}"
         );
         let _ = rig.device.poll(wgpu::PollType::Wait {
             submission_index: None,

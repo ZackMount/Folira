@@ -13,5 +13,8 @@ pub use fonts::{
     AlignX, FontMetrics, FontStyle, Measure, Pixels, Rasterized, WrapSpec, font_metrics,
     may_contain_color_emoji, resolve_font_file, resolve_system_font_file,
 };
-pub use layout::{highlight_spans, measure_line, measure_wrap};
+pub use layout::{
+    CharBox, CharLinesSpec, MeasuredLine, highlight_spans, measure_char_lines, measure_line,
+    measure_wrap,
+};
 pub use raster::{rasterize_line, rasterize_wrap};

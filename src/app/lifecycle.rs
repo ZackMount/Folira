@@ -35,6 +35,8 @@ impl App {
             || ui_kit::viewport::is_auxiliary_closing(ctx, "preferences")
             || self.overlays.permission_guide.open
             || ui_kit::viewport::is_auxiliary_closing(ctx, "permission-guide")
+            || self.overlays.denials.open
+            || ui_kit::viewport::is_auxiliary_closing(ctx, "denied-events")
             || self.state.tiles.has_windows()
             || self.lifecycle == Lifecycle::Quitting
             || close_requested
@@ -141,6 +143,7 @@ impl eframe::App for App {
         self.show_overlays(ctx, scan.as_ref());
         self.show_preferences_window(ctx, &table);
         self.show_permission_guide_window(ctx);
+        self.show_denials_window(ctx);
         ui_kit::layers::show_tooltip(ctx);
         ui_kit::layers::tick_blur_idle(ctx);
         self.sync_native(ctx, &before, active, selected, was_recording);

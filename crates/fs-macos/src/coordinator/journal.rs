@@ -2,7 +2,10 @@ use super::{
     GAP, HISTORY, INVALIDATED, IndexCoordinator, Policy, Repair, State, apfs, kind, same_object,
     trash::{path_exists_same_object, trash_entry_live_on_disk},
 };
-use crate::actions::{self, TrashedItem};
+use crate::{
+    actions::{self, TrashedItem},
+    denials::DenialSource,
+};
 use fs_events::{EventKind, RawFsEvent};
 use fs_index::{EntryFlags as F, EntryId, Metadata};
 use std::{
@@ -177,7 +180,7 @@ impl IndexCoordinator {
             let meta = match obs.meta {
                 Ok(m) => m,
                 Err(e) => {
-                    self.issue(obs.target, e);
+                    self.record_issue(obs.target, e, DenialSource::Journal);
                     continue;
                 }
             };

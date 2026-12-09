@@ -78,12 +78,17 @@ impl Rig {
                                 disk,
                                 layout_size,
                                 blocks,
+                                lod: None,
                                 static_mesh: &static_mesh,
                                 color_table: &self.table,
                                 ext_blend: ExtBlend::settled(None),
                                 bounds,
                                 bottom_radius: 0.,
                                 animate,
+                                camera: crate::panels::treemap::viewport::CameraView::identity(
+                                    bounds,
+                                ),
+                                prev_camera: None,
                             },
                         );
                         let (rects, departing) = probe(ui);

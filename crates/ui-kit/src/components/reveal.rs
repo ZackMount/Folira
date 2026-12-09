@@ -1,11 +1,17 @@
+mod diff;
+mod text_diff;
+
 use super::{Rect, ScalarTrack, Ui, Vec2, pos2, vec2};
 use crate::{
     layers::{
-        BlurSpec, blur_cached_shapes, blur_layer_range, pin_shape_textures, resolve_captured_shapes,
+        BlurSpec, blur_cached_shapes, blur_layer_range, blur_shapes, pin_shape_textures,
+        resolve_captured_shapes,
     },
     motion::{DurationPreset, Presence, Spring, fade_blur_radius},
+    text::{TextQuadMeta, begin_text_record},
     tokens::{FOCUS_RING_BLEED, look},
 };
+use diff::{FadePartition, FadeSnapshot, diff_fade_shapes, partition_frame_shapes};
 use egui::{Id, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx};
 use std::sync::Arc;
 
@@ -241,9 +247,29 @@ struct PageSwitchState {
     last_origin: egui::Pos2,
     last_shapes: Arc<[ClippedShape]>,
     last_textures: Arc<[egui::TextureHandle]>,
-    last_switch_time: f64,
     ghost: Option<PageGhost>,
     arrival: Option<(Id, Vec2)>,
+    epoch: u64,
+}
+
+#[derive(Clone)]
+struct FadeArrival {
+    id: Id,
+    travel: Vec2,
+    partition: Option<Arc<FadePartition>>,
+}
+
+#[derive(Clone, Default)]
+struct FadeSwitchState {
+    last_page: Option<u64>,
+    last_origin: egui::Pos2,
+    last_clip: Option<Rect>,
+    last_shapes: Arc<[ClippedShape]>,
+    last_texts: Arc<[TextQuadMeta]>,
+    last_textures: Arc<[egui::TextureHandle]>,
+    last_switch_time: f64,
+    ghost: Option<PageGhost>,
+    arrival: Option<FadeArrival>,
     epoch: u64,
 }
 
@@ -288,12 +314,15 @@ pub fn animated_page_switch<R>(
     stage_rect: Rect,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    animated_switch_keyed(ui, id, page_index as u64, axis, stage_rect, body)
+    if axis == PageAxis::Fade {
+        return animated_content_fade(ui, id, page_index as u64, stage_rect, body);
+    }
+    animated_slide_switch(ui, id, page_index as u64, axis, stage_rect, body)
 }
 
-/// Low-cost state crossfade for empty <-> content, filter switches, and Inspector target changes:
-/// the departing content fades out with optical blur (1 cached GPU pass, coalesced during rapid
-/// key-repeat switches) while arriving content enters sharply with a subtle vertical lift.
+/// Diff-aware state crossfade for empty <-> content, filter switches, and Inspector/Detail changes:
+/// compares departing and arriving shapes by content and position so unchanged labels, icons,
+/// borders, and layout chrome stay razor-sharp while only genuinely changed parts blur-crossfade.
 pub fn animated_content_fade<R>(
     ui: &mut Ui,
     id: Id,
@@ -301,10 +330,216 @@ pub fn animated_content_fade<R>(
     stage_rect: Rect,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    animated_switch_keyed(ui, id, state_key, PageAxis::Fade, stage_rect, body)
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let mut state =
+        ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<FadeSwitchState>(id)));
+    let clip_stage = page_clip_rect(ui.clip_rect(), stage_rect, PageAxis::Fade, true);
+
+    let layer = ui.layer_id();
+    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id.with(("page-body", state_key)))
+            .max_rect(stage_rect)
+            .layout(*ui.layout()),
+    );
+    child.set_clip_rect(clip_stage);
+    let text_guard = begin_text_record();
+    let result = body(&mut child);
+    let curr_texts: Arc<[TextQuadMeta]> = text_guard.finish().into();
+    ui.advance_cursor_after_rect(child.min_rect());
+
+    let (end, raw_captured): (ShapeIdx, Vec<ClippedShape>) = ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        let end = list.next_idx();
+        let captured = list.all_entries().skip(start.0).cloned().collect();
+        (end, captured)
+    });
+    let captured = resolve_captured_shapes(&ctx, raw_captured);
+
+    let frame_ctx = FadeFrame {
+        layer,
+        start,
+        end,
+        origin: stage_rect.min,
+        clip: clip_stage,
+    };
+    if let Some(prev) = state.last_page
+        && prev != state_key
+    {
+        begin_diff_fade(&ctx, id, now, &mut state, &captured, &curr_texts, frame_ctx);
+    }
+    state.last_page = Some(state_key);
+
+    apply_diffed_fade(ui, frame_ctx, &captured, &mut state);
+
+    state.last_origin = stage_rect.min;
+    state.last_clip = Some(clip_stage);
+    state.last_textures = pin_shape_textures(&ctx, &captured);
+    state.last_shapes = captured;
+    state.last_texts = curr_texts;
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    result
 }
 
-fn animated_switch_keyed<R>(
+#[derive(Clone, Copy)]
+struct FadeFrame {
+    layer: egui::LayerId,
+    start: ShapeIdx,
+    end: ShapeIdx,
+    origin: egui::Pos2,
+    clip: Rect,
+}
+
+fn begin_diff_fade(
+    ctx: &egui::Context,
+    id: Id,
+    now: f64,
+    state: &mut FadeSwitchState,
+    captured: &[ClippedShape],
+    curr_texts: &[TextQuadMeta],
+    frame: FadeFrame,
+) {
+    let l = look(ctx);
+    let instant = l.reduce_motion || !l.motion.pages.page_transitions;
+    let rapid_fade = (now - state.last_switch_time) < 0.085;
+    state.last_switch_time = now;
+    if instant || rapid_fade {
+        state.ghost = None;
+        state.arrival = None;
+        return;
+    }
+    let prev_clip = state.last_clip.unwrap_or(frame.clip);
+    let diff = diff_fade_shapes(
+        FadeSnapshot {
+            shapes: &state.last_shapes,
+            texts: &state.last_texts,
+            origin: state.last_origin,
+            clip: prev_clip,
+        },
+        FadeSnapshot {
+            shapes: captured,
+            texts: curr_texts,
+            origin: frame.origin,
+            clip: frame.clip,
+        },
+    );
+    if diff.departing.is_empty() && !diff.has_arriving {
+        state.ghost = None;
+        state.arrival = None;
+        return;
+    }
+    state.epoch += 1;
+    let travel = vec2(0., 7. * l.motion.pages.page_travel);
+    state.ghost = if diff.departing.is_empty() {
+        None
+    } else {
+        let shapes: Arc<[ClippedShape]> = diff.departing.into();
+        let textures = pin_shape_textures(ctx, &shapes);
+        Some(PageGhost {
+            shapes,
+            _textures: textures,
+            origin_min: state.last_origin,
+            id: id.with(("page-ghost", state.epoch)),
+            travel: -travel,
+        })
+    };
+    state.arrival = if diff.has_arriving {
+        let partition = diff
+            .partition
+            .has_static()
+            .then(|| Arc::new(diff.partition));
+        Some(FadeArrival {
+            id: id.with(("page-enter", state.epoch)),
+            travel,
+            partition,
+        })
+    } else {
+        None
+    };
+}
+
+fn replay_crisp_shapes(ui: &Ui, shapes: Vec<ClippedShape>, clip_stage: Rect) {
+    for item in shapes {
+        let clip = item.clip_rect.intersect(clip_stage);
+        if clip.is_positive() {
+            ui.painter().with_clip_rect(clip).add(item.shape);
+        }
+    }
+}
+
+fn apply_diffed_fade(
+    ui: &Ui,
+    frame: FadeFrame,
+    captured: &[ClippedShape],
+    state: &mut FadeSwitchState,
+) {
+    let ctx = ui.ctx();
+    let active_arrival = state.arrival.clone().and_then(|arr| {
+        let sample = Presence::crossfade_enter(ctx, arr.id, DurationPreset::Normal, 1.0);
+        if sample.progress >= 1.0 {
+            state.arrival = None;
+            None
+        } else {
+            Some((
+                arr.travel * sample.slide_y,
+                sample.opacity,
+                sample.blur_radius,
+                arr.partition,
+            ))
+        }
+    });
+
+    if state.ghost.is_none() && active_arrival.is_none() {
+        return;
+    }
+
+    let Some((arrive_offset, arrive_opacity, arrive_blur, partition)) = active_arrival else {
+        // Arrival settled (or only shapes were removed): keep current shapes crisp and replay ghost.
+        if let Some(ghost) = &state.ghost
+            && !replay_page_ghost(ui, frame.origin, frame.clip, ghost)
+        {
+            state.ghost = None;
+        }
+        return;
+    };
+
+    let arrive_spec = BlurSpec::new(frame.clip, arrive_blur, arrive_opacity)
+        .with_transform(TSTransform::from_translation(arrive_offset));
+
+    // Clear raw `body` slots so we can composite in exact z-order:
+    // crisp `static_under` -> departing `ghost` -> fading `arriving` -> crisp `static_over`.
+    ctx.graphics_mut(|g| {
+        let list = g.entry(frame.layer);
+        for i in frame.start.0..frame.end.0 {
+            list.reset_shape(ShapeIdx(i));
+        }
+    });
+
+    if let Some(part_rules) = partition {
+        let part = partition_frame_shapes(captured, frame.origin, frame.clip, &part_rules);
+        replay_crisp_shapes(ui, part.static_under, frame.clip);
+        if let Some(ghost) = &state.ghost
+            && !replay_page_ghost(ui, frame.origin, frame.clip, ghost)
+        {
+            state.ghost = None;
+        }
+        if !part.arriving.is_empty() {
+            blur_shapes(ui, &part.arriving, arrive_spec);
+        }
+        replay_crisp_shapes(ui, part.static_over, frame.clip);
+    } else {
+        if let Some(ghost) = &state.ghost
+            && !replay_page_ghost(ui, frame.origin, frame.clip, ghost)
+        {
+            state.ghost = None;
+        }
+        blur_shapes(ui, captured, arrive_spec);
+    }
+}
+
+fn animated_slide_switch<R>(
     ui: &mut Ui,
     id: Id,
     page_index: u64,
@@ -313,7 +548,6 @@ fn animated_switch_keyed<R>(
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let ctx = ui.ctx().clone();
-    let now = ctx.input(|i| i.time);
     let mut state =
         ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<PageSwitchState>(id)));
     let l = look(&ctx);
@@ -322,9 +556,7 @@ fn animated_switch_keyed<R>(
     if let Some(prev) = state.last_page
         && prev != page_index
     {
-        let rapid_fade = axis == PageAxis::Fade && (now - state.last_switch_time) < 0.085;
-        state.last_switch_time = now;
-        if instant || rapid_fade {
+        if instant {
             state.ghost = None;
             state.arrival = None;
         } else {
@@ -536,6 +768,466 @@ mod tests {
         assert!(
             found,
             "expected focus ring rect {expected_ring:?} in output"
+        );
+    }
+
+    #[test]
+    fn content_fade_blurs_only_changed_shapes_and_keeps_static_shapes_stationary() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let stage = Rect::from_min_size(Pos2::ZERO, vec2(400., 320.));
+        let static_rect = Rect::from_min_size(egui::pos2(20., 20.), vec2(140., 24.));
+        let dynamic_rect = Rect::from_min_size(egui::pos2(20., 80.), vec2(180., 24.));
+        let static_col = egui::Color32::from_rgb(40, 40, 40);
+        let col_a = egui::Color32::from_rgb(30, 120, 240);
+        let col_b = egui::Color32::from_rgb(230, 80, 60);
+
+        let run = |t: f64, state_key: u64, dyn_col: egui::Color32| {
+            ctx.run(
+                RawInput {
+                    time: Some(t),
+                    screen_rect: Some(stage),
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            super::animated_content_fade(
+                                ui,
+                                egui::Id::new("diff-fade-test"),
+                                state_key,
+                                stage,
+                                |ui| {
+                                    ui.painter().rect_filled(static_rect, 2., static_col);
+                                    ui.painter().rect_filled(dynamic_rect, 2., dyn_col);
+                                },
+                            );
+                        });
+                },
+            )
+            .shapes
+        };
+
+        let _ = run(1.0, 1, col_a);
+        // Switch state_key 1 -> 2, sample mid-transition (+60ms).
+        let _ = run(1.02, 2, col_b);
+        let mid = run(1.08, 2, col_b);
+
+        let static_hits: Vec<&egui::epaint::RectShape> = mid
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.rect.width() < 150. && r.rect.height() > 20. => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            static_hits.len(),
+            1,
+            "unchanged static shape must appear exactly once with zero ghost: {static_hits:?}"
+        );
+        assert!(
+            (static_hits[0].rect.min - static_rect.min).length() < 0.01,
+            "unchanged static shape must not translate during transition: {:?}",
+            static_hits[0].rect
+        );
+        assert_eq!(
+            static_hits[0].fill, static_col,
+            "unchanged static shape must keep full opacity"
+        );
+
+        let dyn_hits: Vec<&egui::epaint::RectShape> = mid
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.width() - 180.).abs() < 1.0 && r.rect.height() > 20. =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dyn_hits.len(),
+            2,
+            "changed shape should emit both departing ghost and arriving shape: {dyn_hits:?}"
+        );
+        assert!(
+            dyn_hits[0].rect.min.y < dynamic_rect.min.y,
+            "departing ghost should drift upward: {:?}",
+            dyn_hits[0].rect
+        );
+        assert!(
+            dyn_hits[1].rect.min.y > dynamic_rect.min.y,
+            "arriving shape should lift from below: {:?}",
+            dyn_hits[1].rect
+        );
+    }
+
+    #[test]
+    fn content_fade_skips_animation_entirely_when_visual_output_is_identical() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let stage = Rect::from_min_size(Pos2::ZERO, vec2(400., 320.));
+        let box_rect = Rect::from_min_size(egui::pos2(24., 24.), vec2(120., 32.));
+
+        let run = |t: f64, state_key: u64| {
+            ctx.run(
+                RawInput {
+                    time: Some(t),
+                    screen_rect: Some(stage),
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            super::animated_content_fade(
+                                ui,
+                                egui::Id::new("identical-fade-test"),
+                                state_key,
+                                stage,
+                                |ui| {
+                                    ui.painter().rect_filled(
+                                        box_rect,
+                                        4.,
+                                        egui::Color32::from_rgb(80, 140, 220),
+                                    );
+                                },
+                            );
+                        });
+                },
+            )
+        };
+
+        let s1 = run(1.0, 1);
+        let s2 = run(1.2, 2);
+        assert_eq!(
+            s2.shapes.len(),
+            s1.shapes.len(),
+            "identical shapes across state keys must not emit ghost copies"
+        );
+        assert!(
+            s2.viewport_output
+                .values()
+                .all(|v| v.repaint_delay.as_secs_f32() > 0.5),
+            "identical shapes must not trigger fade repaint loop"
+        );
+    }
+
+    #[test]
+    fn content_fade_preserves_z_order_for_static_shape_over_changing_background() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let stage = Rect::from_min_size(Pos2::ZERO, vec2(400., 320.));
+        let bg_rect = Rect::from_min_size(egui::pos2(20., 20.), vec2(120., 36.));
+        let fg_rect = Rect::from_min_size(egui::pos2(36., 28.), vec2(40., 20.));
+        let fg_col = egui::Color32::WHITE;
+
+        let run = |t: f64, state_key: u64, bg_col: egui::Color32| {
+            ctx.run(
+                RawInput {
+                    time: Some(t),
+                    screen_rect: Some(stage),
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            super::animated_content_fade(
+                                ui,
+                                egui::Id::new("z-order-fade-test"),
+                                state_key,
+                                stage,
+                                |ui| {
+                                    ui.painter().rect_filled(bg_rect, 4., bg_col);
+                                    ui.painter().rect_filled(fg_rect, 2., fg_col);
+                                },
+                            );
+                        });
+                },
+            )
+            .shapes
+        };
+
+        let _ = run(1.0, 1, egui::Color32::from_rgb(200, 60, 60));
+        let _ = run(1.02, 2, egui::Color32::from_rgb(60, 180, 90));
+        let mid = run(1.08, 2, egui::Color32::from_rgb(60, 180, 90));
+
+        let fg_indices: Vec<usize> = mid
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cs)| match &cs.shape {
+                egui::Shape::Rect(r) if r.fill == fg_col && (r.rect.width() - 40.).abs() < 0.5 => {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        let bg_max_idx = mid
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cs)| match &cs.shape {
+                egui::Shape::Rect(r) if (r.rect.width() - 120.).abs() < 0.5 => Some(i),
+                _ => None,
+            })
+            .max()
+            .expect("changing background rects");
+        assert_eq!(fg_indices.len(), 1, "static foreground must stay unblurred");
+        assert!(
+            fg_indices[0] > bg_max_idx,
+            "static foreground ({}) must paint above changing background ({bg_max_idx})",
+            fg_indices[0]
+        );
+    }
+
+    fn mesh_bounds(m: &egui::epaint::Mesh) -> (Rect, u8) {
+        let mut r = Rect::NOTHING;
+        for v in &m.vertices {
+            r.extend_with(v.pos);
+        }
+        (r, m.vertices[0].color.a())
+    }
+
+    fn run_fade_text(
+        ctx: &egui::Context,
+        salt: &str,
+        t: f64,
+        state_key: u64,
+        wrapped: bool,
+        rect: Rect,
+        label: &str,
+    ) -> Vec<(Rect, u8)> {
+        let stage = Rect::from_min_size(Pos2::ZERO, vec2(480., 320.));
+        ctx.run(
+            RawInput {
+                time: Some(t),
+                screen_rect: Some(stage),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        super::animated_content_fade(
+                            ui,
+                            egui::Id::new(salt),
+                            state_key,
+                            stage,
+                            |ui| {
+                                if wrapped {
+                                    crate::text::paint_wrapped(
+                                        ui.painter(),
+                                        rect,
+                                        egui::Align::Min,
+                                        label,
+                                        crate::tokens::TextRole::Mono,
+                                        false,
+                                        egui::Color32::from_rgb(30, 30, 30),
+                                    );
+                                } else {
+                                    crate::text::paint_line(
+                                        ui.painter(),
+                                        rect,
+                                        egui::Align::Min,
+                                        label,
+                                        crate::tokens::TextRole::Mono,
+                                        false,
+                                        egui::Color32::from_rgb(30, 30, 30),
+                                    );
+                                }
+                            },
+                        );
+                    });
+            },
+        )
+        .shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::Shape::Mesh(m) => Some(mesh_bounds(m)),
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn content_fade_diffs_single_line_text_by_character() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let rect = Rect::from_min_size(egui::pos2(20., 24.), vec2(440., 22.));
+
+        // 1. Prefix match: `/System/Library/postfix/trace` -> `/System/Library/postfix/saved`.
+        let base = run_fade_text(
+            &ctx,
+            "char-prefix",
+            1.0,
+            1,
+            false,
+            rect,
+            "/System/Library/postfix/trace",
+        )[0]
+        .0;
+        let _ = run_fade_text(
+            &ctx,
+            "char-prefix",
+            1.02,
+            2,
+            false,
+            rect,
+            "/System/Library/postfix/saved",
+        );
+        let meshes = run_fade_text(
+            &ctx,
+            "char-prefix",
+            1.08,
+            2,
+            false,
+            rect,
+            "/System/Library/postfix/saved",
+        );
+        assert_eq!(
+            meshes.len(),
+            3,
+            "expected static + departing + arriving slices: {meshes:?}"
+        );
+        let stat: Vec<_> = meshes
+            .iter()
+            .filter(|(r, a)| *a == 255 && (r.min.y - base.min.y).abs() < 0.05)
+            .collect();
+        let dep: Vec<_> = meshes
+            .iter()
+            .filter(|(r, _)| r.min.y < base.min.y - 0.1)
+            .collect();
+        let arr: Vec<_> = meshes
+            .iter()
+            .filter(|(r, _)| r.min.y > base.min.y + 0.1)
+            .collect();
+        assert_eq!(
+            (stat.len(), dep.len(), arr.len()),
+            (1, 1, 1),
+            "slices={meshes:?}"
+        );
+        assert!(
+            stat[0].0.width() > base.width() * 0.7,
+            "prefix={:?} base={base:?}",
+            stat[0].0
+        );
+        assert!(
+            dep[0].0.left() >= stat[0].0.right() - 0.5
+                && arr[0].0.left() >= stat[0].0.right() - 0.5
+        );
+
+        // Unrelated strings sharing only a space must NOT split on whitespace.
+        let _ = run_fade_text(&ctx, "char-unrel", 3.0, 1, false, rect, "alpha beta");
+        let _ = run_fade_text(&ctx, "char-unrel", 3.02, 2, false, rect, "zzzzz yyyy");
+        let unrel = run_fade_text(&ctx, "char-unrel", 3.08, 2, false, rect, "zzzzz yyyy");
+        assert_eq!(unrel.len(), 2, "whole-quad crossfade expected: {unrel:?}");
+        assert!(
+            unrel.iter().all(|(_, a)| *a < 255),
+            "no static slice expected: {unrel:?}"
+        );
+    }
+
+    #[test]
+    fn content_fade_diffs_middle_digits_by_character() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let rect = Rect::from_min_size(egui::pos2(20., 24.), vec2(440., 22.));
+
+        let mid_base = run_fade_text(
+            &ctx,
+            "char-mid",
+            2.0,
+            1,
+            false,
+            rect,
+            "uid 501 · 0755 · 17:34",
+        )[0]
+        .0;
+        let _ = run_fade_text(
+            &ctx,
+            "char-mid",
+            2.02,
+            2,
+            false,
+            rect,
+            "uid 501 · 0700 · 17:34",
+        );
+        let mid_meshes = run_fade_text(
+            &ctx,
+            "char-mid",
+            2.08,
+            2,
+            false,
+            rect,
+            "uid 501 · 0700 · 17:34",
+        );
+        let mid_stat = mid_meshes
+            .iter()
+            .filter(|(r, a)| *a == 255 && (r.min.y - mid_base.min.y).abs() < 0.05)
+            .count();
+        let mid_mov: Vec<_> = mid_meshes
+            .iter()
+            .filter(|(r, _)| (r.min.y - mid_base.min.y).abs() > 0.1)
+            .collect();
+        assert_eq!((mid_stat, mid_mov.len()), (2, 2), "mid={mid_meshes:?}");
+        assert!(
+            mid_mov[0].0.width() < mid_base.width() * 0.25,
+            "narrow diff={:?}",
+            mid_mov[0].0
+        );
+    }
+
+    #[test]
+    fn content_fade_diffs_wrapped_multiline_text_by_character() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let rect = Rect::from_min_size(egui::pos2(20., 40.), vec2(220., 80.));
+
+        let base = run_fade_text(
+            &ctx,
+            "char-wrap",
+            4.0,
+            1,
+            true,
+            rect,
+            "/System/Library/Templates/Data\n/var/spool/postfix/trace",
+        )[0]
+        .0;
+        let _ = run_fade_text(
+            &ctx,
+            "char-wrap",
+            4.02,
+            2,
+            true,
+            rect,
+            "/System/Library/Templates/Data\n/var/spool/postfix/saved",
+        );
+        let meshes = run_fade_text(
+            &ctx,
+            "char-wrap",
+            4.08,
+            2,
+            true,
+            rect,
+            "/System/Library/Templates/Data\n/var/spool/postfix/saved",
+        );
+        let stat: Vec<_> = meshes.iter().filter(|(_, a)| *a == 255).collect();
+        let mov: Vec<_> = meshes.iter().filter(|(_, a)| *a < 255).collect();
+        // Line 0 soft-wraps onto 2 lines + line 2's static prefix -> 3 static slices;
+        // only line 2's changed suffix ("trace" -> "saved") departs and arrives (2 moving slices).
+        assert_eq!((stat.len(), mov.len()), (3, 2), "wrap slices={meshes:?}");
+        assert!(
+            mov.iter()
+                .all(|(r, _)| r.min.y > base.top() + 20.0 && r.width() < 55.0),
+            "animated slices must cover only the bottom-line suffix: {meshes:?}"
         );
     }
 }

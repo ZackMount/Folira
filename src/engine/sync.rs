@@ -103,12 +103,15 @@ impl Worker {
         let before_trash = c.index.trash_epoch();
         let state = c.state;
         let errors = c.local_errors;
+        let denied_before = c.denied_events;
         let previous_totals =
             (self.panels & 4 != 0).then(|| c.index.totals(fs_index::EntryId::ROOT));
         let result = edit(c);
         delta.mark(
             Delta::VOLUMES,
-            previous_totals.is_some_and(|before| before != c.index.totals(fs_index::EntryId::ROOT)),
+            c.denied_events != denied_before
+                || previous_totals
+                    .is_some_and(|before| before != c.index.totals(fs_index::EntryId::ROOT)),
         );
         let columns = c.index.changes();
         let edits = c.index.edits() - before_edits;

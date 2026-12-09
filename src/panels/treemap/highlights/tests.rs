@@ -94,10 +94,12 @@ fn run_highlights_frame(
                     let tracked = track_treemap_hover(ui, bounds, hl, animate);
                     let single = (model.selected.len() <= 1).then_some(hl.selected).flatten();
                     let samples = step_single_selection(ui, bounds, single, animate);
-                    paint_treemap_selection_washes(ui, index, blocks, bounds, 0., model, &samples);
-                    paint_treemap_hover_wash(ui, bounds, 0., tracked);
+                    let cam = crate::panels::treemap::viewport::CameraView::identity(bounds);
+                    paint_treemap_selection_washes(ui, blocks, cam, 0., model, &samples);
+                    paint_treemap_hover_wash(ui, cam, 0., tracked);
                     let chrome = CanvasChrome {
                         bounds,
+                        camera: cam,
                         bottom_radius: 0.,
                         panel_focused: true,
                         animate,
@@ -240,14 +242,16 @@ fn in_place_trash_updates_merged_red_contour_without_changing_layout_or_revision
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
+                        let cam = crate::panels::treemap::viewport::CameraView::identity(bounds);
                         let chrome = CanvasChrome {
                             bounds,
+                            camera: cam,
                             bottom_radius: 0.,
                             panel_focused: true,
                             animate: true,
                         };
                         alpha_out = trash_overlay_alpha(ui, index, &blocks, chrome, true);
-                        paint_treemap_trash_washes(ui, index, &blocks, bounds, 0., alpha_out);
+                        paint_treemap_trash_washes(ui, index, &blocks, cam, 0., alpha_out);
                         paint_treemap_trash_contours(ui, index, &blocks, chrome, alpha_out);
                         let cache = trash_overlay_cached(ui, &blocks, index, bounds, 0.);
                         contour_count = cache.contours.len();

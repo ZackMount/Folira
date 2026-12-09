@@ -124,6 +124,13 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    MapZoomIn,
+    MapZoomOut,
+    MapZoomReset,
+    MapPanUp,
+    MapPanDown,
+    MapPanLeft,
+    MapPanRight,
     OpenItem,
     Reveal,
     CopyFiles,
@@ -192,10 +199,24 @@ impl Command {
                 | Self::NextTab
         )
     }
+    pub fn is_map_camera(self) -> bool {
+        matches!(
+            self,
+            Self::MapZoomIn
+                | Self::MapZoomOut
+                | Self::MapZoomReset
+                | Self::MapPanUp
+                | Self::MapPanDown
+                | Self::MapPanLeft
+                | Self::MapPanRight
+        )
+    }
     /// Commands dispatched directly by the context-aware keyboard navigator rather than the
     /// generic fallback pass in [`pressed`].
     pub fn handled_by_navigation(self) -> bool {
-        self.is_pane_nav() || matches!(self, Self::JumpTop | Self::JumpBottom | Self::ExpandSubtree)
+        self.is_pane_nav()
+            || self.is_map_camera()
+            || matches!(self, Self::JumpTop | Self::JumpBottom | Self::ExpandSubtree)
     }
     /// Commands whose shortcuts overlap standard macOS text-editing keys (`⌘A`, `⌘C`, `⌘↑`,
     /// `Enter`, `Space`, `⌘⌫`, `⌥Arrows`) and therefore yield whenever a text field has focus
@@ -203,6 +224,7 @@ impl Command {
     pub fn yields_to_text_input(self) -> bool {
         self.file()
             || self.is_pane_nav()
+            || self.is_map_camera()
             || matches!(
                 self,
                 Self::SelectAll
@@ -215,6 +237,7 @@ impl Command {
     /// Whether this command may be bound to a bare key (or Shift+key without Cmd/Opt/Ctrl).
     pub fn allows_bare_key(self) -> bool {
         self.file()
+            || self.is_map_camera()
             || matches!(
                 self,
                 Self::DiskUp
@@ -227,6 +250,11 @@ impl Command {
     /// Whether two commands can fire in overlapping UI contexts and therefore cannot share a binding.
     pub fn conflicts_with(self, other: Self) -> bool {
         if self == other {
+            return false;
+        }
+        if (self.is_map_camera() && other == Self::ExpandSubtree)
+            || (other.is_map_camera() && self == Self::ExpandSubtree)
+        {
             return false;
         }
         !matches!(
@@ -264,6 +292,13 @@ impl Command {
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::ZoomReset => "zoom_reset",
+            Self::MapZoomIn => "map_zoom_in",
+            Self::MapZoomOut => "map_zoom_out",
+            Self::MapZoomReset => "map_zoom_reset",
+            Self::MapPanUp => "map_pan_up",
+            Self::MapPanDown => "map_pan_down",
+            Self::MapPanLeft => "map_pan_left",
+            Self::MapPanRight => "map_pan_right",
             Self::OpenItem => "open_item",
             Self::Reveal => "reveal",
             Self::QuickLook => "quick_look",
@@ -320,6 +355,7 @@ impl Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Navigation,
+    Map,
     Monitor,
     App,
     File,
@@ -336,9 +372,10 @@ impl Group {
         Self::Panels,
         Self::Window,
     ];
-    pub const SHORTCUT_GROUPS: [Self; 7] = [
+    pub const SHORTCUT_GROUPS: [Self; 8] = [
         Self::View,
         Self::Navigation,
+        Self::Map,
         Self::File,
         Self::Window,
         Self::Monitor,
@@ -348,6 +385,7 @@ impl Group {
     pub fn title(self, s: &Strings) -> &'static str {
         match self {
             Self::Navigation => s.nav_group,
+            Self::Map => s.map,
             Self::Monitor => s.events,
             Self::App => crate::NAME,
             Self::File => s.files,

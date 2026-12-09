@@ -329,6 +329,31 @@ impl Binding {
             && m.shift == (self.mods & MOD_SHIFT != 0)
     }
 
+    /// Returns `true` while this binding is actively held (or pressed this frame), consuming any
+    /// matching key press/repeat event so continuous hold-to-pan bindings work cleanly.
+    pub fn is_held_and_consume(self, input: &mut egui::InputState) -> bool {
+        let mut pressed = false;
+        input.events.retain(|ev| {
+            if let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } = ev
+                && self.matches(*key, *modifiers)
+            {
+                pressed = true;
+                return false;
+            }
+            true
+        });
+        let mods_match = input.modifiers.command == (self.mods & MOD_CMD != 0)
+            && input.modifiers.ctrl == (self.mods & MOD_CTRL != 0)
+            && input.modifiers.alt == (self.mods & MOD_ALT != 0)
+            && input.modifiers.shift == (self.mods & MOD_SHIFT != 0);
+        pressed || (mods_match && input.key_down(self.key))
+    }
+
     pub fn matches_with_extra_shift(self, key: egui::Key, m: egui::Modifiers) -> Option<bool> {
         if key != self.key
             || m.command != (self.mods & MOD_CMD != 0)

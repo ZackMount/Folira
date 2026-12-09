@@ -157,7 +157,7 @@ fn file_view_panels_window_and_monitor_commands_all_have_default_shortcuts() {
     for spec in &specs {
         if matches!(
             spec.group,
-            Group::File | Group::View | Group::Panels | Group::Window | Group::Monitor
+            Group::File | Group::View | Group::Map | Group::Panels | Group::Window | Group::Monitor
         ) {
             assert!(
                 spec.binding.is_some(),
@@ -231,4 +231,30 @@ fn clipboard_events_dispatch_file_commands_only_outside_text_inputs() {
             "{cmd:?} must stay display-only in NSMenu"
         );
     }
+}
+
+#[test]
+fn map_camera_shortcuts_are_customizable_and_isolated_from_tree_expand() {
+    let mut overrides = ShortcutMap::new();
+    let pan_w = Binding::from_event(egui::Key::W, egui::Modifiers::NONE).expect("W");
+    overrides.insert(Command::MapPanUp.shortcut_id().expect("id"), Some(pan_w));
+    let specs = table(Locale::EN, &defaults(), &overrides, false);
+    let map_specs: Vec<_> = specs.iter().filter(|s| s.group == Group::Map).collect();
+    assert_eq!(map_specs.len(), 7);
+    assert!(
+        !Command::MapPanRight.conflicts_with(Command::ExpandSubtree),
+        "Panel::Map pan right must not conflict with Panel::Tree expand subtree"
+    );
+    assert!(
+        Command::MapZoomIn.conflicts_with(Command::MapZoomOut),
+        "Map camera shortcuts must still conflict with one another"
+    );
+    let pan_up = specs
+        .iter()
+        .find(|s| s.command == Command::MapPanUp)
+        .expect("map_pan_up");
+    assert_eq!(pan_up.binding, Some(pan_w));
+    assert!(pan_up.customized());
+    assert!(Command::MapPanUp.allows_bare_key());
+    assert!(Command::MapPanUp.handled_by_navigation());
 }

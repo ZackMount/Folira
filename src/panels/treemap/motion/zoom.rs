@@ -51,6 +51,19 @@ impl View {
     pub(super) fn map(self, r: Rect) -> Rect {
         self.camera.map(r)
     }
+
+    pub(super) fn from_camera(cam: crate::panels::treemap::viewport::CameraView) -> Option<Self> {
+        if cam.is_identity() {
+            return None;
+        }
+        let s = cam.bounds.size();
+        let local = Rect::from_min_size(egui::Pos2::ZERO, s);
+        let view_window = Rect::from_center_size(
+            pos2(cam.center.x * s.x, cam.center.y * s.y),
+            s / cam.zoom.max(0.5),
+        );
+        Camera::new(view_window, local).map(|camera| Self { camera })
+    }
 }
 
 /// Clamp a tiny anchor to at least `1 / MAX_ZOOM` of `local`, centred on `anchor` and kept

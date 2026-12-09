@@ -398,7 +398,8 @@ fn paint_tooltip_card_rows(
     let left_w = if max_left + gap + max_right <= inner_w {
         max_left + gap
     } else {
-        (max_left + gap).clamp(64., (inner_w - 64.).max(64.))
+        let reserve_right = max_right.clamp(64., (inner_w * 0.45).max(64.));
+        (inner_w - reserve_right).max(64.)
     };
     let row_h = card_row_height(ctx);
     for (label, value) in rows {

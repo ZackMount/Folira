@@ -1,4 +1,4 @@
-use super::{Id, Index, Metric, Ordering, hit, layout};
+use super::{Id, Index, Metric, Ordering, Rect64, hit, layout, refine_for_viewport};
 use crate::disk::{Object, Projection, Request};
 use egui::{Pos2, Rect, vec2};
 use fs_index::{EntryFlags as F, Metadata, Volume, VolumeId};
@@ -366,4 +366,109 @@ fn extreme_size_ratio_keeps_tiny_files_and_aggregates_visible_and_clickable() {
         "aggregate tail must be visibly clickable, got {:?}",
         agg.rect.size()
     );
+}
+
+#[test]
+fn zoomed_lod_expands_unexpanded_dirs_and_aggregate_tails_in_place() {
+    let mut v = index();
+    let mut next_ino = 10_u64;
+    let giant = v
+        .insert(Id::ROOT, b"giant.iso", meta(1, 20_000_000_000))
+        .unwrap();
+    let dir_m = Metadata {
+        inode: 2,
+        flags: F::IS_DIR,
+        ..Metadata::default()
+    };
+    let small_dir = v.insert(Id::ROOT, b"nested", dir_m).unwrap();
+    let mut nested_files = Vec::new();
+    let mut tail_files = Vec::new();
+    for i in 0..300_u64 {
+        next_ino += 1;
+        nested_files.push(
+            v.insert(
+                small_dir,
+                format!("chunk_{i:03}.bin").as_bytes(),
+                meta(next_ino, 200_000),
+            )
+            .unwrap(),
+        );
+    }
+    for i in 0..200_u64 {
+        next_ino += 1;
+        tail_files.push(
+            v.insert(
+                Id::ROOT,
+                format!("tail_{i:03}.log").as_bytes(),
+                meta(next_ino, 150_000),
+            )
+            .unwrap(),
+        );
+    }
+
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.));
+    let mut order = Ordering::default();
+    let base = layout(&v, Id::ROOT, Metric::Allocated, rect, &mut order);
+    let giant_base = base
+        .iter()
+        .find(|b| b.id == giant && !b.aggregate)
+        .expect("giant block")
+        .rect;
+    let small_dir_block = base
+        .iter()
+        .find(|b| b.id == small_dir && !b.aggregate)
+        .copied()
+        .expect("small_dir visible at 1x");
+    let agg_block = base
+        .iter()
+        .find(|b| b.aggregate)
+        .copied()
+        .expect("root aggregate tail visible at 1x");
+    assert!(
+        !small_dir_block.expanded,
+        "nested dir must start unexpanded at 1x"
+    );
+
+    let refined = refine_for_viewport(
+        &v,
+        &base,
+        Metric::Allocated,
+        Rect64::from_rect(rect),
+        64.0,
+        &mut order,
+    );
+    let giant_after = refined
+        .iter()
+        .find(|lb| lb.block.id == giant && !lb.block.aggregate)
+        .expect("giant block preserved")
+        .block
+        .rect;
+    assert_eq!(giant_base, giant_after, "LOD must never shift siblings");
+    assert!(
+        refined.len() > base.len(),
+        "zooming 64x must add LOD blocks"
+    );
+
+    for (parent, targets, label) in [
+        (small_dir_block, &nested_files, "unexpanded directory"),
+        (agg_block, &tail_files, "aggregate tail"),
+    ] {
+        let revealed: Vec<_> = refined
+            .iter()
+            .filter(|lb| targets.contains(&lb.block.id))
+            .collect();
+        assert!(!revealed.is_empty(), "{label} must unfold when zoomed");
+        for child in revealed {
+            assert!(
+                child.lod_group.is_some(),
+                "{label} child must carry a stable LOD animation group"
+            );
+            assert!(
+                parent.rect.expand(1e-3).contains_rect(child.block.rect),
+                "{label} child {:?} escaped parent {:?}",
+                child.block.rect,
+                parent.rect
+            );
+        }
+    }
 }

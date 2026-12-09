@@ -45,6 +45,18 @@ impl Loaded {
         let indexed = crate::browser::path(self.index(), id);
         self.coordinator.resolve_restore_target(&indexed)
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn for_test(coordinator: IndexCoordinator, cache: PathBuf) -> Self {
+        Self {
+            cold: false,
+            coordinator,
+            cache,
+            device: 1,
+            data_device: 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

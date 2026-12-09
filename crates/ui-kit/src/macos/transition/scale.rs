@@ -183,20 +183,6 @@ pub(super) fn start_scale_in(window: &NSWindow, t: WindowTransition, reversing: 
     }
 }
 
-pub(super) fn start_scale_out(window: &NSWindow, t: WindowTransition) {
-    if (1.0 - t.scale_from).abs() > 0.001
-        && let Some(layer) = root_frame_layer(window)
-    {
-        // SAFETY: `layer` is live on the main thread; holding forwards prevents a 1-frame snap
-        // back to 100% right before `orderOut`.
-        unsafe {
-            let from = live_sublayer_transform(layer);
-            let to = layer_centered_scale(layer, f64::from(t.scale_from));
-            add_scale_animation(layer, from, to, t, true);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::CATransform3D;

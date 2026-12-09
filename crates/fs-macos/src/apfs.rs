@@ -34,7 +34,7 @@ pub(crate) struct Policy {
 
 /// Returns `true` for per-user macOS 14+ App Data / TCC-protected `~/Library/...` subtrees
 /// whose traversal without Full Disk Access triggers repeated "data access blocked" alerts.
-fn is_tcc_app_data_path(p: &Path) -> bool {
+pub(crate) fn is_tcc_app_data_path(p: &Path) -> bool {
     use std::path::Component;
     let mut comps = p.components();
     if comps.next() != Some(Component::RootDir) {
@@ -245,6 +245,9 @@ impl Policy {
     }
     pub fn is_boot(&self) -> bool {
         self.root
+    }
+    pub fn full_disk_access(&self) -> bool {
+        self.full_disk_access
     }
     pub fn firmlinks(&self) -> impl Iterator<Item = &Path> {
         self.aliases.iter().map(|(_, alias)| alias.as_path())
