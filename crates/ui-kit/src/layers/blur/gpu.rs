@@ -274,10 +274,11 @@ impl BlurFadeGpu {
             (full_ppp, full_w, full_h)
         };
 
+        let b = (&self.texture_bgl, &self.linear_sampler);
         ensure_target(
             &mut self.src_target,
             device,
-            (&self.texture_bgl, &self.linear_sampler),
+            b,
             (roi_w, roi_h),
             "folira-blur-src",
         );
@@ -348,6 +349,9 @@ impl BlurFadeGpu {
             Vec::with_capacity(job.meshes.len());
         let roi_origin = job.roi_pt.min;
         let roi_size_pt = [job.roi_pt.width().max(1e-4), job.roi_pt.height().max(1e-4)];
+        if self.tex_cache.len() > 32 {
+            self.tex_cache.retain(|id, _| job.textures.contains_key(id));
+        }
 
         for item in job.meshes {
             let Some(bound) = job.textures.get(&item.mesh.texture_id) else {
@@ -469,23 +473,10 @@ impl BlurFadeGpu {
         sigma_full: f32,
     ) -> Option<(usize, u32, u32, u32, u32)> {
         let (hw, hh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
-        let bind = (&self.texture_bgl, &self.linear_sampler);
-        ensure_target(
-            &mut self.half_a,
-            device,
-            bind,
-            (hw, hh),
-            "folira-blur-half-a",
-        );
-        ensure_target(
-            &mut self.half_b,
-            device,
-            bind,
-            (hw, hh),
-            "folira-blur-half-b",
-        );
-        let (page_idx, slot_x, slot_y, must_clear) =
-            self.atlas.alloc(device, bind.0, bind.1, hw, hh)?;
+        let b = (&self.texture_bgl, &self.linear_sampler);
+        ensure_target(&mut self.half_a, device, b, (hw, hh), "folira-blur-half-a");
+        ensure_target(&mut self.half_b, device, b, (hw, hh), "folira-blur-half-b");
+        let (page_idx, slot_x, slot_y, must_clear) = self.atlas.alloc(device, b.0, b.1, hw, hh)?;
         let (src, half_a, half_b, atlas) = (
             self.src_target.as_ref()?,
             self.half_a.as_ref()?,
@@ -532,30 +523,23 @@ impl BlurFadeGpu {
     ) -> Option<(usize, u32, u32, u32, u32)> {
         let (hw, hh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
         let (qw, qh) = (hw.div_ceil(2).max(1), hh.div_ceil(2).max(1));
-        let bind = (&self.texture_bgl, &self.linear_sampler);
-        ensure_target(
-            &mut self.half_a,
-            device,
-            bind,
-            (hw, hh),
-            "folira-blur-half-a",
-        );
+        let b = (&self.texture_bgl, &self.linear_sampler);
+        ensure_target(&mut self.half_a, device, b, (hw, hh), "folira-blur-half-a");
         ensure_target(
             &mut self.quarter_a,
             device,
-            bind,
+            b,
             (qw, qh),
             "folira-blur-quarter-a",
         );
         ensure_target(
             &mut self.quarter_b,
             device,
-            bind,
+            b,
             (qw, qh),
             "folira-blur-quarter-b",
         );
-        let (page_idx, slot_x, slot_y, must_clear) =
-            self.atlas.alloc(device, bind.0, bind.1, qw, qh)?;
+        let (page_idx, slot_x, slot_y, must_clear) = self.atlas.alloc(device, b.0, b.1, qw, qh)?;
         let (src, half_a, quarter_a, quarter_b, atlas) = (
             self.src_target.as_ref()?,
             self.half_a.as_ref()?,

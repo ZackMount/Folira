@@ -148,3 +148,45 @@ pub(super) fn pack_composite_uniforms(
     push_u32(&mut out, 44, u32::from(is_srgb));
     out
 }
+
+fn collect_managed_textures(shape: &egui::Shape, out: &mut Vec<egui::TextureId>) {
+    if let egui::Shape::Vec(children) = shape {
+        for child in children {
+            collect_managed_textures(child, out);
+        }
+        return;
+    }
+    let tex_id = shape.texture_id();
+    if matches!(tex_id, egui::TextureId::Managed(id) if id != 0) && !out.contains(&tex_id) {
+        out.push(tex_id);
+    }
+}
+
+/// Retain [`egui::TextureHandle`]s for every live managed GPU texture referenced by `shapes`
+/// (CoreText glyph atlases, native file/app icons, SF Symbols, brand artwork) so frozen ghost
+/// snapshots and retained panels can never outlive their backing GPU textures.
+#[must_use]
+pub(crate) fn pin_shape_textures(
+    ctx: &egui::Context,
+    shapes: &[egui::epaint::ClippedShape],
+) -> std::sync::Arc<[egui::TextureHandle]> {
+    let mut used = Vec::new();
+    for item in shapes {
+        collect_managed_textures(&item.shape, &mut used);
+    }
+    if used.is_empty() {
+        return std::sync::Arc::from([]);
+    }
+    let tex_mngr = ctx.tex_manager();
+    let mut kept = Vec::with_capacity(used.len());
+    {
+        let mut mgr = tex_mngr.write();
+        for tex_id in used {
+            if mgr.meta(tex_id).is_some() {
+                mgr.retain(tex_id);
+                kept.push(egui::TextureHandle::new(tex_mngr.clone(), tex_id));
+            }
+        }
+    }
+    kept.into()
+}

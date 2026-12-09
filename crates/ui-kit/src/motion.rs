@@ -108,12 +108,30 @@ pub fn fade_blur_radius(l: Look, opacity: f32) -> f32 {
     if radius < 0.15 { 0. } else { radius.min(32.) }
 }
 
-/// Pure-math timing & scale descriptor consumed by native macOS GPU-composited window transitions.
+/// Pure-math timing & scale descriptor consumed by native macOS window transitions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WindowTransition {
     pub duration_secs: f64,
     pub scale_from: f32,
     pub bezier: [f32; 4],
+    easing: Easing,
+}
+
+impl WindowTransition {
+    /// Evaluate eased scalar opacity from `from` to `to` at `elapsed_secs` along this transition's
+    /// curve. Returns `(value, done)` and guarantees exact landing on `to` once finished.
+    #[must_use]
+    pub(crate) fn sample_alpha(self, from: f64, to: f64, elapsed_secs: f64) -> (f64, bool) {
+        if !elapsed_secs.is_finite()
+            || self.duration_secs <= 0.0
+            || elapsed_secs >= self.duration_secs
+        {
+            return (to, true);
+        }
+        let raw = (elapsed_secs.max(0.0) / self.duration_secs).clamp(0.0, 1.0);
+        let eased = f64::from(self.easing.at(raw as f32));
+        (from + (to - from) * eased, false)
+    }
 }
 
 #[must_use]
@@ -130,7 +148,7 @@ pub(crate) fn window_transition(l: Look, opening: bool) -> Option<WindowTransiti
     if duration_secs <= 0.001 {
         return None;
     }
-    let curve = if opening {
+    let easing = if opening {
         Easing::EaseOutQuint
     } else {
         Easing::EaseInCubic
@@ -141,7 +159,8 @@ pub(crate) fn window_transition(l: Look, opening: bool) -> Option<WindowTransiti
             *crate::tokens::ENTER_SCALE.start(),
             *crate::tokens::ENTER_SCALE.end(),
         ),
-        bezier: curve.control_points(),
+        bezier: easing.control_points(),
+        easing,
     })
 }
 

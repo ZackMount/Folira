@@ -520,8 +520,8 @@ fn fast_repeat_scroll_locks_viewport_to_selection_row() {
     let glide_id = ui_kit::components::list_selection_glide_id(list_id);
     let row_h = 28.0_f32;
     let viewport = 280.0_f32;
-    let max_scroll = 500.0 * row_h - viewport;
-    let mut offset = 0.0_f32;
+    let max_scroll = 500.0 * f64::from(row_h) - f64::from(viewport);
+    let mut offset = 0.0_f64;
     let mut row = 8_usize;
     let mut saw_smooth_glide = false;
 
@@ -564,16 +564,17 @@ fn fast_repeat_scroll_locks_viewport_to_selection_row() {
                     row as f64 * f64::from(row_h),
                     max_jump,
                 );
-                let sel_y = frame.y as f32;
-                let target_y = row as f32 * row_h;
+                let sel_y = frame.y;
+                let target_y = row as f64 * f64::from(row_h);
                 if step >= 2 && (target_y - sel_y).abs() > 1.0 {
                     saw_smooth_glide = true;
                 }
                 assert!(
-                    sel_y >= offset - 0.5 && sel_y + row_h <= offset + viewport + 0.5,
+                    sel_y >= offset - 0.5
+                        && sel_y + f64::from(row_h) <= offset + f64::from(viewport) + 0.5,
                     "step {step}: gliding selection [{sel_y}..{}] drifted outside viewport [{offset}..{}]",
-                    sel_y + row_h,
-                    offset + viewport
+                    sel_y + f64::from(row_h),
+                    offset + f64::from(viewport)
                 );
             },
         );

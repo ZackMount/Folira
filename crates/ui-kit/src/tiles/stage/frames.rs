@@ -248,7 +248,7 @@ impl Frames {
             });
         }
         if let Some(shapes) = shapes {
-            let textures = crate::text::snapshot_textures(&ctx, &shapes);
+            let textures = crate::layers::pin_shape_textures(&ctx, &shapes);
             self.pictures.push(Picture {
                 tile,
                 rect,

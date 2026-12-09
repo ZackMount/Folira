@@ -356,22 +356,6 @@ fn pack_atlas_pixels(
     (pixels, color_bitmap)
 }
 
-fn collect_mesh_textures(shape: &egui::Shape, out: &mut Vec<egui::TextureId>) {
-    match shape {
-        egui::Shape::Mesh(mesh) => {
-            if mesh.texture_id != egui::TextureId::default() && !out.contains(&mesh.texture_id) {
-                out.push(mesh.texture_id);
-            }
-        }
-        egui::Shape::Vec(children) => {
-            for child in children {
-                collect_mesh_textures(child, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Retain separate per-DPI atlases (up to `MAX_SCALES`) so windows on mixed-DPI displays
 /// (e.g. Retina 2x main window + 1x external monitor Preferences) never ping-pong wipe the atlas.
 struct AtlasBank {
@@ -400,42 +384,6 @@ impl AtlasBank {
         target.begin_pass(ctx, dark, scale);
         target
     }
-}
-
-/// Retain `TextureHandle` clones for every CoreText atlas texture referenced by `shapes` so
-/// frozen snapshots (tile ghosts) never reference a freed GPU texture even if the text atlas
-/// rotates while the snapshot is still fading out.
-pub(crate) fn snapshot_textures(
-    ctx: &Context,
-    shapes: &[egui::epaint::ClippedShape],
-) -> Arc<[TextureHandle]> {
-    let id = Id::new("folira-coretext-atlas-state");
-    let Some(shared) = ctx.data(|data| data.get_temp::<Arc<Mutex<AtlasBank>>>(id)) else {
-        return Arc::from([]);
-    };
-    let mut used = Vec::new();
-    for item in shapes {
-        collect_mesh_textures(&item.shape, &mut used);
-    }
-    if used.is_empty() {
-        return Arc::from([]);
-    }
-    let bank = shared.lock().expect("text atlas mutex");
-    let mut kept: Vec<TextureHandle> = Vec::new();
-    for atlas in &bank.atlases {
-        for handle in atlas
-            .pages
-            .iter()
-            .chain(atlas.retired.iter())
-            .map(|p| &p.texture)
-        {
-            let tid = handle.id();
-            if used.contains(&tid) && !kept.iter().any(|h| h.id() == tid) {
-                kept.push(handle.clone());
-            }
-        }
-    }
-    Arc::from(kept)
 }
 
 pub(crate) fn release_retired(ctx: &Context) {

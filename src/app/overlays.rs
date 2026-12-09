@@ -74,7 +74,7 @@ impl App {
                 title: s.prefs,
                 window_title: &window_title,
                 icon: c::Icon::Settings,
-                default_size: [760., 540.],
+                default_size: [760., 680.],
                 min_size: [620., 440.],
                 target_height,
                 resizable: true,

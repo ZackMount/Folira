@@ -1,6 +1,7 @@
 mod blur;
 mod popover;
 mod tooltip;
+pub(crate) use blur::pin_shape_textures;
 pub use blur::{
     BlurSpec, blur_cached_shapes, blur_layer_range, blur_shapes, install_blur_renderer,
     resolve_captured_shapes, tick_blur_idle,
@@ -628,6 +629,7 @@ struct LastPaint {
     scale_bits: u32,
     atlas_epoch: u64,
     shapes: std::sync::Arc<[egui::epaint::ClippedShape]>,
+    _textures: std::sync::Arc<[egui::TextureHandle]>,
 }
 pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut Ui)) {
     let ctx = ui.ctx().clone();
@@ -702,6 +704,7 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
         shapes
     });
     let shapes = resolve_captured_shapes(&ctx, raw_shapes);
+    let textures = pin_shape_textures(&ctx, &shapes);
     let atlas_epoch = crate::text::atlas_epoch(&ctx);
     ctx.data_mut(|d| {
         d.insert_temp(
@@ -712,6 +715,7 @@ pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut
                 scale_bits,
                 atlas_epoch,
                 shapes,
+                _textures: textures,
             },
         );
     });

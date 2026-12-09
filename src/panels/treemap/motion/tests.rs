@@ -46,13 +46,25 @@ impl Rig {
     }
 
     fn frame(&mut self, index: &Index, disk: &Request, blocks: &Arc<Vec<Block>>) -> Sample {
+        self.frame_with_bounds(index, disk, disk.size, BOUNDS, blocks, true)
+    }
+
+    fn frame_with_bounds(
+        &mut self,
+        index: &Index,
+        disk: &Request,
+        layout_size: Vec2,
+        bounds: Rect,
+        blocks: &Arc<Vec<Block>>,
+        animate: bool,
+    ) -> Sample {
         self.t += 1. / 60.;
-        let static_mesh = Arc::new(mesh(index, blocks, self.pal, &self.table, None, BOUNDS, 0.));
+        let static_mesh = Arc::new(mesh(index, blocks, self.pal, &self.table, None, bounds, 0.));
         let mut out = None;
         let _ = self.ctx.run(
             egui::RawInput {
                 time: Some(self.t),
-                screen_rect: Some(BOUNDS),
+                screen_rect: Some(bounds),
                 ..egui::RawInput::default()
             },
             |ctx| {
@@ -64,13 +76,14 @@ impl Rig {
                             &SceneInput {
                                 index,
                                 disk,
+                                layout_size,
                                 blocks,
                                 static_mesh: &static_mesh,
                                 color_table: &self.table,
                                 ext_blend: ExtBlend::settled(None),
-                                bounds: BOUNDS,
+                                bounds,
                                 bottom_radius: 0.,
-                                animate: true,
+                                animate,
                             },
                         );
                         let (rects, departing) = probe(ui);
@@ -379,4 +392,125 @@ fn relocations_strip_grid_catches_overtakes_and_keeps_monotonic_slides() {
     let reloc = super::path::relocations(&moves);
     assert!(reloc.contains(&0) && reloc.contains(&1));
     assert!(!reloc.contains(&2) && !reloc.contains(&3));
+}
+
+#[test]
+fn relocations_catches_corner_anchored_ninety_degree_flips_while_keeping_grid_squeezes() {
+    // Two adjacent corner-anchored cells flipping 90 degrees (Left/Right -> Top/Bottom):
+    // both share an outer corner, so `still(x)` and `still(y)` would both pass without the
+    // midpoint-overlap fold check.
+    let flip = vec![
+        (
+            0,
+            Rect::from_min_size(pos2(0., 0.), vec2(200., 200.)),
+            Rect::from_min_size(pos2(0., 0.), vec2(400., 100.)),
+        ),
+        (
+            1,
+            Rect::from_min_size(pos2(200., 0.), vec2(200., 200.)),
+            Rect::from_min_size(pos2(0., 100.), vec2(400., 100.)),
+        ),
+    ];
+    let reloc = super::path::relocations(&flip);
+    assert!(
+        reloc.contains(&0) && reloc.contains(&1),
+        "90-degree corner-anchored flip must relocate both cells: {reloc:?}"
+    );
+
+    // Pure 2x2 monotonic grid squeeze: all four cells keep their relative quadrants, so no
+    // midpoints cross and none should relocate.
+    let squeeze = vec![
+        (
+            0,
+            Rect::from_min_size(pos2(0., 0.), vec2(200., 100.)),
+            Rect::from_min_size(pos2(0., 0.), vec2(280., 140.)),
+        ),
+        (
+            1,
+            Rect::from_min_size(pos2(200., 0.), vec2(200., 100.)),
+            Rect::from_min_size(pos2(280., 0.), vec2(120., 140.)),
+        ),
+        (
+            2,
+            Rect::from_min_size(pos2(0., 100.), vec2(200., 100.)),
+            Rect::from_min_size(pos2(0., 140.), vec2(280., 60.)),
+        ),
+        (
+            3,
+            Rect::from_min_size(pos2(200., 100.), vec2(200., 100.)),
+            Rect::from_min_size(pos2(280., 140.), vec2(120., 60.)),
+        ),
+    ];
+    assert!(
+        super::path::relocations(&squeeze).is_empty(),
+        "monotonic 2x2 grid squeeze must glide smoothly without relocating"
+    );
+}
+
+#[test]
+fn post_resize_resquarify_uses_rigid_refit_crossfade_with_zero_folding() {
+    let mut rig = Rig::new(false);
+    let (index, sub, sibling, _) = hierarchy();
+    let mut disk = Request::new(&index);
+    let initial_size = vec2(400., 200.);
+    let initial_bounds = Rect::from_min_size(Pos2::ZERO, initial_size);
+    disk.size = initial_size;
+
+    // Initial wide aspect ratio: left/right split.
+    let wide = Arc::new(vec![
+        block(sub, pos2(0., 0.), vec2(200., 200.), false),
+        block(sibling, pos2(200., 0.), vec2(200., 200.), false),
+    ]);
+    for _ in 0..180 {
+        let s = rig.frame_with_bounds(&index, &disk, initial_size, initial_bounds, &wide, true);
+        if !s.animating {
+            break;
+        }
+    }
+
+    // Window resizes to tall aspect ratio: while debounced, blocks stretch affinely (same layout_size).
+    let tall_size = vec2(200., 400.);
+    let tall_bounds = Rect::from_min_size(Pos2::ZERO, tall_size);
+    let stretched = Arc::new(vec![
+        block(sub, pos2(0., 0.), vec2(100., 400.), false),
+        block(sibling, pos2(100., 0.), vec2(100., 400.), false),
+    ]);
+    let stretch_sample =
+        rig.frame_with_bounds(&index, &disk, initial_size, tall_bounds, &stretched, false);
+    assert!(
+        !stretch_sample.animating,
+        "live resize frame stays 1:1 immediate"
+    );
+    assert_eq!(stretch_sample.rects[0], stretched[0].rect);
+    assert_eq!(stretch_sample.rects[1], stretched[1].rect);
+
+    // Debounce fires: worker publishes tall re-squarify where the strip flipped 90° to top/bottom.
+    disk.size = tall_size;
+    let resquarified = Arc::new(vec![
+        block(sub, pos2(0., 0.), vec2(200., 200.), false),
+        block(sibling, pos2(0., 200.), vec2(200., 200.), false),
+    ]);
+    let mut saw_refit_anim = false;
+    let mut saw_ghosts = false;
+    for _ in 0..180 {
+        let s = rig.frame_with_bounds(&index, &disk, tall_size, tall_bounds, &resquarified, true);
+        saw_refit_anim |= s.animating;
+        saw_ghosts |= s.departing > 0;
+        // Under rigid Plan::Refit, live rects stay pinned to their exact final layout on every
+        // frame — never folding or overlapping across each other.
+        assert_eq!(s.rects[0], resquarified[0].rect);
+        assert_eq!(s.rects[1], resquarified[1].rect);
+        assert!(
+            !s.rects[0].intersect(s.rects[1]).is_positive(),
+            "refit must never overlap cells: {:?} vs {:?}",
+            s.rects[0],
+            s.rects[1]
+        );
+        if !s.animating {
+            break;
+        }
+    }
+    assert!(saw_refit_anim && saw_ghosts, "refit must crossfade cleanly");
+    let settled = rig.frame_with_bounds(&index, &disk, tall_size, tall_bounds, &resquarified, true);
+    assert!(!settled.animating && settled.departing == 0);
 }

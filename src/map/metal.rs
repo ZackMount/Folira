@@ -68,14 +68,19 @@ impl Frame {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
+                    let bounds =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 600.));
                     crate::panels::treemap::draw_blocks(
                         ui,
                         index,
-                        blocks,
-                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 600.)),
+                        crate::panels::treemap::DrawTarget {
+                            blocks,
+                            layout_size: bounds.size(),
+                            bounds,
+                            hovered: None,
+                            panel_focused: false,
+                        },
                         model,
-                        None,
-                        false,
                     );
                 });
         });

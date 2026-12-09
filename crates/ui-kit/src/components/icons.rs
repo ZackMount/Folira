@@ -480,7 +480,7 @@ pub fn file_icon_texture(ctx: &Context, path: &Path, size_pt: f32) -> Option<Tex
         (size_pt * 4.) as u16,
         (scale * 100.) as u16,
     ));
-    let pass = ctx.cumulative_pass_nr();
+    let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
     let cache = Id::new("native-file-icon-lru");
     if let Some(existing) = ctx.data_mut(|d| {
         let icons = d.get_temp_mut_or_default::<Icons>(cache);

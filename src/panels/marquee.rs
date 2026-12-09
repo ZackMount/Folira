@@ -76,7 +76,7 @@ enum ListMarqueeState {
 pub(super) struct ListMarqueeSpec {
     pub id: Id,
     pub viewport: Rect,
-    pub scroll_offset: f32,
+    pub scroll_offset: f64,
     pub row_h: f32,
     pub total_rows: usize,
     pub drag: DragConfig,
@@ -163,10 +163,10 @@ pub(super) fn list_auto_scroll_offset(
     ctx: &Context,
     id: Id,
     spring_id: Id,
-    current_offset: f32,
-    max_scroll: f32,
+    current_offset: f64,
+    max_scroll: f64,
     viewport: Rect,
-) -> Option<f32> {
+) -> Option<f64> {
     if !is_list_marquee_active(ctx, id) || !ctx.input(|i| i.pointer.primary_down()) {
         return None;
     }
@@ -175,21 +175,11 @@ pub(super) fn list_auto_scroll_offset(
     let edge_delta =
         ScalarTrack::edge_auto_scroll_delta(ctx, viewport.top(), viewport.bottom(), pos.y);
     let wheel_delta = -ctx.input(|i| i.smooth_scroll_delta.y);
-    let delta = edge_delta + wheel_delta;
+    let delta = f64::from(edge_delta) + f64::from(wheel_delta);
     if delta.abs() <= 1e-4 {
         return None;
     }
-    let next_f64 = (f64::from(current_offset) + f64::from(delta)).clamp(0., f64::from(max_scroll));
-    let mut next = next_f64 as f32;
-    // At multi-million-row offsets (>16M px), small per-frame deltas can fall below 1 f32 ULP;
-    // step by at least one representable float in the drag direction so scrolling never stalls.
-    if (next - current_offset).abs() == 0. {
-        next = if delta > 0. {
-            current_offset.next_up().min(max_scroll)
-        } else {
-            current_offset.next_down().max(0.)
-        };
-    }
+    let next = (current_offset + delta).clamp(0., max_scroll.max(0.));
     ((next - current_offset).abs() > 0.0).then_some(next)
 }
 
@@ -211,8 +201,7 @@ fn start_list_pending(
     .then_some(ListMarqueeState::Pending {
         screen_origin: p,
         content_origin_x: p.x - spec.viewport.left(),
-        content_origin_y: (f64::from(spec.scroll_offset) + f64::from(p.y - spec.viewport.top()))
-            .max(0.),
+        content_origin_y: (spec.scroll_offset + f64::from(p.y - spec.viewport.top())).max(0.),
         additive: spec.drag.additive_marquee(mods),
     })
 }
@@ -236,7 +225,7 @@ fn step_active_list_marquee(
     else {
         return None;
     };
-    let scroll_y = f64::from(spec.scroll_offset);
+    let scroll_y = spec.scroll_offset;
     layers::suppress_tooltips(ui.ctx());
     let anchor_screen = pos2(
         spec.viewport.left() + content_origin_x,
@@ -700,7 +689,7 @@ mod tests {
                 },
             );
         });
-        let huge_offset = 3_000_000.0_f32 * 28.0;
+        let huge_offset = 3_000_000.0_f64 * 28.0;
         let max_scroll = huge_offset + 50_000.0;
         let mut advanced = None;
         let _ = ctx.run(

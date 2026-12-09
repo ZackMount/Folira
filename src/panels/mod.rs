@@ -193,10 +193,7 @@ impl View<'_> {
         }
         if let Some(request) = &self.model.disk {
             if panel == Panel::Map {
-                let size = ui.available_size();
-                if size.min_elem() >= 2. && size != request.size {
-                    out.push(Op::MapSize(size));
-                }
+                emit_debounced_map_size(ui, request.size, out);
             }
         } else if self.scanning_count().is_some() {
             c::empty_state(
@@ -273,8 +270,69 @@ pub(super) fn row_selection_overlay(
 }
 
 #[derive(Clone, Copy)]
+struct MapSizeDebounce {
+    size: egui::Vec2,
+    changed_at: f64,
+    emitted: bool,
+}
+
+const MAP_SIZE_DEBOUNCE_SECS: f64 = 0.12;
+
+/// Coalesce Treemap re-squarify requests while the window or split pane is actively resizing so
+/// intermediate aspect ratios stretch affinely without triggering mid-resize strip flips.
+fn emit_debounced_map_size(ui: &Ui, current_request_size: egui::Vec2, out: &mut Vec<Op>) {
+    let size = ui.available_size();
+    if size.min_elem() < 2. {
+        return;
+    }
+    let key = ui.id().with("map-size-debounce");
+    if (size - current_request_size).length_sq() <= 0.25 {
+        ui.ctx().data_mut(|d| d.remove::<MapSizeDebounce>(key));
+        return;
+    }
+    if current_request_size.min_elem() < 2. || ui_kit::theme::look(ui.ctx()).reduce_motion {
+        ui.ctx().data_mut(|d| d.remove::<MapSizeDebounce>(key));
+        out.push(Op::MapSize(size));
+        return;
+    }
+    let now = ui.ctx().input(|i| i.time);
+    let pending = ui.ctx().data(|d| d.get_temp::<MapSizeDebounce>(key));
+    match pending {
+        Some(mut p) if (p.size - size).length_sq() <= 0.25 => {
+            if p.emitted {
+                return;
+            }
+            let elapsed = now - p.changed_at;
+            if elapsed >= MAP_SIZE_DEBOUNCE_SECS {
+                p.emitted = true;
+                ui.ctx().data_mut(|d| d.insert_temp(key, p));
+                out.push(Op::MapSize(size));
+            } else {
+                let wait = (MAP_SIZE_DEBOUNCE_SECS - elapsed).max(1. / 60.);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
+        }
+        _ => {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    key,
+                    MapSizeDebounce {
+                        size,
+                        changed_at: now,
+                        emitted: false,
+                    },
+                );
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(MAP_SIZE_DEBOUNCE_SECS));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ScrollMetrics {
-    pub offset: f32,
+    pub offset: f64,
     pub viewport: f32,
     pub rect: Rect,
 }
@@ -330,7 +388,7 @@ pub(super) fn chase_row_scroll(
         ui_kit::motion::ScalarTrack::scroll_spring_target(ctx, spring_id).unwrap_or(metrics.offset);
     let next = keep_row_visible(anchor, metrics.viewport, target_row, row_h);
     if (next - anchor).abs() > 0.5 {
-        let max_travel = (metrics.viewport * 0.85).clamp(row_h * 4., row_h * 14.);
+        let max_travel = f64::from((metrics.viewport * 0.85).clamp(row_h * 4., row_h * 14.));
         ui_kit::motion::ScalarTrack::chase_scroll_matched(
             ctx,
             spring_id,
@@ -351,8 +409,8 @@ pub(super) fn step_row_scroll(
     primary_row: Option<usize>,
     row_h: f32,
     viewport: f32,
-    max_scroll: f32,
-) -> Option<f32> {
+    max_scroll: f64,
+) -> Option<f64> {
     ui_kit::motion::ScalarTrack::step_scroll_spring_synced(
         ctx,
         spring_id,
@@ -366,13 +424,15 @@ pub(super) fn step_row_scroll(
 
 /// Minimal vertical scroll adjustment so `row_idx` stays cleanly inside the visible viewport
 /// during keyboard arrow navigation without jarring center jumps.
-pub(crate) fn keep_row_visible(offset: f32, viewport: f32, row_idx: usize, row_h: f32) -> f32 {
-    let top = row_idx as f32 * row_h;
-    let bottom = top + row_h;
+pub(crate) fn keep_row_visible(offset: f64, viewport: f32, row_idx: usize, row_h: f32) -> f64 {
+    let row_h64 = f64::from(row_h);
+    let top = row_idx as f64 * row_h64;
+    let bottom = top + row_h64;
+    let vp = f64::from(viewport);
     if top < offset {
         top
-    } else if bottom > offset + viewport {
-        (bottom - viewport).max(0.)
+    } else if bottom > offset + vp {
+        (bottom - vp).max(0.)
     } else {
         offset
     }
@@ -429,4 +489,69 @@ pub(super) fn percentage_label(ui: &Ui, value: Rect, ratio: f32) {
         format!("{:.1}%", ratio * 100.)
     };
     c::compact_cell(ui, value, &text, p.text, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_map_size(
+        ctx: &Context,
+        t: f64,
+        screen: egui::Vec2,
+        request_size: egui::Vec2,
+    ) -> Vec<Op> {
+        let mut out = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        emit_debounced_map_size(ui, request_size, &mut out);
+                    });
+            },
+        );
+        out
+    }
+
+    #[test]
+    fn map_size_debounce_coalesces_resize_frames_and_emits_once_settled() {
+        let ctx = Context::default();
+        ui_kit::tokens::apply(
+            &ctx,
+            ui_kit::tokens::Look::default(),
+            ui_kit::tokens::Palette::new(false, ui_kit::tokens::Accent::Monochrome),
+        );
+
+        // Initial layout with zero request size emits immediately.
+        let init = run_map_size(&ctx, 0.0, egui::vec2(800., 600.), egui::Vec2::ZERO);
+        assert!(matches!(init.as_slice(), [Op::MapSize(s)] if *s == egui::vec2(800., 600.)));
+
+        // Rapid live resize frames hold back intermediate sizes so Squarify doesn't flip mid-drag.
+        let mut req = egui::vec2(800., 600.);
+        for (i, w) in [760., 700., 620., 540., 480.].into_iter().enumerate() {
+            let ops = run_map_size(&ctx, 0.02 * (i as f64 + 1.), egui::vec2(w, 600.), req);
+            assert!(
+                ops.is_empty(),
+                "mid-resize frame {i} (w={w}) must stay debounced"
+            );
+        }
+
+        // Still before debounce threshold: stays quiet.
+        let before = run_map_size(&ctx, 0.18, egui::vec2(480., 600.), req);
+        assert!(before.is_empty());
+
+        // After settling >= 120 ms at final size, emits one Op::MapSize.
+        let settled = run_map_size(&ctx, 0.25, egui::vec2(480., 600.), req);
+        assert!(matches!(settled.as_slice(), [Op::MapSize(s)] if *s == egui::vec2(480., 600.)));
+        req = egui::vec2(480., 600.);
+
+        // Once matched, emits nothing more.
+        assert!(run_map_size(&ctx, 0.30, egui::vec2(480., 600.), req).is_empty());
+    }
 }

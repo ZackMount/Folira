@@ -3,6 +3,8 @@ mod pack;
 mod pipelines;
 mod resources;
 
+pub(crate) use pack::pin_shape_textures;
+
 use egui::{
     Color32, Context, Id, LayerId, Rect, Shape, TextureId, Ui,
     emath::TSTransform,
@@ -182,15 +184,13 @@ pub fn blur_layer_range(
     }
     if spec.blur_radius >= 0.15 && spec.opacity > 0.002 {
         let raw_shapes: Vec<ClippedShape> = ctx.graphics(|g| {
-            g.get(layer)
-                .map(|list| {
-                    list.all_entries()
-                        .skip(start.0)
-                        .take(end.0 - start.0)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
+            g.get(layer).map_or_default(|list| {
+                list.all_entries()
+                    .skip(start.0)
+                    .take(end.0 - start.0)
+                    .cloned()
+                    .collect()
+            })
         });
         let flat_shapes = resolve_captured_shapes(ctx, raw_shapes);
         if let Some((_callback_rect, cb_clip, callback)) =
@@ -263,8 +263,21 @@ pub fn blur_shapes(ui: &Ui, shapes: &[ClippedShape], spec: BlurSpec) {
     replay_fallback_shapes(ui, shapes, spec);
 }
 
+fn shape_textures_live(shape: &Shape, mgr: &egui::epaint::TextureManager) -> bool {
+    if let Shape::Vec(children) = shape {
+        return children.iter().all(|c| shape_textures_live(c, mgr));
+    }
+    let tex_id = shape.texture_id();
+    !matches!(tex_id, TextureId::Managed(id) if id != 0) || mgr.meta(tex_id).is_some()
+}
+
 fn replay_fallback_shapes(ui: &Ui, shapes: &[ClippedShape], spec: BlurSpec) {
+    let mgr = ui.ctx().tex_manager();
+    let guard = mgr.read();
     for original in shapes {
+        if !shape_textures_live(&original.shape, &guard) {
+            continue;
+        }
         let mut shape = original.clone();
         if spec.transform != TSTransform::IDENTITY {
             shape.transform(spec.transform);
@@ -409,17 +422,21 @@ fn build_callback(
     let tess = tessellate_or_cached(ctx, shapes, ppp, cacheable)?;
 
     let mut textures = FxHashMap::default();
+    let manager = ctx.tex_manager();
+    let mut pinned = Vec::with_capacity(tess.needed_tex.len());
     {
-        let tex_mgr = ctx.tex_manager();
-        let tex_mgr = tex_mgr.read();
+        let mut guard = manager.write();
         let renderer = handle.0.read();
+        // Validate every needed texture before retaining any handle so returning `None` never
+        // drops a `TextureHandle` while the `TextureManager` write lock is held.
         for &tex_id in tess.needed_tex.iter() {
             let entry = renderer.texture(&tex_id)?;
             let gpu_tex = entry.texture.as_ref()?;
-            if let Some(meta) = tex_mgr.meta(tex_id)
-                && [gpu_tex.width() as usize, gpu_tex.height() as usize] != meta.size
-            {
-                return None;
+            if matches!(tex_id, TextureId::Managed(_)) {
+                let meta = guard.meta(tex_id)?;
+                if [gpu_tex.width() as usize, gpu_tex.height() as usize] != meta.size {
+                    return None;
+                }
             }
             textures.insert(
                 tex_id,
@@ -428,6 +445,15 @@ fn build_callback(
                     options: entry.options.unwrap_or(egui::TextureOptions::LINEAR),
                 },
             );
+        }
+        // Pin every managed texture until `BlurFadeCallback` drops after `Queue::submit`, so
+        // atlas rotations, icon LRU evictions, or immediate auxiliary viewports cannot free and
+        // `.destroy()` a referenced texture before this frame finishes submitting.
+        for &tex_id in tess.needed_tex.iter() {
+            if matches!(tex_id, TextureId::Managed(_)) {
+                guard.retain(tex_id);
+                pinned.push(egui::TextureHandle::new(manager.clone(), tex_id));
+            }
         }
     }
 
@@ -458,6 +484,7 @@ fn build_callback(
         opacity: spec.opacity.clamp(0.0, 1.0),
         meshes: tess.meshes,
         textures,
+        _pinned: pinned,
         slot: Arc::new(Mutex::new(None)),
     };
     let paint_cb = Callback::new_paint_callback(callback_rect, cb);
@@ -471,6 +498,7 @@ struct BlurFadeCallback {
     opacity: f32,
     meshes: Arc<[CapturedMesh]>,
     textures: FxHashMap<TextureId, BoundTexture>,
+    _pinned: Vec<egui::TextureHandle>,
     slot: Arc<Mutex<Option<PreparedComposite>>>,
 }
 
@@ -1018,9 +1046,9 @@ mod tests {
                         );
                         let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                         let raw: Vec<_> = ctx.graphics(|g| {
-                            g.get(layer)
-                                .map(|l| l.all_entries().skip(start.0).cloned().collect())
-                                .unwrap_or_default()
+                            g.get(layer).map_or_default(|l| {
+                                l.all_entries().skip(start.0).cloned().collect()
+                            })
                         });
                         let captured = super::resolve_captured_shapes(ctx, raw);
                         assert!(
@@ -1176,9 +1204,6 @@ mod tests {
                     });
                     r.render(&mut pass.forget_lifetime(), &prims, &desc);
                 }
-                for id in &output.textures_delta.free {
-                    r.free_texture(id);
-                }
                 if let Some((buf, bytes_per_row)) = &self.readback {
                     enc.copy_texture_to_buffer(
                         self.out_tex.as_image_copy(),
@@ -1199,6 +1224,10 @@ mod tests {
                 }
                 self.queue
                     .submit(extra.into_iter().chain(std::iter::once(enc.finish())));
+                // Match `egui_wgpu::winit::Painter`: free retired textures strictly AFTER submit.
+                for id in &output.textures_delta.free {
+                    r.free_texture(id);
+                }
             }
             cb_count
         }
@@ -1377,6 +1406,166 @@ mod tests {
             "expected exactly 1 merged departing workspace Metal blur pass (arriving tiles stay crisp), got {peak_cbs}"
         );
         assert_eq!(run_ws(3.0, &mut tiles), 0);
+        let _ = rig.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
+    fn textured_icon_mesh(tex_id: TextureId, side: f32) -> egui::Mesh {
+        let mut mesh = egui::Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            Rect::from_min_size(Pos2::new(40.0, 40.0), egui::vec2(side, side)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        mesh
+    }
+
+    #[test]
+    fn blur_fade_pins_departing_ghost_managed_textures() {
+        let Some(rig) = RetinaMetalRig::new(640.0, 480.0, 2.0, false) else {
+            return;
+        };
+        let stage = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(320.0, 260.0));
+        let mut icon_a = Some(rig.ctx.load_texture(
+            "inspector-hero-a",
+            egui::ColorImage::filled([64, 64], Color32::from_rgb(90, 170, 250)),
+            egui::TextureOptions::LINEAR,
+        ));
+        let icon_a_id = icon_a.as_ref().expect("tex").id();
+        let icon_b = rig.ctx.load_texture(
+            "inspector-hero-b",
+            egui::ColorImage::filled([64, 64], Color32::from_rgb(240, 120, 90)),
+            egui::TextureOptions::LINEAR,
+        );
+        let fade_id = egui::Id::new("insp-pin");
+
+        for t in [1.0, 1.02] {
+            let _ = rig.run(t, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::components::animated_content_fade(ui, fade_id, 1, stage, |ui| {
+                        ui.painter()
+                            .add(egui::Shape::mesh(textured_icon_mesh(icon_a_id, 48.0)));
+                    });
+                });
+            });
+        }
+
+        // Click another Treemap block (state 1 -> 2), dropping caller's `icon_a` handle right as
+        // `PageGhost` starts blurring out. `PageGhost` + `BlurFadeCallback` must keep `icon_a_id`
+        // pinned across `free_texture` and `Queue::submit` with zero validation errors.
+        drop(icon_a.take());
+        let mut saw_blur = 0usize;
+        for step in 0..10u32 {
+            saw_blur += rig.run(1.04 + f64::from(step) * 0.02, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::components::animated_content_fade(ui, fade_id, 2, stage, |ui| {
+                        ui.painter()
+                            .add(egui::Shape::mesh(textured_icon_mesh(icon_b.id(), 48.0)));
+                    });
+                });
+            });
+        }
+        assert!(
+            saw_blur >= 3,
+            "expected live Metal blur passes for pinned departing Inspector icon, got {saw_blur}"
+        );
+
+        let _ = rig.run(3.0, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::components::animated_content_fade(ui, fade_id, 2, stage, |ui| {
+                    ui.painter()
+                        .add(egui::Shape::mesh(textured_icon_mesh(icon_b.id(), 48.0)));
+                });
+            });
+        });
+        assert!(
+            rig.ctx.tex_manager().read().meta(icon_a_id).is_none(),
+            "departed ghost texture should release once fade finishes"
+        );
+        let _ = rig.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
+    #[test]
+    fn blur_fade_survives_mid_pass_eviction_and_rejects_freed_textures() {
+        let Some(rig) = RetinaMetalRig::new(640.0, 480.0, 2.0, false) else {
+            return;
+        };
+        let stage = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(320.0, 260.0));
+
+        // Mid-pass race: a live texture is captured by `blur_shapes`, THEN evicted later in the
+        // same pass, AND an auxiliary immediate viewport drains `textures_delta.free` + calls
+        // `renderer.free_texture` BEFORE the root viewport submits. `BlurFadeCallback._pinned`
+        // must prevent premature `.destroy()` so `Queue::submit` succeeds cleanly on Metal.
+        let mut raced = Some(rig.ctx.load_texture(
+            "raced-icon",
+            egui::ColorImage::filled([32, 32], Color32::from_rgb(120, 220, 140)),
+            egui::TextureOptions::LINEAR,
+        ));
+        let raced_id = raced.as_ref().expect("tex").id();
+        let _ = rig.run(1.0, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.painter()
+                    .add(egui::Shape::mesh(textured_icon_mesh(raced_id, 32.0)));
+            });
+        });
+        let raced_shapes = [egui::epaint::ClippedShape {
+            clip_rect: stage,
+            shape: egui::Shape::mesh(textured_icon_mesh(raced_id, 32.0)),
+        }];
+        let renderer_handle = rig.renderer.clone();
+        let raced_cbs = rig.run(1.02, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::blur_shapes(ui, &raced_shapes, super::BlurSpec::new(stage, 8.0, 0.5));
+            });
+            drop(raced.take());
+            let aux_delta = ctx.tex_manager().write().take_delta();
+            let mut r = renderer_handle.write();
+            for free_id in &aux_delta.free {
+                r.free_texture(free_id);
+            }
+        });
+        assert_eq!(
+            raced_cbs, 1,
+            "pinned BlurFadeCallback must survive mid-pass eviction + auxiliary viewport free_texture"
+        );
+        assert!(
+            rig.ctx.tex_manager().read().meta(raced_id).is_none(),
+            "raced texture must unpin and release once BlurFadeCallback drops after submit"
+        );
+
+        // Unpinned texture freed earlier in the SAME pass (before `renderer.free_texture` runs)
+        // must be rejected cleanly instead of producing a callback referencing a destroyed texture.
+        let temp = rig.ctx.load_texture(
+            "ephemeral-tex",
+            egui::ColorImage::filled([32, 32], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let temp_id = temp.id();
+        let _ = rig.run(1.04, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.painter()
+                    .add(egui::Shape::mesh(textured_icon_mesh(temp_id, 32.0)));
+            });
+        });
+        let expired_shapes = [egui::epaint::ClippedShape {
+            clip_rect: stage,
+            shape: egui::Shape::mesh(textured_icon_mesh(temp_id, 32.0)),
+        }];
+        drop(temp);
+        let expired_cbs = rig.run(1.06, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::blur_shapes(ui, &expired_shapes, super::BlurSpec::new(stage, 8.0, 0.5));
+            });
+        });
+        assert_eq!(
+            expired_cbs, 0,
+            "freed texture must never produce a BlurFadeCallback referencing a destroyed texture"
+        );
         let _ = rig.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,

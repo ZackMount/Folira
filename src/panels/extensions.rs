@@ -34,6 +34,42 @@ impl Density {
     }
 }
 
+fn prepare_ext_scroll(
+    ui: &Ui,
+    scroll_id: egui::Id,
+    row_h: f32,
+    total_rows: usize,
+    scroll_ext: Option<usize>,
+    selected_idx: Option<usize>,
+    out: &mut Vec<Op>,
+) -> (ScrollArea, Option<f64>) {
+    let spring_id = scroll_id.with("scroll-spring");
+    let metrics = ScrollMetrics::load(
+        ui.ctx(),
+        scroll_id.with("metrics"),
+        ui.available_height().max(row_h),
+    );
+    cancel_scroll_on_manual_input(ui.ctx(), spring_id, metrics.rect, scroll_ext.is_some());
+    if let Some(target_row) = scroll_ext {
+        chase_row_scroll(ui.ctx(), scroll_id, spring_id, metrics, target_row, row_h);
+        out.push(Op::ExtScrolled);
+    }
+    let scroll = ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .auto_shrink([false, false]);
+    let max_scroll = (total_rows as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
+    let explicit = step_row_scroll(
+        ui.ctx(),
+        scroll_id,
+        spring_id,
+        scroll_ext.or(selected_idx),
+        row_h,
+        metrics.viewport,
+        max_scroll,
+    );
+    (scroll, explicit)
+}
+
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
     let p = palette(ui.ctx());
@@ -48,38 +84,20 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let density = Density::from_width(width);
     header_row(ui, width, density, disk, strings, p, out);
     let scroll_id = ui.id().with("ext-rows-scroll");
-    let spring_id = scroll_id.with("scroll-spring");
     let metrics_key = scroll_id.with("metrics");
     let row_h = theme::row_height(ui.ctx());
-    let metrics = ScrollMetrics::load(ui.ctx(), metrics_key, ui.available_height().max(row_h));
-    cancel_scroll_on_manual_input(
-        ui.ctx(),
-        spring_id,
-        metrics.rect,
-        model.selected.scroll_ext.is_some(),
-    );
     let selected_idx = model
         .extension
         .and_then(|id| catalog.disk.extensions.iter().position(|&x| x == id));
-    if let Some(target_row) = model.selected.scroll_ext {
-        chase_row_scroll(ui.ctx(), scroll_id, spring_id, metrics, target_row, row_h);
-        out.push(Op::ExtScrolled);
-    }
-    let mut scroll = ScrollArea::vertical()
-        .id_salt(scroll_id)
-        .auto_shrink([false, false]);
-    let max_scroll = (catalog.disk.extensions.len() as f32 * row_h - metrics.viewport).max(0.);
-    if let Some(off) = step_row_scroll(
-        ui.ctx(),
+    let (scroll, explicit_offset) = prepare_ext_scroll(
+        ui,
         scroll_id,
-        spring_id,
-        model.selected.scroll_ext.or(selected_idx),
         row_h,
-        metrics.viewport,
-        max_scroll,
-    ) {
-        scroll = scroll.vertical_scroll_offset(off);
-    }
+        catalog.disk.extensions.len(),
+        model.selected.scroll_ext,
+        selected_idx,
+        out,
+    );
     let pct_val_w = percentage_val_width(ui.ctx());
     let layout = ExtLayout {
         width,
@@ -88,42 +106,50 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         pct_val_w,
     };
     let active_focus = view.focus.active_panel == Some(Panel::Extensions);
-    let output = scroll.show_rows(ui, row_h, catalog.disk.extensions.len(), |ui, range| {
-        c::list_backdrop(
-            ui,
-            scroll_id,
-            &c::ListBackdrop {
-                left: ui.cursor().left(),
-                first_row_top: ui.cursor().top(),
-                first_row_index: range.start,
-                width,
-                row_h,
-                visible: range.clone(),
-                primary: selected_idx,
-                active_focus,
-            },
-        );
-        let color_table = theme::treemap_color_table(ui.ctx());
-        let mut batched = Vec::with_capacity(range.len());
-        // Pass 1: allocate rows, paint untextured hover overlays, swatches, and share bars.
-        for i in range {
-            if let Some(prepared) = prepare_ext_row(
-                view,
+    let output = c::show_virtual_rows(
+        scroll,
+        ui,
+        scroll_id,
+        row_h,
+        catalog.disk.extensions.len(),
+        explicit_offset,
+        |ui, range| {
+            c::list_backdrop(
                 ui,
-                index,
-                catalog.disk.extensions[i],
-                layout,
-                &color_table,
-                out,
-            ) {
-                batched.push(prepared);
+                scroll_id,
+                &c::ListBackdrop {
+                    left: ui.cursor().left(),
+                    first_row_top: ui.cursor().top(),
+                    first_row_index: range.start,
+                    width,
+                    row_h,
+                    visible: range.clone(),
+                    primary: selected_idx,
+                    active_focus,
+                },
+            );
+            let color_table = theme::treemap_color_table(ui.ctx());
+            let mut batched = Vec::with_capacity(range.len());
+            // Pass 1: allocate rows, paint untextured hover overlays, swatches, and share bars.
+            for i in range {
+                if let Some(prepared) = prepare_ext_row(
+                    view,
+                    ui,
+                    index,
+                    catalog.disk.extensions[i],
+                    layout,
+                    &color_table,
+                    out,
+                ) {
+                    batched.push(prepared);
+                }
             }
-        }
-        paint_batched_ext_rows(ui, index, strings, p, &batched);
-    });
+            paint_batched_ext_rows(ui, index, strings, p, &batched);
+        },
+    );
     let page_rows = ((output.inner_rect.height() / row_h).floor() as usize).max(1);
     ScrollMetrics {
-        offset: output.state.offset.y,
+        offset: output.offset,
         viewport: output.inner_rect.height(),
         rect: output.inner_rect,
     }

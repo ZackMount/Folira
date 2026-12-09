@@ -203,7 +203,7 @@ fn paint_zoom(
         }
     };
     match zoom.direction {
-        Direction::In => {
+        Direction::In | Direction::Refit => {
             paint_departing(
                 ui,
                 painter,

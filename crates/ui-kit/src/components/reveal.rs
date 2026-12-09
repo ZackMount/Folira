@@ -1,6 +1,8 @@
 use super::{Rect, ScalarTrack, Ui, Vec2, pos2, vec2};
 use crate::{
-    layers::{BlurSpec, blur_cached_shapes, blur_layer_range, resolve_captured_shapes},
+    layers::{
+        BlurSpec, blur_cached_shapes, blur_layer_range, pin_shape_textures, resolve_captured_shapes,
+    },
     motion::{DurationPreset, Presence, Spring, fade_blur_radius},
     tokens::{FOCUS_RING_BLEED, look},
 };
@@ -161,10 +163,16 @@ pub fn animated_reveal(
         return 0.;
     }
     let origin = ui.cursor().min;
+    // Containers like `CentralPanel` pre-expand `min_rect` to fill the viewport; clamp to
+    // `origin.y` so `top_y` never jumps below the live cursor.
+    let prev_min_y = ui.min_rect().max.y.min(origin.y);
+    let gap_above = (origin.y - prev_min_y).max(0.);
+    let p = frame.progress.clamp(0., 1.);
+    let top_y = prev_min_y + gap_above * p;
     let width = ui.available_width().max(1.);
     let layer = ui.layer_id();
     let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-    let child_origin = pos2(origin.x, origin.y - frame.slide_y);
+    let child_origin = pos2(origin.x, top_y - frame.slide_y);
 
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -180,11 +188,11 @@ pub fn animated_reveal(
     }
     body(&mut child);
     let natural_h = (child.min_rect().max.y - child_origin.y).max(0.);
-    let shown_h = (natural_h * frame.progress).max(0.);
+    let shown_h = (natural_h * p).max(0.);
 
-    if !visible || frame.progress < 0.999 {
+    if !visible || p < 0.999 {
         let clip_rect = ui.clip_rect().intersect(Rect::from_min_size(
-            pos2(origin.x - FOCUS_RING_BLEED, origin.y),
+            pos2(origin.x - FOCUS_RING_BLEED, top_y),
             vec2(width + 2. * FOCUS_RING_BLEED, shown_h),
         ));
         let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
@@ -197,8 +205,15 @@ pub fn animated_reveal(
         );
     }
 
-    if shown_h > 0. {
-        ui.allocate_space(vec2(width, shown_h));
+    // Scale `item_spacing` alongside `gap_above` so both `min_rect.max.y` and the next sibling's
+    // `cursor.min.y` land continuously at the exact hidden/visible endpoints (zero `item_spacing`
+    // snap when `frame.alive` transitions).
+    if natural_h > 0. && (shown_h > 0. || gap_above * p > 0.) {
+        let alloc = Rect::from_min_size(pos2(origin.x, top_y), vec2(width, shown_h));
+        let saved_spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = gap_above + (saved_spacing - gap_above) * p;
+        ui.advance_cursor_after_rect(alloc);
+        ui.spacing_mut().item_spacing.y = saved_spacing;
     }
     shown_h
 }
@@ -214,6 +229,7 @@ pub enum PageAxis {
 #[derive(Clone)]
 struct PageGhost {
     shapes: Arc<[ClippedShape]>,
+    _textures: Arc<[egui::TextureHandle]>,
     origin_min: egui::Pos2,
     id: Id,
     travel: Vec2,
@@ -224,6 +240,7 @@ struct PageSwitchState {
     last_page: Option<u64>,
     last_origin: egui::Pos2,
     last_shapes: Arc<[ClippedShape]>,
+    last_textures: Arc<[egui::TextureHandle]>,
     last_switch_time: f64,
     ghost: Option<PageGhost>,
     arrival: Option<(Id, Vec2)>,
@@ -328,6 +345,7 @@ fn animated_switch_keyed<R>(
             if !state.last_shapes.is_empty() {
                 state.ghost = Some(PageGhost {
                     shapes: state.last_shapes.clone(),
+                    _textures: state.last_textures.clone(),
                     origin_min: state.last_origin,
                     id: id.with(("page-ghost", state.epoch)),
                     travel: -travel,
@@ -394,6 +412,7 @@ fn animated_switch_keyed<R>(
     }
 
     state.last_origin = stage_rect.min;
+    state.last_textures = pin_shape_textures(&ctx, &captured);
     state.last_shapes = captured;
     ctx.data_mut(|d| d.insert_temp(id, state));
     result

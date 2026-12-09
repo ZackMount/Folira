@@ -622,45 +622,53 @@ fn step_nested_list_backdrop(
                         let scroll_id = ui.id().with("disk-tree-scroll");
                         let spring_id = scroll_id.with("scroll-spring");
                         if jump && let Some(row_idx) = prim {
-                            let target_y = (row_idx as f32 * row_h - v_height / 3.).max(0.);
+                            let target_y = (row_idx as f64 * f64::from(row_h)
+                                - f64::from(v_height) / 3.)
+                                .max(0.);
                             ScalarTrack::chase_scroll(
                                 ctx,
                                 spring_id,
                                 0.,
                                 target_y,
-                                (v_height * 2.5).max(row_h * 20.),
+                                f64::from((v_height * 2.5).max(row_h * 20.)),
                             );
                         }
-                        let mut scroll = egui::ScrollArea::vertical()
+                        let scroll = egui::ScrollArea::vertical()
                             .id_salt("disk-tree-rows")
                             .max_height(v_height)
                             .auto_shrink([false, false]);
-                        if let Some(off) = ScalarTrack::step_scroll_spring(ctx, spring_id) {
-                            scroll = scroll.vertical_scroll_offset(off);
-                        }
-                        scroll.show_rows(ui, row_h, total_rows, |ui, range| {
-                            list_backdrop(
-                                ui,
-                                scroll_id,
-                                &ListBackdrop {
-                                    left: ui.cursor().left(),
-                                    first_row_top: ui.cursor().top(),
-                                    first_row_index: range.start,
-                                    width: 540.,
-                                    row_h,
-                                    visible: range.clone(),
-                                    primary: prim,
-                                    active_focus: false,
-                                },
-                            );
-                            for i in range {
-                                let (r, _) =
-                                    ui.allocate_exact_size(vec2(540., row_h), Sense::hover());
-                                if Some(i) == prim {
-                                    target_row_rect = Some(r);
+                        let explicit_offset = ScalarTrack::step_scroll_spring(ctx, spring_id);
+                        show_virtual_rows(
+                            scroll,
+                            ui,
+                            scroll_id,
+                            row_h,
+                            total_rows,
+                            explicit_offset,
+                            |ui, range| {
+                                list_backdrop(
+                                    ui,
+                                    scroll_id,
+                                    &ListBackdrop {
+                                        left: ui.cursor().left(),
+                                        first_row_top: ui.cursor().top(),
+                                        first_row_index: range.start,
+                                        width: 540.,
+                                        row_h,
+                                        visible: range.clone(),
+                                        primary: prim,
+                                        active_focus: false,
+                                    },
+                                );
+                                for i in range {
+                                    let (r, _) =
+                                        ui.allocate_exact_size(vec2(540., row_h), Sense::hover());
+                                    if Some(i) == prim {
+                                        target_row_rect = Some(r);
+                                    }
                                 }
-                            }
-                        });
+                            },
+                        );
                     });
             });
     });
@@ -863,6 +871,121 @@ fn animated_reveal_glides_open_and_closed_with_exiting_content() {
     let (snap_close, drew_close) = step(3.016, false);
     assert_eq!(snap_close, 0.0);
     assert!(!drew_close);
+}
+
+fn sample_reveal_endpoints(ctx: &egui::Context, t: f64, visible: bool) -> (f32, f32, f32, f32) {
+    let mut out = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let _ = ctx.run(
+        egui::RawInput {
+            time: Some(t),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 600.))),
+            ..egui::RawInput::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                // Case 1: directly inside `CentralPanel` (`min_rect.max.y > origin.y`) with siblings.
+                let _ = ui.allocate_exact_size(vec2(300., 36.), Sense::hover());
+                out.1 = animated_reveal(ui, "http-banner-snap-test", visible, |ui| {
+                    let _ = ui.allocate_exact_size(vec2(300., 36.), Sense::hover());
+                });
+                out.0 = ui
+                    .allocate_exact_size(vec2(120., 30.), Sense::click())
+                    .0
+                    .top();
+
+                // Case 2: inside a tight `ui.vertical` card (exact `c::surface` HTTP share layout):
+                // both trailing card bottom AND a sibling below inside a card must converge smoothly.
+                out.2 = ui
+                    .vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let _ = ui.allocate_exact_size(vec2(300., 30.), Sense::hover());
+                        let _ = animated_reveal(ui, "trailing-reveal-snap-test", visible, |ui| {
+                            let _ = ui.allocate_exact_size(vec2(300., 36.), Sense::hover());
+                        });
+                    })
+                    .response
+                    .rect
+                    .bottom();
+
+                // Case 3: leading `animated_reveal` inside a container (`gap_above == 0`).
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let _ = animated_reveal(ui, "leading-reveal-snap-test", visible, |ui| {
+                        let _ = ui.allocate_exact_size(vec2(300., 36.), Sense::hover());
+                    });
+                    out.3 = ui
+                        .allocate_exact_size(vec2(120., 28.), Sense::click())
+                        .0
+                        .top();
+                });
+            });
+        },
+    );
+    out
+}
+
+#[test]
+fn animated_reveal_matches_exact_sibling_and_card_endpoints_without_spacing_snap() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+
+    let (hidden_btn_y, h0, hidden_card_bottom, hidden_lead_y) =
+        sample_reveal_endpoints(&ctx, 0.0, false);
+    assert_eq!(h0, 0.0);
+
+    let mut prev_btn_y = hidden_btn_y;
+    for i in 1..=50 {
+        let (btn_y, _, _, _) = sample_reveal_endpoints(&ctx, f64::from(i) * 0.016, true);
+        assert!(
+            btn_y >= prev_btn_y - 0.1,
+            "open regressed at {i}: {prev_btn_y} -> {btn_y}"
+        );
+        prev_btn_y = btn_y;
+    }
+    assert!(
+        (prev_btn_y - (hidden_btn_y + 44.0)).abs() < 0.5,
+        "expected open button_y = {}, got {prev_btn_y}",
+        hidden_btn_y + 44.0
+    );
+
+    let mut last_alive = None;
+    let mut settled_close = None;
+    for i in 51..=140 {
+        let (btn_y, h, card_bottom, lead_y) =
+            sample_reveal_endpoints(&ctx, f64::from(i) * 0.016, false);
+        assert!(
+            btn_y <= prev_btn_y + 0.1,
+            "close jumped at {i}: {prev_btn_y} -> {btn_y}"
+        );
+        prev_btn_y = btn_y;
+        if h > 0.0 {
+            last_alive = Some((btn_y, h, card_bottom, lead_y));
+        } else {
+            settled_close = Some((btn_y, card_bottom, lead_y));
+            break;
+        }
+    }
+    let (last_btn_y, last_h, last_card_bottom, last_lead_y) =
+        last_alive.expect("expected alive closing frames");
+    let (final_btn_y, final_card_bottom, final_lead_y) =
+        settled_close.expect("expected settled hidden frame");
+
+    assert!((final_btn_y - hidden_btn_y).abs() < 0.1);
+    assert!(
+        (last_btn_y - final_btn_y).abs() < 1.0,
+        "button snapped on collapse completion: last={last_btn_y} (h={last_h}) vs final={final_btn_y}"
+    );
+    assert!(
+        (last_card_bottom - final_card_bottom).abs() < 1.0
+            && (final_card_bottom - hidden_card_bottom).abs() < 0.1,
+        "trailing card snapped: last={last_card_bottom}, final={final_card_bottom}, hidden={hidden_card_bottom}"
+    );
+    assert!(
+        (last_lead_y - final_lead_y).abs() < 1.0 && (final_lead_y - hidden_lead_y).abs() < 0.1,
+        "leading-reveal sibling snapped: last={last_lead_y}, final={final_lead_y}, hidden={hidden_lead_y}"
+    );
 }
 
 #[test]
@@ -1293,8 +1416,8 @@ fn list_scroll_spring_stays_synced_to_gliding_selection_during_fast_hold() {
     let row_h = tokens::row_height(&ctx);
     let viewport = row_h * 10.;
     let total_rows = 400usize;
-    let max_scroll = (total_rows as f32 * row_h - viewport).max(0.);
-    let mut scroll_y = 0.0_f32;
+    let max_scroll = (total_rows as f64 * f64::from(row_h) - f64::from(viewport)).max(0.);
+    let mut scroll_y = 0.0_f64;
     let mut primary = 9usize;
     let mut saw_smooth_glide = false;
 
@@ -1302,14 +1425,15 @@ fn list_scroll_spring_stays_synced_to_gliding_selection_during_fast_hold() {
         let t = f64::from(frame) * 0.016;
         if frame > 0 {
             primary = (primary + 4).min(total_rows - 1);
-            let target_scroll = ((primary + 1) as f32 * row_h - viewport).clamp(0., max_scroll);
+            let target_scroll = ((primary + 1) as f64 * f64::from(row_h) - f64::from(viewport))
+                .clamp(0., max_scroll);
             ScalarTrack::chase_scroll_matched(
                 &ctx,
                 scroll_id,
                 glide_id,
                 scroll_y,
                 target_scroll,
-                viewport * 2.5,
+                f64::from(viewport) * 2.5,
             );
         }
         let mut pill_rect = None;
@@ -1334,9 +1458,9 @@ fn list_scroll_spring_stays_synced_to_gliding_selection_during_fast_hold() {
                 ) {
                     scroll_y = next;
                 }
-                let first = (scroll_y / row_h).floor() as usize;
+                let first = (scroll_y / f64::from(row_h)).floor() as usize;
                 let last = (first + 12).min(total_rows);
-                let top_offset = first as f32 * row_h - scroll_y;
+                let top_offset = (first as f64 * f64::from(row_h) - scroll_y) as f32;
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
@@ -1372,7 +1496,7 @@ fn list_scroll_spring_stays_synced_to_gliding_selection_during_fast_hold() {
             pill.top() >= -1.0 && pill.bottom() <= viewport + 1.0,
             "frame {frame}: gliding pill escaped viewport [0, {viewport}]: {pill:?} (scroll_y={scroll_y})"
         );
-        let row_screen_y = primary as f32 * row_h - scroll_y;
+        let row_screen_y = (primary as f64 * f64::from(row_h) - scroll_y) as f32;
         if (row_screen_y - pill.top()).abs() > 1.5 {
             saw_smooth_glide = true;
         }
@@ -1389,12 +1513,12 @@ fn step_edge_steady_list(
     row_h: f32,
     viewport: f32,
     t: f64,
-    scroll_y: &mut f32,
+    scroll_y: &mut f64,
     primary: usize,
 ) -> Rect {
     let (list_id, scroll_id, glide_id) = ids;
     let total_rows = 200_000usize;
-    let max_scroll = (total_rows as f32 * row_h - viewport).max(0.);
+    let max_scroll = (total_rows as f64 * f64::from(row_h) - f64::from(viewport)).max(0.);
     let mut pill_rect = None;
     let out = ctx.run(
         egui::RawInput {
@@ -1417,9 +1541,9 @@ fn step_edge_steady_list(
             ) {
                 *scroll_y = next;
             }
-            let first = (*scroll_y / row_h).floor() as usize;
+            let first = (*scroll_y / f64::from(row_h)).floor() as usize;
             let last = (first + 16).min(total_rows);
-            let top_offset = first as f32 * row_h - *scroll_y;
+            let top_offset = (first as f64 * f64::from(row_h) - *scroll_y) as f32;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
@@ -1471,9 +1595,9 @@ fn fast_accelerated_arrow_hold_keeps_selection_pill_steady_at_top_and_bottom_edg
     // Deliberately non-integer multiple of row_h to catch edge rounding/phase jitter.
     let viewport = row_h * 11.35;
     let total_rows = 200_000usize;
-    let max_scroll = (total_rows as f32 * row_h - viewport).max(0.);
-    let max_travel = (viewport * 0.85).clamp(row_h * 4., row_h * 14.);
-    let mut scroll_y = 0.0_f32;
+    let max_scroll = (total_rows as f64 * f64::from(row_h) - f64::from(viewport)).max(0.);
+    let max_travel = f64::from((viewport * 0.85).clamp(row_h * 4., row_h * 14.));
+    let mut scroll_y = 0.0_f64;
     let mut primary = 11usize;
     let mut t = 0.0_f64;
 
@@ -1486,7 +1610,8 @@ fn fast_accelerated_arrow_hold_keeps_selection_pill_steady_at_top_and_bottom_edg
         t += 1.0 / 120.0;
         if frame.is_multiple_of(4) {
             primary = (primary + (1 + (frame / 4) * 5).min(140)).min(total_rows - 1);
-            let target = ((primary + 1) as f32 * row_h - viewport).clamp(0., max_scroll);
+            let target = ((primary + 1) as f64 * f64::from(row_h) - f64::from(viewport))
+                .clamp(0., max_scroll);
             ScalarTrack::chase_scroll_matched(
                 &ctx, scroll_id, glide_id, scroll_y, target, max_travel,
             );
@@ -1517,7 +1642,7 @@ fn fast_accelerated_arrow_hold_keeps_selection_pill_steady_at_top_and_bottom_edg
         t += 1.0 / 120.0;
         if frame.is_multiple_of(4) {
             primary = primary.saturating_sub((2 + (frame / 4) * 5).min(140));
-            let target = (primary as f32 * row_h).clamp(0., max_scroll);
+            let target = (primary as f64 * f64::from(row_h)).clamp(0., max_scroll);
             ScalarTrack::chase_scroll_matched(
                 &ctx, scroll_id, glide_id, scroll_y, target, max_travel,
             );
@@ -1536,6 +1661,346 @@ fn fast_accelerated_arrow_hold_keeps_selection_pill_steady_at_top_and_bottom_edg
         "top-edge pill jittered: top_span={:.4}, bot_span={:.4}",
         span_f32(&top_tops),
         span_f32(&top_bottoms)
+    );
+}
+
+struct VirtualRowsRig {
+    ctx: egui::Context,
+    v_id: egui::Id,
+    spring_id: egui::Id,
+    glide_id: egui::Id,
+    row_h: f32,
+    v_height: f32,
+    total_rows: usize,
+    total_with_pad: usize,
+    offset: f64,
+    vp: f32,
+    t: f64,
+}
+
+impl VirtualRowsRig {
+    fn new(start_row: usize) -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.0);
+        let look = tokens::Look::default();
+        tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+        let v_id = egui::Id::new(("virtual-rows-list", start_row));
+        let row_h = 26.0_f32;
+        let v_height = 676.5_f32;
+        let total_rows = 4_095_111usize;
+        Self {
+            ctx,
+            v_id,
+            spring_id: v_id.with("v-spring"),
+            glide_id: list_selection_glide_id(v_id),
+            row_h,
+            v_height,
+            total_rows,
+            total_with_pad: total_rows + 2,
+            offset: ((start_row + 1) as f64 * f64::from(row_h) - f64::from(v_height)).max(0.),
+            vp: v_height,
+            t: 0.0,
+        }
+    }
+
+    fn step(
+        &mut self,
+        primary: usize,
+        trigger: bool,
+        init_off: Option<f64>,
+    ) -> (Option<Rect>, Option<f32>, f32) {
+        self.t += 1.0 / 60.0;
+        let mut pill_rect = None;
+        let mut target_row_y = None;
+        let mut content_h = 0.0_f32;
+        let max_scroll =
+            (self.total_with_pad as f64 * f64::from(self.row_h) - f64::from(self.vp)).max(0.);
+        let ctx = self.ctx.clone();
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(self.t),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(800., self.v_height + 40.),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        let scroll = egui::ScrollArea::vertical()
+                            .id_salt(self.v_id)
+                            .max_height(self.v_height)
+                            .auto_shrink([false, false]);
+                        let explicit =
+                            self.resolve_offset(ctx, primary, trigger, init_off, max_scroll);
+                        let v_out = show_virtual_rows(
+                            scroll,
+                            ui,
+                            self.v_id,
+                            self.row_h,
+                            self.total_with_pad,
+                            explicit,
+                            |ui, range| {
+                                list_backdrop(
+                                    ui,
+                                    self.v_id,
+                                    &ListBackdrop {
+                                        left: ui.cursor().left(),
+                                        first_row_top: ui.cursor().top(),
+                                        first_row_index: range.start,
+                                        width: 760.,
+                                        row_h: self.row_h,
+                                        visible: range.start..range.end.min(self.total_rows),
+                                        primary: Some(primary),
+                                        active_focus: true,
+                                    },
+                                );
+                                for r in range {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        vec2(760., self.row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    if r == primary {
+                                        target_row_y = Some(rect.top());
+                                    }
+                                }
+                            },
+                        );
+                        self.offset = v_out.offset;
+                        self.vp = v_out.inner_rect.height();
+                        content_h = v_out.content_size.y;
+                    });
+            },
+        );
+        for s in &out.shapes {
+            if let egui::Shape::Rect(r) = &s.shape
+                && r.stroke.width >= 1.2
+            {
+                pill_rect = Some(r.rect);
+            }
+        }
+        (pill_rect, target_row_y, content_h)
+    }
+
+    fn resolve_offset(
+        &self,
+        ctx: &egui::Context,
+        primary: usize,
+        trigger: bool,
+        init_off: Option<f64>,
+        max_scroll: f64,
+    ) -> Option<f64> {
+        if let Some(o) = init_off {
+            return Some(o);
+        }
+        if trigger {
+            let anchor =
+                ScalarTrack::scroll_spring_target(ctx, self.spring_id).unwrap_or(self.offset);
+            let top = primary as f64 * f64::from(self.row_h);
+            let vp = f64::from(self.vp);
+            let next = if top < anchor {
+                top
+            } else if top + f64::from(self.row_h) > anchor + vp {
+                (top + f64::from(self.row_h) - vp).max(0.)
+            } else {
+                anchor
+            };
+            if (next - anchor).abs() > 0.5 {
+                let max_travel =
+                    f64::from((self.vp * 0.85).clamp(self.row_h * 4., self.row_h * 14.));
+                ScalarTrack::chase_scroll_matched(
+                    ctx,
+                    self.spring_id,
+                    self.glide_id,
+                    self.offset,
+                    next,
+                    max_travel,
+                );
+            }
+        }
+        ScalarTrack::step_scroll_spring_synced(
+            ctx,
+            self.spring_id,
+            self.glide_id,
+            Some(primary),
+            self.row_h,
+            self.vp,
+            max_scroll,
+        )
+    }
+
+    fn assert_single_step_steady(&mut self, start_row: usize, step_delta: isize, label: &str) {
+        let mut primary = start_row;
+        let mut pill_tops = Vec::new();
+        let mut rest_row_ys = Vec::new();
+        for _ in 0..5 {
+            primary = primary.checked_add_signed(step_delta).expect("valid row");
+            for f in 0..24 {
+                let (pill, row_y, _) = self.step(primary, f == 0, None);
+                let pill = pill.expect("edge pill must stay visible");
+                pill_tops.push(pill.top());
+                if f == 23 {
+                    let ry = row_y.expect("target row must be rendered");
+                    rest_row_ys.push(ry);
+                    assert!(
+                        (pill.top() - (ry + 1.0)).abs() <= 0.1,
+                        "start={start_row} {label}: pill {:.3} misaligned with row {:.3}",
+                        pill.top(),
+                        ry
+                    );
+                }
+            }
+        }
+        assert!(
+            span_f32(&pill_tops) <= 0.1,
+            "start={start_row} {label}: pill jittered by {:.3} pt",
+            span_f32(&pill_tops)
+        );
+        assert!(
+            span_f32(&rest_row_ys) <= 0.1,
+            "start={start_row} {label}: resting row Y drifted by {:.3} pt",
+            span_f32(&rest_row_ys)
+        );
+    }
+}
+
+#[test]
+fn virtual_rows_normal_step_down_and_up_have_zero_jitter_even_on_four_million_rows() {
+    for &start_row in &[50usize, 10_000, 500_000, 2_000_000] {
+        let mut rig = VirtualRowsRig::new(start_row);
+        let mut content_h = 0.0_f32;
+        for _ in 0..3 {
+            let init = rig.offset;
+            content_h = rig.step(start_row, false, Some(init)).2;
+        }
+        let expected_h = rig.total_with_pad as f32 * rig.row_h;
+        assert!(
+            (content_h - expected_h).abs() <= 16.0,
+            "start={start_row}: content_size.y={content_h} expected≈{expected_h}"
+        );
+        rig.assert_single_step_steady(start_row, 1, "bottom");
+
+        forget_list_selection(&rig.ctx, rig.v_id);
+        ScalarTrack::cancel_scroll_spring(&rig.ctx, rig.spring_id);
+        rig.offset = start_row as f64 * f64::from(rig.row_h);
+        for _ in 0..3 {
+            let init = rig.offset;
+            let _ = rig.step(start_row, false, Some(init));
+        }
+        rig.assert_single_step_steady(start_row, -1, "top");
+    }
+}
+
+#[test]
+fn virtual_rows_adopts_manual_wheel_scroll_and_clamps_sharply_shrinking_lists() {
+    let ctx = egui::Context::default();
+    let look = tokens::Look::default();
+    tokens::apply(&ctx, look, tokens::Palette::new(false, look.accent));
+    let v_id = egui::Id::new("virtual-rows-wheel-shrink");
+    let row_h = 26.0_f32;
+    let v_height = 260.0_f32;
+
+    let run = |t: f64,
+               total: usize,
+               explicit: Option<f64>,
+               events: Vec<egui::Event>|
+     -> (f64, std::ops::Range<usize>, f32) {
+        let mut off = 0.0_f64;
+        let mut seen = 0..0;
+        let mut ch = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., v_height))),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        let scroll = egui::ScrollArea::vertical()
+                            .id_salt(v_id)
+                            .max_height(v_height)
+                            .auto_shrink([false, false]);
+                        let out = show_virtual_rows(
+                            scroll,
+                            ui,
+                            v_id,
+                            row_h,
+                            total,
+                            explicit,
+                            |ui, range| {
+                                seen = range.clone();
+                                for _ in range {
+                                    let _ = ui.allocate_exact_size(
+                                        vec2(380., row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                }
+                            },
+                        );
+                        off = out.offset;
+                        ch = out.content_size.y;
+                    });
+            },
+        );
+        (off, seen, ch)
+    };
+
+    // Start at row 0 of 1000 rows, then wheel down.
+    let _ = run(0.016, 1_000, Some(0.0), vec![]);
+    let (after_wheel, _, _) = run(
+        0.032,
+        1_000,
+        None,
+        vec![
+            egui::Event::PointerMoved(pos2(100., 100.)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -120.),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        after_wheel > 20.0,
+        "manual wheel scroll must advance virtual offset, got {after_wheel}"
+    );
+    let mut wheel_t = 0.032_f64;
+    let mut after_wheel_settle = after_wheel;
+    for _ in 0..20 {
+        wheel_t += 1.0 / 60.0;
+        after_wheel_settle = run(wheel_t, 1_000, None, vec![]).0;
+    }
+    assert!(
+        after_wheel_settle > after_wheel && after_wheel_settle >= 100.0,
+        "smoothed wheel scroll must settle cleanly ({after_wheel} -> {after_wheel_settle})"
+    );
+
+    // Jump deep into a 4M-row list, then shrink sharply to 5 rows without explicit reset.
+    let deep = 2_000_000.0 * f64::from(row_h);
+    let (at_deep, deep_range, _) = run(wheel_t + 0.1, 4_000_000, Some(deep), vec![]);
+    assert!(
+        (at_deep - deep).abs() < 1.0 && deep_range.start >= 1_999_999,
+        "at_deep={at_deep} deep={deep} range={deep_range:?}"
+    );
+
+    let (shrunk_off, shrunk_range, shrunk_h) = run(wheel_t + 0.2, 5, None, vec![]);
+    assert_eq!(shrunk_off, 0.0, "shrinking list must clamp offset to 0");
+    assert_eq!(shrunk_range, 0..5);
+    assert!(
+        (shrunk_h - 5.0 * row_h).abs() <= 4.0,
+        "content height must shrink immediately, got {shrunk_h}"
+    );
+    let (_, _, settled_h) = run(wheel_t + 0.25, 5, None, vec![]);
+    assert!(
+        (settled_h - 5.0 * row_h).abs() < 0.5,
+        "settled content height must match shrunk list, got {settled_h}"
     );
 }
 

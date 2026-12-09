@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.1.7 - 2026-12-09
+
+### New
+
+- Add Pinyin and fuzzy matching in Search along with smart query autocomplete suggestions
+- Add live Preferences search in the sidebar with Pinyin and typo tolerance, match highlighting, and spotlight focus on jump
+- Add native macOS system file and `.app` bundle icons with a toggle to switch between macOS icons and custom icons
+- Add unified optical blur transitions on fade-outs and granular per-category motion toggles and tuning controls in Motion preferences
+- Add a resizable Name column with adaptive indentation and horizontal scrolling in Disk Tree
+
+### Improved
+
+- Replace separate folder filter buttons in Search with a single fixed-width cycle button (Show All / Show Files / Show Folders)
+- Switch search match highlights to high-contrast yellow badges and keep Search inputs fixed-width regardless of text length
+- Add smooth enter, exit, and empty-state transitions across Search results, Inspector, Volumes, and HTTP Sharing panels
+- Align keyboard focus tooltips with pointer hover behavior across toolbar and panel controls
+- Refine Treemap zoom, resize, and per-line strikethrough rendering while keeping GPU usage low at idle
+
+### Fixed
+
+- Fix intermittent failures to immediately summon the window via the global shortcut (`Option+Space`)
+- Fix crashes when clicking items in Treemap while fade transitions or auxiliary windows are active
+- Fix occasional freezes when opening Preferences and other auxiliary windows
+- Fix list selection pill jitter when holding Arrow Down near the bottom edge of a list
+- Fix partial fold/flip artifacts in Treemap when resizing the window
+- Fix layout snap at the end of collapsing banners and expandable sections
+- Fix horizontal shift glitches and close flashes in Preferences
+
 ## v0.1.6 - 2026-12-08
 
 ### New

@@ -18,6 +18,7 @@ use ui_kit::{
 
 const FLIGHT: Spring = Spring::Scroll;
 const FLIGHT_EPS: f32 = 0.0005;
+const REFIT_EPS: f32 = 0.004;
 /// Maximum per-axis zoom ratio so jumping out of a microscopic 0.01% folder stays crisp.
 const MAX_ZOOM: f32 = 12.0;
 
@@ -25,6 +26,8 @@ const MAX_ZOOM: f32 = 12.0;
 pub(super) enum Direction {
     In,
     Out,
+    /// Pure aspect-ratio re-layout after window/pane resize: identity camera rigid dissolve.
+    Refit,
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +100,11 @@ impl Zoom {
 
     /// Returns `true` once the flight has landed.
     pub(super) fn step(&mut self, dt: f32, look: ui_kit::theme::Look) -> bool {
-        self.progress.step_with(1., dt, FLIGHT, FLIGHT_EPS, look)
+        let (spring, eps) = match self.direction {
+            Direction::Refit => (Spring::Layout, REFIT_EPS),
+            Direction::In | Direction::Out => (FLIGHT, FLIGHT_EPS),
+        };
+        self.progress.step_with(1., dt, spring, eps, look)
     }
 
     pub(super) fn view(&self) -> View {
@@ -120,12 +127,13 @@ impl Zoom {
         }
     }
 
-    /// Opacity of the top sheet (`NEW` dissolving in for `In`; `OLD` dissolving out for `Out`).
+    /// Opacity of the top sheet (`NEW` dissolving in for `In`/`Refit`; `OLD` dissolving out for `Out`).
     pub(super) fn top_alpha(&self) -> f32 {
         let t = self.progress.value.clamp(0., 1.);
         match self.direction {
             Direction::In => smoothstep(t, 0.0, 0.55),
             Direction::Out => 1.0 - smoothstep(t, 0.15, 0.75),
+            Direction::Refit => smoothstep(t, 0.0, 1.0),
         }
     }
 }
@@ -222,9 +230,23 @@ impl TreemapScene {
         self.beds.clear();
         self.live = build_live_bodies(input, pal, now);
         let top_sheet = match direction {
-            Direction::In => local,
+            Direction::In | Direction::Refit => local,
             Direction::Out => camera.map(local),
         };
         self.zoom = Some(Zoom::new(direction, camera, local, top_sheet));
+    }
+
+    /// Rigid two-sheet dissolve when the same folder is re-squarified for a new canvas size,
+    /// eliminating any partial strip folding after window or split-pane resize.
+    pub(super) fn retarget_refit(&mut self, input: &SceneInput<'_>, pal: Palette, local: Rect) {
+        if let Some(camera) = Camera::new(local, local) {
+            self.retarget_zoom(input, pal, Direction::Refit, camera, local);
+        } else {
+            self.live = build_live_bodies(input, pal, self.time);
+            self.ghosts.clear();
+            self.departing.clear();
+            self.beds.clear();
+            self.zoom = None;
+        }
     }
 }

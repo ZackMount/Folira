@@ -141,15 +141,16 @@ fn update_tree_scroll(
         if let Some(k) = model.selected.primary.filter(|k| k.volume == disk.volume)
             && let Some(row_idx) = catalog.disk.tree.iter().position(|x| x.0.id == k.entry)
         {
-            let content_h = total_with_pad as f32 * row_h;
-            let max_scroll = (content_h - metrics.viewport).max(0.);
-            let target_y = (row_idx as f32 * row_h - metrics.viewport / 3.).clamp(0., max_scroll);
+            let content_h = total_with_pad as f64 * f64::from(row_h);
+            let max_scroll = (content_h - f64::from(metrics.viewport)).max(0.);
+            let target_y = (row_idx as f64 * f64::from(row_h) - f64::from(metrics.viewport) / 3.)
+                .clamp(0., max_scroll);
             ScalarTrack::chase_scroll(
                 ui.ctx(),
                 spring_id,
                 metrics.offset,
                 target_y,
-                (metrics.viewport * 2.5).max(row_h * 20.),
+                f64::from((metrics.viewport * 2.5).max(row_h * 20.)),
             );
             out.push(Op::TreeScrolled);
         } else if tree_ready {
@@ -170,7 +171,7 @@ fn prepare_tree_scroll(
     pan_id: egui::Id,
     v_height: f32,
     out: &mut Vec<Op>,
-) -> ScrollArea {
+) -> (ScrollArea, Option<f64>) {
     let disk = view.model.disk.as_ref().expect("published request");
     let spring_id = scroll_id.with("scroll-spring");
     let metrics_id = scroll_id.with("metrics");
@@ -198,7 +199,7 @@ fn prepare_tree_scroll(
         total_rows + pad_rows,
         out,
     );
-    let mut scroll = ScrollArea::vertical()
+    let scroll = ScrollArea::vertical()
         .id_salt("disk-tree-rows")
         .max_height(v_height)
         .scroll_source(egui::scroll_area::ScrollSource {
@@ -206,7 +207,8 @@ fn prepare_tree_scroll(
             ..egui::scroll_area::ScrollSource::ALL
         })
         .auto_shrink([false, false]);
-    let max_scroll = ((total_rows + pad_rows) as f32 * row_h - metrics.viewport).max(0.);
+    let max_scroll =
+        ((total_rows + pad_rows) as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
     let primary_row = view.model.selected.scroll_tree_row.or_else(|| {
         view.model
             .selected
@@ -214,27 +216,26 @@ fn prepare_tree_scroll(
             .filter(|k| k.volume == disk.volume)
             .and_then(|k| catalog.disk.tree.iter().position(|x| x.0.id == k.entry))
     });
-    if let Some(offset) = marquee::list_auto_scroll_offset(
+    let explicit_offset = marquee::list_auto_scroll_offset(
         ui.ctx(),
         scroll_id,
         spring_id,
         metrics.offset,
         max_scroll,
         metrics.rect,
-    ) {
-        scroll = scroll.vertical_scroll_offset(offset);
-    } else if let Some(offset) = step_row_scroll(
-        ui.ctx(),
-        scroll_id,
-        spring_id,
-        primary_row,
-        row_h,
-        metrics.viewport,
-        max_scroll,
-    ) {
-        scroll = scroll.vertical_scroll_offset(offset);
-    }
-    scroll
+    )
+    .or_else(|| {
+        step_row_scroll(
+            ui.ctx(),
+            scroll_id,
+            spring_id,
+            primary_row,
+            row_h,
+            metrics.viewport,
+            max_scroll,
+        )
+    });
+    (scroll, explicit_offset)
 }
 
 fn tree_rows(
@@ -252,7 +253,8 @@ fn tree_rows(
     let row_h = theme::row_height(ui.ctx());
     let total_rows = catalog.disk.tree.len();
     let pad_rows = usize::from((total_rows as f32 * row_h) > v_height - row_h);
-    let scroll = prepare_tree_scroll(ui, view, catalog, scroll_id, pan_id, v_height, out);
+    let (scroll, explicit_offset) =
+        prepare_tree_scroll(ui, view, catalog, scroll_id, pan_id, v_height, out);
     let selected_idx = model
         .selected
         .primary
@@ -285,9 +287,17 @@ fn tree_rows(
         single_primary_key,
     };
     let mut base_depth = 0.0_f32;
-    let output = scroll.show_rows(ui, row_h, total_rows + pad_rows, |ui, range| {
-        base_depth = render_visible_tree_rows(view, catalog, ui, range, &pass, out);
-    });
+    let output = c::show_virtual_rows(
+        scroll,
+        ui,
+        scroll_id,
+        row_h,
+        total_rows + pad_rows,
+        explicit_offset,
+        |ui, range| {
+            base_depth = render_visible_tree_rows(view, catalog, ui, range, &pass, out);
+        },
+    );
     finish_tree_rows(
         ui,
         view,
@@ -318,7 +328,7 @@ fn finish_tree_rows(
     ui: &mut Ui,
     view: &View<'_>,
     info: FinishTree,
-    output: &egui::scroll_area::ScrollAreaOutput<()>,
+    output: &c::VirtualRowsOutput<()>,
     out: &mut Vec<Op>,
 ) {
     let viewport = output.inner_rect;
@@ -374,7 +384,7 @@ fn finish_tree_rows(
             ListMarqueeSpec {
                 id: info.scroll_id,
                 viewport,
-                scroll_offset: output.state.offset.y,
+                scroll_offset: output.offset,
                 row_h: info.row_h,
                 total_rows: info.total_rows,
                 drag: view.drag,
@@ -385,7 +395,7 @@ fn finish_tree_rows(
     }
     let page_rows = ((viewport.height() / info.row_h).floor() as usize).max(1);
     ScrollMetrics {
-        offset: output.state.offset.y,
+        offset: output.offset,
         viewport: viewport.height(),
         rect: viewport,
     }

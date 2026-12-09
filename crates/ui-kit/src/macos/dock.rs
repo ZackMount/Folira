@@ -11,7 +11,10 @@
 //!    still happens immediately at 0 ms).
 //! 3. Avoids redundant `setApplicationIconImage` calls inside packaged `.app` bundles where macOS
 //!    renders `CFBundleIconFile` natively.
-use super::{activate_immediately, app, is_hidden, suppress_auto_reopen_for_turn, symbols};
+use super::{
+    activate_immediately, app, confirm_focus_after_policy_promotion, is_hidden,
+    suppress_auto_reopen_for_turn, symbols,
+};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -29,8 +32,21 @@ use std::{
 /// Delay before collapsing `Regular -> Accessory` after closing the last window.
 pub(super) const CLOSE_DOCK_HIDE_DELAY: Duration = Duration::from_millis(450);
 
+/// Delay before promoting `Accessory -> Regular` after summoning the window so `LaunchServices`
+/// never contends with first-press hotkey activation or the 120 Hz entrance animation.
+pub(super) const REOPEN_DOCK_SHOW_DELAY: Duration = Duration::from_millis(220);
+
 /// Hard minimum interval between any two OS `NSApplication::setActivationPolicy` calls.
 pub(super) const MIN_POLICY_COOLDOWN: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PolicyTiming {
+    /// Apply as soon as [`MIN_POLICY_COOLDOWN`] permits (explicit Preferences toggles).
+    Immediate,
+    /// Defer `Regular -> Accessory` on close and `Accessory -> Regular` on reopen so window
+    /// transitions never race `LaunchServices` and rapid open/close bursts cancel cleanly.
+    Debounced,
+}
 
 static SHOW_IN_DOCK: AtomicBool = AtomicBool::new(true);
 static HIDE_DOCK_ON_CLOSE: AtomicBool = AtomicBool::new(false);
@@ -57,7 +73,11 @@ pub fn set_dock_policy(show_in_dock: bool, hide_on_close: bool, icon_png: &[u8])
     HIDE_DOCK_ON_CLOSE.store(hide_on_close, Ordering::Release);
     let _ = DOCK_ICON.set(icon_png.to_vec());
     let app = app();
-    request_policy(&app, desired_dock_visible(is_hidden()), false);
+    request_policy(
+        &app,
+        desired_dock_visible(is_hidden()),
+        PolicyTiming::Immediate,
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +105,7 @@ impl DockScheduler {
         now: Instant,
         os_is_regular: bool,
         desired_show: bool,
-        debounce_hide: bool,
+        timing: PolicyTiming,
     ) -> PlanAction {
         self.desired = Some(desired_show);
         if desired_show == os_is_regular {
@@ -95,10 +115,10 @@ impl DockScheduler {
         let cooldown_at = self
             .last_switch
             .map_or(now, |last| last + MIN_POLICY_COOLDOWN);
-        let debounce_at = if !desired_show && debounce_hide {
-            now + CLOSE_DOCK_HIDE_DELAY
-        } else {
-            now
+        let debounce_at = match timing {
+            PolicyTiming::Immediate => now,
+            PolicyTiming::Debounced if desired_show => now + REOPEN_DOCK_SHOW_DELAY,
+            PolicyTiming::Debounced => now + CLOSE_DOCK_HIDE_DELAY,
         };
         let mut target_at = cooldown_at.max(debounce_at);
         if let Some(existing) = self.pending_at {
@@ -195,6 +215,7 @@ fn apply_os_policy(app: &NSApplication, show: bool) {
         return;
     }
     if show {
+        suppress_auto_reopen_for_turn();
         app.setActivationPolicy(policy);
         if !symbols::is_app_bundle()
             && let Some(bytes) = DOCK_ICON.get()
@@ -202,9 +223,7 @@ fn apply_os_policy(app: &NSApplication, show: bool) {
             DEV_ICON_APPLIED.store(true, Ordering::Release);
             symbols::set_dock_icon_bytes(bytes);
         }
-        if was_active {
-            activate_immediately(app);
-        }
+        confirm_focus_after_policy_promotion(was_active);
     } else {
         if hidden {
             // Suppress any spurious `DidUnhide` / `DidBecomeActive` AppKit notification while
@@ -232,14 +251,11 @@ fn on_timer_fired() {
 }
 
 /// Request a Dock activation-policy state (`show == true` -> `Regular`, `false` -> `Accessory`).
-///
-/// Pass `debounce_hide = true` when collapsing on window close so rapid close/reopen toggles
-/// cancel cleanly before touching `LaunchServices` / `Dock.app`.
-pub(super) fn request_policy(app: &NSApplication, show: bool, debounce_hide: bool) {
+pub(super) fn request_policy(app: &NSApplication, show: bool, timing: PolicyTiming) {
     let os_is_regular = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
     let action = SCHEDULER.with(|s| {
         s.borrow_mut()
-            .plan(Instant::now(), os_is_regular, show, debounce_hide)
+            .plan(Instant::now(), os_is_regular, show, timing)
     });
     match action {
         PlanAction::Cancel => {
@@ -269,27 +285,35 @@ mod tests {
         for cycle in 0..15_u64 {
             let close_at = t0 + Duration::from_millis(cycle * 100);
             assert_eq!(
-                sched.plan(close_at, true, false, true),
+                sched.plan(close_at, true, false, PolicyTiming::Debounced),
                 PlanAction::Schedule(CLOSE_DOCK_HIDE_DELAY)
             );
             // Duplicate close notification 5 ms later keeps existing timer without extending it.
             assert_eq!(
-                sched.plan(close_at + Duration::from_millis(5), true, false, true),
+                sched.plan(
+                    close_at + Duration::from_millis(5),
+                    true,
+                    false,
+                    PolicyTiming::Debounced,
+                ),
                 PlanAction::KeepTimer
             );
             let reopen_at = close_at + Duration::from_millis(50);
-            assert_eq!(sched.plan(reopen_at, true, true, false), PlanAction::Cancel);
+            assert_eq!(
+                sched.plan(reopen_at, true, true, PolicyTiming::Debounced),
+                PlanAction::Cancel
+            );
         }
         assert_eq!(sched.last_switch, None);
     }
 
     #[test]
-    fn reopen_shortly_after_accessory_waits_for_full_cooldown() {
+    fn reopen_after_accessory_defers_regular_past_entrance_and_respects_cooldown() {
         let mut sched = DockScheduler::default();
         let t0 = Instant::now();
         // Close window -> debounced hide scheduled at +450 ms.
         assert_eq!(
-            sched.plan(t0, true, false, true),
+            sched.plan(t0, true, false, PolicyTiming::Debounced),
             PlanAction::Schedule(CLOSE_DOCK_HIDE_DELAY)
         );
         // Timer fires at +450 ms -> switches OS to Accessory.
@@ -297,17 +321,29 @@ mod tests {
         assert_eq!(sched.fire(t_hide, true), PlanAction::ApplyNow(false));
         assert_eq!(sched.last_switch, Some(t_hide));
 
-        // User reopens 120 ms later -> OS is Accessory; Regular must wait remaining 680 ms.
+        // User reopens 120 ms later -> OS is Accessory; Regular waits remaining 680 ms cooldown.
         let t_reopen = t_hide + Duration::from_millis(120);
         let expected_wait = MIN_POLICY_COOLDOWN.saturating_sub(Duration::from_millis(120));
         assert_eq!(
-            sched.plan(t_reopen, false, true, false),
+            sched.plan(t_reopen, false, true, PolicyTiming::Debounced),
             PlanAction::Schedule(expected_wait)
         );
-        // Next-runloop reopen confirm 1 ms later keeps the same timer untouched.
+        // Reopening long after cooldown still defers by `REOPEN_DOCK_SHOW_DELAY` so the window
+        // activates and finishes its entrance animation before `LaunchServices` switches policy.
+        let mut idle_sched = DockScheduler::default();
         assert_eq!(
-            sched.plan(t_reopen + Duration::from_millis(1), false, true, false),
-            PlanAction::KeepTimer
+            idle_sched.plan(t0, false, true, PolicyTiming::Debounced),
+            PlanAction::Schedule(REOPEN_DOCK_SHOW_DELAY)
+        );
+        // Quick summon-then-dismiss inside `REOPEN_DOCK_SHOW_DELAY` cancels without touching Dock.
+        assert_eq!(
+            idle_sched.plan(
+                t0 + Duration::from_millis(80),
+                false,
+                false,
+                PolicyTiming::Debounced,
+            ),
+            PlanAction::Cancel
         );
         // Early timer firing (10 ms early due to OS coalescing) reschedules the remaining 10 ms.
         let t_early = t_hide + MIN_POLICY_COOLDOWN.saturating_sub(Duration::from_millis(10));
@@ -326,17 +362,20 @@ mod tests {
         let mut sched = DockScheduler::default();
         let t0 = Instant::now();
         assert_eq!(
-            sched.plan(t0, true, false, false),
+            sched.plan(t0, true, false, PolicyTiming::Immediate),
             PlanAction::ApplyNow(false)
         );
         let t1 = t0 + Duration::from_millis(200);
         assert_eq!(
-            sched.plan(t1, false, true, false),
+            sched.plan(t1, false, true, PolicyTiming::Debounced),
             PlanAction::Schedule(Duration::from_millis(600))
         );
         // User closes again before the 800 ms cooldown finishes -> matches OS Accessory, cancels!
         let t2 = t0 + Duration::from_millis(350);
-        assert_eq!(sched.plan(t2, false, false, true), PlanAction::Cancel);
+        assert_eq!(
+            sched.plan(t2, false, false, PolicyTiming::Debounced),
+            PlanAction::Cancel
+        );
         assert_eq!(
             sched.fire(t0 + MIN_POLICY_COOLDOWN, false),
             PlanAction::Cancel
@@ -349,19 +388,19 @@ mod tests {
         let t0 = Instant::now();
         // Debounced close hide pending for +450 ms.
         assert_eq!(
-            sched.plan(t0, true, false, true),
+            sched.plan(t0, true, false, PolicyTiming::Debounced),
             PlanAction::Schedule(CLOSE_DOCK_HIDE_DELAY)
         );
-        // Explicit Preferences toggle (debounce_hide = false) applies immediately when no cooldown active.
+        // Explicit Preferences toggle (`Immediate`) applies immediately when no cooldown active.
         let t1 = t0 + Duration::from_millis(50);
         assert_eq!(
-            sched.plan(t1, true, false, false),
+            sched.plan(t1, true, false, PolicyTiming::Immediate),
             PlanAction::ApplyNow(false)
         );
         // Rapid second Preferences click back to Regular is still protected by the 800 ms cooldown.
         let t2 = t1 + Duration::from_millis(50);
         assert_eq!(
-            sched.plan(t2, false, true, false),
+            sched.plan(t2, false, true, PolicyTiming::Immediate),
             PlanAction::Schedule(Duration::from_millis(750))
         );
     }

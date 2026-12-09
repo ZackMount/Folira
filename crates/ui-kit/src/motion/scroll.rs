@@ -29,7 +29,7 @@ pub(super) struct ListGlideState {
 
 impl ScalarTrack {
     /// Arm a critically-damped 0% -> 100% A->B scroll spring from `current` to `target`.
-    pub fn start_scroll_spring(ctx: &Context, id: Id, current: f32, target: f32) {
+    pub fn start_scroll_spring(ctx: &Context, id: Id, current: f64, target: f64) {
         let l = look(ctx);
         let time = now(ctx);
         let start = if l.reduce_motion
@@ -45,9 +45,9 @@ impl ScalarTrack {
                 id,
                 ScrollSpring {
                     state: SpringState {
-                        value: f64::from(start),
+                        value: start,
                         velocity: 0.,
-                        target: f64::from(target),
+                        target,
                         last_time: time,
                     },
                     spring: Spring::Scroll,
@@ -61,21 +61,21 @@ impl ScalarTrack {
     /// Advance an armed scroll spring. Returns `Some(offset)` while gliding (including
     /// the final arrival frame), then clears itself so manual scrolling resumes freely.
     #[must_use]
-    pub fn step_scroll_spring(ctx: &Context, id: Id) -> Option<f32> {
+    pub fn step_scroll_spring(ctx: &Context, id: Id) -> Option<f64> {
         let mut entry = ctx.data(|d| d.get_temp::<ScrollSpring>(id))?;
         let l = look(ctx);
         if l.reduce_motion || !l.motion.lists.smooth_scroll {
             ctx.data_mut(|d| d.remove::<ScrollSpring>(id));
-            return Some(entry.state.target as f32);
+            return Some(entry.state.target);
         }
         let settled = entry.state.step(now(ctx), l, entry.spring, 0.25);
         if settled {
             ctx.data_mut(|d| d.remove::<ScrollSpring>(id));
-            Some(entry.state.target as f32)
+            Some(entry.state.target)
         } else {
             ctx.data_mut(|d| d.insert_temp(id, entry));
             request_repaint_if_visible(ctx);
-            Some(entry.state.value as f32)
+            Some(entry.state.value)
         }
     }
 
@@ -90,16 +90,15 @@ impl ScalarTrack {
         target_row: Option<usize>,
         row_h: f32,
         viewport: f32,
-        max_scroll: f32,
-    ) -> Option<f32> {
+        max_scroll: f64,
+    ) -> Option<f64> {
         let mut entry = ctx.data(|d| d.get_temp::<ScrollSpring>(id))?;
         let l = look(ctx);
         let time = now(ctx);
-        let max_scroll32 = max_scroll.max(0.);
-        let max_scroll64 = f64::from(max_scroll32);
+        let max_scroll64 = max_scroll.max(0.);
         if l.reduce_motion || !l.motion.lists.smooth_scroll {
             ctx.data_mut(|d| d.remove::<ScrollSpring>(id));
-            return Some((entry.state.target as f32).clamp(0., max_scroll32));
+            return Some(entry.state.target.clamp(0., max_scroll64));
         }
         // Single-source-of-truth edge-tracking mode: when chasing keyboard selection and a single
         // selection glide exists, advance `glide_id` ONCE here and derive the scroll offset
@@ -122,8 +121,6 @@ impl ScalarTrack {
             let max_off = sel_y.max(0.);
             let prev_off = entry.state.value;
             let off = prev_off.clamp(min_off, max_off).clamp(0., max_scroll64);
-            let off_f32 = (off as f32).clamp(0., max_scroll32);
-            let off_exact = f64::from(off_f32);
             let scrollable_mid = off > 0.5 && off < max_scroll64 - 0.5;
             let bottom_locked = !sel_settled
                 && scrollable_mid
@@ -136,9 +133,9 @@ impl ScalarTrack {
             glide.synced_time = time;
             glide.edge_locked = bottom_locked || top_locked;
             glide.render_y = if bottom_locked {
-                Some(off_exact + vp64 - row_h64)
+                Some(off + vp64 - row_h64)
             } else if top_locked {
-                Some(off_exact)
+                Some(off)
             } else {
                 None
             };
@@ -156,7 +153,7 @@ impl ScalarTrack {
             if !sel_settled {
                 request_repaint_if_visible(ctx);
             }
-            return Some(off_f32);
+            return Some(off);
         }
         // Fallback for independent scroll springs ("Scroll to Tree", Shift+Arrow multi-select
         // where `list_backdrop` uses per-row pills and clears `glide_id`, or first frame before
@@ -170,22 +167,19 @@ impl ScalarTrack {
             ctx.data_mut(|d| d.insert_temp(id, entry));
             request_repaint_if_visible(ctx);
         }
-        Some((off as f32).clamp(0., max_scroll32))
+        Some(off)
     }
 
     /// Return the destination offset of an active scroll spring, if any.
     #[must_use]
-    pub fn scroll_spring_target(ctx: &Context, id: Id) -> Option<f32> {
-        ctx.data(|d| {
-            d.get_temp::<ScrollSpring>(id)
-                .map(|s| s.state.target as f32)
-        })
+    pub fn scroll_spring_target(ctx: &Context, id: Id) -> Option<f64> {
+        ctx.data(|d| d.get_temp::<ScrollSpring>(id).map(|s| s.state.target))
     }
 
     /// Arm or smoothly retarget a velocity-preserving, critically-damped scroll spring toward
     /// `target`. Repeated calls preserve momentum, while jumps exceeding `max_travel` snap close
     /// before gliding cleanly into the destination.
-    pub fn chase_scroll(ctx: &Context, id: Id, current: f32, target: f32, max_travel: f32) {
+    pub fn chase_scroll(ctx: &Context, id: Id, current: f64, target: f64, max_travel: f64) {
         Self::chase_scroll_with(ctx, id, None, current, target, max_travel, Spring::Scroll);
     }
 
@@ -195,9 +189,9 @@ impl ScalarTrack {
         ctx: &Context,
         id: Id,
         glide_id: Id,
-        current: f32,
-        target: f32,
-        max_travel: f32,
+        current: f64,
+        target: f64,
+        max_travel: f64,
     ) {
         Self::chase_scroll_with(
             ctx,
@@ -214,16 +208,14 @@ impl ScalarTrack {
         ctx: &Context,
         id: Id,
         glide_id: Option<Id>,
-        current: f32,
-        target: f32,
-        max_travel: f32,
+        current: f64,
+        target: f64,
+        max_travel: f64,
         spring: Spring,
     ) {
         let l = look(ctx);
         let time = now(ctx);
-        let max_dist = f64::from(max_travel).max(1.0);
-        let current = f64::from(current);
-        let target = f64::from(target);
+        let max_dist = max_travel.max(1.0);
         let follow_selection = glide_id.is_some();
         ctx.data_mut(|d| {
             if l.reduce_motion || !l.motion.lists.smooth_scroll {

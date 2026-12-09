@@ -1,6 +1,6 @@
-use super::{configure_instant_window, sync_after_auxiliary_close, titled};
+use super::{configure_instant_window, sync_after_auxiliary_close, titled, transition};
 use block2::RcBlock;
-use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
+use objc2::{MainThreadMarker, Message, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSApplication, NSColor, NSFloatingWindowLevel, NSView, NSViewLayerContentsPlacement, NSWindow,
     NSWindowButton, NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification,
@@ -13,6 +13,7 @@ use objc2_foundation::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::{
+    cell::RefCell,
     ptr::NonNull,
     sync::{
         Mutex, Once, OnceLock,
@@ -28,8 +29,26 @@ unsafe extern "C" {
 
 static WINDOW_BG_RGBA: AtomicU32 = AtomicU32::new(0);
 
-fn tracked_windows() -> &'static Mutex<FxHashMap<isize, (f64, f64)>> {
-    static TRACKED: OnceLock<Mutex<FxHashMap<isize, (f64, f64)>>> = OnceLock::new();
+#[derive(Clone, Copy, PartialEq)]
+struct TrackedWindow {
+    bar_center: f64,
+    inset: f64,
+    bg_rgba: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PendingResize {
+    generation: u64,
+    base_height: f32,
+}
+
+thread_local! {
+    static PENDING_RESIZES: RefCell<FxHashMap<isize, PendingResize>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn tracked_windows() -> &'static Mutex<FxHashMap<isize, TrackedWindow>> {
+    static TRACKED: OnceLock<Mutex<FxHashMap<isize, TrackedWindow>>> = OnceLock::new();
     TRACKED.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
@@ -45,6 +64,13 @@ fn apply_window_background(window: &NSWindow, rgba: u32) {
         1.0,
     );
     window.setBackgroundColor(Some(&color));
+    if let Some(entry) = tracked_windows()
+        .lock()
+        .expect("tracked windows")
+        .get_mut(&window.windowNumber())
+    {
+        entry.bg_rgba = rgba;
+    }
 }
 
 /// Sync the opaque `AppKit` backing fill on all windows so live resizing never flashes white/black.
@@ -65,30 +91,56 @@ pub fn set_window_background(color: egui::Color32) {
 /// Anchor the content view and its `wgpu` `CAMetalLayer` sublayers to visual top-left and mark
 /// them opaque so macOS `WindowServer` uses direct Metal scanout and hardware-cached shadows
 /// instead of per-frame alpha readback + dynamic shadow recomputation.
+///
+/// Strictly idempotent: checks existing values before mutating so resize notifications never
+/// churn `AppKit` shadow caches or Core Animation properties.
 fn anchor_metal_layers(window: &NSWindow) {
-    window.setOpaque(true);
-    apply_window_background(window, WINDOW_BG_RGBA.load(Ordering::Acquire));
+    if !window.isOpaque() {
+        window.setOpaque(true);
+    }
+    let desired_bg = WINDOW_BG_RGBA.load(Ordering::Acquire);
+    let needs_bg = desired_bg != 0
+        && tracked_windows()
+            .lock()
+            .expect("tracked windows")
+            .get(&window.windowNumber())
+            .is_none_or(|t| t.bg_rgba != desired_bg);
+    if needs_bg {
+        apply_window_background(window, desired_bg);
+    }
     let Some(view) = window.contentView() else {
         return;
     };
-    view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
+    if view.layerContentsPlacement() != NSViewLayerContentsPlacement::TopLeft {
+        view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
+    }
     // SAFETY: `view` is a live AppKit `NSView` on the main thread; `layer`, `sublayers`,
-    // `contentsAreFlipped`, `setContentsGravity:`, and `setOpaque:` are standard Core Animation
-    // selectors.
+    // `isOpaque`, `setOpaque:`, `contentsAreFlipped`, `contentsGravity`, `isEqualToString:`,
+    // and `setContentsGravity:` are standard Core Animation / Foundation selectors.
     unsafe {
         let root: *mut AnyObject = msg_send![&*view, layer];
         if root.is_null() {
             return;
         }
         let configure_layer = |layer: *mut AnyObject| {
-            let _: () = msg_send![layer, setOpaque: true];
+            let opaque: bool = msg_send![layer, isOpaque];
+            if !opaque {
+                let _: () = msg_send![layer, setOpaque: true];
+            }
             let flipped: bool = msg_send![layer, contentsAreFlipped];
             let gravity: &NSString = if flipped {
                 kCAGravityBottomLeft
             } else {
                 kCAGravityTopLeft
             };
-            let _: () = msg_send![layer, setContentsGravity: gravity];
+            let current: *mut AnyObject = msg_send![layer, contentsGravity];
+            let matches = !current.is_null() && {
+                let eq: bool = msg_send![current, isEqualToString: gravity];
+                eq
+            };
+            if !matches {
+                let _: () = msg_send![layer, setContentsGravity: gravity];
+            }
         };
         configure_layer(root);
         let sublayers: *mut NSArray<AnyObject> = msg_send![root, sublayers];
@@ -122,8 +174,8 @@ fn ensure_resize_observer() {
                 .expect("tracked windows")
                 .get(&num)
                 .copied();
-            if let Some((bar_center, inset)) = metrics {
-                place_buttons(window, bar_center, inset);
+            if let Some(t) = metrics {
+                place_buttons(window, t.bar_center, t.inset);
                 anchor_metal_layers(window);
             }
         });
@@ -136,10 +188,15 @@ fn ensure_resize_observer() {
             let Some(window) = object.downcast_ref::<NSWindow>() else {
                 return;
             };
+            let win_num = window.windowNumber();
+            transition::cancel_window(win_num);
+            PENDING_RESIZES.with(|m| {
+                m.borrow_mut().remove(&win_num);
+            });
             tracked_windows()
                 .lock()
                 .expect("tracked windows")
-                .remove(&window.windowNumber());
+                .remove(&win_num);
             if !window.title().to_string().is_empty() {
                 let sync = RcBlock::new(sync_after_auxiliary_close);
                 // SAFETY: Runs on the main queue right after AppKit finishes closing the window.
@@ -178,14 +235,39 @@ fn ensure_resize_observer() {
 fn configure_window(window: &NSWindow, center: f64, inset: f64) -> f64 {
     ensure_resize_observer();
     let num = window.windowNumber();
-    let prev = tracked_windows()
-        .lock()
-        .expect("tracked windows")
-        .insert(num, (center, inset));
+    let geometry_changed = {
+        let mut map = tracked_windows().lock().expect("tracked windows");
+        match map.get_mut(&num) {
+            Some(entry)
+                if entry.bar_center.to_bits() == center.to_bits()
+                    && entry.inset.to_bits() == inset.to_bits() =>
+            {
+                false
+            }
+            Some(entry) => {
+                entry.bar_center = center;
+                entry.inset = inset;
+                true
+            }
+            None => {
+                map.insert(
+                    num,
+                    TrackedWindow {
+                        bar_center: center,
+                        inset,
+                        bg_rgba: 0,
+                    },
+                );
+                true
+            }
+        }
+    };
     // Re-anchor layers only on initial attach or bar geometry changes; live resizes re-anchor
     // synchronously inside the AppKit resize observer.
-    if prev != Some((center, inset)) {
-        window.setHasShadow(true);
+    if geometry_changed {
+        if !window.hasShadow() {
+            window.setHasShadow(true);
+        }
         configure_instant_window(window);
         anchor_metal_layers(window);
     }
@@ -289,8 +371,12 @@ pub fn align_named(title: &str, center: f32, inset: f32) -> Option<f32> {
 
 pub fn set_floating_named(title: &str) {
     if let Some(w) = titled(title) {
-        w.setHasShadow(true);
-        w.setLevel(NSFloatingWindowLevel);
+        if !w.hasShadow() {
+            w.setHasShadow(true);
+        }
+        if w.level() != NSFloatingWindowLevel {
+            w.setLevel(NSFloatingWindowLevel);
+        }
     }
 }
 
@@ -313,6 +399,49 @@ pub enum WindowHeightUpdate {
     NotFound,
 }
 
+fn queue_deferred_frame(window: &NSWindow, new_frame: NSRect, base_height: f32) {
+    let win_num = window.windowNumber();
+    let generation = PENDING_RESIZES.with(|m| {
+        let mut map = m.borrow_mut();
+        let (next_gen, preserved_base) = match map.get(&win_num) {
+            Some(prev) => (prev.generation.wrapping_add(1), prev.base_height),
+            None => (1, base_height),
+        };
+        map.insert(
+            win_num,
+            PendingResize {
+                generation: next_gen,
+                base_height: preserved_base,
+            },
+        );
+        next_gen
+    });
+    let win = window.retain();
+    let apply = RcBlock::new(move || {
+        let still_latest = PENDING_RESIZES.with(|m| {
+            let mut map = m.borrow_mut();
+            if map
+                .get(&win_num)
+                .is_some_and(|p| p.generation == generation)
+            {
+                map.remove(&win_num);
+                true
+            } else {
+                false
+            }
+        });
+        if still_latest && win.isVisible() && !win.inLiveResize() {
+            // Apply outside `egui_ctx.run` with `display: false` so AppKit never triggers a
+            // synchronous mid-frame display pass or swapchain/frame size mismatch before paint.
+            win.setFrame_display(new_frame, false);
+        }
+    });
+    // SAFETY: Enqueues the non-displaying frame update onto the AppKit main queue between frames.
+    unsafe {
+        NSOperationQueue::mainQueue().addOperationWithBlock(&apply);
+    }
+}
+
 /// Resize a named auxiliary window's inner height while keeping its visual top edge anchored
 /// and clamped within the current screen's visible frame (above the Dock).
 #[must_use]
@@ -324,16 +453,23 @@ pub fn set_window_height_named(
     let Some(w) = titled(title) else {
         return WindowHeightUpdate::NotFound;
     };
+    let win_num = w.windowNumber();
     let frame = w.frame();
     let content = w.contentRectForFrameRect(frame);
     let live_h = content.size.height as f32;
+    let pending_base = PENDING_RESIZES.with(|m| m.borrow().get(&win_num).map(|p| p.base_height));
+    let externally_resized = expected_prev_height.is_some_and(|prev| {
+        let matches_live = (live_h - prev).abs() <= 2.5;
+        let matches_pending_base = pending_base.is_some_and(|base| (live_h - base).abs() <= 2.5);
+        !matches_live && !matches_pending_base
+    });
     // On macOS, AppKit's `-[NSWindow isZoomed]` returns `true` for every non-resizable window;
     // only treat zoomed state as user-controlled on resizable windows.
     let user_resizable = w.styleMask().contains(NSWindowStyleMask::Resizable);
-    if w.inLiveResize()
-        || (user_resizable && w.isZoomed())
-        || expected_prev_height.is_some_and(|prev| (live_h - prev).abs() > 2.5)
-    {
+    if w.inLiveResize() || (user_resizable && w.isZoomed()) || externally_resized {
+        PENDING_RESIZES.with(|m| {
+            m.borrow_mut().remove(&win_num);
+        });
         return WindowHeightUpdate::UserControlled(live_h);
     }
     let chrome_h = (frame.size.height - content.size.height).max(0.0);
@@ -362,7 +498,7 @@ pub fn set_window_height_named(
     if (frame.size.height - new_frame.size.height).abs() >= 0.5
         || (frame.origin.y - new_frame.origin.y).abs() >= 0.5
     {
-        w.setFrame_display(new_frame, true);
+        queue_deferred_frame(&w, new_frame, live_h);
     }
     WindowHeightUpdate::Applied((target_frame_h - chrome_h) as f32)
 }

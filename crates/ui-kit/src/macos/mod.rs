@@ -11,16 +11,28 @@ pub mod text;
 use block2::RcBlock;
 use objc2::{MainThreadMarker, msg_send, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWindow,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior,
 };
-use objc2_foundation::NSOperationQueue;
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+use objc2_foundation::{NSOperationQueue, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use std::{
+    cell::RefCell,
+    ptr::NonNull,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
 };
+
+const REOPEN_CONFIRM_DELAYS_MS: &[u64] = &[25, 70, 150];
+
+thread_local! {
+    static REOPEN_CONFIRM_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+}
 
 static APP_HIDDEN: AtomicBool = AtomicBool::new(false);
 static MAIN_DISMISSING: AtomicBool = AtomicBool::new(false);
+static SUMMON_CONFIRMED_ACTIVE: AtomicBool = AtomicBool::new(true);
 static SUPPRESS_AUTO_REOPEN_DEPTH: AtomicU32 = AtomicU32::new(0);
 static OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_TITLE: OnceLock<String> = OnceLock::new();
@@ -40,7 +52,9 @@ use presentation::publish_presentation;
 pub use presentation::{
     Presentation, ensure_reopen_handler, observe_system, presentation, presented_windows,
 };
-pub(crate) use transition::{dismiss_named_animated, present_named_animated, set_window_motion};
+pub(crate) use transition::{
+    dismiss_named_animated, is_named_presenting, present_named_animated, set_window_motion,
+};
 
 fn set_hidden_state(hidden: bool) {
     APP_HIDDEN.store(hidden, Ordering::Release);
@@ -48,13 +62,54 @@ fn set_hidden_state(hidden: bool) {
 }
 
 /// Immediately grant keyboard focus even when invoked from a global Carbon hotkey on macOS 14+
-/// (where cooperative `NSApplication::activate` can stall or defer focus transfer).
+/// (combining modern cooperative activation with `NSRunningApplication` and legacy override so
+/// background / `Accessory` summons take focus reliably on the first keystroke).
 fn activate_immediately(app: &NSApplication) {
+    let current = NSRunningApplication::currentApplication();
+    let _ = current.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    app.activate();
     // SAFETY: `activateIgnoringOtherApps:` is a standard `NSApplication` selector on macOS
     // executed on the AppKit main thread.
     unsafe {
         let _: () = msg_send![app, activateIgnoringOtherApps: true];
     }
+}
+
+fn cancel_reopen_confirm() {
+    let existing = REOPEN_CONFIRM_TIMER.with(|slot| slot.borrow_mut().take());
+    if let Some(timer) = existing {
+        timer.invalidate();
+    }
+}
+
+fn window_needs_present(app: &NSApplication, title: &str) -> bool {
+    app.isHidden()
+        || !app.isActive()
+        || titled(title).is_some_and(|w| {
+            !w.isVisible() || w.isMiniaturized() || !w.isKeyWindow() || !w.isOnActiveSpace()
+        })
+}
+
+fn bring_window_front_now(app: &NSApplication, title: &str) {
+    suppress_auto_reopen_for_turn();
+    if app.isHidden() {
+        app.unhideWithoutActivation();
+    }
+    activate_immediately(app);
+    if let Some(w) = titled(title) {
+        configure_instant_window(&w);
+        if w.isMiniaturized() {
+            w.deminiaturize(None);
+        }
+        if w.isVisible() && !w.isOnActiveSpace() {
+            w.orderOut(None);
+        }
+        w.orderFrontRegardless();
+        w.makeKeyAndOrderFront(None);
+    }
+    activate_immediately(app);
+    publish_presentation();
+    presentation::request_root_repaint();
 }
 
 fn configure_instant_window(window: &NSWindow) {
@@ -148,8 +203,47 @@ pub(super) fn suppress_auto_reopen_for_turn() {
     }
 }
 
-fn restore_dock_if_enabled(app: &NSApplication) {
-    dock::request_policy(app, desired_dock_visible(false), false);
+fn restore_dock_if_enabled(app: &NSApplication, timing: dock::PolicyTiming) {
+    dock::request_policy(app, desired_dock_visible(false), timing);
+}
+
+pub(super) fn confirm_focus_after_policy_promotion(was_active: bool) {
+    if is_hidden() {
+        return;
+    }
+    let still_awaiting_summon = !SUMMON_CONFIRMED_ACTIVE.load(Ordering::Acquire);
+    if !was_active && !still_awaiting_summon {
+        return;
+    }
+    let app = app();
+    if still_awaiting_summon {
+        let title = main_window_title();
+        if title.is_empty() {
+            return;
+        }
+        bring_window_front_now(&app, title);
+        let epoch = OPEN_EPOCH.load(Ordering::Acquire);
+        schedule_reopen_confirm(epoch, title.to_owned());
+        return;
+    }
+    // App was already active (e.g. main window or Preferences); preserve whichever window is key
+    // while ensuring `LaunchServices`'s async `Accessory -> Regular` handoff does not drop focus.
+    activate_immediately(&app);
+    let epoch = OPEN_EPOCH.load(Ordering::Acquire);
+    let block = RcBlock::new(move || {
+        if OPEN_EPOCH.load(Ordering::Acquire) != epoch || is_hidden() {
+            return;
+        }
+        let app = self::app();
+        if !app.isActive() && has_visible_window(&app) {
+            activate_immediately(&app);
+        }
+    });
+    // SAFETY: Enqueueing a main-thread `RcBlock` on `NSOperationQueue::mainQueue()` runs cleanly
+    // after `setActivationPolicy:` finishes its runloop turn.
+    unsafe {
+        NSOperationQueue::mainQueue().addOperationWithBlock(&block);
+    }
 }
 
 /// Close/dismiss the main window with a GPU fade + scale transition; if no other titled windows
@@ -168,13 +262,18 @@ pub fn hide_main(title: &str) {
     if MAIN_DISMISSING.swap(true, Ordering::AcqRel) {
         return;
     }
+    cancel_reopen_confirm();
     let target = titled(title).filter(|w| w.isVisible());
     if target.is_none() {
         MAIN_DISMISSING.store(false, Ordering::Release);
         if !has_other_visible {
             set_hidden_state(true);
             app.hide(None);
-            dock::request_policy(&app, desired_dock_visible(true), true);
+            dock::request_policy(
+                &app,
+                desired_dock_visible(true),
+                dock::PolicyTiming::Debounced,
+            );
             publish_presentation();
         }
         return;
@@ -191,7 +290,11 @@ pub fn hide_main(title: &str) {
             publish_presentation();
         } else {
             app.hide(None);
-            dock::request_policy(&app, desired_dock_visible(true), true);
+            dock::request_policy(
+                &app,
+                desired_dock_visible(true),
+                dock::PolicyTiming::Debounced,
+            );
             publish_presentation();
         }
     });
@@ -204,6 +307,7 @@ pub fn hide() {
     if APP_HIDDEN.swap(true, Ordering::AcqRel) {
         return;
     }
+    cancel_reopen_confirm();
     MAIN_DISMISSING.store(false, Ordering::Release);
     publish_presentation();
     let app = app();
@@ -216,7 +320,11 @@ pub fn hide() {
     transition::dismiss_animated(windows, epoch, move || {
         let app = self::app();
         app.hide(None);
-        dock::request_policy(&app, desired_dock_visible(true), true);
+        dock::request_policy(
+            &app,
+            desired_dock_visible(true),
+            dock::PolicyTiming::Debounced,
+        );
         publish_presentation();
     });
 }
@@ -227,40 +335,67 @@ pub fn sync_after_auxiliary_close() {
     let app = app();
     if !has_visible_window(&app) {
         set_hidden_state(true);
-        dock::request_policy(&app, desired_dock_visible(true), true);
+        dock::request_policy(
+            &app,
+            desired_dock_visible(true),
+            dock::PolicyTiming::Debounced,
+        );
     }
 }
 
+fn arm_reopen_confirm_step(epoch: u64, title: String, step: usize) {
+    let Some(&delay_ms) = REOPEN_CONFIRM_DELAYS_MS.get(step) else {
+        return;
+    };
+    cancel_reopen_confirm();
+    let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+        drop(REOPEN_CONFIRM_TIMER.with(|slot| slot.borrow_mut().take()));
+        if OPEN_EPOCH.load(Ordering::Acquire) != epoch || is_hidden() {
+            return;
+        }
+        let app = app();
+        if !window_needs_present(&app, &title) {
+            SUMMON_CONFIRMED_ACTIVE.store(true, Ordering::Release);
+            return;
+        }
+        restore_dock_if_enabled(&app, dock::PolicyTiming::Immediate);
+        bring_window_front_now(&app, &title);
+        arm_reopen_confirm_step(epoch, title.clone(), step + 1);
+    });
+    // SAFETY: Single-shot zero-tolerance `NSTimer` in `NSRunLoopCommonModes` on the main run loop;
+    // retained in `REOPEN_CONFIRM_TIMER` so cancellation invalidates it immediately.
+    let timer = unsafe {
+        let t =
+            NSTimer::timerWithTimeInterval_repeats_block(delay_ms as f64 / 1000.0, false, &block);
+        t.setTolerance(0.0);
+        NSRunLoop::mainRunLoop().addTimer_forMode(&t, NSRunLoopCommonModes);
+        t
+    };
+    REOPEN_CONFIRM_TIMER.with(|slot| {
+        *slot.borrow_mut() = Some(timer);
+    });
+}
+
 fn schedule_reopen_confirm(epoch: u64, title: String) {
-    // On macOS 14+, transitioning from hidden or Accessory -> Regular during a Dock click can
-    // finish asynchronously on the next runloop pass and swallow the synchronous order-front.
-    // Re-confirm once on the main queue so the first Dock click always presents and focuses.
+    // On macOS 14+, unhiding from a Carbon hotkey or promoting `Accessory -> Regular` completes
+    // asynchronously in `WindowServer` / `LaunchServices` and can drop the synchronous activation.
+    // Re-confirm on the next main-queue turn (cleanly after Carbon returns `noErr`), then arm a
+    // bounded, self-cancelling retry chain only if the window has not yet taken key focus.
+    cancel_reopen_confirm();
     let block = RcBlock::new(move || {
         if OPEN_EPOCH.load(Ordering::Acquire) != epoch || is_hidden() {
             return;
         }
         let app = app();
-        let needs_present = app.isHidden()
-            || !app.isActive()
-            || titled(&title)
-                .is_some_and(|w| !w.isVisible() || w.isMiniaturized() || !w.isKeyWindow());
-        if needs_present {
-            restore_dock_if_enabled(&app);
-            if app.isHidden() {
-                app.unhideWithoutActivation();
-            }
-            if let Some(w) = titled(&title) {
-                configure_instant_window(&w);
-                if w.isMiniaturized() {
-                    w.deminiaturize(None);
-                }
-                w.orderFrontRegardless();
-                w.makeKeyAndOrderFront(None);
-            }
-            activate_immediately(&app);
-            publish_presentation();
-            presentation::request_root_repaint();
+        if !window_needs_present(&app, &title) {
+            SUMMON_CONFIRMED_ACTIVE.store(true, Ordering::Release);
+            return;
         }
+        // If `Accessory` activation did not take on the first turn, pull `Regular` promotion
+        // forward immediately (still respecting cooldown) alongside the retry.
+        restore_dock_if_enabled(&app, dock::PolicyTiming::Immediate);
+        bring_window_front_now(&app, &title);
+        arm_reopen_confirm_step(epoch, title.clone(), 0);
     });
     // SAFETY: Enqueueing a main-thread `RcBlock` on `NSOperationQueue::mainQueue()` runs
     // safely on the AppKit main thread and retains the block until completion.
@@ -276,9 +411,12 @@ pub fn summon_open(title: &str) {
     let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let app = app();
     let app_was_hidden = app.isHidden();
+    // Suppress `DidUnhide` / `DidBecomeActive` auto-reopen before unhiding so AppKit never
+    // re-enters `summon_open` mid-presentation and corrupts `OPEN_EPOCH` or double-starts fade-in.
+    suppress_auto_reopen_for_turn();
     MAIN_DISMISSING.store(false, Ordering::Release);
+    SUMMON_CONFIRMED_ACTIVE.store(false, Ordering::Release);
     set_hidden_state(false);
-    restore_dock_if_enabled(&app);
     if app_was_hidden {
         app.unhideWithoutActivation();
     }
@@ -287,6 +425,9 @@ pub fn summon_open(title: &str) {
     } else {
         activate_immediately(&app);
     }
+    // Defer `Accessory -> Regular` Dock promotion until after the window entrance settles so
+    // `LaunchServices` never contends with first-press global hotkey activation.
+    restore_dock_if_enabled(&app, dock::PolicyTiming::Debounced);
     publish_presentation();
     presentation::request_root_repaint();
     schedule_reopen_confirm(epoch, title.to_owned());
@@ -298,7 +439,8 @@ pub fn summon_open(title: &str) {
 pub fn summon(title: &str) -> bool {
     set_main_window_title(title);
     let app = app();
-    let main_visible = titled(title).is_some_and(|w| w.isVisible() && !w.isMiniaturized());
+    let main_visible =
+        titled(title).is_some_and(|w| w.isVisible() && !w.isMiniaturized() && w.isOnActiveSpace());
     if app.isActive() && !app.isHidden() && main_visible && !is_hidden() {
         hide();
         false
@@ -313,10 +455,10 @@ pub fn reveal_if_hidden() {
     suppress_auto_reopen_for_turn();
     MAIN_DISMISSING.store(false, Ordering::Release);
     set_hidden_state(false);
-    restore_dock_if_enabled(&app);
     if app.isHidden() {
         app.unhideWithoutActivation();
     }
     activate_immediately(&app);
+    restore_dock_if_enabled(&app, dock::PolicyTiming::Debounced);
     publish_presentation();
 }

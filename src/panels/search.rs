@@ -80,7 +80,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         stage,
         |ui| {
             ui_kit::layers::retained(ui, "search-rows", current.is_some(), |ui| {
-                results(view, ui, out, current);
+                results(view, ui, v_id, out, current);
             });
         },
     );
@@ -123,22 +123,22 @@ fn prepare_h_scroll(
             h_area =
                 h_area.horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., max_h_scroll));
         } else if key_dx.abs() > 0.1 {
-            let anchor =
-                ScalarTrack::scroll_spring_target(ui.ctx(), h_spring_id).unwrap_or(st.offset.x);
-            let next = (anchor + key_dx).clamp(0., max_h_scroll);
+            let anchor = ScalarTrack::scroll_spring_target(ui.ctx(), h_spring_id)
+                .unwrap_or(f64::from(st.offset.x));
+            let next = (anchor + f64::from(key_dx)).clamp(0., f64::from(max_h_scroll));
             ScalarTrack::chase_scroll(
                 ui.ctx(),
                 h_spring_id,
-                st.offset.x,
+                f64::from(st.offset.x),
                 next,
-                (avail_w * 2.).max(320.),
+                f64::from((avail_w * 2.).max(320.)),
             );
         }
     }
     if shift_dx.abs() <= 0.1
         && let Some(off) = ScalarTrack::step_scroll_spring(ui.ctx(), h_spring_id)
     {
-        h_area = h_area.horizontal_scroll_offset(off.clamp(0., max_h_scroll));
+        h_area = h_area.horizontal_scroll_offset((off as f32).clamp(0., max_h_scroll));
     }
     h_area
 }
@@ -217,7 +217,7 @@ fn render_empty_results(
     c::empty_state(ui, Icon::Search, strings.no_files, "", None);
 }
 
-fn results(view: &View, ui: &mut Ui, out: &mut Vec<Op>, current: Option<&Catalog>) {
+fn results(view: &View, ui: &mut Ui, v_id: egui::Id, out: &mut Vec<Op>, current: Option<&Catalog>) {
     let strings = view.strings;
     if view.access.is_paused() {
         view.show_paused_permission(ui, out);
@@ -248,7 +248,6 @@ fn results(view: &View, ui: &mut Ui, out: &mut Vec<Op>, current: Option<&Catalog
         return;
     }
 
-    let v_id = ui.id().with("search-v-scroll");
     if catalog.rows.is_empty() {
         render_empty_results(view, catalog, ui, v_id, out);
         return;
@@ -311,7 +310,7 @@ fn prepare_v_scroll(
     ui: &Ui,
     l: SearchRowsLayout,
     out: &mut Vec<Op>,
-) -> ScrollArea {
+) -> (ScrollArea, Option<f64>) {
     let v_spring_id = l.v_id.with("v-spring");
     let reset = view.model.reset_scroll && catalog.ticket == view.model.ticket;
     cancel_scroll_on_manual_input(
@@ -320,7 +319,7 @@ fn prepare_v_scroll(
         l.v_metrics.rect,
         reset || view.model.selected.scroll_search.is_some(),
     );
-    let mut scroll = ScrollArea::vertical()
+    let scroll = ScrollArea::vertical()
         .id_salt(l.v_id)
         .max_height(l.v_height)
         .scroll_source(egui::scroll_area::ScrollSource {
@@ -329,13 +328,14 @@ fn prepare_v_scroll(
         })
         .auto_shrink([false, false]);
     let row_h = theme::row_height(ui.ctx());
-    let max_scroll =
-        ((catalog.rows.len() + l.pad_rows) as f32 * row_h - l.v_metrics.viewport).max(0.);
-    if reset {
+    let max_scroll = ((catalog.rows.len() + l.pad_rows) as f64 * f64::from(row_h)
+        - f64::from(l.v_metrics.viewport))
+    .max(0.);
+    let explicit_offset = if reset {
         ScalarTrack::cancel_scroll_spring(ui.ctx(), v_spring_id);
         c::forget_list_selection(ui.ctx(), l.v_id);
-        scroll = scroll.vertical_scroll_offset(0.);
         out.push(Op::Scrolled);
+        Some(0.)
     } else if let Some(off) = marquee::list_auto_scroll_offset(
         ui.ctx(),
         l.v_id,
@@ -344,7 +344,7 @@ fn prepare_v_scroll(
         max_scroll,
         l.v_metrics.rect,
     ) {
-        scroll = scroll.vertical_scroll_offset(off);
+        Some(off)
     } else {
         let primary_row = view.model.selected.scroll_search.or_else(|| {
             view.model.selected.search_cursor.filter(|&row| {
@@ -364,7 +364,7 @@ fn prepare_v_scroll(
         } else if l.key_dx.abs() > 0.1 {
             out.push(Op::SearchScrolled);
         }
-        if let Some(off) = step_row_scroll(
+        step_row_scroll(
             ui.ctx(),
             l.v_id,
             v_spring_id,
@@ -372,11 +372,9 @@ fn prepare_v_scroll(
             row_h,
             l.v_metrics.viewport,
             max_scroll,
-        ) {
-            scroll = scroll.vertical_scroll_offset(off);
-        }
-    }
-    scroll
+        )
+    };
+    (scroll, explicit_offset)
 }
 
 fn search_rows(
@@ -387,18 +385,26 @@ fn search_rows(
     out: &mut Vec<Op>,
 ) {
     let total = catalog.rows.len();
-    let scroll = prepare_v_scroll(view, catalog, ui, l, out);
+    let (scroll, explicit_offset) = prepare_v_scroll(view, catalog, ui, l, out);
     let row_h = theme::row_height(ui.ctx());
     let mut shown_range = 0..0;
-    let v_out = scroll.show_rows(ui, row_h, total + l.pad_rows, |ui, range| {
-        shown_range = rows::render_visible_search_rows(view, catalog, ui, l, range, out);
-    });
+    let v_out = c::show_virtual_rows(
+        scroll,
+        ui,
+        l.v_id,
+        row_h,
+        total + l.pad_rows,
+        explicit_offset,
+        |ui, range| {
+            shown_range = rows::render_visible_search_rows(view, catalog, ui, l, range, out);
+        },
+    );
     marquee::handle_list_marquee(
         ui,
         ListMarqueeSpec {
             id: l.v_id,
             viewport: v_out.inner_rect,
-            scroll_offset: v_out.state.offset.y,
+            scroll_offset: v_out.offset,
             row_h,
             total_rows: total,
             drag: view.drag,
@@ -408,7 +414,7 @@ fn search_rows(
     );
     let page_rows = ((v_out.inner_rect.height() / row_h).floor() as usize).max(1);
     ScrollMetrics {
-        offset: v_out.state.offset.y,
+        offset: v_out.offset,
         viewport: v_out.inner_rect.height(),
         rect: v_out.inner_rect,
     }

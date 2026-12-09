@@ -116,6 +116,8 @@ pub(super) struct SceneFrame {
 pub(super) struct SceneInput<'a> {
     pub index: &'a Index,
     pub disk: &'a Request,
+    /// Packing canvas size used to compute `blocks` (differs from `bounds.size()` while stretched).
+    pub layout_size: Vec2,
     pub blocks: &'a Arc<Vec<Block>>,
     pub static_mesh: &'a Arc<egui::Mesh>,
     pub color_table: &'a TreemapColorTable,
@@ -151,8 +153,10 @@ impl Camera {
 enum Plan {
     /// Fresh canvas: every cell inflates in a ripple from the centre.
     Arrive,
-    /// Same folder, new packing: survivors squeeze, newcomers inflate, leavers burst.
+    /// Same folder, new content packing: survivors squeeze, newcomers inflate, leavers burst.
     Reflow,
+    /// Same folder re-squarified for a new canvas size: rigid two-sheet crossfade with zero fold.
+    Refit,
     /// Folder change with a spatial relation: both layouts ride one rigid camera.
     Zoom(zoom::Direction, Camera),
     /// Unrelated folder: old layout holds solid underneath while newcomers inflate over it.
@@ -163,6 +167,9 @@ enum Plan {
 struct TreemapScene {
     root: Option<RootKey>,
     size: Option<Vec2>,
+    /// Packing size (`Request::size`) of the currently loaded layout; detects pure resize re-squarifies.
+    layout_size: Option<Vec2>,
+    metric: Option<crate::disk::Metric>,
     blocks: Arc<Vec<Block>>,
     /// Aligned 1:1 with `blocks`.
     live: Vec<Body>,
@@ -230,6 +237,12 @@ impl TreemapScene {
             return Plan::Arrive;
         };
         if prev == root {
+            let layout_resized = self
+                .layout_size
+                .is_some_and(|s| (s - input.layout_size).length_sq() > 0.25);
+            if layout_resized && self.metric == Some(input.disk.metric) {
+                return Plan::Refit;
+            }
             return Plan::Reflow;
         }
         if prev.volume != root.volume || prev.instance != root.instance {
@@ -274,6 +287,8 @@ impl TreemapScene {
                 // Same folder republished mid-zoom (e.g. background FSEvents tick): keep the
                 // camera flight uninterrupted instead of restarting as a reflow.
                 self.update_live_in_zoom(input, pal);
+                self.layout_size = Some(input.layout_size);
+                self.metric = Some(input.disk.metric);
                 self.blocks = input.blocks.clone();
                 return false;
             }
@@ -291,10 +306,13 @@ impl TreemapScene {
             Some(Plan::Zoom(direction, camera)) => {
                 self.retarget_zoom(input, pal, direction, camera, local);
             }
+            Some(Plan::Refit) => self.retarget_refit(input, pal, local),
             _ => self.retarget(input, pal, plan, local, stagger),
         }
         self.root = Some(root);
         self.size = Some(size);
+        self.layout_size = Some(input.layout_size);
+        self.metric = Some(input.disk.metric);
         self.palette_base = pal.base;
         self.blocks = input.blocks.clone();
         if plan.is_none() {
@@ -479,7 +497,9 @@ impl TreemapScene {
         let stagger = stagger.clamp(0.0, 2.0);
         let (focus, spread, survivors_ripple) = match plan {
             Plan::Arrive => (local.center(), STAGGER_ARRIVE * stagger, true),
-            Plan::Swap | Plan::Zoom(_, _) => (local.center(), STAGGER_ARRIVE * 0.6 * stagger, true),
+            Plan::Swap | Plan::Zoom(_, _) | Plan::Refit => {
+                (local.center(), STAGGER_ARRIVE * 0.6 * stagger, true)
+            }
             Plan::Reflow => (
                 weighted_focus(changes, local),
                 STAGGER_REFLOW * stagger,

@@ -85,7 +85,7 @@ pub struct ListBackdrop {
     pub left: f32,
     /// Exact screen-space Y coordinate (`ui.cursor().top()`) of row `first_row_index`.
     pub first_row_top: f32,
-    /// Row index rendered at `first_row_top` (`range.start` from `ScrollArea::show_rows`).
+    /// Row index rendered at `first_row_top` (`range.start` from [`show_virtual_rows`]).
     pub first_row_index: usize,
     pub width: f32,
     pub row_h: f32,
@@ -259,6 +259,131 @@ pub fn table_row_overlay(ui: &Ui, r: Rect, hover: bool, extra_selected: bool, ac
 
 pub fn table_row(ui: &Ui, r: Rect, index: usize, hover: bool, selected: bool) {
     table_row_focused(ui, r, index, hover, selected, true);
+}
+
+#[derive(Clone, Copy)]
+struct VirtualScrollState {
+    last_f32: f32,
+    exact_f64: f64,
+}
+
+/// Output from [`show_virtual_rows`], exposing the exact `f64` vertical offset alongside
+/// `egui::ScrollArea` geometry.
+pub struct VirtualRowsOutput<R> {
+    pub inner: R,
+    pub inner_rect: Rect,
+    pub content_size: egui::Vec2,
+    pub offset: f64,
+    pub state: egui::scroll_area::State,
+}
+
+/// Virtualized vertical row renderer backed by `egui::ScrollArea::show_viewport` with `f64`
+/// offset precision.
+///
+/// Unlike `ScrollArea::show_rows` (which calls `ui.set_height(total_h)` -> `set_max_height` ->
+/// `align_size_within_rect`'s `f32` `fast_midpoint`, quantizing `max_rect.min.y` to `4-8 pt`
+/// multiples on multi-million-row tables), this reserves content height via
+/// `ui.expand_to_include_y` and places visible rows directly in screen space using `f64` math.
+pub fn show_virtual_rows<R>(
+    scroll: egui::ScrollArea,
+    ui: &mut Ui,
+    id: Id,
+    row_height_sans_spacing: f32,
+    total_rows: usize,
+    explicit_offset: Option<f64>,
+    add_contents: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
+) -> VirtualRowsOutput<R> {
+    let state_key = id.with("virtual-scroll-f64");
+    let spacing_y = ui.spacing().item_spacing.y;
+    let row_h = f64::from(row_height_sans_spacing) + f64::from(spacing_y);
+    let total_h64 = (row_h * total_rows as f64 - f64::from(spacing_y)).max(0.0);
+    let viewport_screen_top = ui.available_rect_before_wrap().top();
+
+    let scroll = if let Some(off) = explicit_offset {
+        scroll.vertical_scroll_offset(off.clamp(0.0, total_h64) as f32)
+    } else {
+        scroll
+    };
+
+    let mut resolved_offset = 0.0_f64;
+    let mut viewport_min_y_start = 0.0_f32;
+    let mut max_scroll64 = 0.0_f64;
+
+    let out = scroll.show_viewport(ui, |ui, viewport| {
+        viewport_min_y_start = viewport.min.y;
+        max_scroll64 = (total_h64 - f64::from(viewport.height())).max(0.0);
+
+        resolved_offset = if let Some(off) = explicit_offset {
+            off.clamp(0.0, max_scroll64)
+        } else {
+            let saved = ui
+                .ctx()
+                .data(|d| d.get_temp::<VirtualScrollState>(state_key));
+            match saved {
+                Some(s) if s.last_f32.to_bits() == viewport.min.y.to_bits() => {
+                    s.exact_f64.clamp(0.0, max_scroll64)
+                }
+                _ => f64::from(viewport.min.y).clamp(0.0, max_scroll64),
+            }
+        };
+
+        // Expand scrollable bounds without calling `ui.set_height` / `set_max_height`, which
+        // corrupts `max_rect.min.y` via f32 midpoint rounding at multi-million-row heights.
+        ui.expand_to_include_y(ui.min_rect().top() + total_h64 as f32);
+
+        let (min_row, max_row) = if total_rows == 0 || row_h <= 0.0 {
+            (0, 0)
+        } else {
+            let mut min_r = (resolved_offset / row_h).floor().max(0.0) as usize;
+            let mut max_r = ((resolved_offset + f64::from(viewport.height())) / row_h)
+                .ceil()
+                .max(0.0) as usize
+                + 1;
+            if max_r > total_rows {
+                let diff = max_r.saturating_sub(min_r);
+                max_r = total_rows;
+                min_r = total_rows.saturating_sub(diff);
+            }
+            (min_r, max_r)
+        };
+
+        let y_min = viewport_screen_top + (min_row as f64 * row_h - resolved_offset) as f32;
+        let y_max = y_min + (max_row - min_row) as f32 * (row_h as f32);
+        let rect = Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+
+        // Use `new_child` rather than `scope_builder` so `content_ui`'s vertical bounds stay
+        // strictly governed by `total_h64` even when `total_rows` shrinks sharply from a deep
+        // scroll position.
+        let mut viewport_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        viewport_ui.skip_ahead_auto_ids(min_row);
+        let result = add_contents(&mut viewport_ui, min_row..max_row);
+        let used = viewport_ui.min_rect();
+        ui.expand_to_include_x(used.left());
+        ui.expand_to_include_x(used.right());
+        result
+    });
+
+    let final_offset = if out.state.offset.y.to_bits() == viewport_min_y_start.to_bits() {
+        resolved_offset
+    } else {
+        f64::from(out.state.offset.y).clamp(0.0, max_scroll64)
+    };
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            state_key,
+            VirtualScrollState {
+                last_f32: out.state.offset.y,
+                exact_f64: final_offset,
+            },
+        );
+    });
+    VirtualRowsOutput {
+        inner: out.inner,
+        inner_rect: out.inner_rect,
+        content_size: out.content_size,
+        offset: final_offset,
+        state: out.state,
+    }
 }
 
 pub fn table_row_focused(

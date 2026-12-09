@@ -80,11 +80,14 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     draw_blocks(
         ui,
         index,
-        &blocks,
-        rect,
+        DrawTarget {
+            blocks: &blocks,
+            layout_size: catalog.disk.request.as_ref().map_or(disk.size, |r| r.size),
+            bounds: rect,
+            hovered,
+            panel_focused: view.focus.active_panel == Some(Panel::Map),
+        },
         model,
-        hovered,
-        view.focus.active_panel == Some(Panel::Map),
     );
     match marquee::update_treemap_marquee(ui, res.id, rect, &blocks, index, view.drag) {
         Some(TreemapMarqueeEvent::Update {
@@ -219,15 +222,28 @@ fn visible(ui: &Ui, disk: &crate::disk::Projection, index: &Index, size: Vec2) -
     blocks
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DrawTarget<'a> {
+    pub(crate) blocks: &'a Arc<Vec<Block>>,
+    pub(crate) layout_size: Vec2,
+    pub(crate) bounds: Rect,
+    pub(crate) hovered: Option<Block>,
+    pub(crate) panel_focused: bool,
+}
+
 pub(crate) fn draw_blocks(
     ui: &Ui,
     index: &Index,
-    blocks: &Arc<Vec<Block>>,
-    bounds: Rect,
+    target: DrawTarget<'_>,
     model: &crate::browser::Model,
-    hovered: Option<Block>,
-    panel_focused: bool,
 ) {
+    let DrawTarget {
+        blocks,
+        layout_size,
+        bounds,
+        hovered,
+        panel_focused,
+    } = target;
     let color_table = theme::treemap_color_table(ui.ctx());
     let l = theme::look(ui.ctx());
     let bottom_radius = (l.rounding - l.border - 1.).max(0.);
@@ -261,6 +277,7 @@ pub(crate) fn draw_blocks(
         &motion::SceneInput {
             index,
             disk,
+            layout_size,
             blocks,
             static_mesh: &static_mesh,
             color_table: &color_table,

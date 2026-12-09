@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 mod atlas;
 mod paint;
 
-pub(crate) use atlas::{release_retired, snapshot_textures};
+pub(crate) use atlas::release_retired;
 pub use paint::{
     BaselineSpec, SizedSpec, paint_line, paint_line_sized, paint_line_sized_strikethrough,
     paint_line_strikethrough, paint_on_baseline, paint_truncated, paint_truncated_strikethrough,

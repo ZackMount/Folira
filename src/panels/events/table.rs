@@ -98,7 +98,7 @@ impl View<'_> {
         store: &EventStore,
         spec: EventScrollSpec,
         out: &mut Vec<Op>,
-    ) -> ScrollArea {
+    ) -> (ScrollArea, Option<f64>) {
         let EventScrollSpec {
             v_id,
             v_height,
@@ -118,7 +118,8 @@ impl View<'_> {
             prev
         });
         let metrics = super::super::ScrollMetrics::load(ui.ctx(), v_id.with("metrics"), v_height);
-        let max_scroll = (total_with_pad as f32 * row_h - metrics.viewport).max(0.);
+        let max_scroll =
+            (total_with_pad as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
         let user_scrolled_up = follow
             && metrics.rect.is_positive()
             && ui.ctx().input(|i| {
@@ -144,13 +145,13 @@ impl View<'_> {
             super::super::chase_row_scroll(ui.ctx(), v_id, spring_id, metrics, target_row, row_h);
             send(out, Action::Scrolled);
         }
-        let mut v_area = ScrollArea::vertical()
+        let v_area = ScrollArea::vertical()
             .id_salt(v_id)
             .max_height(v_height)
             .auto_shrink([false, false])
             .stick_to_bottom(follow_active);
-        if follow_active {
-            if let Some(off) = resolve_follow_offset(
+        let explicit_offset = if follow_active {
+            resolve_follow_offset(
                 ui.ctx(),
                 FollowSpec {
                     spring_id,
@@ -161,21 +162,19 @@ impl View<'_> {
                     was_following,
                 },
                 out,
-            ) {
-                v_area = v_area.vertical_scroll_offset(off);
-            }
-        } else if let Some(off) = super::super::step_row_scroll(
-            ui.ctx(),
-            v_id,
-            spring_id,
-            self.monitor.scroll_row.or(selected_idx),
-            row_h,
-            metrics.viewport,
-            max_scroll,
-        ) {
-            v_area = v_area.vertical_scroll_offset(off);
-        }
-        v_area
+            )
+        } else {
+            super::super::step_row_scroll(
+                ui.ctx(),
+                v_id,
+                spring_id,
+                self.monitor.scroll_row.or(selected_idx),
+                row_h,
+                metrics.viewport,
+                max_scroll,
+            )
+        };
+        (v_area, explicit_offset)
     }
     fn event_rows(
         &self,
@@ -192,7 +191,7 @@ impl View<'_> {
         let v_id = ui.id().with("event-rows");
         let v_metrics_key = v_id.with("metrics");
         let selected_idx = find_seq_index(store, self.monitor.selected_seq);
-        let v_area = self.prepare_event_scroll(
+        let (v_area, explicit_offset) = self.prepare_event_scroll(
             ui,
             store,
             EventScrollSpec {
@@ -203,58 +202,66 @@ impl View<'_> {
             },
             out,
         );
-        let v_out = v_area.show_rows(ui, row_h, total + pad_rows, |ui, range| {
-            let real_end = range.end.min(total);
-            let visible = range.start.min(real_end)..real_end;
-            c::list_backdrop(
-                ui,
-                v_id,
-                &c::ListBackdrop {
-                    left: ui.cursor().left(),
-                    first_row_top: ui.cursor().top(),
-                    first_row_index: range.start,
-                    width,
-                    row_h,
-                    visible,
-                    primary: selected_idx,
-                    active_focus: self.focused,
-                },
-            );
-            for index in range {
-                if index >= total {
-                    if ui
-                        .allocate_exact_size(vec2(width, row_h), Sense::click())
-                        .1
-                        .clicked()
-                    {
-                        send(out, Action::Select(None));
-                    }
-                    continue;
-                }
-                let (seq, event) = store.row(index);
-                let spec = RowSpec {
-                    strings: self.strings,
-                    seq,
-                    event: &event,
-                    width,
-                    deep,
-                    is_new: seq > animate_from,
-                    selection: if self.monitor.selected_seq == Some(seq) {
-                        if self.focused {
-                            RowSelection::Active
-                        } else {
-                            RowSelection::Muted
-                        }
-                    } else {
-                        RowSelection::None
+        let v_out = c::show_virtual_rows(
+            v_area,
+            ui,
+            v_id,
+            row_h,
+            total + pad_rows,
+            explicit_offset,
+            |ui, range| {
+                let real_end = range.end.min(total);
+                let visible = range.start.min(real_end)..real_end;
+                c::list_backdrop(
+                    ui,
+                    v_id,
+                    &c::ListBackdrop {
+                        left: ui.cursor().left(),
+                        first_row_top: ui.cursor().top(),
+                        first_row_index: range.start,
+                        width,
+                        row_h,
+                        visible,
+                        primary: selected_idx,
+                        active_focus: self.focused,
                     },
-                };
-                ui.push_id(seq, |ui| row(ui, spec, out));
-            }
-        });
+                );
+                for index in range {
+                    if index >= total {
+                        if ui
+                            .allocate_exact_size(vec2(width, row_h), Sense::click())
+                            .1
+                            .clicked()
+                        {
+                            send(out, Action::Select(None));
+                        }
+                        continue;
+                    }
+                    let (seq, event) = store.row(index);
+                    let spec = RowSpec {
+                        strings: self.strings,
+                        seq,
+                        event: &event,
+                        width,
+                        deep,
+                        is_new: seq > animate_from,
+                        selection: if self.monitor.selected_seq == Some(seq) {
+                            if self.focused {
+                                RowSelection::Active
+                            } else {
+                                RowSelection::Muted
+                            }
+                        } else {
+                            RowSelection::None
+                        },
+                    };
+                    ui.push_id(seq, |ui| row(ui, spec, out));
+                }
+            },
+        );
         let page_rows = ((v_out.inner_rect.height() / row_h).floor() as usize).max(1);
         super::super::ScrollMetrics {
-            offset: v_out.state.offset.y,
+            offset: v_out.offset,
             viewport: v_out.inner_rect.height(),
             rect: v_out.inner_rect,
         }
@@ -276,13 +283,13 @@ struct EventScrollSpec {
 struct FollowSpec {
     spring_id: Id,
     metrics: super::super::ScrollMetrics,
-    max_scroll: f32,
+    max_scroll: f64,
     row_h: f32,
     jump: bool,
     was_following: bool,
 }
 
-fn resolve_follow_offset(ctx: &egui::Context, spec: FollowSpec, out: &mut Vec<Op>) -> Option<f32> {
+fn resolve_follow_offset(ctx: &egui::Context, spec: FollowSpec, out: &mut Vec<Op>) -> Option<f64> {
     let FollowSpec {
         spring_id,
         metrics,
@@ -307,7 +314,7 @@ fn resolve_follow_offset(ctx: &egui::Context, spec: FollowSpec, out: &mut Vec<Op
                 spring_id,
                 metrics.offset,
                 max_scroll,
-                (metrics.viewport * 2.5).max(row_h * 20.),
+                f64::from((metrics.viewport * 2.5).max(row_h * 20.)),
             );
         }
         if let Some(off) = ScalarTrack::step_scroll_spring(ctx, spring_id) {

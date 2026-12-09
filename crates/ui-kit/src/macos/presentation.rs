@@ -156,7 +156,8 @@ fn reopen_from_system() {
         return;
     }
     let app = app();
-    let main_visible = titled(title).is_some_and(|w| w.isVisible() && !w.isMiniaturized());
+    let main_visible =
+        titled(title).is_some_and(|w| w.isVisible() && !w.isMiniaturized() && w.isOnActiveSpace());
     if main_visible && !app.isHidden() && !is_hidden() {
         // Main window is already visible; raise/activate the app without burying Preferences.
         activate_immediately(&app);
@@ -173,7 +174,11 @@ fn install_app_observers(ctx: &egui::Context) {
         let app = app();
         if app.isHidden() {
             set_hidden_state(true);
-            dock::request_policy(&app, dock::desired_dock_visible(true), true);
+            dock::request_policy(
+                &app,
+                dock::desired_dock_visible(true),
+                dock::PolicyTiming::Debounced,
+            );
         }
     });
     let unhide_block = RcBlock::new(move |_note: NonNull<NSNotification>| {

@@ -220,7 +220,7 @@ fn prepare_history_scroll(
     v_id: Id,
     v_height: f32,
     state: &mut LogViewState,
-) -> ScrollArea {
+) -> (ScrollArea, Option<f64>) {
     let row_h = theme::row_height(ui.ctx());
     let spring_id = v_id.with("scroll-spring");
     let metrics = ScrollMetrics::load(ui.ctx(), v_id.with("metrics"), v_height);
@@ -237,15 +237,16 @@ fn prepare_history_scroll(
         state.follow_jump = false;
         ScalarTrack::cancel_scroll_spring(ui.ctx(), spring_id);
     }
-    let mut v_area = ScrollArea::vertical()
+    let v_area = ScrollArea::vertical()
         .id_salt(v_id)
         .max_height(v_height)
         .auto_shrink([false, false]);
+    let mut explicit_offset = None;
     if state.follow {
         if state.follow_jump {
             if metrics.offset <= 1. {
                 ScalarTrack::cancel_scroll_spring(ui.ctx(), spring_id);
-                v_area = v_area.vertical_scroll_offset(0.);
+                explicit_offset = Some(0.);
                 state.follow_jump = false;
             } else {
                 if ScalarTrack::scroll_spring_target(ui.ctx(), spring_id)
@@ -256,17 +257,17 @@ fn prepare_history_scroll(
                         spring_id,
                         metrics.offset,
                         0.,
-                        (metrics.viewport * 2.5).max(row_h * 20.),
+                        f64::from((metrics.viewport * 2.5).max(row_h * 20.)),
                     );
                 }
                 if let Some(off) = ScalarTrack::step_scroll_spring(ui.ctx(), spring_id) {
                     let clamped = off.max(0.);
-                    v_area = v_area.vertical_scroll_offset(clamped);
+                    explicit_offset = Some(clamped);
                     if clamped <= 1. {
                         state.follow_jump = false;
                     }
                 } else {
-                    v_area = v_area.vertical_scroll_offset(0.);
+                    explicit_offset = Some(0.);
                     state.follow_jump = false;
                 }
             }
@@ -274,11 +275,11 @@ fn prepare_history_scroll(
             if ui.ctx().input(|i| i.pointer.primary_down()) {
                 state.follow = false;
             } else {
-                v_area = v_area.vertical_scroll_offset(0.);
+                explicit_offset = Some(0.);
             }
         }
     }
-    v_area
+    (v_area, explicit_offset)
 }
 
 fn history_rows(
@@ -293,46 +294,54 @@ fn history_rows(
     let row_h = theme::row_height(ui.ctx());
     let v_id = ui.id().with("history");
     let metrics_key = v_id.with("metrics");
-    let v_area = prepare_history_scroll(ui, v_id, v_height, state);
-    let v_out = v_area.show_rows(ui, row_h, count, |ui, range| {
-        let rows = v.sharing.log.recent(range.clone());
-        let selected_idx = state.selected_id.and_then(|sel| {
-            rows.iter()
-                .position(|r| r.id == sel)
-                .map(|o| range.start + o)
-        });
-        c::list_backdrop(
-            ui,
-            v_id,
-            &c::ListBackdrop {
-                left: ui.cursor().left(),
-                first_row_top: ui.cursor().top(),
-                first_row_index: range.start,
-                width,
-                row_h,
-                visible: range.clone(),
-                primary: selected_idx,
-                active_focus: focused,
-            },
-        );
-        for (idx, row) in range.zip(rows) {
-            paint_log_row(
+    let (v_area, explicit_offset) = prepare_history_scroll(ui, v_id, v_height, state);
+    let v_out = c::show_virtual_rows(
+        v_area,
+        ui,
+        v_id,
+        row_h,
+        count,
+        explicit_offset,
+        |ui, range| {
+            let rows = v.sharing.log.recent(range.clone());
+            let selected_idx = state.selected_id.and_then(|sel| {
+                rows.iter()
+                    .position(|r| r.id == sel)
+                    .map(|o| range.start + o)
+            });
+            c::list_backdrop(
                 ui,
-                LogRowSpec {
-                    strings: v.strings,
-                    row: &row,
+                v_id,
+                &c::ListBackdrop {
+                    left: ui.cursor().left(),
+                    first_row_top: ui.cursor().top(),
+                    first_row_index: range.start,
                     width,
                     row_h,
-                    is_new: row.id > animate_from,
-                    selected: selected_idx == Some(idx),
-                    focused,
+                    visible: range.clone(),
+                    primary: selected_idx,
+                    active_focus: focused,
                 },
-                state,
             );
-        }
-    });
+            for (idx, row) in range.zip(rows) {
+                paint_log_row(
+                    ui,
+                    LogRowSpec {
+                        strings: v.strings,
+                        row: &row,
+                        width,
+                        row_h,
+                        is_new: row.id > animate_from,
+                        selected: selected_idx == Some(idx),
+                        focused,
+                    },
+                    state,
+                );
+            }
+        },
+    );
     ScrollMetrics {
-        offset: v_out.state.offset.y,
+        offset: v_out.offset,
         viewport: v_out.inner_rect.height(),
         rect: v_out.inner_rect,
     }

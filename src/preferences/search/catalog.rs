@@ -124,8 +124,7 @@ fn push_theme_color_slots(out: &mut Vec<SearchEntry>, state: &Settings) {
         let hex_hint = slot
             .get(&state.colors.dark)
             .or_else(|| slot.get(&state.colors.light))
-            .map(HexColor::to_hex)
-            .unwrap_or_default();
+            .map_or_default(HexColor::to_hex);
         out.push(
             SearchEntry::simple(
                 p,

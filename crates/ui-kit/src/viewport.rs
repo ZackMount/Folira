@@ -1,18 +1,17 @@
+mod adaptive;
+
 use crate::{
     components::{Icon, icon, icon_button},
     layers, macos,
-    motion::{ScalarTrack, Spring},
     tiles::{Intent, Labels, Tiles},
     tokens::{self as theme, look, palette},
 };
-use egui::{Align, Context, Id, Layout, Sense, Ui, Vec2, ViewportId};
-use std::{
-    hash::Hash,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use adaptive::{
+    AuxGeometry, begin_aux_dismiss, build_aux_viewport, load_aux_geometry, prepare_aux_geometry,
+    step_adaptive_height, track_viewport_geometry,
 };
+use egui::{Align, Context, Id, Layout, Sense, Ui, Vec2, ViewportId};
+use std::hash::Hash;
 
 #[derive(Clone, Copy)]
 pub struct AuxiliarySpec<'a> {
@@ -30,29 +29,6 @@ pub struct AuxiliarySpec<'a> {
     pub capture_keys: bool,
 }
 
-#[derive(Clone)]
-struct AuxGeometry {
-    /// Frozen size passed to `ViewportBuilder` while open so live resizing never fights `patch()`.
-    builder_size: [f32; 2],
-    /// Frozen position passed to `ViewportBuilder` while open.
-    builder_pos: Option<[f32; 2]>,
-    /// Latest observed size saved for the next open session.
-    last_size: [f32; 2],
-    /// Latest observed position saved for the next open session.
-    last_pos: Option<[f32; 2]>,
-    /// User's preferred baseline height restored when an adaptive `target_height` clears.
-    user_height: f32,
-    /// Last height applied programmatically by the adaptive height spring.
-    last_applied_height: Option<f32>,
-    /// Whether an adaptive height override is currently active.
-    auto_height_active: bool,
-    was_open: bool,
-    presented_window: Option<isize>,
-    /// Set while a GPU fade + scale dismiss animation is in flight so the viewport stays painted
-    /// until `orderOut` completes (zero black flash).
-    closing: Option<Arc<AtomicBool>>,
-}
-
 #[derive(Clone, Copy)]
 struct WindowBarSpec<'a> {
     inset: f32,
@@ -63,226 +39,14 @@ struct WindowBarSpec<'a> {
     resizable: bool,
 }
 
-fn size_changed(a: [f32; 2], b: [f32; 2]) -> bool {
-    (a[0] - b[0]).abs() > 0.5 || (a[1] - b[1]).abs() > 0.5
+#[derive(Clone, Copy)]
+struct DetachedSeed {
+    size: [f32; 2],
+    pos: Option<[f32; 2]>,
+    presented_window: Option<isize>,
 }
 
-fn track_viewport_geometry(ctx: &Context, size: &mut [f32; 2], pos: &mut Option<[f32; 2]>) {
-    ctx.input(|i| {
-        if let Some(r) = i.viewport().outer_rect {
-            *pos = Some(r.min.into());
-        }
-        if let Some(r) = i.viewport().inner_rect
-            && r.is_positive()
-        {
-            *size = r.size().into();
-        }
-    });
-}
-
-fn build_aux_viewport(spec: AuxiliarySpec<'_>, geo: &AuxGeometry) -> egui::ViewportBuilder {
-    let mut builder = macos::window()
-        .with_title(spec.window_title)
-        .with_inner_size(geo.builder_size)
-        .with_min_inner_size(spec.min_size)
-        .with_resizable(spec.resizable);
-    if !spec.resizable {
-        let max_size = if spec.target_height.is_some() {
-            [spec.default_size[0], 4096.]
-        } else {
-            spec.default_size
-        };
-        builder = builder.with_max_inner_size(max_size);
-    }
-    if spec.floating {
-        builder = builder.with_always_on_top();
-    }
-    if let Some(pos) = geo.builder_pos {
-        builder = builder.with_position(pos);
-    }
-    builder
-}
-
-fn reset_adaptive_height(ctx: &Context, id_salt: &str, geo: &mut AuxGeometry) {
-    if geo.auto_height_active {
-        geo.last_size[1] = geo.user_height;
-        geo.auto_height_active = false;
-        geo.last_applied_height = None;
-        ScalarTrack::forget(ctx, Id::new(("aux-height-spring", id_salt)));
-    }
-}
-
-fn step_adaptive_height(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeometry) {
-    let spring_id = Id::new(("aux-height-spring", spec.id_salt));
-    let current_h = geo.last_size[1].max(spec.min_size[1]);
-    if !spec.resizable {
-        let Some(req) = spec.target_height else {
-            return;
-        };
-        let target_h = req.max(spec.min_size[1]);
-        if !geo.auto_height_active && (target_h - current_h).abs() <= 1.0 {
-            return;
-        }
-        let (anim_h, settled) =
-            ScalarTrack::spring_tracked(ctx, spring_id, current_h, target_h, Spring::Layout);
-        match macos::set_window_height_named(spec.window_title, anim_h, None) {
-            macos::WindowHeightUpdate::Applied(actual) => {
-                geo.last_size[1] = actual;
-                geo.last_applied_height = Some(actual);
-                let screen_capped = (actual - anim_h).abs() > 2.0 && anim_h > actual;
-                if screen_capped {
-                    let _ = ScalarTrack::spring_tracked_if(
-                        ctx,
-                        spring_id,
-                        actual,
-                        actual,
-                        Spring::Layout,
-                        false,
-                    );
-                }
-                geo.auto_height_active = !settled && !screen_capped;
-                if geo.auto_height_active {
-                    ctx.request_repaint();
-                    ctx.request_repaint_of(ViewportId::ROOT);
-                }
-            }
-            macos::WindowHeightUpdate::UserControlled(live_h) => {
-                geo.last_size[1] = live_h;
-                geo.auto_height_active = false;
-            }
-            macos::WindowHeightUpdate::NotFound => {
-                geo.auto_height_active = true;
-                if !settled {
-                    ctx.request_repaint();
-                    ctx.request_repaint_of(ViewportId::ROOT);
-                }
-            }
-        }
-        return;
-    }
-    let desired = match spec.target_height {
-        Some(req) => Some(req.max(geo.user_height).max(spec.min_size[1])),
-        None if geo.auto_height_active => Some(geo.user_height.max(spec.min_size[1])),
-        None => {
-            geo.user_height = current_h;
-            geo.last_applied_height = None;
-            None
-        }
-    };
-    let Some(target_h) = desired else {
-        return;
-    };
-    if !geo.auto_height_active && (target_h - current_h).abs() <= 2.0 {
-        geo.user_height = current_h;
-        return;
-    }
-    let (anim_h, settled) =
-        ScalarTrack::spring_tracked(ctx, spring_id, current_h, target_h, Spring::Scroll);
-    let returning = spec.target_height.is_none();
-    match macos::set_window_height_named(spec.window_title, anim_h, geo.last_applied_height) {
-        macos::WindowHeightUpdate::Applied(actual) => {
-            geo.last_size[1] = actual;
-            let screen_capped = (actual - anim_h).abs() > 2.0 && anim_h > actual;
-            if returning && (settled || screen_capped) {
-                ScalarTrack::forget(ctx, spring_id);
-                geo.auto_height_active = false;
-                geo.last_applied_height = None;
-            } else {
-                geo.auto_height_active = true;
-                geo.last_applied_height = Some(actual);
-                if !settled && !screen_capped {
-                    ctx.request_repaint();
-                    ctx.request_repaint_of(ViewportId::ROOT);
-                }
-            }
-        }
-        macos::WindowHeightUpdate::UserControlled(live_h) => {
-            ScalarTrack::forget(ctx, spring_id);
-            geo.auto_height_active = false;
-            geo.last_applied_height = None;
-            geo.user_height = live_h.max(spec.min_size[1]);
-            geo.last_size[1] = geo.user_height;
-        }
-        macos::WindowHeightUpdate::NotFound => {
-            geo.auto_height_active = true;
-            if !settled {
-                ctx.request_repaint();
-                ctx.request_repaint_of(ViewportId::ROOT);
-            }
-        }
-    }
-}
-
-fn load_aux_geometry(ctx: &Context, geo_key: Id, spec: AuxiliarySpec<'_>) -> AuxGeometry {
-    ctx.data(|d| d.get_temp::<Option<AuxGeometry>>(geo_key).flatten())
-        .unwrap_or(AuxGeometry {
-            builder_size: spec.default_size,
-            builder_pos: None,
-            last_size: spec.default_size,
-            last_pos: None,
-            user_height: spec.default_size[1],
-            last_applied_height: None,
-            auto_height_active: false,
-            was_open: false,
-            presented_window: None,
-            closing: None,
-        })
-}
-
-fn prepare_aux_geometry(geo: &mut AuxGeometry, spec: AuxiliarySpec<'_>) {
-    if !geo.was_open {
-        geo.builder_size = if spec.resizable {
-            geo.last_size
-        } else {
-            spec.default_size
-        };
-        geo.builder_pos = geo.last_pos;
-        geo.user_height = geo.builder_size[1];
-        geo.last_applied_height = None;
-        geo.auto_height_active = false;
-        geo.was_open = true;
-        geo.presented_window = None;
-        geo.closing = None;
-    } else if !spec.resizable
-        && spec.target_height.is_none()
-        && size_changed(geo.builder_size, spec.default_size)
-    {
-        // Non-resizable static sheets resize directly when no adaptive height spring is active.
-        geo.builder_size = spec.default_size;
-    }
-}
-
-fn finish_aux_close(ctx: &Context, id_salt: &str, geo: &mut AuxGeometry) {
-    reset_adaptive_height(ctx, id_salt, geo);
-    geo.was_open = false;
-    geo.presented_window = None;
-    geo.closing = None;
-}
-
-fn begin_aux_dismiss(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeometry) -> bool {
-    if let Some(done) = &geo.closing {
-        if done.load(Ordering::Acquire) {
-            finish_aux_close(ctx, spec.id_salt, geo);
-            return true;
-        }
-        return false;
-    }
-    let done = Arc::new(AtomicBool::new(false));
-    let done_cb = done.clone();
-    let root_ctx = ctx.clone();
-    macos::dismiss_named_animated(spec.window_title, move || {
-        done_cb.store(true, Ordering::Release);
-        root_ctx.request_repaint_of(ViewportId::ROOT);
-    });
-    if done.load(Ordering::Acquire) {
-        finish_aux_close(ctx, spec.id_salt, geo);
-        return true;
-    }
-    geo.closing = Some(done);
-    false
-}
-
-/// Returns `true` while an auxiliary window is still playing its GPU close transition so callers
+/// Returns `true` while an auxiliary window is still playing its close transition so callers
 /// keep driving [`auxiliary_window`] until `orderOut` finishes.
 #[must_use]
 pub fn is_auxiliary_closing(ctx: &Context, id_salt: &str) -> bool {
@@ -316,7 +80,6 @@ fn render_aux_viewport(
                 })));
     if !is_closing {
         track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
-        step_adaptive_height(ctx, spec, geo);
     }
     let l = look(ctx);
     let bar_h = l.bar_height();
@@ -332,9 +95,14 @@ fn render_aux_viewport(
     if !is_closing && !close_requested {
         geo.presented_window =
             macos::present_named_animated(spec.window_title, geo.presented_window);
+        // Never resize an auxiliary window while its entrance transition is in flight: let Frame 1
+        // render and the fade settle before engaging adaptive height adjustments.
+        if geo.presented_window.is_some() && !macos::is_named_presenting(spec.window_title) {
+            step_adaptive_height(ctx, spec, geo);
+        }
     }
     // Always paint full backdrop + UI even on the closing frame so eframe's black
-    // immediate-viewport clear color never flashes through during GPU fade-out.
+    // immediate-viewport clear color never flashes through during fade-out.
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
@@ -385,7 +153,7 @@ fn render_aux_viewport(
 }
 
 /// Host an auxiliary native macOS window (such as Preferences) using real `AppKit`
-/// traffic-light buttons, native resizing, zero-flash GPU open/close transitions, and the same
+/// traffic-light buttons, native resizing, zero-flash open/close transitions, and the same
 /// Hyprland floating chrome as the main workspace window.
 pub fn auxiliary_window(
     ctx: &Context,
@@ -532,13 +300,21 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             let (title, glyph) = describe(panel);
             let name = detached_title(title, labels.application);
             let seed_key = Id::new(("detached-seed", panel));
-            let (seed_size, seed_pos) =
-                ctx.data_mut(|d| *d.get_temp_mut_or(seed_key, (w.size, w.position)));
+            let mut seed = ctx.data_mut(|d| {
+                *d.get_temp_mut_or(
+                    seed_key,
+                    DetachedSeed {
+                        size: w.size,
+                        pos: w.position,
+                        presented_window: None,
+                    },
+                )
+            });
             let mut builder = macos::window()
                 .with_title(&name)
-                .with_inner_size(seed_size)
+                .with_inner_size(seed.size)
                 .with_min_inner_size([320., 240.]);
-            if let Some(pos) = seed_pos {
+            if let Some(pos) = seed.pos {
                 builder = builder.with_position(pos);
             }
             let mut docked = false;
@@ -558,6 +334,10 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                     let inset =
                         macos::align_named(&name, l.margin + bar_h / 2., l.margin + theme::PAD)
                             .unwrap_or(76.);
+                    if !docked {
+                        seed.presented_window =
+                            macos::present_named_animated(&name, seed.presented_window);
+                    }
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
@@ -588,7 +368,9 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                 },
             );
             if docked {
-                ctx.data_mut(|d| d.remove::<([f32; 2], Option<[f32; 2]>)>(seed_key));
+                ctx.data_mut(|d| d.remove::<DetachedSeed>(seed_key));
+            } else {
+                ctx.data_mut(|d| d.insert_temp(seed_key, seed));
             }
         }
     }
