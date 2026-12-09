@@ -9,14 +9,61 @@ mod scanner;
 use crate::parser::{Options, parse_with};
 use std::ops::Range;
 
-const ZERO_ARG_MODIFIERS: &[&str] = &["file", "folder", "dir", "dataless", "empty"];
+const ZERO_ARG_MODIFIERS: &[&str] = &[
+    "file", "folder", "dir", "dataless", "empty", "hidden", "symlink", "link", "trashed",
+];
 const VALUE_MODIFIERS: &[&str] = &[
-    "ext", "type", "size", "alloc", "disk", "dm", "modified", "date", "mtime", "depth", "dup",
-    "regex", "ww", "case", "path", "parent",
+    "ext",
+    "type",
+    "size",
+    "alloc",
+    "disk",
+    "dm",
+    "modified",
+    "date",
+    "mtime",
+    "dc",
+    "created",
+    "birthtime",
+    "depth",
+    "dup",
+    "regex",
+    "ww",
+    "case",
+    "path",
+    "parent",
+    "typo",
 ];
 const ALL_MODIFIERS: &[&str] = &[
-    "file", "folder", "dir", "dataless", "empty", "ext", "type", "size", "alloc", "disk", "dm",
-    "modified", "date", "mtime", "depth", "dup", "regex", "ww", "case", "path", "parent",
+    "file",
+    "folder",
+    "dir",
+    "dataless",
+    "empty",
+    "hidden",
+    "symlink",
+    "link",
+    "trashed",
+    "ext",
+    "type",
+    "size",
+    "alloc",
+    "disk",
+    "dm",
+    "modified",
+    "date",
+    "mtime",
+    "dc",
+    "created",
+    "birthtime",
+    "depth",
+    "dup",
+    "regex",
+    "ww",
+    "case",
+    "path",
+    "parent",
+    "typo",
 ];
 const MAX_NESTING: usize = 64;
 

@@ -75,7 +75,8 @@ pub(in crate::panels) fn log(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                                         format!("{}  {}  {}", row.client_ip, row.method, row.path);
                                     c::tooltip(c::truncate_mono(ui, &line, text_color), &line);
                                     let n = row.bytes();
-                                    let speed = row.bytes_per_second() / 1e6;
+                                    let speed =
+                                        bytes(row.bytes_per_second().round().max(0.) as u64);
                                     let total = row
                                         .total
                                         .map_or_else(String::new, |t| format!(" / {}", bytes(t)));
@@ -85,7 +86,7 @@ pub(in crate::panels) fn log(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                                         ui,
                                         fraction,
                                         22.,
-                                        Some(&format!("{}{total} · {speed:.2} MB/s", bytes(n))),
+                                        Some(&format!("{}{total} · {speed}/s", bytes(n))),
                                     );
                                 });
                             });

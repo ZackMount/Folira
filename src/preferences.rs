@@ -15,8 +15,10 @@ mod spotlight;
 
 pub use model::{
     DockSettings, DragBehavior, DragConfig, DragModifier, DragTransferMode, MiddleClickFileAction,
-    SearchEnterMode, Settings,
+    SearchEnterMode, SearchSettings, Settings,
 };
+#[cfg(test)]
+pub use model::{SavedSearchSort, SavedSortColumn, SavedSortOrder};
 
 use crate::{
     commands::{self, Command, Spec},
@@ -157,7 +159,7 @@ fn toggle(
     target: spotlight::SettingTarget,
 ) {
     nav.spot_row(ui, target, |ui, nav| {
-        c::key_value_row(ui, label, |ui| {
+        c::setting_row(ui, label, |ui| {
             let _ = nav.switch_slot(ui, value, label);
         });
     });
@@ -368,10 +370,23 @@ impl Preferences {
             scroll_area,
             |ui| {
                 // `ScrollArea::vertical` only applies `clip_rect_margin` on Y (0 pt on X), so split
-                // `Space::MD` across the outer inset and an inner `FOCUS_RING_BLEED` frame to keep
-                // visual margins unchanged while giving edge controls full 4-side focus-ring room.
+                // `Space::MD` across the outer inset and an inner `FOCUS_RING_BLEED` frame. On the
+                // right edge, hug the panel edge for the floating scrollbar and reserve an 18 pt
+                // inner gutter (8.5 pt bar + 2 pt outer + 3.5 pt gap + 4 pt focus-ring bleed) so
+                // right-aligned switches and buttons never overlap the scrollbar.
                 let bleed = theme::FOCUS_RING_BLEED;
-                let scroll_rect = scroll_area.shrink(theme::Space::MD - bleed);
+                let outer_inset = theme::Space::MD - bleed;
+                let right_gutter = 18.0_f32;
+                let scroll_rect = egui::Rect::from_min_max(
+                    egui::pos2(
+                        scroll_area.left() + outer_inset,
+                        scroll_area.top() + outer_inset,
+                    ),
+                    egui::pos2(
+                        scroll_area.right() - 2.0,
+                        scroll_area.bottom() - outer_inset,
+                    ),
+                );
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("prefs-content", page as u8))
@@ -384,9 +399,14 @@ impl Preferences {
                     .auto_shrink([false, false])
                     .show(&mut content_ui, |ui| {
                         egui::Frame::NONE
-                            .inner_margin(egui::Margin::same(bleed as i8))
+                            .inner_margin(egui::Margin {
+                                left: bleed as i8,
+                                right: right_gutter as i8,
+                                top: bleed as i8,
+                                bottom: bleed as i8,
+                            })
                             .show(ui, |ui| {
-                                let w = (scroll_rect.width() - 2. * bleed).max(160.);
+                                let w = (scroll_rect.width() - bleed - right_gutter).max(160.);
                                 let start_y = ui.cursor().top();
                                 ui.set_width(w);
                                 ui.set_max_width(w);

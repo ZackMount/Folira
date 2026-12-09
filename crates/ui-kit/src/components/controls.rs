@@ -176,86 +176,98 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(
     let group_id = ui.make_persistent_id(options.iter().fold(0x9e37_79b9_u64, |acc, (_, lbl)| {
         acc.wrapping_mul(31).wrapping_add(lbl.len() as u64)
     }));
-    egui::Frame::new()
-        .inner_margin(2.)
-        .corner_radius(10.)
-        .fill(p.mantle)
-        .stroke((1., p.surface0))
-        .show(ui, |ui| {
-            let origin = ui.cursor().min;
-            let mut rects = Vec::with_capacity(options.len());
-            let mut hovers = Vec::with_capacity(options.len());
-            let mut active_idx = 0usize;
-            let opt_h = (tokens::BUTTON - 4.)
-                .max(text::line_height(ui.ctx(), TextRole::Body, true).ceil() + 4.);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.;
-                for (i, &(value, label)) in options.iter().enumerate() {
-                    let w = text::measure_line(ui.ctx(), label, TextRole::Body, true)
-                        .width_pt
-                        .ceil()
-                        + 22.;
-                    let (r, res) = ui.allocate_exact_size(vec2(w, opt_h), Sense::click());
-                    if res.clicked() && *current != value {
-                        *current = value;
-                        changed = true;
-                    }
-                    if *current == value {
-                        active_idx = i;
-                    }
-                    let h = ScalarTrack::hover(ui.ctx(), res.id.with("hover"), res.hovered());
-                    rects.push((r, value, label));
-                    hovers.push(h);
-                }
-            });
-            if rects.is_empty() {
-                return;
-            }
-            let paint = ui.painter();
-            for (i, &(r, value, _)) in rects.iter().enumerate() {
-                if *current != value && hovers[i] > 0.001 {
-                    paint.rect_filled(
-                        r,
-                        Radius::CONTROL,
-                        p.surface0.gamma_multiply(0.55 * hovers[i]),
-                    );
-                }
-            }
-            // Track active thumb in container-local coordinates so outer modal/tile motion never lags it.
-            let target_local = rects[active_idx].0.translate(-origin.to_vec2());
-            let tracked = RectTrack::spring(
-                ui.ctx(),
-                group_id.with("thumb"),
-                target_local,
-                true,
-                Spring::Smooth,
-            )
-            .translate(origin.to_vec2());
-            if !p.dark {
-                paint.add(
-                    egui::epaint::Shadow {
-                        offset: [0, 1],
-                        blur: 4,
-                        spread: 0,
-                        color: p.shadow,
-                    }
-                    .as_shape(tracked, Radius::CONTROL),
-                );
-            }
-            paint.rect(
-                tracked,
+    let opt_h =
+        (tokens::BUTTON - 4.).max(text::line_height(ui.ctx(), TextRole::Body, true).ceil() + 4.);
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|&(_, label)| {
+            text::measure_line(ui.ctx(), label, TextRole::Body, true)
+                .width_pt
+                .ceil()
+                + 22.
+        })
+        .collect();
+    let inner_w = widths.iter().sum::<f32>() + (options.len().saturating_sub(1) as f32) * 2.;
+    let (frame_rect, _) = ui.allocate_exact_size(vec2(inner_w + 4., opt_h + 4.), Sense::hover());
+    ui.painter().rect(
+        frame_rect,
+        10.,
+        p.mantle,
+        (1., p.surface0),
+        StrokeKind::Inside,
+    );
+    let inner_rect = frame_rect.shrink(2.);
+    let origin = inner_rect.min;
+    let mut seg_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(group_id.with("items"))
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    seg_ui.spacing_mut().item_spacing.x = 2.;
+    let mut rects = Vec::with_capacity(options.len());
+    let mut hovers = Vec::with_capacity(options.len());
+    let mut active_idx = 0usize;
+    for (i, (&(value, label), &w)) in options.iter().zip(&widths).enumerate() {
+        let (r, res) = seg_ui.allocate_exact_size(vec2(w, opt_h), Sense::click());
+        if res.clicked() && *current != value {
+            *current = value;
+            changed = true;
+        }
+        if *current == value {
+            active_idx = i;
+        }
+        let h = ScalarTrack::hover(ui.ctx(), res.id.with("hover"), res.hovered());
+        rects.push((r, value, label));
+        hovers.push(h);
+    }
+    if rects.is_empty() {
+        return changed;
+    }
+    let paint = ui.painter();
+    for (i, &(r, value, _)) in rects.iter().enumerate() {
+        if *current != value && hovers[i] > 0.001 {
+            paint.rect_filled(
+                r,
                 Radius::CONTROL,
-                p.elevated_control,
-                (1., if p.dark { p.surface2 } else { p.surface0 }),
-                StrokeKind::Inside,
+                p.surface0.gamma_multiply(0.55 * hovers[i]),
             );
-            for &(r, value, label) in &rects {
-                let selected = *current == value;
-                let on = ScalarTrack::hover(ui.ctx(), group_id.with(("seg", label)), selected);
-                let fg = mix(p.subtext, p.text, on);
-                ink(paint, r, Align::Center, label, TextRole::Body, selected, fg);
+        }
+    }
+    // Track active thumb in container-local coordinates so outer modal/tile motion never lags it.
+    let target_local = rects[active_idx].0.translate(-origin.to_vec2());
+    let tracked = RectTrack::spring(
+        ui.ctx(),
+        group_id.with("thumb"),
+        target_local,
+        true,
+        Spring::Smooth,
+    )
+    .translate(origin.to_vec2());
+    if !p.dark {
+        paint.add(
+            egui::epaint::Shadow {
+                offset: [0, 1],
+                blur: 4,
+                spread: 0,
+                color: p.shadow,
             }
-        });
+            .as_shape(tracked, Radius::CONTROL),
+        );
+    }
+    paint.rect(
+        tracked,
+        Radius::CONTROL,
+        p.elevated_control,
+        (1., if p.dark { p.surface2 } else { p.surface0 }),
+        StrokeKind::Inside,
+    );
+    for &(r, value, label) in &rects {
+        let selected = *current == value;
+        let on = ScalarTrack::hover(ui.ctx(), group_id.with(("seg", label)), selected);
+        let fg = mix(p.subtext, p.text, on);
+        ink(paint, r, Align::Center, label, TextRole::Body, selected, fg);
+    }
     changed
 }
 

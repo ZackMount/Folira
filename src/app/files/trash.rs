@@ -28,6 +28,7 @@ pub(super) struct RestoreJob {
     pub original_path: PathBuf,
     pub trash_path: PathBuf,
     pub dest_path: PathBuf,
+    pub target: Target,
 }
 
 impl Files {
@@ -105,6 +106,7 @@ impl Files {
                     original_path: crate::browser::path(loaded.index(), k.entry),
                     trash_path,
                     dest_path,
+                    target: target(loaded, k.entry),
                 });
             }
         }
@@ -118,26 +120,44 @@ impl Files {
     pub(super) fn run_restore_jobs(
         &mut self,
         jobs: Vec<RestoreJob>,
+        s: &Strings,
     ) -> Result<crate::notifications::Message> {
         let mut restored = Vec::with_capacity(jobs.len());
-        let mut failure = None;
+        let mut failures: Vec<fs_macos::actions::ItemFailure> = Vec::new();
         for job in jobs {
-            match actions::restore_from_trash(&job.trash_path, &job.dest_path) {
+            match actions::restore_from_trash_verified(
+                &job.trash_path,
+                &job.dest_path,
+                Some(&job.target),
+            ) {
                 Ok(actual) => restored.push((job.volume, job.original_path, actual)),
-                Err(err) => {
-                    failure = Some(err);
-                    break;
-                }
+                Err(err) => failures.push(fs_macos::actions::ItemFailure {
+                    path: job.original_path,
+                    kind: err.kind(),
+                    reason: fs_macos::actions::FailureReason::classify(&err),
+                    message: err.to_string(),
+                }),
             }
         }
         let count = restored.len();
         if !restored.is_empty() {
             self.engine.restore_trashed(restored)?;
         }
-        if let Some(err) = failure {
-            return Err(err.into());
+        if failures.is_empty() {
+            return Ok(crate::notifications::Message::Restored(count));
         }
-        Ok(crate::notifications::Message::Restored(count))
+        if count > 0 {
+            return Ok(crate::notifications::batch_partial_notice(
+                "restore", count, &failures, s,
+            ));
+        }
+        let first = &failures[0];
+        let reason = crate::notifications::failure_reason_label(first.reason, s);
+        let has_log = crate::logging::record_error_detail("restore", &first.message).is_some();
+        Ok(crate::notifications::Message::Error {
+            summary: reason.into(),
+            has_log,
+        })
     }
 
     #[must_use]

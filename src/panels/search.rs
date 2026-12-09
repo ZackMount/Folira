@@ -1,5 +1,6 @@
 mod autocomplete;
 mod bar;
+mod columns;
 mod rows;
 
 pub(crate) use autocomplete::{
@@ -150,8 +151,15 @@ fn search_context_hash(filter: &crate::engine::Filter) -> u64 {
     filter.options.regex.hash(&mut h);
     filter.options.directories.hash(&mut h);
     filter.options.fuzzy.hash(&mut h);
-    (filter.column as u8).hash(&mut h);
-    (filter.order as u8).hash(&mut h);
+    filter.options.typo.hash(&mut h);
+    match filter.sort {
+        fs_query::SearchSort::Column(col, order) => {
+            0_u8.hash(&mut h);
+            (col as u8).hash(&mut h);
+            (order as u8).hash(&mut h);
+        }
+        fs_query::SearchSort::Relevance => 1_u8.hash(&mut h),
+    }
     let mut enabled: Vec<u16> = filter.enabled.iter().map(|v| v.0).collect();
     enabled.sort_unstable();
     enabled.hash(&mut h);
@@ -205,10 +213,10 @@ fn render_empty_results(
     );
     if exit.is_active() {
         let avail_w = ui.available_width().floor().max(1.);
-        let width = view.widths.iter().sum::<f32>().max(avail_w);
+        let width = columns::total_width(view).max(avail_w);
         let row_h = theme::row_height(ui.ctx());
         ui.spacing_mut().item_spacing.y = 0.;
-        rows::header(view, catalog, 0..0, ui, width, out);
+        columns::header(view, catalog, 0..0, ui, width, out);
         exit.paint_trailing(ui, 0, width, row_h, view.widths[0]);
         exit.finish(ui.ctx());
         return;
@@ -254,7 +262,7 @@ fn results(view: &View, ui: &mut Ui, v_id: egui::Id, out: &mut Vec<Op>, current:
     }
     let avail_w = ui.available_width().floor().max(1.);
     let avail_h = ui.available_height();
-    let width = view.widths.iter().sum::<f32>().max(avail_w);
+    let width = columns::total_width(view).max(avail_w);
     let h_scroll = width > avail_w + 1.;
     let row_h = theme::row_height(ui.ctx());
     let header_h = theme::header_height(ui.ctx());
@@ -282,7 +290,7 @@ fn results(view: &View, ui: &mut Ui, v_id: egui::Id, out: &mut Vec<Op>, current:
     let h_out = h_area.show(ui, |ui| {
         ui.set_min_width(width);
         ui.spacing_mut().item_spacing.y = 0.;
-        rows::header(view, catalog, prev_range, ui, width, out);
+        columns::header(view, catalog, prev_range, ui, width, out);
         search_rows(
             view,
             catalog,

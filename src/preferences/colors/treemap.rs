@@ -353,7 +353,7 @@ fn custom_category_drawer(
         c::surface(ui, c::SurfaceKind::Card, Space::SM, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = Space::XS;
-            c::key_value_row(ui, s.tm_category_name, |ui| {
+            c::setting_row(ui, s.tm_category_name, |ui| {
                 let name_edit = c::text_input(
                     ui,
                     &mut name_draft,

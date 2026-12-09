@@ -8,7 +8,7 @@ use super::super::{
 use super::layout;
 use crate::{
     app::navigation::TreeFocus,
-    browser::{Op, bytes, compact_count, date, fraction, name, path},
+    browser::{Op, bytes, compact_count, created_date, date, fraction, name, path},
     commands::{Command, Panel},
     disk::{Object, Request},
     engine::Catalog,
@@ -122,7 +122,7 @@ fn sync_tree_exit(
 pub(super) struct VisibleTreePass {
     pub scroll_id: egui::Id,
     pub pan_id: egui::Id,
-    pub widths: [f32; 8],
+    pub widths: [f32; 9],
     pub width: f32,
     pub v_height: f32,
     pub row_h: f32,
@@ -252,7 +252,13 @@ pub(super) fn render_visible_tree_rows(
     }
     exit.paint_trailing(ui, real_end, pass.width, pass.row_h, name_col_w);
     exit.finish(ui.ctx());
-    paint_batched_tree_rows(ui, index, (left_edge, left_edge + name_col_w), &batched);
+    paint_batched_tree_rows(
+        ui,
+        index,
+        view.strings,
+        (left_edge, left_edge + name_col_w),
+        &batched,
+    );
     presence.finish();
     let spare = (pass.v_height - (pass.total_rows + pass.pad_rows) as f32 * pass.row_h).max(0.);
     if spare > 1. {
@@ -264,7 +270,7 @@ pub(super) fn render_visible_tree_rows(
 #[derive(Clone, Copy)]
 struct TreeRowSpec {
     index: usize,
-    widths: [f32; 8],
+    widths: [f32; 9],
     width: f32,
     is_single_primary: bool,
     marquee_active: bool,
@@ -284,7 +290,7 @@ struct VisibleTreeRow {
     toggle: Rect,
     glyph_rect: Rect,
     label_rect: Rect,
-    cols: [Rect; 8],
+    cols: [Rect; 9],
     pct_value: Rect,
     ratio: f32,
 }
@@ -292,6 +298,7 @@ struct VisibleTreeRow {
 fn paint_batched_tree_rows(
     ui: &mut Ui,
     index: &fs_index::VolumeIndex,
+    strings: &'static crate::i18n::Strings,
     name_x: (f32, f32),
     batched: &[VisibleTreeRow],
 ) {
@@ -364,7 +371,9 @@ fn paint_batched_tree_rows(
             ui,
             &row.cols[2..],
             index.totals(row.id),
+            index.created_raw(row.id),
             index.modified(row.id),
+            strings,
         );
     }
     ui.set_opacity(base_opacity);
@@ -543,7 +552,14 @@ fn handle_row_interactions(
     }
 }
 
-fn numbers(ui: &Ui, columns: &[Rect], totals: fs_index::Totals, modified: i64) {
+fn numbers(
+    ui: &Ui,
+    columns: &[Rect],
+    totals: fs_index::Totals,
+    created: i64,
+    modified: i64,
+    strings: &crate::i18n::Strings,
+) {
     let palette_values = palette(ui.ctx());
     for (rect, text) in columns.iter().zip([
         bytes(totals.logical),
@@ -551,6 +567,7 @@ fn numbers(ui: &Ui, columns: &[Rect], totals: fs_index::Totals, modified: i64) {
         compact_count(u64::from(totals.files) + u64::from(totals.dirs)),
         compact_count(u64::from(totals.files)),
         compact_count(u64::from(totals.dirs)),
+        created_date(created, strings),
         date(modified),
     ]) {
         if rect.is_positive() {

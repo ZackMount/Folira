@@ -30,7 +30,7 @@ pub(super) enum DialogResult {
     },
     PasteDone {
         moved: bool,
-        result: std::io::Result<Vec<PathBuf>>,
+        result: std::io::Result<fs_macos::actions::BatchOutcome<PathBuf>>,
     },
 }
 
@@ -136,8 +136,18 @@ impl App {
         std::thread::Builder::new()
             .name("folira-paste".into())
             .spawn(move || {
-                let result =
-                    fs_macos::actions::paste_files_into_dir(&clip.paths, &dest_dir, clip.is_cut);
+                let sources: Vec<fs_macos::actions::PasteSource> = clip
+                    .paths
+                    .into_iter()
+                    .map(fs_macos::actions::PasteSource::from)
+                    .collect();
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let result = fs_macos::actions::paste_sources_into_dir(
+                    &sources,
+                    &dest_dir,
+                    clip.is_cut,
+                    &cancel,
+                );
                 let _ = tx.send(DialogResult::PasteDone {
                     moved: clip.is_cut,
                     result,
@@ -186,23 +196,51 @@ impl App {
                     self.error_with(ctx, "events", &e);
                 }
             }
-            DialogResult::PasteDone { moved, result } => match result {
-                Ok(created) => {
-                    if moved {
-                        fs_macos::actions::clear_cut_marker();
+            DialogResult::PasteDone { moved, result } => {
+                let s = self.state.locale.strings();
+                match result {
+                    Ok(outcome) => {
+                        if moved && outcome.is_complete() {
+                            fs_macos::actions::clear_cut_marker();
+                        }
+                        let done = outcome.succeeded.len();
+                        if outcome.is_complete() {
+                            if done > 0 {
+                                self.notices
+                                    .push(ctx, Message::Pasted { count: done, moved });
+                            }
+                        } else if done > 0 && !outcome.failed.is_empty() {
+                            self.notices.push(
+                                ctx,
+                                crate::notifications::batch_partial_notice(
+                                    "paste",
+                                    done,
+                                    &outcome.failed,
+                                    s,
+                                ),
+                            );
+                        } else if let Some(first) = outcome.failed.first() {
+                            let reason =
+                                crate::notifications::failure_reason_label(first.reason, s);
+                            let detail = outcome
+                                .summary_error()
+                                .map_or_else(|| first.message.clone(), |e| e.to_string());
+                            let has_log =
+                                crate::logging::record_error_detail("paste", &detail).is_some();
+                            self.notices.push(
+                                ctx,
+                                Message::Error {
+                                    summary: reason.into(),
+                                    has_log,
+                                },
+                            );
+                        } else if !outcome.cancelled.is_empty() {
+                            self.notices.push(ctx, Message::Cancelled);
+                        }
                     }
-                    if !created.is_empty() {
-                        self.notices.push(
-                            ctx,
-                            Message::Pasted {
-                                count: created.len(),
-                                moved,
-                            },
-                        );
-                    }
+                    Err(e) => self.error_with(ctx, "paste", &e.into()),
                 }
-                Err(e) => self.error_with(ctx, "paste", &e.into()),
-            },
+            }
         }
     }
 

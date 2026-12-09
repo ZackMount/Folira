@@ -9,9 +9,13 @@ use crate::{
 use fs_events::{EventKind, RawFsEvent};
 use fs_index::{EntryFlags as F, EntryId, Metadata};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     fs, io,
-    os::{macos::fs::MetadataExt as MacMetadata, unix::fs::MetadataExt},
+    os::{
+        macos::fs::MetadataExt as MacMetadata,
+        unix::{ffi::OsStringExt, fs::MetadataExt},
+    },
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -21,12 +25,14 @@ pub struct Probe {
     event: RawFsEvent,
     target: PathBuf,
     policy: Arc<Policy>,
+    peer_check: bool,
 }
 pub struct Observation {
     event: RawFsEvent,
     target: PathBuf,
     meta: io::Result<Option<Metadata>>,
     time: i64,
+    peer_check: bool,
 }
 impl Probe {
     /// # Errors
@@ -63,6 +69,7 @@ impl Probe {
             target: self.target,
             meta,
             time,
+            peer_check: self.peer_check,
         })
     }
 }
@@ -81,18 +88,21 @@ impl IndexCoordinator {
     pub fn plan(&self, batch: &[RawFsEvent]) -> Vec<Probe> {
         let mut probes: Vec<Probe> = vec![];
         let mut positions = HashMap::new();
+        let mut peer_seen = HashSet::new();
+        let mut path_buf = Vec::new();
         let root = &self.index.volume.mount;
         for raw in batch {
             let mut event = raw.clone();
             event.path = self.policy.visible(&raw.path);
             let mut target = event.path.clone();
+            let mut covered = false;
             if event.flags & (HISTORY | INVALIDATED) == 0 {
                 let trash_watch = (event.flags & 0x800 != 0
                     && actions::is_trash_entry_path(&target))
                     || (!self.trashed_by_trash.is_empty()
                         && (self.trashed_by_trash.contains_key(&target)
                             || actions::is_trash_dir_path(&target)));
-                let covered = self.covers(&target);
+                covered = self.covers(&target);
                 if !covered && !trash_watch {
                     continue;
                 }
@@ -120,11 +130,48 @@ impl IndexCoordinator {
             } else {
                 positions.clear();
             }
+            let event_id = event.id;
+            let event_flags = event.flags;
+            let check_hardlink_peers = covered
+                && target == event.path
+                && event_flags & (HISTORY | INVALIDATED) == 0
+                && event_flags & (0x200 | 0x10_0000 | 0x20_0000) != 0;
+            let peer_target = check_hardlink_peers.then(|| target.clone());
             probes.push(Probe {
                 event,
                 target,
                 policy: self.policy.clone(),
+                peer_check: false,
             });
+            // Darwin `fseventsd` can coalesce/drop unlink events for sibling hardlinks to the
+            // same inode within one latency window. Probe indexed peers off-lock so dead sibling
+            // hardlinks are reconciled immediately without spurious events for surviving links.
+            if let Some(ref primary) = peer_target
+                && let Some(id) = self.lookup(primary)
+                && self.index.flags(id).contains(F::MULTILINK)
+            {
+                for peer in self.index.links(id) {
+                    if peer == id {
+                        continue;
+                    }
+                    path_buf.clear();
+                    self.index.write_path(peer, false, &mut path_buf);
+                    let peer_path =
+                        PathBuf::from(OsString::from_vec(std::mem::take(&mut path_buf)));
+                    if !positions.contains_key(&peer_path) && peer_seen.insert(peer_path.clone()) {
+                        probes.push(Probe {
+                            event: RawFsEvent {
+                                id: event_id,
+                                flags: 0x1_0200,
+                                path: peer_path.clone(),
+                            },
+                            target: peer_path,
+                            policy: self.policy.clone(),
+                            peer_check: true,
+                        });
+                    }
+                }
+            }
         }
         probes
     }
@@ -162,102 +209,128 @@ impl IndexCoordinator {
         let mut repairs = vec![];
         let mut pending = observations.into_iter().peekable();
         while let Some(obs) = pending.next() {
-            let event = &obs.event;
-            if event.flags & INVALIDATED != 0 {
+            if obs.event.flags & INVALIDATED != 0 {
                 return Err(self.invalidate("journal wrapped or watched root changed"));
             }
-            if event.flags & HISTORY != 0 {
+            if obs.event.flags & HISTORY != 0 {
                 self.state = State::Live;
                 continue;
             }
-            if let Some(next) = pending.peek()
+            if !obs.peer_check
+                && let Some(next) = pending.peek()
+                && !next.peer_check
                 && self.paired_move(&obs, next)?
             {
                 pending.next();
                 continue;
             }
-            let target = &obs.target;
-            let meta = match obs.meta {
-                Ok(m) => m,
-                Err(e) => {
-                    self.record_issue(obs.target, e, DenialSource::Journal);
-                    continue;
-                }
-            };
-            if self.handle_trashed_observation(target, meta) {
-                continue;
-            }
-            if !self.covers(target) {
-                continue;
-            }
-            let old = self.lookup(target);
-            let same = old
-                .zip(meta)
-                .is_some_and(|(id, m)| same_object(self.index.metadata(id), m));
-            if target == &self.index.volume.mount && !same {
-                return Err(self.invalidate("watched root removed or replaced"));
-            }
-            let previous = self.lookup(&event.path);
-            let before = previous.map(|id| self.index.observed_logical(id));
-            let ext = previous.map(|id| self.index.ext(id));
-            let replacing_tree = !same && old.is_some_and(|id| self.index.is_dir(id));
-            let directory = meta
-                .is_some_and(|m| m.flags.contains(F::IS_DIR) && !m.flags.contains(F::IS_DATALESS));
-            let pending_before = repairs.len();
-            if replacing_tree || directory && (!same || event.flags & GAP != 0) {
-                repairs.push(self.repair(
-                    target.clone(),
-                    if event.flags & GAP != 0 {
-                        "gap"
-                    } else {
-                        "directory"
-                    },
-                ));
-            } else if let Some(m) = meta {
-                if same {
-                    self.index.update(old.expect("matched entry"), m);
-                } else if let Ok((parent, name)) = self.destination(target) {
-                    if let Some(id) = old {
-                        self.index.remove(id);
-                    }
-                    self.index.insert_known_links(parent, name, m)?;
-                } else {
-                    repairs.push(self.repair(self.index.volume.mount.clone(), "parent changed"));
-                }
-            } else if let Some(id) = old {
-                self.index.remove(id);
-            }
-            if repairs.len() != pending_before {
-                if self.deferred.len() == super::PENDING_EVENT_CAP {
-                    self.deferred.pop_front();
-                    self.lost_events += 1;
-                }
-                self.deferred.push_back(self.journal_event(
-                    obs.time,
-                    event,
-                    ext.unwrap_or(0),
-                    before,
-                    None,
-                    EventKind::Rescan,
-                ));
-                continue;
-            }
-            let current = self.lookup(&event.path);
-            let after = current.map(|id| self.index.logical(id));
-            let ext = current
-                .map(|id| self.index.ext(id))
-                .or(ext)
-                .unwrap_or(u16::MIN);
-            self.publish(self.journal_event(
-                obs.time,
-                event,
-                ext,
-                before,
-                after,
-                kind(event.flags, before, after),
-            ));
+            self.commit_observation(obs, &mut repairs)?;
         }
         Ok(repairs)
+    }
+    fn commit_observation(
+        &mut self,
+        obs: Observation,
+        repairs: &mut Vec<Repair>,
+    ) -> io::Result<()> {
+        let event = &obs.event;
+        let target = &obs.target;
+        let meta = match obs.meta {
+            Ok(m) => m,
+            Err(e) => {
+                self.record_issue(obs.target, e, DenialSource::Journal);
+                return Ok(());
+            }
+        };
+        if self.handle_trashed_observation(target, meta) || !self.covers(target) {
+            return Ok(());
+        }
+        let old = self.lookup(target);
+        let same = old
+            .zip(meta)
+            .is_some_and(|(id, m)| same_object(self.index.metadata(id), m));
+        if obs.peer_check {
+            if let Some(m) = meta {
+                if same
+                    && let Some(id) = old
+                    && self.index.metadata(id) != m
+                {
+                    self.index.update(id, m);
+                }
+                return Ok(());
+            }
+            if old.is_none() {
+                return Ok(());
+            }
+        }
+        if target == &self.index.volume.mount && !same {
+            return Err(self.invalidate("watched root removed or replaced"));
+        }
+        let previous = self.lookup(&event.path);
+        let before = previous.map(|id| self.index.observed_logical(id));
+        let ext = previous.map(|id| self.index.ext(id));
+        let replacing_tree = !same && old.is_some_and(|id| self.index.is_dir(id));
+        let directory =
+            meta.is_some_and(|m| m.flags.contains(F::IS_DIR) && !m.flags.contains(F::IS_DATALESS));
+        let collapsed_descendant = *target != event.path;
+        let pending_before = repairs.len();
+        // If `plan()` collapsed a descendant event up to an ancestor missing at plan time and
+        // an earlier event in this same batch (e.g. a paired directory rename) placed that
+        // ancestor into the index, repair the ancestor so moved/edited descendants never go stale.
+        if replacing_tree || directory && (!same || event.flags & GAP != 0 || collapsed_descendant)
+        {
+            repairs.push(self.repair(
+                target.clone(),
+                if event.flags & GAP != 0 {
+                    "gap"
+                } else {
+                    "directory"
+                },
+            ));
+        } else if let Some(m) = meta {
+            if same {
+                self.index.update(old.expect("matched entry"), m);
+            } else if let Ok((parent, name)) = self.destination(target) {
+                if let Some(id) = old {
+                    self.index.remove(id);
+                }
+                self.index.insert_known_links(parent, name, m)?;
+            } else {
+                repairs.push(self.repair(self.index.volume.mount.clone(), "parent changed"));
+            }
+        } else if let Some(id) = old {
+            self.index.remove(id);
+        }
+        if repairs.len() != pending_before {
+            if self.deferred.len() == super::PENDING_EVENT_CAP {
+                self.deferred.pop_front();
+                self.lost_events += 1;
+            }
+            self.deferred.push_back(self.journal_event(
+                obs.time,
+                event,
+                ext.unwrap_or(0),
+                before,
+                None,
+                EventKind::Rescan,
+            ));
+            return Ok(());
+        }
+        let current = self.lookup(&event.path);
+        let after = current.map(|id| self.index.logical(id));
+        let ext = current
+            .map(|id| self.index.ext(id))
+            .or(ext)
+            .unwrap_or(u16::MIN);
+        self.publish(self.journal_event(
+            obs.time,
+            event,
+            ext,
+            before,
+            after,
+            kind(event.flags, before, after),
+        ));
+        Ok(())
     }
     fn handle_trashed_observation(&mut self, target: &Path, meta: Option<Metadata>) -> bool {
         if let Some(orig) = self.trashed_by_trash.get(target).cloned() {
@@ -363,7 +436,7 @@ impl IndexCoordinator {
                     trash_path: new.target.clone(),
                     inode: fs_meta.ino(),
                     device: fs_meta.dev(),
-                    created: fs_meta.st_birthtime(),
+                    created: apfs::normalize_birthtime(fs_meta.st_birthtime()),
                 });
                 let before = self.index.observed_logical(id);
                 let ext = self.index.ext(id);

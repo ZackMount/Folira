@@ -54,7 +54,12 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         |ui| {
             let avail_w = ui.available_width().floor().max(1.);
             let avail_h = ui.available_height();
-            let spec = layout::table_spec(ui.ctx(), avail_w, view.tree_name_width);
+            let spec = layout::table_spec(
+                ui.ctx(),
+                avail_w,
+                view.tree_name_width,
+                disk.tree_sort == TreeSort::Created,
+            );
             let width = spec.table_w;
             let h_scroll = width > avail_w + 1.;
             let row_h = theme::row_height(ui.ctx());

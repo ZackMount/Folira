@@ -51,6 +51,8 @@ pub struct View<'a> {
     pub events: events::View<'a>,
     pub model: &'a Model,
     pub widths: [f32; 6],
+    pub created_width: f32,
+    pub show_created_column: bool,
     pub tree_name_width: Option<f32>,
     pub catalog: Option<&'a Catalog>,
     pub strings: &'static Strings,

@@ -56,7 +56,7 @@ impl Glob {
     #[must_use]
     pub(crate) fn compile(pattern: &str, path_mode: bool, case_sensitive: bool) -> Self {
         let normalized = if case_sensitive {
-            pattern.to_owned()
+            String::from_utf8_lossy(&fs_index::nfc(pattern.as_bytes())).into_owned()
         } else {
             String::from_utf8_lossy(&fs_index::fold(pattern.as_bytes())).into_owned()
         };

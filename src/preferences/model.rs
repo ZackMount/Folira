@@ -126,6 +126,137 @@ impl Default for DockSettings {
 
 pub use ui_kit::macos::drag::DragTransferMode;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedSortColumn {
+    Name,
+    Path,
+    LogicalSize,
+    #[default]
+    AllocSize,
+    Modified,
+    Created,
+    Extension,
+}
+
+impl From<fs_index::sort::SortColumn> for SavedSortColumn {
+    fn from(col: fs_index::sort::SortColumn) -> Self {
+        match col {
+            fs_index::sort::SortColumn::Name => Self::Name,
+            fs_index::sort::SortColumn::Path => Self::Path,
+            fs_index::sort::SortColumn::LogicalSize => Self::LogicalSize,
+            fs_index::sort::SortColumn::AllocSize => Self::AllocSize,
+            fs_index::sort::SortColumn::Modified => Self::Modified,
+            fs_index::sort::SortColumn::Created => Self::Created,
+            fs_index::sort::SortColumn::Extension => Self::Extension,
+        }
+    }
+}
+
+impl From<SavedSortColumn> for fs_index::sort::SortColumn {
+    fn from(col: SavedSortColumn) -> Self {
+        match col {
+            SavedSortColumn::Name => Self::Name,
+            SavedSortColumn::Path => Self::Path,
+            SavedSortColumn::LogicalSize => Self::LogicalSize,
+            SavedSortColumn::AllocSize => Self::AllocSize,
+            SavedSortColumn::Modified => Self::Modified,
+            SavedSortColumn::Created => Self::Created,
+            SavedSortColumn::Extension => Self::Extension,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedSortOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl From<fs_index::sort::SortOrder> for SavedSortOrder {
+    fn from(order: fs_index::sort::SortOrder) -> Self {
+        match order {
+            fs_index::sort::SortOrder::Asc => Self::Asc,
+            fs_index::sort::SortOrder::Desc => Self::Desc,
+        }
+    }
+}
+
+impl From<SavedSortOrder> for fs_index::sort::SortOrder {
+    fn from(order: SavedSortOrder) -> Self {
+        match order {
+            SavedSortOrder::Asc => Self::Asc,
+            SavedSortOrder::Desc => Self::Desc,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedSearchSort {
+    Column {
+        column: SavedSortColumn,
+        order: SavedSortOrder,
+    },
+    Relevance,
+}
+
+impl Default for SavedSearchSort {
+    fn default() -> Self {
+        Self::Column {
+            column: SavedSortColumn::AllocSize,
+            order: SavedSortOrder::Desc,
+        }
+    }
+}
+
+impl From<fs_query::SearchSort> for SavedSearchSort {
+    fn from(sort: fs_query::SearchSort) -> Self {
+        match sort {
+            fs_query::SearchSort::Column(col, ord) => Self::Column {
+                column: col.into(),
+                order: ord.into(),
+            },
+            fs_query::SearchSort::Relevance => Self::Relevance,
+        }
+    }
+}
+
+impl From<SavedSearchSort> for fs_query::SearchSort {
+    fn from(sort: SavedSearchSort) -> Self {
+        match sort {
+            SavedSearchSort::Column { column, order } => Self::Column(column.into(), order.into()),
+            SavedSearchSort::Relevance => Self::Relevance,
+        }
+    }
+}
+
+const fn default_last_column_sort() -> (SavedSortColumn, SavedSortOrder) {
+    (SavedSortColumn::AllocSize, SavedSortOrder::Desc)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchColumns {
+    #[serde(default)]
+    pub show_created_column: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartSearchMode {
+    #[serde(default = "default_true")]
+    pub pinyin_fuzzy_search: bool,
+    #[serde(default)]
+    pub typo_tolerance: bool,
+}
+
+impl Default for SmartSearchMode {
+    fn default() -> Self {
+        Self {
+            pinyin_fuzzy_search: true,
+            typo_tolerance: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchSettings {
     #[serde(default)]
@@ -134,8 +265,14 @@ pub struct SearchSettings {
     pub auto_select_first_result: bool,
     #[serde(default = "default_true")]
     pub hide_folders_in_search: bool,
-    #[serde(default = "default_true")]
-    pub pinyin_fuzzy_search: bool,
+    #[serde(flatten)]
+    pub matching: SmartSearchMode,
+    #[serde(flatten)]
+    pub columns: SearchColumns,
+    #[serde(default)]
+    pub search_sort: SavedSearchSort,
+    #[serde(default = "default_last_column_sort")]
+    pub last_column_sort: (SavedSortColumn, SavedSortOrder),
 }
 
 impl Default for SearchSettings {
@@ -144,7 +281,10 @@ impl Default for SearchSettings {
             search_enter: SearchEnterMode::FocusResults,
             auto_select_first_result: false,
             hide_folders_in_search: true,
-            pinyin_fuzzy_search: true,
+            matching: SmartSearchMode::default(),
+            columns: SearchColumns::default(),
+            search_sort: SavedSearchSort::default(),
+            last_column_sort: default_last_column_sort(),
         }
     }
 }
@@ -217,6 +357,8 @@ pub struct Settings {
     pub tiles: Tiles<Panel>,
     #[serde(default = "default_widths")]
     pub widths: [f32; 6],
+    #[serde(default = "default_created_width")]
+    pub created_width: f32,
     #[serde(default)]
     pub tree_name_width: Option<f32>,
     #[serde(default)]
@@ -239,6 +381,10 @@ fn default_widths() -> [f32; 6] {
     theme::COLUMNS
 }
 
+const fn default_created_width() -> f32 {
+    140.
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -248,6 +394,7 @@ impl Default for Settings {
             hotkey: commands::DEFAULT_HOTKEY.into(),
             tiles: commands::defaults(),
             widths: default_widths(),
+            created_width: default_created_width(),
             tree_name_width: None,
             permissions: permissions::PermissionSettings::default(),
             split_path_bar: true,
@@ -275,6 +422,13 @@ impl Settings {
                 .all(|v| (theme::COLUMN_MIN..=theme::COLUMN_MAX).contains(v)),
             "Invalid column widths"
         );
+        state.created_width = if state.created_width.is_finite() {
+            state
+                .created_width
+                .clamp(theme::COLUMN_MIN, theme::COLUMN_MAX)
+        } else {
+            default_created_width()
+        };
         state.tree_name_width = state
             .tree_name_width
             .filter(|w| w.is_finite() && (120.0..=theme::COLUMN_MAX).contains(w));

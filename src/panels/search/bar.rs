@@ -33,11 +33,21 @@ fn trailing_filter_width(ctx: &egui::Context, strings: &crate::i18n::Strings) ->
         reg.max(bold).ceil() + 20.
     })
     .fold(0.0_f32, f32::max);
+    let rel_w = {
+        let reg =
+            ui_kit::text::measure_line(ctx, strings.sort_relevance, theme::TextRole::Body, false)
+                .width_pt;
+        let bold =
+            ui_kit::text::measure_line(ctx, strings.sort_relevance, theme::TextRole::Body, true)
+                .width_pt;
+        reg.max(bold).ceil() + 20.
+    };
     pill_max_w("Aa", theme::TextRole::Mono)
         + pill_max_w(".*", theme::TextRole::Mono)
         + mode_w
+        + rel_w
         + theme::BUTTON
-        + theme::Space::XS * 4.
+        + theme::Space::XS * 5.
         + 4.
 }
 
@@ -116,12 +126,15 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                     (strings.help_logic_v.into(), strings.help_logic_k.into()),
                     (strings.help_ext_v.into(), strings.help_ext_k.into()),
                     (strings.help_size_v.into(), strings.help_size_k.into()),
+                    (strings.help_created_v.into(), strings.help_created_k.into()),
                     (strings.help_path_v.into(), strings.help_path_k.into()),
+                    (strings.help_flags_v.into(), strings.help_flags_k.into()),
+                    (strings.help_typo_v.into(), strings.help_typo_k.into()),
                 ],
             )
         });
         let help_focused = view.focus.active_panel == Some(Panel::Search)
-            && view.focus.search == SearchFocus::Filter(3);
+            && view.focus.search == SearchFocus::Filter(4);
         c::paint_focus_ring_if(ui, help.rect, theme::Radius::CONTROL, help_focused);
     });
     search_lint::diagnostic_strip(
@@ -179,6 +192,16 @@ fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     if mode_res.clicked() || (mode_f && view.focus.activate) {
         options.directories = next_dirs;
     }
+    let is_rel = model.filter.sort == fs_query::SearchSort::Relevance;
+    let rel_res = c::tooltip(
+        c::pill(ui, strings.sort_relevance, is_rel),
+        strings.sort_relevance_tip,
+    );
+    let rel_f = filter_slot(3);
+    c::paint_focus_ring_if(ui, rel_res.rect, rel_res.rect.height() * 0.5, rel_f);
+    if rel_res.clicked() || (rel_f && view.focus.activate) {
+        out.push(Op::SortRelevance);
+    }
     if options != model.filter.options {
         out.push(Op::Options(options));
     }
@@ -235,6 +258,8 @@ mod tests {
                         },
                         model,
                         widths: ui_kit::tokens::COLUMNS,
+                        created_width: 140.,
+                        show_created_column: false,
                         tree_name_width: None,
                         catalog: None,
                         strings: s,
@@ -301,10 +326,14 @@ mod tests {
                 );
             }
 
-            // Keyboard focus on Filter(2) (3-state mode button) and Filter(3) ("?") must dwell-open tooltips.
+            // Keyboard focus on Filter(2) (3-state mode), Filter(3) (Relevance), and Filter(4) ("?") must dwell-open tooltips.
             model.filter.text.clear();
             c::set_keyboard_focus_visible(&ctx, true);
-            for (slot, expected_tip) in [(2_u8, s.filter_mode_tip), (3_u8, s.help_title)] {
+            for (slot, expected_tip) in [
+                (2_u8, s.filter_mode_tip),
+                (3_u8, s.sort_relevance_tip),
+                (4_u8, s.help_title),
+            ] {
                 let base = 1.0 + f64::from(slot);
                 let _ = run_bar_frame(&ctx, s, &model, &sharing, &monitor, base, Some(slot));
                 let _ = run_bar_frame(&ctx, s, &model, &sharing, &monitor, base + 0.02, Some(slot));

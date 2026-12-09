@@ -42,8 +42,13 @@ pub enum Message {
         moved: bool,
     },
     Excluded(usize),
+    Trashed(usize),
     Restored(usize),
     DeletedPermanently(usize),
+    BatchPartial {
+        summary: String,
+        has_log: bool,
+    },
     ShareExpired,
     Reset,
     VolumeFailed {
@@ -82,6 +87,7 @@ impl Message {
                 format!("{verb} · {} {}", grouped(*count), s.items)
             }
             Self::Excluded(n) => format!("{} · {} {}", s.excluded_added, grouped(*n), s.items),
+            Self::Trashed(n) => format!("{} · {} {}", s.trashed_notice, grouped(*n), s.items),
             Self::Restored(n) => format!("{} · {} {}", s.restored_notice, grouped(*n), s.items),
             Self::DeletedPermanently(n) => format!(
                 "{} · {} {}",
@@ -89,6 +95,7 @@ impl Message {
                 grouped(*n),
                 s.items
             ),
+            Self::BatchPartial { summary, .. } => summary.clone(),
             Self::ShareExpired => s.share_expired.into(),
             Self::Reset => s.reset_done.into(),
             Self::VolumeFailed { volume, failure } => format!(
@@ -102,14 +109,16 @@ impl Message {
     fn tone(&self) -> Tone {
         match self {
             Self::Error { .. } | Self::VolumeFailed { .. } => Tone::Danger,
-            Self::AccessDenied | Self::Cancelled => Tone::Warning,
+            Self::AccessDenied | Self::Cancelled | Self::BatchPartial { .. } => Tone::Warning,
             Self::UpdateAvailable { .. } | Self::ShareExpired => Tone::Info,
             _ => Tone::Success,
         }
     }
     fn icon(&self) -> c::Icon {
         match self {
-            Self::VolumeFailed { .. } | Self::Error { .. } => c::Icon::AlertTriangle,
+            Self::VolumeFailed { .. } | Self::Error { .. } | Self::BatchPartial { .. } => {
+                c::Icon::AlertTriangle
+            }
             Self::AccessDenied | Self::Cancelled | Self::ShareExpired => c::Icon::Info,
             Self::AccessGranted => c::Icon::Shield,
             Self::UpdateAvailable { .. } => c::Icon::Refresh,
@@ -119,9 +128,9 @@ impl Message {
     pub fn action_kind(&self) -> Option<NoticeAction> {
         match self {
             Self::UpdateAvailable { .. } => Some(NoticeAction::OpenUpdate),
-            Self::VolumeFailed { .. } | Self::Error { has_log: true, .. } => {
-                Some(NoticeAction::RevealLog)
-            }
+            Self::VolumeFailed { .. }
+            | Self::Error { has_log: true, .. }
+            | Self::BatchPartial { has_log: true, .. } => Some(NoticeAction::RevealLog),
             _ => None,
         }
     }
@@ -134,9 +143,54 @@ impl Message {
     fn sticky(&self) -> bool {
         matches!(
             self,
-            Self::Error { .. } | Self::VolumeFailed { .. } | Self::UpdateAvailable { .. }
+            Self::Error { .. }
+                | Self::BatchPartial { .. }
+                | Self::VolumeFailed { .. }
+                | Self::UpdateAvailable { .. }
         )
     }
+}
+
+#[must_use]
+pub const fn failure_reason_label(
+    reason: fs_macos::actions::FailureReason,
+    s: &Strings,
+) -> &'static str {
+    use fs_macos::actions::FailureReason;
+    match reason {
+        FailureReason::PermissionDenied => s.fail_permission,
+        FailureReason::NotFound => s.fail_not_found,
+        FailureReason::OutOfSpace => s.fail_out_of_space,
+        FailureReason::AlreadyExists => s.fail_conflict,
+        FailureReason::TargetChanged => s.fail_target_changed,
+        FailureReason::SourceChanged => s.fail_source_changed,
+        FailureReason::InvalidCycle => s.fail_cycle,
+        FailureReason::Other => s.fail_generic,
+    }
+}
+
+/// Format a localized partial-success batch notification and log every failed item's detail.
+pub fn batch_partial_notice(
+    scope: &str,
+    succeeded: usize,
+    failed: &[fs_macos::actions::ItemFailure],
+    s: &Strings,
+) -> Message {
+    let mut detail = String::new();
+    for item in failed {
+        use std::fmt::Write as _;
+        let _ = writeln!(detail, "{}: {}", item.path.display(), item.message);
+    }
+    let has_log = crate::logging::record_error_detail(scope, detail.trim()).is_some();
+    let reason = failed
+        .first()
+        .map_or(s.fail_generic, |f| failure_reason_label(f.reason, s));
+    let summary = s
+        .batch_partial_tpl
+        .replace("{done}", &grouped(succeeded))
+        .replace("{failed}", &grouped(failed.len()))
+        .replace("{reason}", reason);
+    Message::BatchPartial { summary, has_log }
 }
 struct Notice {
     message: Message,
@@ -507,6 +561,33 @@ mod tests {
             let s = locale.strings();
             assert_eq!(item.message.action(s), Some(s.view_log));
             assert!(item.message.text(s).contains("localized summary"));
+        }
+    }
+
+    #[test]
+    fn batch_partial_and_cancelled_notices_localize_across_all_locales() {
+        let partial = super::Message::BatchPartial {
+            summary: "3 succeeded, 2 failed · Permission denied".into(),
+            has_log: true,
+        };
+        assert!(partial.sticky());
+        assert_eq!(partial.tone(), ui_kit::tokens::Tone::Warning);
+        assert_eq!(partial.action_kind(), Some(super::NoticeAction::RevealLog));
+
+        let cancelled = super::Message::Cancelled;
+        assert!(!cancelled.sticky());
+        assert_eq!(cancelled.tone(), ui_kit::tokens::Tone::Warning);
+
+        let trashed = super::Message::Trashed(4);
+        assert!(!trashed.sticky());
+
+        for locale in crate::i18n::Locale::ALL {
+            let s = locale.strings();
+            let p_text = partial.text(s);
+            assert!(p_text.contains("Permission denied"), "{p_text}");
+            assert_eq!(partial.action(s), Some(s.view_log));
+            assert_eq!(cancelled.text(s), s.auth_cancelled);
+            assert!(trashed.text(s).contains('4'));
         }
     }
 }

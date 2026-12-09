@@ -15,6 +15,7 @@ pub enum CompletionKind {
 pub enum DescKey {
     Ext,
     Dm,
+    Dc,
     Size,
     Alloc,
     Path,
@@ -23,11 +24,15 @@ pub enum DescKey {
     Folder,
     Empty,
     Dataless,
+    Hidden,
+    Symlink,
+    Trashed,
     Depth,
     Dup,
     Regex,
     Case,
     WholeWord,
+    Typo,
     DateToday,
     DateYesterday,
     DateLast24h,
@@ -37,6 +42,7 @@ pub enum DescKey {
     DateThisMonth,
     DateThisYear,
     DateRange,
+    DateUnknown,
     SizeGt100mb,
     SizeGt1gb,
     SizeGt10mb,
@@ -84,6 +90,12 @@ const MODIFIERS: &[ModSpec] = &[
         name: "dm",
         aliases: &["modified", "date", "mtime"],
         desc: DescKey::Dm,
+        zero_arg: false,
+    },
+    ModSpec {
+        name: "dc",
+        aliases: &["created", "birthtime"],
+        desc: DescKey::Dc,
         zero_arg: false,
     },
     ModSpec {
@@ -135,6 +147,24 @@ const MODIFIERS: &[ModSpec] = &[
         zero_arg: true,
     },
     ModSpec {
+        name: "hidden",
+        aliases: &["dotfile"],
+        desc: DescKey::Hidden,
+        zero_arg: true,
+    },
+    ModSpec {
+        name: "symlink",
+        aliases: &["link"],
+        desc: DescKey::Symlink,
+        zero_arg: true,
+    },
+    ModSpec {
+        name: "trashed",
+        aliases: &["trash"],
+        desc: DescKey::Trashed,
+        zero_arg: true,
+    },
+    ModSpec {
         name: "depth",
         aliases: &["level"],
         desc: DescKey::Depth,
@@ -162,6 +192,12 @@ const MODIFIERS: &[ModSpec] = &[
         name: "ww",
         aliases: &["word"],
         desc: DescKey::WholeWord,
+        zero_arg: false,
+    },
+    ModSpec {
+        name: "typo",
+        aliases: &["fuzzy"],
+        desc: DescKey::Typo,
         zero_arg: false,
     },
 ];
@@ -203,7 +239,11 @@ fn value_item(text: impl Into<String>, desc: DescKey, append_space: bool) -> Com
     }
 }
 
-fn complete_dates(val_prefix: &str, replace_range: Range<usize>) -> Option<CompletionMenu> {
+fn complete_dates(
+    val_prefix: &str,
+    replace_range: Range<usize>,
+    include_unknown: bool,
+) -> Option<CompletionMenu> {
     let lower = val_prefix.to_ascii_lowercase();
     let mut items = Vec::new();
     let body = lower
@@ -252,6 +292,13 @@ fn complete_dates(val_prefix: &str, replace_range: Range<usize>) -> Option<Compl
         {
             items.push(value_item(cand, desc, true));
         }
+    }
+    if include_unknown
+        && (lower.is_empty() || "unknown".starts_with(&lower))
+        && !items.iter().any(|i| i.insert == "unknown")
+        && items.len() < MAX_ITEMS
+    {
+        items.push(value_item("unknown", DescKey::DateUnknown, true));
     }
     (!items.is_empty()).then_some(CompletionMenu {
         replace_range,
@@ -411,7 +458,8 @@ pub fn complete(
         let val_prefix = &prefix[colon + 1..];
         let val_range = val_start..tok_end;
         return match key.as_str() {
-            "dm" | "modified" | "date" | "mtime" => complete_dates(val_prefix, val_range),
+            "dm" | "modified" | "date" | "mtime" => complete_dates(val_prefix, val_range, false),
+            "dc" | "created" | "birthtime" => complete_dates(val_prefix, val_range, true),
             "size" | "alloc" | "disk" => complete_sizes(val_prefix, val_range),
             "ext" | "type" => {
                 complete_extensions(input, val_start, cursor, tok_end, top_extensions)

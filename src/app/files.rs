@@ -31,6 +31,8 @@ pub struct Files {
     pub(super) pending_notices: Vec<crate::notifications::Message>,
     default_hide_folders: bool,
     default_fuzzy: bool,
+    default_typo: fs_query::parser::TypoMode,
+    last_column_sort: (Col, Order),
 
     next_id: u16,
 
@@ -38,9 +40,17 @@ pub struct Files {
 }
 impl Files {
     pub fn parse_cli_roots() -> Result<Vec<PathBuf>> {
-        let mut args = std::env::args_os().skip(1);
+        Self::parse_cli_roots_from(std::env::args_os().skip(1))
+    }
+
+    fn parse_cli_roots_from(
+        mut args: impl Iterator<Item = std::ffi::OsString>,
+    ) -> Result<Vec<PathBuf>> {
         let mut roots = vec![];
         while let Some(arg) = args.next() {
+            if arg == "--background" || arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+                continue;
+            }
             ensure!(arg == "--root", "Expected --root <directory>");
             let root = PathBuf::from(args.next().context("missing --root path")?).canonicalize()?;
             ensure!(root.is_dir(), "Expected directory");
@@ -55,22 +65,34 @@ impl Files {
         home: &Path,
         target: IndexTarget,
         scope: fs_macos::apfs::AccessScope,
-        hide_folders: bool,
-        fuzzy: bool,
+        search: crate::preferences::SearchSettings,
     ) -> Result<Self> {
         let mut engine = Engine::with_target(ctx, home, target)?;
         engine.set_access_scope(scope);
+        let typo = if search.matching.typo_tolerance {
+            fs_query::parser::TypoMode::Edit1
+        } else {
+            fs_query::parser::TypoMode::Off
+        };
         let mut model = Model::default();
-        model.filter.options.directories = hide_folders.then_some(false);
-        model.filter.options.fuzzy = fuzzy;
+        model.filter.options.directories = search.hide_folders_in_search.then_some(false);
+        model.filter.options.fuzzy = search.matching.pinyin_fuzzy_search;
+        model.filter.options.typo = typo;
+        model.filter.sort = search.search_sort.into();
+        let last_column_sort = (
+            search.last_column_sort.0.into(),
+            search.last_column_sort.1.into(),
+        );
         engine.query(model.filter.clone())?;
         Ok(Self {
             model,
             engine,
             confirmation: None,
             pending_notices: Vec::new(),
-            default_hide_folders: hide_folders,
-            default_fuzzy: fuzzy,
+            default_hide_folders: search.hide_folders_in_search,
+            default_fuzzy: search.matching.pinyin_fuzzy_search,
+            default_typo: typo,
+            last_column_sort,
 
             next_id: 0,
 
@@ -81,6 +103,7 @@ impl Files {
         fs_query::parser::Options {
             directories: self.default_hide_folders.then_some(false),
             fuzzy: self.default_fuzzy,
+            typo: self.default_typo,
             ..fs_query::parser::Options::default()
         }
     }
@@ -93,6 +116,20 @@ impl Files {
         self.default_fuzzy = fuzzy;
         self.model.filter.options.fuzzy = fuzzy;
         self.query()
+    }
+    pub fn set_typo_default(&mut self, enabled: bool) -> Result<()> {
+        let typo = if enabled {
+            fs_query::parser::TypoMode::Edit1
+        } else {
+            fs_query::parser::TypoMode::Off
+        };
+        self.default_typo = typo;
+        self.model.filter.options.typo = typo;
+        self.query()
+    }
+    #[must_use]
+    pub const fn last_column_sort(&self) -> (Col, Order) {
+        self.last_column_sort
     }
     pub fn apply_target(
         &mut self,
@@ -434,30 +471,46 @@ impl Files {
                     if text.contains("folder:") || text.contains("DerivedData") {
                         fs_query::parser::Options {
                             fuzzy: self.default_fuzzy,
+                            typo: self.default_typo,
                             ..fs_query::parser::Options::default()
                         }
                     } else {
                         self.default_options()
                     };
-                self.model.filter.order = Order::Desc;
-                self.model.filter.column = Col::AllocSize;
+                self.last_column_sort = (Col::AllocSize, Order::Desc);
+                self.model.filter.sort = fs_query::SearchSort::Column(Col::AllocSize, Order::Desc);
                 self.query()?;
                 return Ok(Some(Command::FocusSearch));
             }
             Op::Sort(col) => {
                 let f = &mut self.model.filter;
-                f.order = if f.column == col {
-                    if f.order == Order::Asc {
-                        Order::Desc
-                    } else {
-                        Order::Asc
+                let next_order = match f.sort {
+                    fs_query::SearchSort::Column(cur_col, cur_ord) if cur_col == col => {
+                        if cur_ord == Order::Asc {
+                            Order::Desc
+                        } else {
+                            Order::Asc
+                        }
                     }
-                } else if matches!(col, Col::Name | Col::Path | Col::Extension) {
-                    Order::Asc
-                } else {
-                    Order::Desc
+                    _ if matches!(col, Col::Name | Col::Path | Col::Extension) => Order::Asc,
+                    _ => Order::Desc,
                 };
-                f.column = col;
+                self.last_column_sort = (col, next_order);
+                f.sort = fs_query::SearchSort::Column(col, next_order);
+                self.query()?;
+            }
+            Op::SortRelevance => {
+                let f = &mut self.model.filter;
+                f.sort = match f.sort {
+                    fs_query::SearchSort::Relevance => fs_query::SearchSort::Column(
+                        self.last_column_sort.0,
+                        self.last_column_sort.1,
+                    ),
+                    fs_query::SearchSort::Column(col, ord) => {
+                        self.last_column_sort = (col, ord);
+                        fs_query::SearchSort::Relevance
+                    }
+                };
                 self.query()?;
             }
 
@@ -498,5 +551,40 @@ impl Files {
         }
         ctx.request_repaint();
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Files;
+    use std::ffi::OsString;
+
+    #[test]
+    fn cli_root_parser_accepts_background_and_psn_flags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canon");
+        let empty = Files::parse_cli_roots_from(
+            ["--background", "-psn_0_12345"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .expect("background + psn must succeed");
+        assert_eq!(empty, Vec::<std::path::PathBuf>::new());
+
+        let with_root = Files::parse_cli_roots_from(
+            [
+                OsString::from("--background"),
+                OsString::from("--root"),
+                root.as_os_str().to_os_string(),
+            ]
+            .into_iter(),
+        )
+        .expect("background + --root must succeed");
+        assert_eq!(with_root, vec![root]);
+
+        assert!(
+            Files::parse_cli_roots_from([OsString::from("--bogus")].into_iter()).is_err(),
+            "unknown CLI flags must still fail cleanly"
+        );
     }
 }

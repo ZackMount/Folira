@@ -700,17 +700,15 @@ mod tests {
             key: Option<(egui::Key, egui::Modifiers)>,
         ) -> Vec<GuideAction> {
             self.time += 0.05;
-            let events = key
-                .map(|(k, modifiers)| {
-                    vec![egui::Event::Key {
-                        key: k,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    }]
-                })
-                .unwrap_or_default();
+            let events = key.map_or_default(|(k, modifiers)| {
+                vec![egui::Event::Key {
+                    key: k,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }]
+            });
             let mut out = Vec::new();
             let s = Locale::EN.strings();
             let _ = self.ctx.run(

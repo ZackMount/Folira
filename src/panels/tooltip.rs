@@ -1,5 +1,5 @@
 use crate::{
-    browser::{Selection, bytes, date, ext, fraction, grouped, name, path},
+    browser::{Selection, bytes, created_date, date, ext, fraction, grouped, name, path},
     disk::Metric,
     i18n::Strings,
 };
@@ -33,16 +33,20 @@ fn entry_salt(spec: &EntryTooltip<'_>) -> u64 {
     h.finish()
 }
 
-fn format_flags(flags: F, s: &Strings) -> Option<String> {
+fn format_flags(flags: F, in_trash: bool, s: &Strings) -> Option<String> {
     let mut parts = Vec::new();
     for (flag, label) in [
         (F::IS_SYMLINK, s.symlink),
+        (F::IS_HIDDEN, s.hidden),
         (F::IS_DATALESS, s.dataless),
         (F::IS_HARDLINK_DUP, s.duplicate),
     ] {
         if flags.contains(flag) {
             parts.push(label);
         }
+    }
+    if in_trash {
+        parts.push(s.trashed);
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -103,7 +107,7 @@ fn build_dir_card(spec: &EntryTooltip<'_>) -> (String, Option<String>, Vec<(Stri
     let subtitle = item_subtitle(
         full_path,
         &title,
-        format_flags(meta.flags, s),
+        format_flags(meta.flags, crate::browser::is_in_trash(spec.index, id), s),
         spec.aggregate_weight,
         s,
     );
@@ -123,7 +127,7 @@ fn build_dir_card(spec: &EntryTooltip<'_>) -> (String, Option<String>, Vec<(Stri
     }
     rows.push((s.files.to_owned(), grouped(totals.files as usize)));
     rows.push((s.folders.to_owned(), grouped(totals.dirs as usize)));
-    rows.push((s.created.to_owned(), date(meta.created)));
+    rows.push((s.created.to_owned(), created_date(meta.created, s)));
     rows.push((s.modified.to_owned(), date(meta.modified)));
     (title, subtitle, rows)
 }
@@ -134,7 +138,13 @@ fn build_file_card(spec: &EntryTooltip<'_>) -> (String, Option<String>, Vec<(Str
     let meta = spec.index.metadata(id);
     let title = name(spec.index, id).into_owned();
     let full_path = path(spec.index, id).display().to_string();
-    let subtitle = item_subtitle(full_path, &title, format_flags(meta.flags, s), None, s);
+    let subtitle = item_subtitle(
+        full_path,
+        &title,
+        format_flags(meta.flags, crate::browser::is_in_trash(spec.index, id), s),
+        None,
+        s,
+    );
     let mut rows = vec![
         (s.logical.to_owned(), bytes(meta.logical)),
         (s.allocated.to_owned(), bytes(meta.allocated)),
@@ -153,7 +163,7 @@ fn build_file_card(spec: &EntryTooltip<'_>) -> (String, Option<String>, Vec<(Str
         s.extension.to_owned(),
         ext(spec.index, spec.index.ext(id), s),
     ));
-    rows.push((s.created.to_owned(), date(meta.created)));
+    rows.push((s.created.to_owned(), created_date(meta.created, s)));
     rows.push((s.modified.to_owned(), date(meta.modified)));
     (title, subtitle, rows)
 }

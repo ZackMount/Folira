@@ -3,6 +3,9 @@ use bytemuck::{Pod, Zeroable};
 use std::{collections::HashMap, path::PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VolumeId(pub u16);
+/// Sentinel creation timestamp indicating that the underlying filesystem did not report
+/// a valid birthtime (never disguised as `1970-01-01`).
+pub const CREATED_UNKNOWN: i64 = i64::MIN;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Pod, Zeroable)]
 #[repr(transparent)]
 pub struct EntryId(pub u32);
@@ -27,13 +30,16 @@ pub struct Volume {
     pub name: String,
 }
 mod directories;
+mod fold;
 mod names;
 mod rollup;
 pub mod snapshot;
 pub mod sort;
+mod trash;
 use directories::Directories;
+pub use fold::{fold, fold_into, nfc, nfc_into};
 use hashbrown::HashTable;
-pub use names::{NameCompaction, fold};
+pub use names::NameCompaction;
 use names::{Names, Span};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use sort::SortedViews;
@@ -242,33 +248,53 @@ impl VolumeIndex {
     pub fn count(&self) -> usize {
         self.slots() - self.free.len()
     }
+    #[inline]
     #[must_use]
     pub fn parent(&self, id: EntryId) -> EntryId {
         self.c.parent[id.i()]
     }
+    #[inline]
     #[must_use]
     pub fn flags(&self, id: EntryId) -> F {
         F::from_bits_retain(self.c.flags[id.i()])
     }
+    #[inline]
     #[must_use]
     pub fn live(&self, id: EntryId) -> bool {
         !self.flags(id).contains(F::TOMBSTONE)
     }
+    #[inline]
     #[must_use]
     pub fn is_dir(&self, id: EntryId) -> bool {
         self.flags(id).contains(F::IS_DIR)
     }
+    #[inline]
     #[must_use]
     pub fn logical(&self, id: EntryId) -> u64 {
         self.c.logical.get(id)
     }
+    #[inline]
     #[must_use]
     pub fn allocated(&self, id: EntryId) -> u64 {
         self.c.allocated.get(id)
     }
+    #[inline]
     #[must_use]
     pub fn modified(&self, id: EntryId) -> i64 {
         self.c.modified.get(id).cast_signed()
+    }
+    /// Raw stored creation timestamp, which may equal [`CREATED_UNKNOWN`].
+    #[inline]
+    #[must_use]
+    pub fn created_raw(&self, id: EntryId) -> i64 {
+        self.c.created.get(id).cast_signed()
+    }
+    /// Known creation timestamp (Unix seconds), or `None` when [`CREATED_UNKNOWN`].
+    #[inline]
+    #[must_use]
+    pub fn created(&self, id: EntryId) -> Option<i64> {
+        let raw = self.created_raw(id);
+        (raw != CREATED_UNKNOWN).then_some(raw)
     }
     #[must_use]
     pub fn metadata(&self, id: EntryId) -> Metadata {
@@ -505,12 +531,14 @@ struct Packed<const UNIT: u64> {
     wide: FxHashMap<EntryId, u64>,
 }
 impl<const UNIT: u64> Packed<UNIT> {
+    #[inline]
     fn get(&self, id: EntryId) -> u64 {
         match self.compact[id.i()] {
             u32::MAX => self.wide[&id],
             value => u64::from(value) * UNIT,
         }
     }
+    #[inline]
     fn set(&mut self, id: EntryId, value: u64) {
         let slot = &mut self.compact[id.i()];
         if *slot == u32::MAX {

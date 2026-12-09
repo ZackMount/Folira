@@ -459,8 +459,7 @@ fn init_files_and_access(
         home,
         initial_target,
         initial_scope,
-        state.general.search.hide_folders_in_search,
-        state.general.search.pinyin_fuzzy_search,
+        state.general.search,
     )?;
     files
         .engine
@@ -474,6 +473,7 @@ fn init_files_and_access(
         files.engine.presentation_notifier(),
         files.engine.mount_notifier(),
     );
+    fs_macos::clock::observe_time_changes(files.engine.time_change_notifier());
     let mut overlays = overlays::Overlays::default();
     if cli_roots.is_empty() {
         overlays.permission_guide =

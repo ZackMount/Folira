@@ -127,11 +127,11 @@ fn snapshot_roundtrip_and_rejection() -> Result<()> {
     fs::write(&path, &original[..50])?;
     assert!(VolumeIndex::load(volume(), &path).is_err());
     let mut bad = original;
-    bad[8] = 4;
+    bad[8] = 5;
     fs::write(&path, bad)?;
     assert!(matches!(
         VolumeIndex::load(volume(), &path),
-        Err(SnapshotError::VersionMismatch(4))
+        Err(SnapshotError::VersionMismatch(5))
     ));
     Ok(())
 }
@@ -622,18 +622,31 @@ fn unsupported_snapshot_magic_or_version_is_rejected() -> Result<()> {
     let vol = volume();
     let dir = tempfile::tempdir()?;
 
-    let bad_magic = dir.path().join("bad_magic.idx");
+    let junk = dir.path().join("junk_magic.idx");
     let mut header = [0u8; 64];
-    header[..8].copy_from_slice(b"AEFS0001");
+    header[..8].copy_from_slice(b"NOPE0000");
     header[8..12].copy_from_slice(&1u32.to_le_bytes());
-    fs::write(&bad_magic, header)?;
+    fs::write(&junk, header)?;
     assert!(matches!(
-        VolumeIndex::load(vol.clone(), &bad_magic),
+        VolumeIndex::load(vol.clone(), &junk),
         Err(SnapshotError::Corrupted)
     ));
 
+    // Legacy v0.1.7 AEFS0003 (and earlier AEFS0001/0002) snapshots report VersionMismatch so
+    // IndexCoordinator triggers a clean automatic rescan without keeping stale birthtimes.
+    for (magic, ver) in [(b"AEFS0001", 1u32), (b"AEFS0003", 3u32)] {
+        let legacy = dir.path().join(format!("legacy_{ver}.idx"));
+        header[..8].copy_from_slice(magic);
+        header[8..12].copy_from_slice(&ver.to_le_bytes());
+        fs::write(&legacy, header)?;
+        assert!(matches!(
+            VolumeIndex::load(vol.clone(), &legacy),
+            Err(SnapshotError::VersionMismatch(v)) if v == ver
+        ));
+    }
+
     let bad_ver = dir.path().join("bad_version.idx");
-    header[..8].copy_from_slice(b"AEFS0003");
+    header[..8].copy_from_slice(b"AEFS0004");
     header[8..12].copy_from_slice(&99u32.to_le_bytes());
     fs::write(&bad_ver, header)?;
     assert!(matches!(
@@ -711,5 +724,76 @@ fn snapshot_preserves_sparse_compressed_hardlinks_and_mixed_case() -> Result<()>
     assert_eq!(loaded.totals(Id::ROOT), v.totals(Id::ROOT));
     assert_eq!(loaded.extension_stats(), v.extension_stats());
     check(&loaded);
+    Ok(())
+}
+
+#[test]
+fn trash_parent_dirs_converges_across_scan_snapshot_rename_move_and_rebuild() -> Result<()> {
+    let vol = Volume {
+        id: VolumeId(5),
+        mount: "/Users/alice".into(),
+        name: "alice".into(),
+        uuid: "u-trash-life".into(),
+    };
+    let mut v = VolumeIndex::new(vol.clone(), item(1, F::IS_DIR))?;
+    let docs = v.insert(Id::ROOT, b"Documents", item(2, F::IS_DIR))?;
+    let note = v.insert(docs, b"note.txt", item(3, F::empty()))?;
+    let trash = v.insert(Id::ROOT, b".Trash", item(4, F::IS_DIR))?;
+    let trash_sub = v.insert(trash, b"old_folder", item(5, F::IS_DIR))?;
+    let in_trash = v.insert(trash_sub, b"discarded.bin", item(6, F::empty()))?;
+
+    let verify_plan_matches_per_entry = |idx: &VolumeIndex, stage: &str| {
+        let (all_trash, dirs) = idx.trash_parent_dirs();
+        let dir_set: std::collections::HashSet<Id> = dirs.into_iter().collect();
+        for id in idx.ids() {
+            let expected = idx.is_trashed_item(id);
+            let via_plan = idx.is_trashed(id)
+                || (all_trash && id != Id::ROOT)
+                || (id != Id::ROOT && dir_set.contains(&idx.parent(id)));
+            assert_eq!(via_plan, expected, "{stage}: mismatch on id={id:?}");
+        }
+    };
+
+    // 1. Initial scan state.
+    verify_plan_matches_per_entry(&v, "initial");
+    assert!(v.is_trashed_item(in_trash));
+    assert!(!v.is_trashed_item(trash));
+    assert!(!v.is_trashed_item(note));
+
+    // 2. Snapshot save + reload preserves trash flags and directory sets.
+    v.set_trashed_subtree(note, true);
+    let tmp = tempfile::tempdir()?;
+    let snap = tmp.path().join("trash_life.idx");
+    v.save(&snap)?;
+    let mut loaded = VolumeIndex::load(vol, &snap)?;
+    verify_plan_matches_per_entry(&loaded, "snapshot_reload");
+    assert!(loaded.is_trashed_item(note));
+    assert!(loaded.is_trashed_item(in_trash));
+
+    // 3. Restore in-place trashed file.
+    loaded.set_trashed_subtree(note, false);
+    verify_plan_matches_per_entry(&loaded, "restored");
+    assert!(!loaded.is_trashed_item(note));
+
+    // 4. Move directory into `.Trash`, rename inside `.Trash`, then move back out.
+    loaded.move_entry(docs, trash, b"Documents")?;
+    verify_plan_matches_per_entry(&loaded, "moved_into_trash");
+    assert!(loaded.is_trashed_item(note));
+    loaded.move_entry(docs, trash, b"Documents_Renamed")?;
+    verify_plan_matches_per_entry(&loaded, "renamed_in_trash");
+    assert!(loaded.is_trashed_item(note));
+    loaded.move_entry(docs, Id::ROOT, b"Documents")?;
+    verify_plan_matches_per_entry(&loaded, "moved_out_of_trash");
+    assert!(!loaded.is_trashed_item(note));
+
+    // 5. Rename `.Trash` itself away and back, then delete trashed item permanently.
+    loaded.move_entry(trash, Id::ROOT, b"NotTrash")?;
+    verify_plan_matches_per_entry(&loaded, "trash_renamed_away");
+    assert!(!loaded.is_trashed_item(in_trash));
+    loaded.move_entry(trash, Id::ROOT, b".Trash")?;
+    verify_plan_matches_per_entry(&loaded, "trash_renamed_back");
+    assert!(loaded.is_trashed_item(in_trash));
+    loaded.remove(in_trash);
+    verify_plan_matches_per_entry(&loaded, "permanent_delete");
     Ok(())
 }

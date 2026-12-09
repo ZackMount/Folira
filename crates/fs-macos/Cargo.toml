@@ -17,6 +17,7 @@ regex="1"
 crossbeam-channel="0.5"
 crossbeam-deque="0.8"
 core-foundation="0.10"
+block2="0.6"
 objc2="0.6"
-objc2-foundation={version="0.3",default-features=false,features=["std","NSArray","NSURL","NSFileManager","NSError","NSString"]}
+objc2-foundation={version="0.3",default-features=false,features=["std","NSArray","NSURL","NSFileManager","NSError","NSString","NSNotification","NSOperation","block2"]}
 objc2-app-kit={version="0.3",default-features=false,features=["std","NSWorkspace","NSPasteboard","NSPasteboardItem"]}

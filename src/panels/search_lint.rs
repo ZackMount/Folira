@@ -384,6 +384,7 @@ mod tests {
             case: true,
             directories: Some(false),
             fuzzy: false,
+            ..Options::default()
         };
         apply_quick_fix("size:>10mb", raw_opts, &QuickFix::DisableRawMode, &mut ops);
         assert!(matches!(

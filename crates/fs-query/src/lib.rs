@@ -7,5 +7,11 @@ pub mod lint;
 pub mod parser;
 mod path_filter;
 mod pinyin;
+mod relevance;
 pub mod text_match;
+pub mod time;
+mod typo;
+mod unicode;
 pub mod volumes;
+
+pub use executor::SearchSort;

@@ -167,7 +167,7 @@ impl App {
         if let Some(reverse) = consume_tab(ctx) {
             c::set_keyboard_focus_visible(ctx, true);
             if reverse {
-                self.nav.search = SearchFocus::Filter(3);
+                self.nav.search = SearchFocus::Filter(4);
             } else {
                 self.nav.search = SearchFocus::Input;
                 self.files.model.input_focus = InputFocus::Focus;
@@ -194,7 +194,7 @@ impl App {
         });
         if tab || right {
             c::set_keyboard_focus_visible(ctx, true);
-            if idx < 3 {
+            if idx < 4 {
                 self.nav.search = SearchFocus::Filter(idx + 1);
             } else {
                 self.focus_search_results(ctx, true);

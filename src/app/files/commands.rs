@@ -172,7 +172,7 @@ impl Files {
             let Some(jobs) = jobs else {
                 return Ok(None);
             };
-            return Ok(Some(self.run_restore_jobs(jobs)?));
+            return Ok(Some(self.run_restore_jobs(jobs, s)?));
         }
         if cmd == Command::Trash {
             self.prepare_trash_or_delete(&c, s)?;
@@ -197,10 +197,14 @@ impl Files {
                 }
             }
             Command::Reveal => actions::reveal_in_finder(&paths)?,
-            Command::CopyFiles => actions::copy_files_to_pasteboard(&paths)?,
+            Command::CopyFiles => {
+                let (top, _) = actions::prune_descendant_paths(&paths);
+                actions::copy_files_to_pasteboard(&top)?;
+            }
             Command::CutFiles => {
-                actions::cut_files_to_pasteboard(&paths)?;
-                return Ok(Some(crate::notifications::Message::Cut(paths.len())));
+                let (top, _) = actions::prune_descendant_paths(&paths);
+                actions::cut_files_to_pasteboard(&top)?;
+                return Ok(Some(crate::notifications::Message::Cut(top.len())));
             }
             Command::CopyPaths => ctx.copy_text(
                 paths

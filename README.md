@@ -26,7 +26,7 @@ A macOS desktop app for file search, disk space analysis, file activity monitori
 
 ### Search
 
-Search files and applications across internal and external volumes. Supports smart filter chips, multi-column sorting, syntax autocomplete, and inline query diagnostics.
+Search files and applications across internal and external volumes with Unicode NFC/NFD equivalence, Pinyin and word-boundary fuzzy matching, optional typo tolerance, and relevance (`Best`) or column sorting. Includes smart filter chips, syntax autocomplete, inline query diagnostics, and live auto-refreshing relative time windows.
 
 <p align="center">
   <img src="assets/demos/search.webp" width="100%" alt="Live file and application search across millions of indexed items" />
@@ -40,7 +40,7 @@ Search files and applications across internal and external volumes. Supports sma
 
 ### Disk Space & Treemap
 
-Disk Tree, Extensions, Metal Treemap, and Inspector stay synchronized. Switch between logical file size and APFS disk allocation, highlight any extension across the treemap, and double-click folders to inspect subdirectories.
+Disk Tree, Extensions, Metal Treemap, and Inspector stay synchronized. Switch between logical file size and APFS disk allocation, highlight any extension across the treemap, zoom and pan deep into subdirectories with a draggable minimap, and double-click folders to drill down.
 
 <p align="center">
   <img src="assets/demos/disk-treemap.webp" width="100%" alt="Synchronized Disk Tree, Extensions, and Metal Treemap navigation" />
@@ -130,11 +130,13 @@ Spaces combine terms with AND. Use `|` for OR, `!` for NOT, parentheses for grou
 | Extension | `ext:png;jpg;webp` | Separate multiple extensions with `;` or `,` |
 | Size | `size:>100mb`, `size:10mb..1gb` | Logical file or folder size |
 | Disk allocation | `alloc:>500mb`, `disk:<100mb` | Physical APFS allocated bytes on disk |
-| Modified | `dm:today`, `dm:last7d`, `dm:2026-01..2026-06` | Presets, relative windows, or calendar dates |
+| Modified | `dm:today`, `dm:last5min`, `dm:2026-01..2026-06` | Presets, auto-refreshing relative windows, or calendar dates |
+| Created | `dc:today`, `dc:last7d`, `dc:unknown` | Filesystem creation time (`dc:`, `created:`, `birthtime:`) or unknown birthtime |
 | Path / Parent | `path:DerivedData`, `parent:Downloads` | Match full path or immediate parent folder |
-| Type & state | `file:`, `folder:`, `empty:`, `dataless:` | Files, folders, empty items, or iCloud placeholders |
+| Type & state | `file:`, `folder:`, `empty:`, `dataless:`, `hidden:`, `symlink:`, `trashed:` | Files, folders, empty items, iCloud placeholders, hidden files, symlinks, or trashed items |
 | Duplicates | `dup:name`, `dup:size` | Find duplicate filenames or identical sizes |
-| Regex / Case / Word | `regex:^DSC\d{5}\.arw$`, `case:Makefile`, `ww:shader` | Regular expression, case-sensitive, or whole-word match |
+| Regex / Case / Word | `regex:^DSC\d{5}\.arw$`, `case:Makefile`, `ww:shader` | Regular expression, case-sensitive (NFC), or whole-word match |
+| Typo tolerance | `typo:chorme` | Opt-in 1-edit typo matching (also available globally in Preferences) |
 
 ---
 

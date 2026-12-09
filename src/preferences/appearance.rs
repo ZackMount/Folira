@@ -48,7 +48,7 @@ fn appearance(ui: &mut Ui, state: &mut Settings, s: &Strings, nav: &mut nav::Pre
     c::small(ui, s.appearance_theme);
     let l = &mut state.look;
     nav.spot_row(ui, ST::AppearanceMode, |ui, nav| {
-        c::key_value_row(ui, s.mode, |ui| {
+        c::setting_row(ui, s.mode, |ui| {
             nav.segmented_slot(
                 ui,
                 &mut l.mode,
@@ -61,7 +61,7 @@ fn appearance(ui: &mut Ui, state: &mut Settings, s: &Strings, nav: &mut nav::Pre
         });
     });
     nav.spot_row(ui, ST::AppearanceFileIcons, |ui, nav| {
-        c::key_value_row(ui, s.file_icon_style, |ui| {
+        c::setting_row(ui, s.file_icon_style, |ui| {
             nav.segmented_slot(
                 ui,
                 &mut l.file_icons,

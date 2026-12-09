@@ -97,10 +97,17 @@ impl VolumeIndex {
         let remaining = file.metadata()?.len().checked_sub(64).ok_or(Corrupted)?;
         let mut header = [0; 64];
         file.read_exact(&mut header)?;
-        if header[12..16] != [0; 4] || header[28..32] != [0; 4] || &header[..8] != format::MAGIC {
+        let version: u32 = bytemuck::pod_read_unaligned(&header[8..12]);
+        if header[12..16] != [0; 4] || header[28..32] != [0; 4] {
             return Err(Corrupted);
         }
-        let version: u32 = bytemuck::pod_read_unaligned(&header[8..12]);
+        let magic = &header[..8];
+        if magic != format::MAGIC {
+            if format::LEGACY_MAGICS.iter().any(|m| m.as_slice() == magic) {
+                return Err(SnapshotError::VersionMismatch(version));
+            }
+            return Err(Corrupted);
+        }
         if version != format::VERSION {
             return Err(SnapshotError::VersionMismatch(version));
         }

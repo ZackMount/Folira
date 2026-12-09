@@ -275,6 +275,29 @@ impl App {
                 self.state.widths[i] = w;
                 ctx.request_repaint();
             }
+            crate::browser::Op::CreatedWidth(w) => {
+                self.state.created_width = w;
+                ctx.request_repaint();
+            }
+            crate::browser::Op::ToggleCreatedColumn(show) => {
+                self.state.general.search.columns.show_created_column = show;
+                if !show
+                    && matches!(
+                        self.files.model.filter.sort,
+                        fs_query::SearchSort::Column(fs_index::sort::SortColumn::Created, _)
+                    )
+                {
+                    if let Err(e) = self.files.apply(
+                        ctx,
+                        crate::browser::Op::Sort(fs_index::sort::SortColumn::AllocSize),
+                        self.state.locale.strings(),
+                    ) {
+                        self.error(ctx, &e);
+                    }
+                    self.sync_saved_search_sort();
+                }
+                ctx.request_repaint();
+            }
             crate::browser::Op::TreeNameWidth(w) => {
                 self.state.tree_name_width = w;
                 ctx.request_repaint();
@@ -301,16 +324,33 @@ impl App {
                 }
             }
             op => {
+                let persist_sort = matches!(
+                    op,
+                    crate::browser::Op::Sort(_)
+                        | crate::browser::Op::SortRelevance
+                        | crate::browser::Op::Preset(_)
+                        | crate::browser::Op::FindExtension(_)
+                );
                 if matches!(op, crate::browser::Op::SelectTree(..)) {
                     self.nav.tree = super::navigation::TreeFocus::List;
                 }
                 match self.files.apply(ctx, op, self.state.locale.strings()) {
-                    Ok(cmd) => return cmd,
+                    Ok(cmd) => {
+                        if persist_sort {
+                            self.sync_saved_search_sort();
+                        }
+                        return cmd;
+                    }
                     Err(e) => self.error(ctx, &e),
                 }
             }
         }
         None
+    }
+    fn sync_saved_search_sort(&mut self) {
+        self.state.general.search.search_sort = self.files.model.filter.sort.into();
+        let (col, ord) = self.files.last_column_sort();
+        self.state.general.search.last_column_sort = (col.into(), ord.into());
     }
     pub(super) fn dispatch(&mut self, ctx: &Context, action: Action) {
         let command = match action {

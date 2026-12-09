@@ -77,7 +77,9 @@ fn settings_ignore_unknown_fields_and_recover_corrupt_files_with_backup() {
     );
     assert!(!defaults.general.search.auto_select_first_result);
     assert!(defaults.general.search.hide_folders_in_search);
-    assert!(defaults.general.search.pinyin_fuzzy_search);
+    assert!(defaults.general.search.matching.pinyin_fuzzy_search);
+    assert!(!defaults.general.search.matching.typo_tolerance);
+    assert!(!defaults.general.search.columns.show_created_column);
     assert_eq!(defaults.general.event_log_max_mb, 256);
 
     defaults.save(&path).unwrap();
@@ -94,6 +96,73 @@ fn settings_ignore_unknown_fields_and_recover_corrupt_files_with_backup() {
     assert!(recovered.is_some());
     assert_eq!(fallback.look, defaults.look);
     assert!(path.with_extension("json.bak").exists());
+}
+
+#[test]
+fn v017_preferences_load_with_safe_v018_defaults_and_new_fields_round_trip() {
+    use crate::preferences::{SavedSearchSort, SavedSortColumn, SavedSortOrder};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preferences.json");
+    // Construct a realistic v0.1.7 preferences payload by serializing Settings and stripping
+    // every field introduced in v0.1.8 (`created_width`, `typo_tolerance`, `show_created_column`,
+    // `search_sort`, `last_column_sort`).
+    let mut base = Settings::default();
+    base.general.search.auto_select_first_result = true;
+    base.general.search.hide_folders_in_search = false;
+    base.save(&path).unwrap();
+    let mut v017: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v017.as_object_mut().unwrap().remove("created_width");
+    let gen_obj = v017["general"].as_object_mut().unwrap();
+    for key in [
+        "typo_tolerance",
+        "show_created_column",
+        "search_sort",
+        "last_column_sort",
+    ] {
+        gen_obj.remove(key);
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&v017).unwrap()).unwrap();
+
+    let (mut loaded, recovered) = Settings::load_or_recover(&path);
+    assert!(recovered.is_none(), "unexpected recovery: {recovered:?}");
+    assert!(loaded.general.search.auto_select_first_result);
+    assert!(!loaded.general.search.hide_folders_in_search);
+    assert!(loaded.general.search.matching.pinyin_fuzzy_search);
+    assert!(!loaded.general.search.matching.typo_tolerance);
+    assert!(!loaded.general.search.columns.show_created_column);
+    assert_eq!(
+        loaded.general.search.search_sort,
+        SavedSearchSort::default()
+    );
+    assert!((loaded.created_width - 140.0).abs() < 0.01);
+
+    // Mutate all v0.1.8 settings and verify flat JSON wire compatibility + round-trip.
+    loaded.general.search.matching.typo_tolerance = true;
+    loaded.general.search.columns.show_created_column = true;
+    loaded.general.search.search_sort = SavedSearchSort::Relevance;
+    loaded.general.search.last_column_sort = (SavedSortColumn::Created, SavedSortOrder::Asc);
+    loaded.created_width = 176.0;
+    loaded.save(&path).unwrap();
+
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["general"]["typo_tolerance"], true);
+    assert_eq!(raw["general"]["show_created_column"], true);
+    assert_eq!(raw["general"]["search_sort"], "Relevance");
+
+    let (reloaded, recovered) = Settings::load_or_recover(&path);
+    assert!(recovered.is_none(), "unexpected recovery: {recovered:?}");
+    assert!(reloaded.general.search.matching.typo_tolerance);
+    assert!(reloaded.general.search.columns.show_created_column);
+    assert_eq!(
+        reloaded.general.search.search_sort,
+        SavedSearchSort::Relevance
+    );
+    assert_eq!(
+        reloaded.general.search.last_column_sort,
+        (SavedSortColumn::Created, SavedSortOrder::Asc)
+    );
+    assert!((reloaded.created_width - 176.0).abs() < 0.01);
 }
 
 #[test]

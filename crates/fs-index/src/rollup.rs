@@ -360,6 +360,8 @@ impl VolumeIndex {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let old_hash = self.name_hash(n);
+        let had_os_hidden =
+            self.flags(n).contains(F::IS_HIDDEN) && !self.lower(n).starts_with(b".");
         self.ensure_name_space(name.len())?;
         let previous = self.c.span[n.i()];
         let span = self.names.add(n, name, self.is_dir(n))?;
@@ -369,7 +371,7 @@ impl VolumeIndex {
         self.flush_parent();
         self.detach(n, old_hash);
         self.c.span[n.i()] = span;
-        self.set_name_flags(n, false);
+        self.set_name_flags(n, had_os_hidden);
         self.attach(n, p);
 
         if self.is_dir(n) {
@@ -409,7 +411,9 @@ impl VolumeIndex {
         let mut logical = false;
         let mut allocated = false;
         let mut modified = false;
+        let mut created = false;
         let mut dataless = false;
+        let mut flags_changed = false;
         let mut changed = false;
         for x in links.into_iter().chain((!linked).then_some(n)) {
             let before = self.metadata(x);
@@ -432,6 +436,7 @@ impl VolumeIndex {
                 self.propagate(x, true);
             }
             modified |= self.modified(x) != m.modified;
+            created |= self.created_raw(x) != m.created;
             self.c.modified.set(x, m.modified.cast_unsigned());
             self.c.created.set(x, m.created.cast_unsigned());
             self.c.flags[i] = ((m.flags - F::IS_HARDLINK_DUP) | dup | trashed).bits();
@@ -439,7 +444,9 @@ impl VolumeIndex {
                 self.c.flags[i] |= F::MULTILINK.bits();
             }
             self.set_name_flags(x, m.flags.contains(F::IS_HIDDEN));
-            dataless |= (before.flags ^ self.flags(x)).contains(F::IS_DATALESS);
+            let diff_flags = before.flags ^ self.flags(x);
+            dataless |= diff_flags.contains(F::IS_DATALESS);
+            flags_changed |= diff_flags.intersects(F::IS_HIDDEN | F::IS_SYMLINK | F::IS_DATALESS);
             if before != self.metadata(x) {
                 self.mark_dirty(x);
                 changed = true;
@@ -456,8 +463,14 @@ impl VolumeIndex {
             if modified {
                 self.changes.modified = next;
             }
+            if created {
+                self.changes.created = next;
+            }
             if dataless {
                 self.changes.dataless = next;
+            }
+            if flags_changed {
+                self.changes.flags = next;
             }
             self.invalidate();
         }

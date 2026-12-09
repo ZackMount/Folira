@@ -126,6 +126,11 @@ impl Linter<'_> {
             "dm" | "modified" | "date" | "mtime" => {
                 self.validate_numeric_range(Field::Modified, val_span, value);
             }
+            "dc" | "created" | "birthtime" => {
+                if !value.eq_ignore_ascii_case("unknown") {
+                    self.validate_numeric_range(Field::Created, val_span, value);
+                }
+            }
             "depth" => self.validate_numeric_range(Field::Depth, val_span, value),
             "dup" if !value.eq_ignore_ascii_case("name") && !value.eq_ignore_ascii_case("size") => {
                 let target = if value.to_ascii_lowercase().starts_with('n') {
@@ -158,12 +163,12 @@ impl Linter<'_> {
     fn validate_numeric_range(&mut self, field: Field, val_span: Range<usize>, value: &str) {
         let invalid_kind = match field {
             Field::Size | Field::Alloc => DiagnosticKind::InvalidSize,
-            Field::Modified => DiagnosticKind::InvalidDate,
+            Field::Modified | Field::Created => DiagnosticKind::InvalidDate,
             Field::Depth => DiagnosticKind::InvalidDepth,
         };
         let parse_atom = |x: &str| -> Option<(i128, i128)> {
             match field {
-                Field::Modified => dates(x),
+                Field::Modified | Field::Created => dates(x),
                 Field::Depth => x
                     .parse::<u16>()
                     .ok()
@@ -218,6 +223,11 @@ fn suggest_modifier(input: &str) -> Option<&'static str> {
         "sz" | "bytes" => return Some("size"),
         "allocated" => return Some("alloc"),
         "mod" => return Some("dm"),
+        "birth" | "create" | "ctime" => return Some("dc"),
+        "trash" => return Some("trashed"),
+        "dot" | "hide" => return Some("hidden"),
+        "sym" | "links" => return Some("symlink"),
+        "fuzzy" => return Some("typo"),
         "extension" | "exts" => return Some("ext"),
         "re" | "rx" | "regexp" => return Some("regex"),
         "duplicate" | "dups" | "dupe" => return Some("dup"),

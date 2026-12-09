@@ -18,7 +18,7 @@ pub(super) const MIN_NAME_WIDTH: f32 = 120.;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TableSpec {
-    pub widths: [f32; 8],
+    pub widths: [f32; 9],
     pub table_w: f32,
     pub auto_name_w: f32,
 }
@@ -85,6 +85,7 @@ pub(super) fn table_spec_with_metrics(
     metrics: (f32, f32, f32),
     avail_w: f32,
     custom_name: Option<f32>,
+    force_created: bool,
 ) -> TableSpec {
     let (size_col, count_col, date_col) = metrics;
     let base_w = avail_w.max((MIN_NAME_WIDTH + 96. + 2. * size_col).ceil());
@@ -92,6 +93,12 @@ pub(super) fn table_spec_with_metrics(
     // Admit optional columns strictly from remaining room above a comfortable Name budget so
     // the default column sum never exceeds `base_w` at any pane width or font size.
     let mut rem = (base_w - share - 2. * size_col - 192.).max(0.);
+    let created = if force_created {
+        rem = (rem - date_col).max(0.);
+        date_col
+    } else {
+        0.
+    };
     let items = if rem >= count_col {
         rem -= count_col;
         count_col
@@ -104,12 +111,24 @@ pub(super) fn table_spec_with_metrics(
     } else {
         0.
     };
-    let modified = if rem >= date_col { date_col } else { 0. };
-    let right_sum = share + 2. * size_col + items + 2. * counts + modified;
+    let modified = if rem >= date_col {
+        rem -= date_col;
+        date_col
+    } else {
+        0.
+    };
+    let created = if created > 0. {
+        created
+    } else if rem >= date_col {
+        date_col
+    } else {
+        0.
+    };
+    let right_sum = share + 2. * size_col + items + 2. * counts + created + modified;
     let auto_name_w = (base_w - right_sum).max(MIN_NAME_WIDTH);
     let name_w = custom_name.map_or(auto_name_w, |w| w.clamp(MIN_NAME_WIDTH, theme::COLUMN_MAX));
     let widths = [
-        name_w, share, size_col, size_col, items, counts, counts, modified,
+        name_w, share, size_col, size_col, items, counts, counts, created, modified,
     ];
     let table_w = (name_w + right_sum).max(avail_w);
     TableSpec {
@@ -119,11 +138,16 @@ pub(super) fn table_spec_with_metrics(
     }
 }
 
-pub(super) fn table_spec(ctx: &Context, avail_w: f32, custom_name: Option<f32>) -> TableSpec {
-    table_spec_with_metrics(col_metrics(ctx), avail_w, custom_name)
+pub(super) fn table_spec(
+    ctx: &Context,
+    avail_w: f32,
+    custom_name: Option<f32>,
+    force_created: bool,
+) -> TableSpec {
+    table_spec_with_metrics(col_metrics(ctx), avail_w, custom_name, force_created)
 }
 
-pub(super) fn column_rects(widths: &[f32; 8], rect: Rect) -> [Rect; 8] {
+pub(super) fn column_rects(widths: &[f32; 9], rect: Rect) -> [Rect; 9] {
     let mut left = rect.left();
     widths.map(|w| {
         let cell = Rect::from_min_size(pos2(left, rect.top()), vec2(w, rect.height()));
@@ -133,8 +157,8 @@ pub(super) fn column_rects(widths: &[f32; 8], rect: Rect) -> [Rect; 8] {
 }
 
 #[cfg(test)]
-pub(super) fn columns(ctx: &Context, rect: Rect) -> [Rect; 8] {
-    let spec = table_spec(ctx, rect.width(), None);
+pub(super) fn columns(ctx: &Context, rect: Rect) -> [Rect; 9] {
+    let spec = table_spec(ctx, rect.width(), None, false);
     column_rects(&spec.widths, rect)
 }
 
@@ -275,6 +299,36 @@ pub(super) fn row_toggle_x(
     col_left + 4. + (depth as f32 - base_depth) * step - pan_offset
 }
 
+fn draw_header_menu(
+    ui: &mut Ui,
+    disk: &Request,
+    strings: &crate::i18n::Strings,
+    out: &mut Vec<Op>,
+) {
+    for (lbl, col) in [
+        (strings.name, TreeSort::Name),
+        (strings.logical, TreeSort::Logical),
+        (strings.allocated, TreeSort::Allocated),
+        (strings.items, TreeSort::Items),
+        (strings.created, TreeSort::Created),
+        (strings.modified, TreeSort::Modified),
+    ] {
+        if c::menu_item(
+            ui,
+            lbl,
+            c::MenuItemSpec {
+                checked: Some(disk.tree_sort == col),
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            out.push(Op::TreeSort(col));
+            ui.close();
+        }
+    }
+}
+
 pub(super) fn draw_header(
     ui: &mut Ui,
     spec: &TableSpec,
@@ -303,6 +357,7 @@ pub(super) fn draw_header(
         (strings.items, TreeSort::Items),
         (strings.files, TreeSort::Files),
         (strings.folders, TreeSort::Folders),
+        (strings.created, TreeSort::Created),
         (strings.modified, TreeSort::Modified),
     ];
     for (i, (rect, (label, sort_col))) in column_rects(&spec.widths, header)
@@ -334,13 +389,13 @@ pub(super) fn draw_header(
         if i == 0 {
             hit.max.x -= 4.;
         }
-        if ui
+        let hit_res = ui
             .interact(hit, ui.id().with(("tree-sort", i)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if hit_res.clicked() {
             out.push(Op::TreeSort(sort_col));
         }
+        hit_res.context_menu(|ui| draw_header_menu(ui, disk, strings, out));
         if i == 0 {
             let edge = Rect::from_center_size(rect.right_center(), vec2(8., rect.height()));
             let res = ui

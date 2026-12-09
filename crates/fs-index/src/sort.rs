@@ -5,6 +5,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
+mod name;
 mod path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -14,9 +15,10 @@ pub enum SortColumn {
     LogicalSize,
     AllocSize,
     Modified,
+    Created,
     Extension,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortOrder {
     Asc,
     Desc,
@@ -78,7 +80,9 @@ pub struct Changes {
     pub logical: u64,
     pub allocated: u64,
     pub modified: u64,
+    pub created: u64,
     pub dataless: u64,
+    pub flags: u64,
 }
 impl Changes {
     #[must_use]
@@ -88,6 +92,7 @@ impl Changes {
                 SortColumn::LogicalSize => self.logical != old.logical,
                 SortColumn::AllocSize => self.allocated != old.allocated,
                 SortColumn::Modified => self.modified != old.modified,
+                SortColumn::Created => self.created != old.created,
                 _ => false,
             }
     }
@@ -187,11 +192,7 @@ impl VolumeIndex {
     ) -> Result<(), Cancelled> {
         check(cancel)?;
         match column {
-            SortColumn::Name => text_sort(
-                ids,
-                |a, b| self.lower(a).cmp(self.lower(b)).then(a.cmp(&b)),
-                cancel,
-            ),
+            SortColumn::Name => name::sort_names(self, ids, cancel),
             SortColumn::Path if ids.len() <= 4096 => path::sort_sparse(self, ids, cancel),
             SortColumn::Path => {
                 let paths = path::Prefixes::build(self, cancel)?;
@@ -201,30 +202,49 @@ impl VolumeIndex {
                     cancel,
                 )
             }
-            _ => {
-                let mut ranks = vec![];
-                if column == SortColumn::Extension {
-                    ranks.resize(self.names.stats.len(), 0);
-                    let mut order: Vec<_> = (0..ranks.len()).collect();
-                    order.sort_unstable_by_key(|&i| self.extension(i as u16));
-                    for (rank, i) in order.into_iter().enumerate() {
-                        ranks[i] = rank as u64;
-                    }
-                }
+            SortColumn::Modified => {
                 if !ids.is_sorted() {
-                    text_sort(ids, |a, b| a.cmp(&b), cancel)?;
+                    radsort::sort_by_key(ids, |id| id.0);
                 }
                 radix(
                     ids,
-                    &|n| match column {
-                        SortColumn::Modified => self.modified(n).cast_unsigned() ^ (1 << 63),
-                        SortColumn::LogicalSize => self.logical(n),
-                        SortColumn::AllocSize => self.allocated(n),
-                        SortColumn::Extension => ranks[self.ext(n) as usize],
-                        _ => unreachable!(),
-                    },
+                    &|n| self.modified(n).cast_unsigned() ^ (1 << 63),
                     cancel,
                 )
+            }
+            SortColumn::Created => {
+                if !ids.is_sorted() {
+                    radsort::sort_by_key(ids, |id| id.0);
+                }
+                radix(
+                    ids,
+                    &|n| self.created_raw(n).cast_unsigned() ^ (1 << 63),
+                    cancel,
+                )
+            }
+            SortColumn::LogicalSize => {
+                if !ids.is_sorted() {
+                    radsort::sort_by_key(ids, |id| id.0);
+                }
+                radix(ids, &|n| self.logical(n), cancel)
+            }
+            SortColumn::AllocSize => {
+                if !ids.is_sorted() {
+                    radsort::sort_by_key(ids, |id| id.0);
+                }
+                radix(ids, &|n| self.allocated(n), cancel)
+            }
+            SortColumn::Extension => {
+                let mut ranks = vec![0u64; self.names.stats.len()];
+                let mut order: Vec<_> = (0..ranks.len()).collect();
+                order.sort_unstable_by_key(|&i| self.extension(i as u16));
+                for (rank, i) in order.into_iter().enumerate() {
+                    ranks[i] = rank as u64;
+                }
+                if !ids.is_sorted() {
+                    radsort::sort_by_key(ids, |id| id.0);
+                }
+                radix(ids, &|n| ranks[self.ext(n) as usize], cancel)
             }
         }
     }
@@ -281,6 +301,7 @@ impl VolumeIndex {
             SortColumn::LogicalSize => self.logical(a).cmp(&self.logical(b)),
             SortColumn::AllocSize => self.allocated(a).cmp(&self.allocated(b)),
             SortColumn::Modified => self.modified(a).cmp(&self.modified(b)),
+            SortColumn::Created => self.created_raw(a).cmp(&self.created_raw(b)),
             SortColumn::Extension => self.extension(self.ext(a)).cmp(self.extension(self.ext(b))),
         }
         .then(a.cmp(&b))
@@ -482,7 +503,9 @@ impl VolumeIndex {
                 logical: self.changes.logical.min(r),
                 allocated: self.changes.allocated.min(r),
                 modified: self.changes.modified.min(r),
+                created: self.changes.created.min(r),
                 dataless: 0,
+                flags: 0,
             },
             column,
         ) {

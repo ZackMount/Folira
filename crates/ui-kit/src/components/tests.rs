@@ -27,6 +27,57 @@ fn form_controls_share_the_same_column() {
     drop(output);
 }
 
+#[test]
+fn setting_row_aligns_all_controls_right_and_preserves_long_labels() {
+    let ctx = test_context(false, true);
+    let mut on = true;
+    let mut mode = 0u8;
+    let mut num = 256u32;
+    let long_label = "全局拼写容错搜索（1 处编辑）";
+    text::begin_capture(&ctx);
+    let mut row_right = 0.0_f32;
+    let mut rights = Vec::new();
+    let _ = ctx.run(screen(520., 2., 1.0), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.set_width(480.);
+            row_right = ui.available_rect_before_wrap().right();
+            rights.push(setting_row(ui, long_label, |ui| {
+                switch(ui, &mut on, "").rect.right()
+            }));
+            rights.push(setting_row(ui, "语言", |ui| {
+                button(ui, "简体中文", ButtonSpec::default()).rect.right()
+            }));
+            rights.push(setting_row(ui, "拖拽传输方式", |ui| {
+                let s = ui.scope(|ui| {
+                    segmented(
+                        ui,
+                        &mut mode,
+                        &[(0, "文件本身（拷贝）"), (1, "移动"), (2, "文件引用")],
+                    );
+                });
+                s.response.rect.right()
+            }));
+            rights.push(setting_row(ui, "活动日志上限 (MB)", |ui| {
+                let (res, _) = numeric_input_response(ui, "num-align", &mut num, 16..=4096, 110.);
+                text_input_frame_rect(ui.ctx(), res.id)
+                    .unwrap_or(res.rect)
+                    .right()
+            }));
+        });
+    });
+    for (idx, right) in rights.iter().enumerate() {
+        assert!(
+            (*right - row_right).abs() < 1.0,
+            "control {idx} right edge {right} did not align to row right {row_right}"
+        );
+    }
+    let captured = text::take_captured(&ctx);
+    assert!(
+        captured.iter().any(|line| line == long_label),
+        "expected full untruncated label '{long_label}', got {captured:?}"
+    );
+}
+
 fn test_context(system: bool, reduce_motion: bool) -> egui::Context {
     let ctx = egui::Context::default();
     crate::fonts::install(&ctx, system).unwrap();

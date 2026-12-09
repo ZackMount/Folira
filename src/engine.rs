@@ -63,6 +63,7 @@ enum Task {
     Disk(Option<Request>),
     Wake,
     RefreshMounts,
+    TimeChanged,
     Visible(ui_kit::macos::Presentation),
     Panels(u8),
     Stop,
@@ -100,6 +101,15 @@ impl Engine {
     }
 
     pub fn with_target(ctx: &egui::Context, home: &Path, target: IndexTarget) -> Result<Self> {
+        Self::with_target_and_clock(ctx, home, target, Arc::new(fs_query::time::LocalTimeSource))
+    }
+
+    pub(crate) fn with_target_and_clock(
+        ctx: &egui::Context,
+        home: &Path,
+        target: IndexTarget,
+        clock: Arc<dyn fs_query::time::TimeSource + Send + Sync>,
+    ) -> Result<Self> {
         let catalog = Arc::new(RwLock::new(Catalog::default()));
         let generation = Arc::new(Generation::default());
         let wake_pending = Arc::new(AtomicBool::new(false));
@@ -124,6 +134,8 @@ impl Engine {
             activity: Activity::default(),
             metrics: metrics.clone(),
             query: None,
+            query_deadline: None,
+            clock,
             presentation: ui_kit::macos::Presentation::Active,
             panels: 7,
             volumes_refresh: Refresh::default(),
@@ -215,6 +227,15 @@ impl Engine {
         let tx = self.tx.clone();
         move || {
             if tx.send(Task::RefreshMounts).is_err() {
+                // Worker exited during shutdown.
+            }
+        }
+    }
+
+    pub fn time_change_notifier(&self) -> impl Fn() + Send + Sync + 'static {
+        let tx = self.tx.clone();
+        move || {
+            if tx.send(Task::TimeChanged).is_err() {
                 // Worker exited during shutdown.
             }
         }
@@ -477,6 +498,8 @@ struct Worker {
     activity: Activity,
     metrics: Arc<Metrics>,
     query: Option<parser::Query>,
+    query_deadline: Option<Instant>,
+    clock: Arc<dyn fs_query::time::TimeSource + Send + Sync>,
     feed: crate::timeline::Feed,
     target: IndexTarget,
     ctx: egui::Context,

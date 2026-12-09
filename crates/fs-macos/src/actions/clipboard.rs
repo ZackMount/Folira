@@ -1,4 +1,9 @@
-use super::{protected_for_move, unique_dest_path, url};
+use super::{
+    BatchOutcome, ItemFailure, Target, canonical_parent_join, protected_for_move,
+    prune_descendant_paths,
+    transfer::{cross_volume_move_with, ns_copy_item, ns_move_item, ns_remove_item},
+    unique_dest_path,
+};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString,
@@ -6,9 +11,11 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const FILENAMES_PBOARD_TYPE: &str = "NSFilenamesPboardType";
@@ -176,6 +183,205 @@ pub fn read_files_from_pasteboard() -> ClipboardFiles {
     read_files_from_board(&NSPasteboard::generalPasteboard())
 }
 
+/// One source item submitted to [`paste_sources_into_dir`], optionally bound to an indexed
+/// `(inode, device, created)` [`Target`] identity check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteSource {
+    pub path: PathBuf,
+    pub identity: Option<Target>,
+}
+
+impl From<PathBuf> for PasteSource {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            identity: None,
+        }
+    }
+}
+
+fn validate_paste_item(
+    src: &PasteSource,
+    dest_canon: &Path,
+    move_items: bool,
+) -> io::Result<Option<(fs::Metadata, OsString)>> {
+    let meta = match &src.identity {
+        Some(target) => target.verify()?,
+        None => fs::symlink_metadata(&src.path)?,
+    };
+    let file_name = src.path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            src.path.display().to_string(),
+        )
+    })?;
+    let parent_canon = src
+        .path
+        .parent()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                src.path.display().to_string(),
+            )
+        })?
+        .canonicalize()?;
+    let src_canon = parent_canon.join(file_name);
+    if move_items && (protected_for_move(&src.path) || protected_for_move(&src_canon)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            src.path.display().to_string(),
+        ));
+    }
+    if meta.is_dir() {
+        let dir_canon = src.path.canonicalize()?;
+        if dest_canon == dir_canon || dest_canon.starts_with(&dir_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot paste directory {} into itself or a descendant",
+                    src.path.display()
+                ),
+            ));
+        }
+    }
+    if move_items && parent_canon == dest_canon {
+        return Ok(None);
+    }
+    Ok(Some((meta, file_name.to_os_string())))
+}
+
+fn execute_paste_item(
+    manager: &NSFileManager,
+    src: &Path,
+    meta: &fs::Metadata,
+    file_name: &OsStr,
+    dest_canon: &Path,
+    dest_dev: u64,
+    move_items: bool,
+) -> io::Result<PathBuf> {
+    let is_dir = meta.is_dir();
+    let cross_volume = move_items && meta.dev() != dest_dev;
+    for attempt in 0..16u8 {
+        let dst = unique_dest_path(dest_canon, file_name, is_dir);
+        let res = if cross_volume {
+            cross_volume_move_with(
+                src,
+                meta,
+                &dst,
+                |s, d| ns_copy_item(manager, s, d),
+                |s| ns_remove_item(manager, s),
+            )
+        } else if move_items {
+            ns_move_item(manager, src, &dst)
+        } else {
+            ns_copy_item(manager, src, &dst)
+        };
+        match res {
+            Ok(()) => return Ok(dst),
+            Err(err) if attempt + 1 < 16 && fs::symlink_metadata(&dst).is_ok() && !cross_volume => {
+                // Retry if a concurrent creator claimed `dst` between check and paste.
+                let _ = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate unique destination for {}",
+            src.display()
+        ),
+    ))
+}
+
+/// Copy (APFS copy-on-write clone) or move `sources` into `dest_dir` with parent+child
+/// deduplication, optional identity verification, collision-free Finder-style naming, explicit
+/// copy-verify-delete safety for cross-volume moves, cancellation, and per-item outcome reporting.
+///
+/// # Errors
+/// Returns an immediate batch-level error only when `sources` is empty or `dest_dir` is invalid /
+/// not a directory; per-item errors are captured inside [`BatchOutcome::failed`].
+pub fn paste_sources_into_dir(
+    sources: &[PasteSource],
+    dest_dir: &Path,
+    move_items: bool,
+    cancel: &AtomicBool,
+) -> io::Result<BatchOutcome<PathBuf>> {
+    if sources.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no source files to paste",
+        ));
+    }
+    let dest_canon = dest_dir.canonicalize()?;
+    let dest_meta = fs::metadata(&dest_canon)?;
+    if !dest_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "paste destination is not a directory",
+        ));
+    }
+    let dest_dev = dest_meta.dev();
+
+    let raw_paths: Vec<PathBuf> = sources.iter().map(|s| s.path.clone()).collect();
+    let (kept_paths, pruned) = prune_descendant_paths(&raw_paths);
+    let kept_norms: Vec<PathBuf> = kept_paths
+        .iter()
+        .map(|p| canonical_parent_join(p))
+        .collect();
+
+    let mut outcome = BatchOutcome {
+        skipped: pruned,
+        ..BatchOutcome::default()
+    };
+    let mut active_sources = Vec::with_capacity(kept_paths.len());
+    let mut consumed = vec![false; kept_norms.len()];
+    for src in sources {
+        let norm = canonical_parent_join(&src.path);
+        if let Some(pos) = kept_norms
+            .iter()
+            .enumerate()
+            .position(|(i, k)| !consumed[i] && *k == norm)
+        {
+            consumed[pos] = true;
+            active_sources.push(src);
+        }
+    }
+
+    let manager = NSFileManager::defaultManager();
+    for (idx, src) in active_sources.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            for rem in &active_sources[idx..] {
+                outcome.cancelled.push(rem.path.clone());
+            }
+            break;
+        }
+        match validate_paste_item(src, &dest_canon, move_items) {
+            Ok(None) => outcome.skipped.push(src.path.clone()),
+            Ok(Some((meta, file_name))) => {
+                match execute_paste_item(
+                    &manager,
+                    &src.path,
+                    &meta,
+                    &file_name,
+                    &dest_canon,
+                    dest_dev,
+                    move_items,
+                ) {
+                    Ok(dst) => outcome.succeeded.push(dst),
+                    Err(err) => outcome
+                        .failed
+                        .push(ItemFailure::from_io(src.path.clone(), &err)),
+                }
+            }
+            Err(err) => outcome
+                .failed
+                .push(ItemFailure::from_io(src.path.clone(), &err)),
+        }
+    }
+    Ok(outcome)
+}
+
 /// Copy (APFS copy-on-write clone) or move `sources` into `dest_dir`, resolving filename collisions
 /// cleanly in Finder style (`name copy.ext`, `name copy 2.ext`) without overwriting existing items.
 ///
@@ -187,76 +393,18 @@ pub fn paste_files_into_dir(
     dest_dir: &Path,
     move_items: bool,
 ) -> io::Result<Vec<PathBuf>> {
-    if sources.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no source files to paste",
-        ));
+    let wrapped: Vec<PasteSource> = sources.iter().cloned().map(PasteSource::from).collect();
+    let cancel = AtomicBool::new(false);
+    let outcome = paste_sources_into_dir(&wrapped, dest_dir, move_items, &cancel)?;
+    if let Some(err) = outcome.summary_error() {
+        return Err(err);
     }
-    let dest_canon = dest_dir.canonicalize()?;
-    if !dest_canon.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "paste destination is not a directory",
-        ));
-    }
-    let mut plan = Vec::with_capacity(sources.len());
-    for src in sources {
-        let meta = fs::symlink_metadata(src)?;
-        let is_dir = meta.is_dir();
-        let file_name = src.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, src.display().to_string())
-        })?;
-        let parent_canon = src
-            .parent()
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::PermissionDenied, src.display().to_string())
-            })?
-            .canonicalize()?;
-        let src_canon = parent_canon.join(file_name);
-        if move_items && (protected_for_move(src) || protected_for_move(&src_canon)) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                src.display().to_string(),
-            ));
-        }
-        if is_dir {
-            let dir_canon = src.canonicalize()?;
-            if dest_canon == dir_canon || dest_canon.starts_with(&dir_canon) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "cannot paste directory {} into itself or a descendant",
-                        src.display()
-                    ),
-                ));
-            }
-        }
-        // Moving an item into the exact directory it already lives in is a clean no-op like Finder.
-        if move_items && parent_canon == dest_canon {
-            continue;
-        }
-        plan.push((src.clone(), file_name.to_os_string(), is_dir));
-    }
-    let manager = NSFileManager::defaultManager();
-    let mut results = Vec::with_capacity(plan.len());
-    for (src, file_name, is_dir) in plan {
-        let dst = unique_dest_path(&dest_canon, &file_name, is_dir);
-        let src_url = url(&src)?;
-        let dst_url = url(&dst)?;
-        let res = if move_items {
-            manager.moveItemAtURL_toURL_error(&src_url, &dst_url)
-        } else {
-            manager.copyItemAtURL_toURL_error(&src_url, &dst_url)
-        };
-        res.map_err(|e| io::Error::other(format!("{} -> {}: {e}", src.display(), dst.display())))?;
-        results.push(dst);
-    }
-    Ok(results)
+    Ok(outcome.succeeded)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::transfer::cross_volume_move_with;
     use super::{
         FILENAMES_PBOARD_TYPE, board_has_files, paste_files_into_dir, read_files_from_board,
         write_files_to_board,
@@ -364,6 +512,75 @@ mod tests {
         fs::create_dir_all(&child)?;
         assert!(paste_files_into_dir(std::slice::from_ref(&folder), &folder, false).is_err());
         assert!(paste_files_into_dir(std::slice::from_ref(&folder), &child, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cross_volume_move_preserves_source_on_copy_or_verify_failure() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let src = root.join("important.bin");
+        let dst = root.join("moved.bin");
+        fs::write(&src, b"critical payload 12345")?;
+        let meta = fs::symlink_metadata(&src)?;
+
+        // 1. Copy fails mid-way (simulated ENOSPC) after writing partial destination ->
+        // partial destination is cleaned up and source stays intact.
+        let err = cross_volume_move_with(
+            &src,
+            &meta,
+            &dst,
+            |_s, d| {
+                fs::write(d, b"partial")?;
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            },
+            |_s| panic!("source must never be deleted when copy fails"),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        assert!(src.exists(), "source must remain intact on ENOSPC");
+        assert_eq!(fs::read(&src)?, b"critical payload 12345");
+        assert!(!dst.exists(), "partial destination must be removed");
+
+        // 2. Copy claims Ok but writes truncated file -> verify fails, partial dst removed,
+        // source untouched.
+        let err = cross_volume_move_with(
+            &src,
+            &meta,
+            &dst,
+            |_s, d| fs::write(d, b"short"),
+            |_s| panic!("source must never be deleted when verification fails"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+        assert!(src.exists());
+        assert!(!dst.exists());
+
+        // 3. Copy + verify succeed, source delete fails -> error reported explicitly, dst preserved.
+        let err = cross_volume_move_with(
+            &src,
+            &meta,
+            &dst,
+            |s, d| fs::copy(s, d).map(|_| ()),
+            |_s| Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro parent")),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("failed to remove source"));
+        assert!(src.exists());
+        assert_eq!(fs::read(&dst)?, b"critical payload 12345");
+        fs::remove_file(&dst)?;
+
+        // 4. Full copy -> verify -> delete succeeds for file and nested directory.
+        cross_volume_move_with(
+            &src,
+            &meta,
+            &dst,
+            |s, d| fs::copy(s, d).map(|_| ()),
+            |s| fs::remove_file(s),
+        )?;
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst)?, b"critical payload 12345");
         Ok(())
     }
 }

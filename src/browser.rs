@@ -126,7 +126,10 @@ pub enum Op {
     Options(fs_query::parser::Options),
     Preset(&'static str),
     Sort(SortColumn),
+    SortRelevance,
+    ToggleCreatedColumn(bool),
     Width(usize, f32),
+    CreatedWidth(f32),
     TreeNameWidth(Option<f32>),
     Focused,
     InputBlurred,
@@ -365,6 +368,13 @@ pub fn date(seconds: i64) -> String {
                 .to_string()
         },
     )
+}
+pub fn created_date(seconds: i64, s: &Strings) -> String {
+    if seconds == fs_index::CREATED_UNKNOWN {
+        s.unknown.into()
+    } else {
+        date(seconds)
+    }
 }
 pub fn fraction(n: u64, total: u64) -> f32 {
     if total == 0 {

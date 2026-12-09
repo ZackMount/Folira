@@ -5,7 +5,7 @@ use syllables::SYLLABLES;
 const TABLE: &[u8] = include_bytes!("pinyin/table.bin");
 const CJK_START: u32 = 0x4E00;
 const CJK_END: u32 = 0x9FFF;
-const MAX_TOKENS: usize = 128;
+const MAX_TOKENS: usize = 256;
 const MAX_QUERY_LEN: usize = 64;
 
 /// Common polyphonic Chinese characters in filenames (sorted by `char` for binary search).
@@ -25,10 +25,13 @@ const POLYPHONES: &[(char, &[&str])] = &[
     ('区', &["qu", "ou"]),
     ('单', &["dan", "shan", "chan"]),
     ('卡', &["ka", "qia"]),
+    ('厦', &["sha", "xia"]),
     ('参', &["can", "shen"]),
     ('发', &["fa"]),
     ('合', &["he", "ge"]),
     ('和', &["he", "huo"]),
+    ('咖', &["ka", "ga"]),
+    ('哪', &["na", "nei"]),
     ('圈', &["quan", "juan"]),
     ('地', &["di", "de"]),
     ('埋', &["mai", "man"]),
@@ -51,6 +54,7 @@ const POLYPHONES: &[(char, &[&str])] = &[
     ('朝', &["chao", "zhao"]),
     ('查', &["cha", "zha"]),
     ('校', &["xiao", "jiao"]),
+    ('核', &["he", "hu"]),
     ('模', &["mo", "mu"]),
     ('没', &["mei", "mo"]),
     ('漂', &["piao"]),
@@ -66,6 +70,7 @@ const POLYPHONES: &[(char, &[&str])] = &[
     ('给', &["gei", "ji"]),
     ('舍', &["she"]),
     ('色', &["se", "shai"]),
+    ('艾', &["ai", "yi"]),
     ('落', &["luo", "la"]),
     ('薄', &["bao", "bo"]),
     ('藏', &["cang", "zang"]),
@@ -75,14 +80,18 @@ const POLYPHONES: &[(char, &[&str])] = &[
     ('角', &["jiao", "jue"]),
     ('解', &["jie", "xie"]),
     ('识', &["shi", "zhi"]),
+    ('说', &["shuo", "shui"]),
     ('调', &["tiao", "diao"]),
+    ('车', &["che", "ju"]),
     ('转', &["zhuan"]),
     ('载', &["zai"]),
     ('还', &["hai", "huan"]),
+    ('都', &["dou", "du"]),
     ('重', &["zhong", "chong"]),
     ('量', &["liang"]),
     ('长', &["chang", "zhang"]),
     ('间', &["jian"]),
+    ('阿', &["a", "e"]),
     ('降', &["jiang", "xiang"]),
     ('露', &["lu", "lou"]),
 ];

@@ -20,21 +20,21 @@ pub(super) fn show(
     c::small(ui, s.general_startup);
     let mut autostart = launch_at_login;
     nav.spot_row(ui, ST::GeneralLaunchAtLogin, |ui, nav| {
-        c::key_value_row(ui, s.launch_at_login, |ui| {
+        c::setting_row(ui, s.launch_at_login, |ui| {
             if nav.switch_slot(ui, &mut autostart, s.launch_at_login) {
                 edits.push(Edit::LaunchAtLogin(autostart));
             }
         });
     });
     nav.spot_row(ui, ST::GeneralShowInDock, |ui, nav| {
-        c::key_value_row(ui, s.show_in_dock, |ui| {
+        c::setting_row(ui, s.show_in_dock, |ui| {
             let _ = nav.switch_slot(ui, &mut state.general.dock.show_in_dock, s.show_in_dock);
         });
     });
     let dock_visible = state.general.dock.show_in_dock;
     c::animated_reveal(ui, "general-hide-dock-row", dock_visible, |ui| {
         nav.spot_row(ui, ST::GeneralHideDockOnClose, |ui, nav| {
-            c::key_value_row(ui, s.hide_dock_on_close, |ui| {
+            c::setting_row(ui, s.hide_dock_on_close, |ui| {
                 if dock_visible {
                     let _ = nav.switch_slot(
                         ui,
@@ -52,12 +52,12 @@ pub(super) fn show(
     ui.separator();
     c::small(ui, s.general_language_updates);
     nav.spot_row(ui, ST::GeneralLanguage, |ui, nav| {
-        c::key_value_row(ui, s.language, |ui| {
+        c::setting_row(ui, s.language, |ui| {
             let _ = language_picker(ui, state, nav);
         });
     });
     nav.spot_row(ui, ST::GeneralAutoCheckUpdates, |ui, nav| {
-        c::key_value_row(ui, s.auto_check_updates, |ui| {
+        c::setting_row(ui, s.auto_check_updates, |ui| {
             let _ = nav.switch_slot(
                 ui,
                 &mut state.general.auto_check_updates,
@@ -74,7 +74,7 @@ fn navigation_section(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav) {
     let s = state.locale.strings();
     c::small(ui, s.general_navigation);
     nav.spot_row(ui, ST::GeneralSearchEnter, |ui, nav| {
-        c::key_value_row(ui, s.search_enter_action, |ui| {
+        c::setting_row(ui, s.search_enter_action, |ui| {
             nav.segmented_slot(
                 ui,
                 &mut state.general.search.search_enter,
@@ -86,7 +86,7 @@ fn navigation_section(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav) {
         });
     });
     nav.spot_row(ui, ST::GeneralMiddleClickFile, |ui, nav| {
-        c::key_value_row(ui, s.middle_click_file, |ui| {
+        c::setting_row(ui, s.middle_click_file, |ui| {
             nav.segmented_slot(
                 ui,
                 &mut state.general.middle_click_file,
@@ -101,7 +101,7 @@ fn navigation_section(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav) {
     let marquee_lbl = s.drag_marquee_select.replace("{key}", key_symbol);
     let files_lbl = s.drag_files.replace("{key}", key_symbol);
     nav.spot_row(ui, ST::GeneralDragBehavior, |ui, nav| {
-        c::key_value_row(ui, s.drag_behavior, |ui| {
+        c::setting_row(ui, s.drag_behavior, |ui| {
             nav.segmented_slot(
                 ui,
                 &mut state.general.drag_behavior,
@@ -113,13 +113,13 @@ fn navigation_section(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav) {
         });
     });
     nav.spot_row(ui, ST::GeneralDragModifier, |ui, nav| {
-        c::key_value_row(ui, s.drag_modifier, |ui| {
+        c::setting_row(ui, s.drag_modifier, |ui| {
             let options = DragModifier::ALL.map(|m| (m, m.symbol()));
             nav.segmented_slot(ui, &mut state.general.drag_modifier, &options);
         });
     });
     nav.spot_row(ui, ST::GeneralDragTransfer, |ui, nav| {
-        c::key_value_row(ui, s.drag_transfer, |ui| {
+        c::setting_row(ui, s.drag_transfer, |ui| {
             nav.segmented_slot(
                 ui,
                 &mut state.general.drag_transfer,
@@ -137,7 +137,7 @@ fn navigation_section(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav) {
 fn search_and_events_rows(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav) {
     let s = state.locale.strings();
     nav.spot_row(ui, ST::GeneralAutoSelectFirst, |ui, nav| {
-        c::key_value_row(ui, s.auto_select_first, |ui| {
+        c::setting_row(ui, s.auto_select_first, |ui| {
             let _ = nav.switch_slot(
                 ui,
                 &mut state.general.search.auto_select_first_result,
@@ -146,7 +146,7 @@ fn search_and_events_rows(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav)
         });
     });
     nav.spot_row(ui, ST::GeneralHideFoldersInSearch, |ui, nav| {
-        c::key_value_row(ui, s.hide_folders_in_search, |ui| {
+        c::setting_row(ui, s.hide_folders_in_search, |ui| {
             let _ = nav.switch_slot(
                 ui,
                 &mut state.general.search.hide_folders_in_search,
@@ -155,16 +155,34 @@ fn search_and_events_rows(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav)
         });
     });
     nav.spot_row(ui, ST::GeneralPinyinFuzzy, |ui, nav| {
-        c::key_value_row(ui, s.pinyin_fuzzy_search, |ui| {
+        c::setting_row(ui, s.pinyin_fuzzy_search, |ui| {
             let _ = nav.switch_slot(
                 ui,
-                &mut state.general.search.pinyin_fuzzy_search,
+                &mut state.general.search.matching.pinyin_fuzzy_search,
                 s.pinyin_fuzzy_search,
             );
         });
     });
+    nav.spot_row(ui, ST::GeneralTypoTolerance, |ui, nav| {
+        c::setting_row(ui, s.typo_tolerance, |ui| {
+            let _ = nav.switch_slot(
+                ui,
+                &mut state.general.search.matching.typo_tolerance,
+                s.typo_tolerance,
+            );
+        });
+    });
+    nav.spot_row(ui, ST::GeneralShowCreatedColumn, |ui, nav| {
+        c::setting_row(ui, s.col_show_created, |ui| {
+            let _ = nav.switch_slot(
+                ui,
+                &mut state.general.search.columns.show_created_column,
+                s.col_show_created,
+            );
+        });
+    });
     nav.spot_row(ui, ST::GeneralEventLogMaxMb, |ui, nav| {
-        c::key_value_row(ui, s.event_log_max_mb, |ui| {
+        c::setting_row(ui, s.event_log_max_mb, |ui| {
             let mut max_mb = state.general.event_log_max_mb;
             let (res, changed) = c::numeric_input_response(
                 ui,
@@ -215,9 +233,12 @@ fn language_picker(
         egui::Popup::toggle_id(ui.ctx(), popup_id);
         ui.ctx().request_repaint();
     }
-    let popup = egui::Popup::menu(&button).id(popup_id).show(|ui| {
-        language_popup_menu(ui, state, &system_label, cursor_key, current_idx);
-    });
+    let popup = egui::Popup::menu(&button)
+        .id(popup_id)
+        .align(egui::RectAlign::BOTTOM_END)
+        .show(|ui| {
+            language_popup_menu(ui, state, &system_label, cursor_key, current_idx);
+        });
     (button, popup.map(|inner| inner.response.rect))
 }
 

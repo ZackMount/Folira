@@ -120,7 +120,12 @@ impl PathDirPlan {
                 } else {
                     index.name(id)
                 };
-                finder.find(name).is_some()
+                if !self.fold && !name.is_ascii() {
+                    let norm = fs_index::nfc(name);
+                    finder.find(&norm).is_some()
+                } else {
+                    finder.find(name).is_some()
+                }
             }
             PathFileMatcher::NamePrefix(suffix) => {
                 if parent_state != STATE_PREFIX {
@@ -131,7 +136,12 @@ impl PathDirPlan {
                 } else {
                     index.name(id)
                 };
-                name.starts_with(suffix)
+                if !self.fold && !name.is_ascii() {
+                    let norm = fs_index::nfc(name);
+                    norm.starts_with(suffix)
+                } else {
+                    name.starts_with(suffix)
+                }
             }
         }
     }
@@ -217,6 +227,7 @@ impl ParentDirPlan {
 /// Sibling entries are largely contiguous in `VolumeIndex`, eliminating most `parent` climbs.
 pub(crate) struct PathScratch {
     buf: Vec<u8>,
+    nfc_buf: Vec<u8>,
     cached_parent: Id,
     cached_fold: bool,
     cached_root: Option<Id>,
@@ -228,6 +239,7 @@ impl Default for PathScratch {
     fn default() -> Self {
         Self {
             buf: Vec::with_capacity(256),
+            nfc_buf: Vec::new(),
             cached_parent: Id::NONE,
             cached_fold: true,
             cached_root: None,
@@ -246,8 +258,18 @@ impl PathScratch {
         root: Option<Id>,
     ) -> Option<&'a [u8]> {
         Some(match target {
-            Target::Name | Target::FuzzyName => index.lower(id),
-            Target::Case => index.name(id),
+            Target::Name | Target::FuzzyName | Target::TypoName | Target::FuzzyTypoName => {
+                index.lower(id)
+            }
+            Target::Case => {
+                let raw = index.name(id);
+                if raw.is_ascii() {
+                    raw
+                } else {
+                    fs_index::nfc_into(raw, &mut self.nfc_buf);
+                    self.nfc_buf.as_slice()
+                }
+            }
             Target::Path | Target::CasePath | Target::Parent => {
                 let fold = target != Target::CasePath;
                 if target == Target::Parent {
@@ -265,6 +287,10 @@ impl PathScratch {
                     } else {
                         index.write_path(id, fold, &mut self.buf);
                     }
+                    if !fold && !self.buf.is_ascii() {
+                        fs_index::nfc_into(&self.buf, &mut self.nfc_buf);
+                        return Some(self.nfc_buf.as_slice());
+                    }
                     return Some(self.buf.as_slice());
                 }
                 let parent = index.parent(id);
@@ -278,7 +304,12 @@ impl PathScratch {
                 } else {
                     index.name(id)
                 });
-                self.buf.as_slice()
+                if !fold && !self.buf.is_ascii() {
+                    fs_index::nfc_into(&self.buf, &mut self.nfc_buf);
+                    self.nfc_buf.as_slice()
+                } else {
+                    self.buf.as_slice()
+                }
             }
         })
     }

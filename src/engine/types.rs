@@ -63,8 +63,7 @@ impl Loaded {
 pub struct Filter {
     pub options: parser::Options,
     pub text: String,
-    pub column: Col,
-    pub order: Order,
+    pub sort: fs_query::SearchSort,
     pub enabled: HashSet<VolumeId>,
 }
 
@@ -73,8 +72,7 @@ impl Default for Filter {
         Self {
             options: parser::Options::default(),
             text: String::new(),
-            column: Col::AllocSize,
-            order: Order::Desc,
+            sort: fs_query::SearchSort::Column(Col::AllocSize, Order::Desc),
             enabled: HashSet::new(),
         }
     }

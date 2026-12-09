@@ -347,6 +347,19 @@ pub(crate) fn flags(raw: u32, dir: bool, link: bool, multi: bool) -> F {
     f.set(F::IS_DATALESS, raw & 0x4000_0000 != 0);
     f
 }
+/// Map Darwin's missing/unsupported birthtime sentinels (`<= 0`, e.g. `0` = 1970-01-01,
+/// `-1`, or HFS+ 1904 epoch) to [`fs_index::CREATED_UNKNOWN`] so unknown creation times
+/// are never disguised as valid 1970 timestamps.
+#[inline]
+#[must_use]
+pub const fn normalize_birthtime(raw: i64) -> i64 {
+    if raw <= 0 {
+        fs_index::CREATED_UNKNOWN
+    } else {
+        raw
+    }
+}
+
 pub(crate) fn metadata(m: &fs::Metadata, policy: &Policy) -> Metadata {
     use std::os::macos::fs::MetadataExt as Mac;
     Metadata {
@@ -354,7 +367,7 @@ pub(crate) fn metadata(m: &fs::Metadata, policy: &Policy) -> Metadata {
         logical: m.len(),
         allocated: m.blocks() * 512,
         modified: m.mtime(),
-        created: m.st_birthtime(),
+        created: normalize_birthtime(m.st_birthtime()),
         flags: flags(
             m.st_flags(),
             m.is_dir(),

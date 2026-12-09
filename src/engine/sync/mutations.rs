@@ -18,7 +18,7 @@ impl Worker {
     pub(in crate::engine) fn apply_mark_trashed(
         &self,
         items: Vec<(VolumeId, fs_macos::actions::TrashedItem)>,
-    ) {
+    ) -> bool {
         let mut any = false;
         {
             let mut c = self.catalog.write().expect("catalog");
@@ -34,6 +34,10 @@ impl Worker {
             self.persist_trash_state();
             self.ctx.request_repaint();
         }
+        any && self
+            .query
+            .as_ref()
+            .is_some_and(fs_query::parser::Query::depends_on_trash)
     }
 
     pub(in crate::engine) fn apply_restore_trashed(
@@ -77,6 +81,11 @@ impl Worker {
             self.volumes_refresh.dirty = true;
         }
         structural
+            || (any_flag
+                && self
+                    .query
+                    .as_ref()
+                    .is_some_and(fs_query::parser::Query::depends_on_trash))
     }
 
     pub(in crate::engine) fn apply_remove_trashed(

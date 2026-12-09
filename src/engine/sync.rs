@@ -131,16 +131,29 @@ impl Worker {
             self.metrics.max_write_us.fetch_max(elapsed, Relaxed);
         }
         delta.mark(Delta::TRASH, trash_changed);
+        if trash_changed
+            && self.filter.enabled.contains(&id)
+            && self
+                .query
+                .as_ref()
+                .is_some_and(fs_query::parser::Query::depends_on_trash)
+        {
+            delta.mark(Delta::SEARCH, true);
+        }
         if changed {
             delta.changed += edits;
             delta.mark(
                 Delta::DISK,
                 self.disk.as_ref().is_some_and(|r| r.volume == id),
             );
+            let sort_affected = match self.filter.sort {
+                fs_query::SearchSort::Column(col, _) => columns.affects(old, col),
+                fs_query::SearchSort::Relevance => columns.entries != old.entries,
+            };
             delta.mark(
                 Delta::SEARCH,
                 self.filter.enabled.contains(&id)
-                    && (columns.affects(old, self.filter.column)
+                    && (sort_affected
                         || self
                             .query
                             .as_ref()

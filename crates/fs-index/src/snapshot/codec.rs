@@ -1,8 +1,8 @@
 //! Pure lossless integer transforms (`ZigZag`, Byte-Shuffle, APFS 4 KiB allocation residual)
-//! and chunked `zstd` block codecs used by `AEFS0003` snapshots without unsafe code.
+//! and chunked `zstd` block codecs used by `AEFS0004` snapshots without unsafe code.
 
 use super::{Corrupted, Id, Result, Span, VolumeIndex};
-use crate::{F, FxHashMap, Packed, names::fold_into};
+use crate::{F, FxHashMap, Packed, fold_into};
 use rayon::prelude::*;
 use std::io;
 
@@ -396,25 +396,37 @@ fn rebuild_name_block(
         }
         let orig = &raw_names[pos..pos + len];
         pos += len;
-        if orig.contains(&0) || (i != 0 && (orig.contains(&b'/') || orig == b"." || orig == b".."))
-        {
+        let mut needs_fold = false;
+        let mut last_dot = 0usize;
+        for (idx, &b) in orig.iter().enumerate() {
+            if b == 0 || (i != 0 && b == b'/') {
+                return Err(Corrupted);
+            }
+            if b >= 0x80 || b.is_ascii_uppercase() {
+                needs_fold = true;
+            } else if b == b'.' {
+                last_dot = idx;
+            }
+        }
+        if i != 0 && (orig == b"." || orig == b"..") {
             return Err(Corrupted);
         }
         let is_dir = flags[i] & F::IS_DIR.bits() != 0;
         let lower_start = u32::try_from(lower.len()).map_err(|_| Corrupted)?;
-        let (lower_len, differs) = if orig.is_ascii() && !orig.iter().any(u8::is_ascii_uppercase) {
-            lower.extend_from_slice(orig);
-            (len as u16, false)
-        } else {
+        let (lower_len, differs, dot_pos) = if needs_fold {
             fold_into(orig, &mut scratch);
             let flen = u16::try_from(scratch.len()).map_err(|_| Corrupted)?;
             lower.extend_from_slice(&scratch);
-            (flen, orig != scratch.as_slice())
+            let dot = scratch.iter().rposition(|&c| c == b'.').filter(|&p| p > 0);
+            (flen, orig != scratch.as_slice(), dot)
+        } else {
+            lower.extend_from_slice(orig);
+            (len as u16, false, (last_dot > 0).then_some(last_dot))
         };
         let folded = &lower[lower_start as usize..lower_start as usize + usize::from(lower_len)];
         let ext = if is_dir {
             0
-        } else if let Some(dot) = folded.iter().rposition(|&c| c == b'.').filter(|&p| p > 0) {
+        } else if let Some(dot) = dot_pos {
             let key = &folded[dot + 1..];
             if key == last_ext.0 {
                 last_ext.1
@@ -546,14 +558,22 @@ pub(super) fn rebuild_names(
         });
 
     let mut originals = Vec::with_capacity(total_orig);
-    for (block, orig_base) in blocks.into_iter().zip(orig_bases) {
+    for block in &blocks {
         originals.extend_from_slice(&block.originals);
-        let base = orig_base as u32;
-        for (id, mut s) in block.exceptions {
-            s.offset += base;
-            index.names.exceptions.insert(id, s);
-        }
     }
+    index.names.exceptions.build_sorted(
+        n,
+        blocks
+            .into_iter()
+            .zip(orig_bases)
+            .flat_map(|(block, orig_base)| {
+                let base = orig_base as u32;
+                block.exceptions.into_iter().map(move |(id, mut s)| {
+                    s.offset += base;
+                    (id, s)
+                })
+            }),
+    );
     index.names.lower = lower;
     index.names.originals = originals;
     index.c.span = spans;

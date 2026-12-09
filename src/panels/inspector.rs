@@ -1,7 +1,7 @@
 use super::View;
 use crate::{
     app::navigation::{ControlSlots, panel_control_slots_key},
-    browser::{Op, bytes, date, ext, fraction, grouped, name, path},
+    browser::{Op, bytes, created_date, date, ext, fraction, grouped, name, path},
     commands::{Command, Panel},
 };
 use egui::{Align, Layout, ScrollArea, Ui};
@@ -250,12 +250,16 @@ fn header_block(
             );
             for (flag, label) in [
                 (F::IS_SYMLINK, strings.symlink),
+                (F::IS_HIDDEN, strings.hidden),
                 (F::IS_DATALESS, strings.dataless),
                 (F::IS_HARDLINK_DUP, strings.duplicate),
             ] {
                 if model.flags.contains(flag) {
                     c::badge(ui, label, Tone::Warning);
                 }
+            }
+            if in_trash {
+                c::badge(ui, strings.trashed, Tone::Danger);
             }
         });
     });
@@ -311,11 +315,11 @@ fn meta_card(ui: &mut Ui, input: &MetaCardInput<'_>) {
                     meta_row(ui, label, &grouped(n as usize), None, false);
                 }
             }
-            for (label, time) in [
-                (strings.created, model.created),
-                (strings.modified, model.modified),
+            for (label, value) in [
+                (strings.created, created_date(model.created, strings)),
+                (strings.modified, date(model.modified)),
             ] {
-                meta_row(ui, label, &date(time), None, true);
+                meta_row(ui, label, &value, None, true);
             }
         });
     });
@@ -517,5 +521,19 @@ mod tests {
             (y_snap - (y0 + 56.)).abs() < 0.5,
             "expected 1:1 resize snap: {y_snap}"
         );
+    }
+
+    #[test]
+    fn created_date_handles_unknown_without_1970_across_all_locales() {
+        for locale in crate::i18n::Locale::ALL {
+            let s = locale.strings();
+            let unknown = crate::browser::created_date(fs_index::CREATED_UNKNOWN, s);
+            assert_eq!(unknown, s.unknown);
+            assert!(!unknown.contains("1970"));
+            assert!(!unknown.contains("-9223372036854775808"));
+            let known = crate::browser::created_date(1_735_689_600, s);
+            assert_ne!(known, s.unknown);
+            assert_ne!(known, "");
+        }
     }
 }

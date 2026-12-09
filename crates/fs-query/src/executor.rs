@@ -1,15 +1,15 @@
+mod plan;
+
 use crate::{
-    fuzzy,
-    glob::Glob,
-    parser::{Expr, Field, Query, Target},
-    path_filter::{ParentDirPlan, PathDirPlan, PathScratch},
-    pinyin,
+    parser::{Expr, Query},
+    path_filter::PathScratch,
+    relevance,
 };
 use fs_index::{
-    EntryFlags, EntryId as Id, VolumeIndex as Index,
+    EntryId as Id, VolumeIndex as Index,
     sort::{Rows, SortColumn, SortOrder},
 };
-use memchr::memmem::Finder;
+use plan::{CompileCtx, Plan, has_duplicate, implies};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::sync::{
@@ -42,306 +42,36 @@ impl Generation {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("superseded query")]
 pub struct Cancelled;
+/// Query-level sort specification.
+///
+/// [`SearchSort::Column`] uses static per-column sort caches on [`Index`];
+/// [`SearchSort::Relevance`] computes query-specific match quality scores on demand
+/// without polluting static index sort caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchSort {
+    Column(SortColumn, SortOrder),
+    Relevance,
+}
+
 pub enum Matches {
     Cached(Rows),
     Filtered(Arc<Vec<Id>>),
+    Scored {
+        ids: Arc<Vec<Id>>,
+        scores: Arc<Vec<u32>>,
+    },
 }
 struct Previous {
     revision: (u64, u64),
+    trash_epoch: u64,
     query: Query,
     ids: Arc<Vec<Id>>,
-    column: SortColumn,
-    order: SortOrder,
+    scores: Option<Arc<Vec<u32>>>,
+    sort: SearchSort,
 }
 #[derive(Default)]
 pub struct Search {
     previous: Option<Previous>,
-}
-fn implies(new: &Expr, old: &Expr) -> bool {
-    if new == old {
-        return true;
-    }
-    match (new, old) {
-        (Expr::All(a), Expr::All(b)) => b.iter().all(|y| a.iter().any(|x| implies(x, y))),
-        (Expr::All(a), b) => a.iter().any(|x| implies(x, b)),
-        (Expr::Text(Target::FuzzyName, a), Expr::Text(Target::FuzzyName, b)) => {
-            a.starts_with(b) && (b.len() >= fuzzy::FUZZY_MIN_LEN || a.len() < fuzzy::FUZZY_MIN_LEN)
-        }
-        (Expr::Text(target, a), Expr::Text(u, b)) => target == u && a.starts_with(b),
-        _ => false,
-    }
-}
-fn has_duplicate(expr: &Expr) -> bool {
-    match expr {
-        Expr::Dup(_) => true,
-        Expr::All(xs) | Expr::Any(xs) => xs.iter().any(has_duplicate),
-        Expr::Not(x) => has_duplicate(x),
-        _ => false,
-    }
-}
-const DIR_PLAN_THRESHOLD: usize = 16_384;
-
-enum Plan<'a> {
-    All(Vec<Self>),
-    Any(Vec<Self>),
-    Not(Box<Self>),
-    Flag(EntryFlags, bool),
-    Ext(Vec<u16>),
-    Number(Field, i128, i128),
-    Text(Target, Finder<'a>),
-    FuzzyName {
-        finder: Finder<'a>,
-        query: &'a [u8],
-        query_mask: u64,
-        ascii_query: bool,
-        word_fuzzy: bool,
-    },
-    Glob(Target, &'a Glob),
-    PathDir(PathDirPlan),
-    ParentDir(ParentDirPlan),
-    PathGlob {
-        target: Target,
-        glob: &'a Glob,
-        prefilter: PathDirPlan,
-    },
-    Regex(&'a regex::bytes::Regex),
-    Dup(FxHashSet<Id>),
-}
-#[derive(Clone, Copy)]
-struct CompileCtx<'a> {
-    index: &'a Index,
-    generation: &'a Generation,
-    ticket: u64,
-    scope: Option<&'a [Id]>,
-    candidates: usize,
-    allow_dir_table: bool,
-}
-
-impl CompileCtx<'_> {
-    fn use_dir_table(self) -> bool {
-        self.allow_dir_table && self.scope.is_none() && self.candidates >= DIR_PLAN_THRESHOLD
-    }
-    fn with_dir_table(self, allow_dir_table: bool) -> Self {
-        Self {
-            allow_dir_table,
-            ..self
-        }
-    }
-}
-
-fn compile_dup(ctx: CompileCtx<'_>, name: bool) -> Result<FxHashSet<Id>, Cancelled> {
-    let mut seen = rustc_hash::FxHashMap::default();
-    let mut dup = FxHashSet::default();
-    let count = ctx.scope.map_or_else(|| ctx.index.slots(), <[Id]>::len);
-    for i in 0..count {
-        let id = ctx.scope.map_or_else(|| Id(i as u32), |ids| ids[i]);
-        if !ctx.index.live(id) {
-            continue;
-        }
-        if i % 8192 == 0 {
-            ctx.generation.check(ctx.ticket)?;
-        }
-        if ctx.index.is_dir(id) {
-            continue;
-        }
-        let key = if name {
-            (ctx.index.lower(id), 0)
-        } else {
-            (&[][..], ctx.index.logical(id))
-        };
-        if let Some(other) = seen.insert(key, id) {
-            dup.extend([other, id]);
-        }
-    }
-    Ok(dup)
-}
-
-impl<'a> Plan<'a> {
-    fn cost(&self) -> u8 {
-        match self {
-            Self::Flag(..) => 0,
-            Self::Ext(_)
-            | Self::Number(Field::Size | Field::Alloc | Field::Modified, ..)
-            | Self::Dup(_)
-            | Self::ParentDir(_) => 1,
-            Self::Text(Target::Name | Target::Case, _)
-            | Self::FuzzyName { .. }
-            | Self::Glob(Target::Name | Target::Case, _)
-            | Self::PathDir(_)
-            | Self::PathGlob { .. } => 2,
-            Self::Not(x) => x.cost(),
-            _ => 3,
-        }
-    }
-    fn compile(e: &'a Expr, known: Option<&Expr>, ctx: CompileCtx<'_>) -> Result<Self, Cancelled> {
-        let use_dir_table = ctx.use_dir_table();
-        Ok(match e {
-            Expr::All(xs) => {
-                // Only top-level conjuncts are guaranteed for every previous hit.
-                let terms: Vec<_> = xs
-                    .iter()
-                    .filter(|term| !known.is_some_and(|old| implies(old, term)))
-                    .collect();
-                // Skip full-volume directory precomputation when a cheaper selective
-                // conjunct already narrows candidates before path checks run.
-                let has_selective = terms.iter().any(|term| {
-                    matches!(
-                        term,
-                        Expr::Ext(_)
-                            | Expr::Number(..)
-                            | Expr::Dup(_)
-                            | Expr::Text(Target::Name | Target::FuzzyName | Target::Case, _)
-                            | Expr::Glob(Target::Name | Target::Case, _)
-                            | Expr::Regex(_)
-                    )
-                });
-                let child_ctx = ctx.with_dir_table(ctx.allow_dir_table && !has_selective);
-                let mut plans = terms
-                    .into_iter()
-                    .map(|term| Self::compile(term, None, child_ctx))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if plans.len() == 1 {
-                    return Ok(plans.remove(0));
-                }
-                plans.sort_by_key(Self::cost);
-                Self::All(plans)
-            }
-            Expr::Any(xs) => Self::Any(
-                xs.iter()
-                    .map(|x| Self::compile(x, None, ctx))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Expr::Not(x) => Self::Not(Box::new(Self::compile(x, None, ctx)?)),
-            Expr::Dir(b) => Self::Flag(EntryFlags::IS_DIR, *b),
-            Expr::Dataless => Self::Flag(EntryFlags::IS_DATALESS, true),
-            Expr::Ext(xs) => Self::Ext(
-                xs.iter()
-                    .filter_map(|s| ctx.index.extension_id(s))
-                    .collect(),
-            ),
-            Expr::Number(f, low, high) => Self::Number(*f, *low, *high),
-            Expr::Text(k, b) => match k {
-                Target::FuzzyName => Self::FuzzyName {
-                    finder: Finder::new(b),
-                    query: b,
-                    query_mask: fuzzy::ascii_mask(b),
-                    ascii_query: !b.is_empty() && b.is_ascii(),
-                    word_fuzzy: fuzzy::is_fuzzy_query(b),
-                },
-                Target::Path | Target::CasePath if use_dir_table && !b.is_empty() => {
-                    Self::PathDir(PathDirPlan::build(
-                        ctx.index,
-                        *k != Target::CasePath,
-                        b,
-                        ctx.generation,
-                        ctx.ticket,
-                    )?)
-                }
-                Target::Parent if use_dir_table && !b.is_empty() => Self::ParentDir(
-                    ParentDirPlan::build_text(ctx.index, b, ctx.generation, ctx.ticket)?,
-                ),
-                _ => Self::Text(*k, Finder::new(b)),
-            },
-            Expr::Glob(k, g) => match k {
-                Target::Parent if use_dir_table => Self::ParentDir(ParentDirPlan::build_glob(
-                    ctx.index,
-                    g,
-                    ctx.generation,
-                    ctx.ticket,
-                )?),
-                Target::Path | Target::CasePath if use_dir_table => {
-                    if let Some(lit) = g.required_literal() {
-                        Self::PathGlob {
-                            target: *k,
-                            glob: g,
-                            prefilter: PathDirPlan::build(
-                                ctx.index,
-                                *k != Target::CasePath,
-                                &lit,
-                                ctx.generation,
-                                ctx.ticket,
-                            )?,
-                        }
-                    } else {
-                        Self::Glob(*k, g)
-                    }
-                }
-                _ => Self::Glob(*k, g),
-            },
-            Expr::Regex(s) => Self::Regex(&s.0),
-            Expr::Dup(name) => Self::Dup(compile_dup(ctx, *name)?),
-        })
-    }
-    fn test(&self, index: &Index, id: Id, scratch: &mut PathScratch, root: Option<Id>) -> bool {
-        match self {
-            Self::All(xs) => xs.iter().all(|x| x.test(index, id, scratch, root)),
-            Self::Any(xs) => xs.iter().any(|x| x.test(index, id, scratch, root)),
-            Self::Not(x) => !x.test(index, id, scratch, root),
-            Self::Flag(f, b) => index.flags(id).contains(*f) == *b,
-            Self::Ext(xs) => xs.contains(&index.ext(id)),
-            Self::Dup(ids) => ids.contains(&id),
-            Self::PathDir(plan) => plan.matches(index, id),
-            Self::ParentDir(plan) => plan.matches(index, id),
-            Self::PathGlob {
-                target,
-                glob,
-                prefilter,
-            } => {
-                prefilter.matches(index, id)
-                    && scratch
-                        .target_bytes(index, id, *target, root)
-                        .is_some_and(|b| glob.matches_bytes(b))
-            }
-            Self::Number(f, low, high) => {
-                let value = match f {
-                    Field::Size => i128::from(index.logical(id)),
-                    Field::Alloc => i128::from(index.allocated(id)),
-                    Field::Modified => i128::from(index.modified(id)),
-                    Field::Depth => {
-                        let mut p = id;
-                        let mut d = 0;
-                        while p != root.unwrap_or(Id::ROOT) {
-                            p = index.parent(p);
-                            d += 1;
-                        }
-                        d
-                    }
-                };
-                (*low..=*high).contains(&value)
-            }
-            Self::Regex(r) => r.is_match(index.name(id)),
-            Self::Glob(k, g) => scratch
-                .target_bytes(index, id, *k, root)
-                .is_some_and(|b| g.matches_bytes(b)),
-            Self::Text(k, f) => scratch
-                .target_bytes(index, id, *k, root)
-                .is_some_and(|b| f.find(b).is_some()),
-            Self::FuzzyName {
-                finder,
-                query,
-                query_mask,
-                ascii_query,
-                word_fuzzy,
-            } => {
-                if finder.find(index.lower(id)).is_some() {
-                    return true;
-                }
-                if *ascii_query {
-                    let orig = index.name(id);
-                    if pinyin::has_cjk(orig)
-                        && let Ok(name_str) = std::str::from_utf8(orig)
-                        && pinyin::matches(name_str, query)
-                    {
-                        return true;
-                    }
-                    if *word_fuzzy && fuzzy::matches_word_fuzzy(orig, query, *query_mask) {
-                        return true;
-                    }
-                }
-                false
-            }
-        }
-    }
 }
 fn is_files_only_query(expr: &Expr) -> bool {
     match expr {
@@ -397,33 +127,28 @@ impl Search {
         generation: &Generation,
         ticket: u64,
     ) -> Result<Matches, Cancelled> {
-        generation.check(ticket)?;
-        if let Some(cached) = try_cached(index, &query.0, col, order, generation, ticket) {
-            self.previous = None;
-            return cached;
-        }
-        let dirty = self
-            .previous
-            .as_ref()
-            .filter(|old| implies(&query.0, &old.query.0))
-            .and_then(|old| {
-                if old.revision == index.revision() {
-                    return Some(Vec::new());
-                }
-                if has_duplicate(&query.0) || has_duplicate(&old.query.0) {
-                    return None;
-                }
-                index.dirty_since(old.revision)
-            });
-        let prior = self.previous.as_ref().filter(|_| dirty.is_some());
-        let changed: FxHashSet<_> = dirty.iter().flatten().copied().collect();
-        let ordered =
-            changed.is_empty() && prior.is_some_and(|old| old.column == col && old.order == order);
+        self.run_sorted(
+            index,
+            query,
+            SearchSort::Column(col, order),
+            generation,
+            ticket,
+        )
+    }
+
+    fn collect_candidates(
+        index: &Index,
+        query: &Query,
+        prior: Option<&Previous>,
+        changed: &FxHashSet<Id>,
+        generation: &Generation,
+        ticket: u64,
+    ) -> Result<Vec<Id>, Cancelled> {
         let prior_ids = prior.map(|old| &old.ids);
         let len = prior_ids.map_or_else(|| index.slots(), |xs| xs.len());
         let plan = Plan::compile(
-            &query.0,
-            prior.map(|old| &old.query.0),
+            &query.expr,
+            prior.map(|old| &old.query.expr),
             CompileCtx {
                 index,
                 generation,
@@ -456,7 +181,7 @@ impl Search {
         }
         if !changed.is_empty() {
             let updated = Plan::compile(
-                &query.0,
+                &query.expr,
                 None,
                 CompileCtx {
                     index,
@@ -475,23 +200,118 @@ impl Search {
                     .filter(|&id| index.live(id) && updated.test(index, id, &mut scratch, None)),
             );
         }
+        Ok(ids)
+    }
+
+    /// Execute `query` against `index` with either a static column sort or query-context
+    /// [`SearchSort::Relevance`].
+    ///
+    /// # Errors
+    /// Returns cancellation when another keystroke supersedes this generation.
+    pub fn run_sorted(
+        &mut self,
+        index: &Index,
+        query: &Query,
+        sort: SearchSort,
+        generation: &Generation,
+        ticket: u64,
+    ) -> Result<Matches, Cancelled> {
         generation.check(ticket)?;
+        let ranker = match sort {
+            SearchSort::Relevance => relevance::Scorer::compile(query),
+            SearchSort::Column(..) => None,
+        };
+        let fallback_col = match sort {
+            SearchSort::Column(col, order) => (col, order),
+            SearchSort::Relevance => (SortColumn::Name, SortOrder::Asc),
+        };
+        if ranker.is_none()
+            && let Some(cached) = try_cached(
+                index,
+                &query.expr,
+                fallback_col.0,
+                fallback_col.1,
+                generation,
+                ticket,
+            )
+        {
+            self.previous = None;
+            return cached;
+        }
+        let trash_epoch = index.trash_epoch();
+        let dirty = self
+            .previous
+            .as_ref()
+            .filter(|old| {
+                (old.trash_epoch == trash_epoch
+                    || (!query.depends_on_trash() && !old.query.depends_on_trash()))
+                    && implies(&query.expr, &old.query.expr)
+            })
+            .and_then(|old| {
+                if old.revision == index.revision() {
+                    return Some(Vec::new());
+                }
+                if has_duplicate(&query.expr) || has_duplicate(&old.query.expr) {
+                    return None;
+                }
+                index.dirty_since(old.revision)
+            });
+        let prior = self.previous.as_ref().filter(|_| dirty.is_some());
+        let changed: FxHashSet<_> = dirty.iter().flatten().copied().collect();
+        if ranker.is_some()
+            && changed.is_empty()
+            && let Some(old) = prior
+            && old.sort == SearchSort::Relevance
+            && old.query.expr == query.expr
+            && let Some(cached_scores) = &old.scores
+        {
+            return Ok(Matches::Scored {
+                ids: old.ids.clone(),
+                scores: cached_scores.clone(),
+            });
+        }
+        let ordered = ranker.is_none()
+            && changed.is_empty()
+            && prior
+                .is_some_and(|old| old.sort == SearchSort::Column(fallback_col.0, fallback_col.1));
+        let mut ids = Self::collect_candidates(index, query, prior, &changed, generation, ticket)?;
+        generation.check(ticket)?;
+        if let Some(ranker) = &ranker {
+            let (sorted_ids, sorted_scores) =
+                relevance::score_and_sort(index, &ids, ranker, generation, ticket)?;
+            generation.check(ticket)?;
+            let ids = Arc::new(sorted_ids);
+            let scores = Arc::new(sorted_scores);
+            self.previous = Some(Previous {
+                revision: index.revision(),
+                trash_epoch,
+                query: query.clone(),
+                ids: ids.clone(),
+                scores: Some(scores.clone()),
+                sort: SearchSort::Relevance,
+            });
+            return Ok(Matches::Scored { ids, scores });
+        }
         if !ordered {
             index
-                .try_sort_ids(&mut ids, col, &|| generation.check(ticket).is_err())
+                .try_sort_ids(&mut ids, fallback_col.0, &|| {
+                    generation.check(ticket).is_err()
+                })
                 .map_err(|_| Cancelled)?;
-            if order == SortOrder::Desc {
+            if fallback_col.1 == SortOrder::Desc {
                 ids.reverse();
             }
         }
         generation.check(ticket)?;
         let ids = Arc::new(ids);
+        let stored_sort = SearchSort::Column(fallback_col.0, fallback_col.1);
         self.previous = Some(Previous {
             revision: index.revision(),
+            trash_epoch,
             query: query.clone(),
             ids: ids.clone(),
-            column: col,
-            order,
+            scores: None,
+            sort: stored_sort,
         });
         Ok(Matches::Filtered(ids))
     }
@@ -543,7 +363,7 @@ pub fn subtree(
         }
     }
     let plan = Plan::compile(
-        &query.0,
+        &query.expr,
         None,
         CompileCtx {
             index,

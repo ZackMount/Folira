@@ -25,7 +25,12 @@ impl App {
                 .context(self.state.locale.strings().err_invalid_path)?;
             self.files.model.filter.text = format!("path:\"{}\"", text.replace('"', "\\\""));
             self.files.model.filter.options = fs_query::parser::Options {
-                fuzzy: self.state.general.search.pinyin_fuzzy_search,
+                fuzzy: self.state.general.search.matching.pinyin_fuzzy_search,
+                typo: if self.state.general.search.matching.typo_tolerance {
+                    fs_query::parser::TypoMode::Edit1
+                } else {
+                    fs_query::parser::TypoMode::Off
+                },
                 ..fs_query::parser::Options::default()
             };
             self.files.query()?;
@@ -235,6 +240,8 @@ impl App {
                 },
                 model: &self.files.model,
                 widths: self.state.widths,
+                created_width: self.state.created_width,
+                show_created_column: self.state.general.search.columns.show_created_column,
                 tree_name_width: self.state.tree_name_width,
                 catalog: read.as_deref(),
                 strings: s,
@@ -299,11 +306,19 @@ impl App {
         {
             self.error(ctx, &e);
         }
-        if before.general.search.pinyin_fuzzy_search
-            != self.state.general.search.pinyin_fuzzy_search
+        if before.general.search.matching.pinyin_fuzzy_search
+            != self.state.general.search.matching.pinyin_fuzzy_search
             && let Err(e) = self
                 .files
-                .set_fuzzy_default(self.state.general.search.pinyin_fuzzy_search)
+                .set_fuzzy_default(self.state.general.search.matching.pinyin_fuzzy_search)
+        {
+            self.error(ctx, &e);
+        }
+        if before.general.search.matching.typo_tolerance
+            != self.state.general.search.matching.typo_tolerance
+            && let Err(e) = self
+                .files
+                .set_typo_default(self.state.general.search.matching.typo_tolerance)
         {
             self.error(ctx, &e);
         }

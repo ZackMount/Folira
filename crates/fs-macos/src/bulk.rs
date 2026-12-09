@@ -77,7 +77,7 @@ fn decode(record: &[u8]) -> io::Result<Record<'_>> {
     } else {
         0
     };
-    let created = created_opt.unwrap_or(modified);
+    let created = created_opt.map_or(fs_index::CREATED_UNKNOWN, apfs::normalize_birthtime);
     let raw = if common & libc::ATTR_CMN_FLAGS != 0 {
         word(&mut s)?
     } else {
@@ -212,6 +212,6 @@ mod tests {
         assert_eq!(meta.logical, 4096);
         assert_eq!(meta.allocated, 4096);
         assert_eq!(meta.modified, 1_700_000_000);
-        assert_eq!(meta.created, 1_700_000_000);
+        assert_eq!(meta.created, fs_index::CREATED_UNKNOWN);
     }
 }

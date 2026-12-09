@@ -26,6 +26,8 @@ pub(super) enum SettingTarget {
     GeneralAutoSelectFirst,
     GeneralHideFoldersInSearch,
     GeneralPinyinFuzzy,
+    GeneralTypoTolerance,
+    GeneralShowCreatedColumn,
     GeneralEventLogMaxMb,
     AppearanceMode,
     AppearanceFileIcons,

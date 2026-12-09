@@ -47,6 +47,37 @@ pub fn key_value_row<T>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) 
     .inner
 }
 
+/// Preference row with a left-aligned label that expands into all unused horizontal space and a
+/// control (switch, button, segmented selector, or input) aligned flush to the right edge.
+pub fn setting_row<T>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) -> T) -> T {
+    let w = ui.available_width();
+    let color = palette(ui.ctx()).subtext;
+    if w < 260. {
+        text::label_role(ui, label, TextRole::Body, false, color);
+        return control(ui);
+    }
+    let row_h = (text::line_height(ui.ctx(), TextRole::Body, true).ceil() + 8.).max(tokens::BUTTON);
+    let (row_rect, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
+    let mut ctrl_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let inner = control(&mut ctrl_ui);
+    let label_right = (ctrl_ui.min_rect().left() - Space::MD).max(row_rect.left() + 1.);
+    let label_rect = Rect::from_min_max(row_rect.left_top(), pos2(label_right, row_rect.bottom()));
+    text::paint_truncated(
+        ui.painter(),
+        label_rect,
+        Align::Min,
+        label,
+        TextRole::Body,
+        false,
+        color,
+    );
+    inner
+}
+
 fn banner_controls_width(
     ctx: &egui::Context,
     action: Option<&str>,

@@ -157,7 +157,7 @@ fn main() -> Result<()> {
             let q = parse(s)?;
             let hits = match search.run(&v, &q, column, Order::Desc, &g, g.next())? {
                 Matches::Cached(rows) => rows.len(),
-                Matches::Filtered(ids) => ids.len(),
+                Matches::Filtered(ids) | Matches::Scored { ids, .. } => ids.len(),
             };
             times.push(start.elapsed());
             if i == 0 {

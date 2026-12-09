@@ -4,170 +4,22 @@ use super::super::{
     marquee, row_selection_overlay,
     tooltip::{EntryTooltip, entry_tooltip},
 };
+use super::columns::{SearchColumnSpec, cells, column_specs};
 use super::{SearchRowsLayout, search_context_hash, search_data_rev};
 use crate::{
     app::navigation::SearchFocus,
-    browser::{Op, bytes, date, ext, name, path},
+    browser::{Op, bytes, created_date, date, ext, name, path},
     commands::{Command, Panel},
     disk::Metric,
     engine::Catalog,
 };
 use egui::{Rect, Sense, Ui, vec2};
-use fs_index::sort::{SortColumn as Col, SortOrder};
+use fs_index::sort::SortColumn as Col;
 use ui_kit::{
-    components::{self as c, Icon},
+    components as c,
     motion::{SelectionPresence, SelectionPresenceSample},
     theme::{self, palette},
 };
-
-const COLS: [Col; 6] = [
-    Col::Name,
-    Col::Path,
-    Col::LogicalSize,
-    Col::AllocSize,
-    Col::Modified,
-    Col::Extension,
-];
-const RIGHT: [bool; 6] = [false, false, true, true, true, false];
-
-fn cells(rect: Rect, widths: &[f32; 6]) -> [Rect; 6] {
-    let mut left = rect.left();
-    let total: f32 = widths.iter().sum();
-    let spare = (rect.width() - total).max(0.);
-    let actual = [
-        widths[0],
-        widths[1] + spare,
-        widths[2],
-        widths[3],
-        widths[4],
-        widths[5],
-    ];
-    actual.map(|w| {
-        let cell = Rect::from_min_size(egui::pos2(left, rect.top()), vec2(w, rect.height()));
-        left += w;
-        cell
-    })
-}
-
-pub(super) fn header(
-    view: &View<'_>,
-    catalog: &Catalog,
-    visible_range: std::ops::Range<usize>,
-    ui: &mut Ui,
-    width: f32,
-    out: &mut Vec<Op>,
-) {
-    let strings = view.strings;
-    let palette_values = palette(ui.ctx());
-    let model = view.model;
-    let (rect, _response) =
-        ui.allocate_exact_size(vec2(width, theme::header_height(ui.ctx())), Sense::hover());
-    c::table_header(ui, rect);
-    for (i, (cell_rect, label)) in cells(rect, &view.widths)
-        .into_iter()
-        .zip([
-            strings.name,
-            strings.path,
-            strings.logical,
-            strings.allocated,
-            strings.modified,
-            strings.extension,
-        ])
-        .enumerate()
-    {
-        let active = model.filter.column == COLS[i];
-        let right = RIGHT[i];
-        let mut label_rect = cell_rect;
-        if active {
-            label_rect.max.x -= 18.;
-            let arrow = Rect::from_center_size(
-                cell_rect.right_center() - vec2(11., 0.),
-                egui::Vec2::splat(14.),
-            );
-            c::rotated_icon_at(
-                ui,
-                arrow,
-                ("search-sort-arrow", i),
-                model.filter.order == SortOrder::Asc,
-                Icon::ChevronDown,
-                palette_values.accent[0],
-                std::f32::consts::PI,
-            );
-        }
-        c::heading_cell(ui, label_rect, label, right);
-        let mut hit = cell_rect;
-        hit.max.x -= 4.;
-        hit.min.x += 4.;
-        if ui
-            .interact(hit, ui.id().with(("sort", i)), Sense::click())
-            .clicked()
-        {
-            out.push(Op::Sort(COLS[i]));
-        }
-        if i < 5 {
-            let edge =
-                Rect::from_center_size(cell_rect.right_center(), vec2(8., cell_rect.height()));
-            let res = ui
-                .interact(edge, ui.id().with(("width", i)), Sense::click_and_drag())
-                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            c::column_edge(ui, cell_rect, res.hovered() || res.dragged());
-            if res.double_clicked() {
-                let fitted = auto_fit_width(ui.ctx(), catalog, &visible_range, i, strings);
-                out.push(Op::Width(i, fitted));
-            } else if res.dragged()
-                && let Some(pos) = res.interact_pointer_pos()
-            {
-                out.push(Op::Width(
-                    i,
-                    (pos.x - cell_rect.left()).clamp(theme::COLUMN_MIN, theme::COLUMN_MAX),
-                ));
-            }
-        }
-    }
-}
-
-fn auto_fit_width(
-    ctx: &egui::Context,
-    catalog: &Catalog,
-    range: &std::ops::Range<usize>,
-    col: usize,
-    strings: &crate::i18n::Strings,
-) -> f32 {
-    let mut best = 84.0_f32;
-    let role = if RIGHT[col] {
-        theme::TextRole::Mono
-    } else {
-        theme::TextRole::Body
-    };
-    let end = range.end.min(catalog.rows.len());
-    let start = range.start.min(end);
-    for key in catalog.page(start..end) {
-        if !catalog.live(key) {
-            continue;
-        }
-        let index = catalog.volumes[&key.volume].index();
-        let id = key.entry;
-        let text = match col {
-            0 => name(index, id).into_owned(),
-            1 => path(index, id).to_string_lossy().into_owned(),
-            2 => bytes(index.logical(id)),
-            3 => bytes(index.allocated(id)),
-            4 => date(index.modified(id)),
-            _ => ext(index, index.ext(id), strings),
-        };
-        let extra = if col == 0 {
-            theme::ICON + theme::PAD * 2. + 10.
-        } else {
-            18.
-        };
-        let w = ui_kit::text::measure_line(ctx, &text, role, false)
-            .width_pt
-            .ceil()
-            + extra;
-        best = best.max(w);
-    }
-    best.clamp(theme::COLUMN_MIN, theme::COLUMN_MAX)
-}
 
 fn highlighted(ui: &Ui, catalog: &Catalog, rect: Rect, text: &str, is_path: bool, in_trash: bool) {
     let palette_values = palette(ui.ctx());
@@ -217,7 +69,9 @@ struct VisibleSearchRow {
     enter_alpha: f32,
     full_path: std::path::PathBuf,
     icon_rect: Rect,
-    cols: [Rect; 6],
+    cols: [Rect; 7],
+    specs: [SearchColumnSpec; 7],
+    col_count: usize,
 }
 
 fn prepare_search_row(
@@ -244,9 +98,10 @@ fn prepare_search_row(
         !place.marquee_active && res.hovered() && !place.is_single_primary,
         list_active,
     );
-    let mut cols = cells(rect, &view.widths);
+    let (specs, col_count) = column_specs(view);
+    let mut cols = cells(rect, &specs, col_count);
     if place.enter_dy.abs() > 0.05 {
-        for c_rect in &mut cols {
+        for c_rect in &mut cols[..col_count] {
             *c_rect = c_rect.translate(vec2(0., place.enter_dy));
         }
     }
@@ -265,6 +120,8 @@ fn prepare_search_row(
         full_path,
         icon_rect,
         cols,
+        specs,
+        col_count,
     })
 }
 
@@ -278,44 +135,53 @@ fn paint_search_row_text(
     let index = catalog.volumes[&row.key.volume].index();
     let id = row.key.entry;
     let path_text = row.full_path.to_string_lossy();
-    highlighted(
-        ui,
-        catalog,
-        row.cols[0],
-        &name(index, id),
-        false,
-        row.in_trash,
-    );
-    highlighted(ui, catalog, row.cols[1], &path_text, true, false);
-    cell(
-        ui,
-        row.cols[2],
-        bytes(index.logical(id)),
-        palette_values.text,
-        true,
-    );
-    cell(
-        ui,
-        row.cols[3],
-        bytes(index.allocated(id)),
-        palette_values.text,
-        true,
-    );
-    cell(
-        ui,
-        row.cols[4],
-        date(index.modified(id)),
-        palette_values.subtext,
-        true,
-    );
-    if index.ext(id) != 0 {
-        cell(
-            ui,
-            row.cols[5],
-            ext(index, index.ext(id), view.strings),
-            palette_values.subtext,
-            false,
-        );
+    for (&rect, &spec) in row.cols[..row.col_count]
+        .iter()
+        .zip(&row.specs[..row.col_count])
+    {
+        match spec.col {
+            Col::Name => highlighted(ui, catalog, rect, &name(index, id), false, row.in_trash),
+            Col::Path => highlighted(ui, catalog, rect, &path_text, true, false),
+            Col::LogicalSize => cell(
+                ui,
+                rect,
+                bytes(index.logical(id)),
+                palette_values.text,
+                true,
+            ),
+            Col::AllocSize => cell(
+                ui,
+                rect,
+                bytes(index.allocated(id)),
+                palette_values.text,
+                true,
+            ),
+            Col::Created => cell(
+                ui,
+                rect,
+                created_date(index.created_raw(id), view.strings),
+                palette_values.subtext,
+                true,
+            ),
+            Col::Modified => cell(
+                ui,
+                rect,
+                date(index.modified(id)),
+                palette_values.subtext,
+                true,
+            ),
+            Col::Extension => {
+                if index.ext(id) != 0 {
+                    cell(
+                        ui,
+                        rect,
+                        ext(index, index.ext(id), view.strings),
+                        palette_values.subtext,
+                        false,
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -6,7 +6,7 @@
 //! so incremental query narrowing stays exact.
 
 pub(crate) const FUZZY_MIN_LEN: usize = 3;
-const MAX_NAME: usize = 128;
+const MAX_NAME: usize = 256;
 const MAX_QUERY: usize = 64;
 
 #[inline]

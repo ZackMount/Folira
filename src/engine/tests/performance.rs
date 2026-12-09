@@ -84,7 +84,10 @@ fn two_scopes_throttle_sort_and_suspend_hidden_projections() -> Result<()> {
     }
     let filter = Filter {
         enabled: ids.into_iter().collect(),
-        column: SortColumn::LogicalSize,
+        sort: fs_query::SearchSort::Column(
+            SortColumn::LogicalSize,
+            fs_index::sort::SortOrder::Desc,
+        ),
         ..Filter::default()
     };
     let ticket = engine.query(filter.clone())?;
@@ -159,5 +162,138 @@ fn panel_demand_wakes_only_the_requested_view() -> Result<()> {
     engine.disk(Some(request))?;
     until(&engine, |c| !c.disk.tree.is_empty())?;
     assert_eq!(engine.metrics.searches.load(Relaxed), 1);
+    engine.shutdown()
+}
+
+fn render_search_frame(
+    ctx: &egui::Context,
+    engine: &Engine,
+    sharing: &crate::app::sharing::Sharing,
+    monitor: &crate::app::events::Monitor,
+    model: &crate::browser::Model,
+    t: f64,
+) {
+    let catalog = engine.catalog.read().expect("catalog");
+    let view = crate::panels::View {
+        sharing,
+        events: crate::panels::events::View {
+            monitor,
+            store: None,
+            drops: 0,
+            exporting: false,
+            strings: &crate::i18n::EN,
+            focused: false,
+        },
+        model,
+        widths: ui_kit::tokens::COLUMNS,
+        created_width: 140.,
+        show_created_column: true,
+        tree_name_width: None,
+        catalog: Some(&catalog),
+        strings: &crate::i18n::EN,
+        table: &[],
+        access: crate::panels::AccessState::FullDisk,
+        focus: crate::app::navigation::PanelFocus::default(),
+        drag: crate::preferences::DragConfig::default(),
+        can_paste_files: false,
+    };
+    let mut ops = Vec::new();
+    let _ = ctx.run(
+        egui::RawInput {
+            time: Some(t),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1180., 680.),
+            )),
+            ..egui::RawInput::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::panels::search::show(&view, ui, &mut ops);
+            });
+        },
+    );
+}
+
+#[test]
+fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let root = home.join("e2e");
+    fs::create_dir(&root)?;
+    for i in 0..256usize {
+        let name = if i % 10 == 0 {
+            format!("Café_report_{i}.pdf")
+        } else if i % 7 == 0 {
+            format!("项目报告_{i}.md")
+        } else {
+            format!("asset_{i}.rs")
+        };
+        fs::write(root.join(name), b"payload")?;
+    }
+
+    let id = VolumeId(1);
+    let ctx = egui::Context::default();
+    let look = ui_kit::theme::Look::default();
+    ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(true, look.accent));
+    let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
+    engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
+    until(&engine, |c| c.index(id).is_some())?;
+
+    let sharing = crate::app::sharing::Sharing::new();
+    let monitor = crate::app::events::Monitor::default();
+    let mut model = crate::browser::Model::default();
+    model.filter.enabled.insert(id);
+    model.filter.options.fuzzy = true;
+    model.filter.sort = fs_query::SearchSort::Relevance;
+    render_search_frame(&ctx, &engine, &sharing, &monitor, &model, 0.1);
+
+    let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = wake_tx.try_send(());
+    });
+    let queries = ["r", "re", "rep", "report", "café", "xmbg", "dc:today"];
+    let mut engine_us = Vec::with_capacity(queries.len());
+    let mut wake_us = Vec::with_capacity(queries.len());
+    let mut render_us = Vec::with_capacity(queries.len());
+    let mut e2e_us = Vec::with_capacity(queries.len());
+    for (idx, q) in queries.iter().enumerate() {
+        while wake_rx.try_recv().is_ok() {}
+        model.filter.text = (*q).into();
+        let t0 = Instant::now();
+        let ticket = engine.query(model.filter.clone())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while {
+            let c = engine.catalog.read().expect("catalog");
+            c.ticket != ticket || c.rows_pending
+        } {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                anyhow::bail!("e2e query timed out");
+            }
+            let _ = wake_rx.recv_timeout(left.min(Duration::from_millis(5)));
+        }
+        let after_wake = t0.elapsed();
+        let backend_elapsed = engine.catalog.read().expect("catalog").elapsed;
+        let t_render = Instant::now();
+        render_search_frame(
+            &ctx,
+            &engine,
+            &sharing,
+            &monitor,
+            &model,
+            1.0 + idx as f64 * 0.05,
+        );
+        let frame_elapsed = t_render.elapsed();
+        let total_elapsed = t0.elapsed();
+        engine_us.push(backend_elapsed.as_micros());
+        wake_us.push(after_wake.as_micros());
+        render_us.push(frame_elapsed.as_micros());
+        e2e_us.push(total_elapsed.as_micros());
+    }
+    println!(
+        "e2e_keystroke_to_rows (1024 files, 7-col+Created+Relevance): engine_us={engine_us:?} worker_wake_us={wake_us:?} render_us={render_us:?} total_e2e_us={e2e_us:?}"
+    );
+    assert!(e2e_us.iter().all(|&us| us < 500_000));
     engine.shutdown()
 }

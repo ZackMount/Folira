@@ -91,6 +91,12 @@ impl Worker {
             (self.panels & Cycle::QUERY != 0)
                 .then(|| search_refresh.remaining(now, interval))
                 .flatten(),
+            (self.panels & Cycle::QUERY != 0)
+                .then(|| {
+                    self.query_deadline
+                        .map(|deadline| deadline.saturating_duration_since(now))
+                })
+                .flatten(),
             (self.panels & Cycle::DISK != 0)
                 .then(|| disk_refresh.remaining(now, interval))
                 .flatten(),
@@ -101,6 +107,48 @@ impl Worker {
             soonest = soonest.min(rem);
         }
         Some(soonest)
+    }
+    fn handle_time_changed(&mut self, cycle: &mut Cycle) {
+        if self
+            .query
+            .as_ref()
+            .is_some_and(parser::Query::is_time_dependent)
+        {
+            self.query_deadline = Some(Instant::now());
+            if self.presentation == Presentation::Active
+                && self.ui_visible.load(Atomic::Acquire)
+                && self.panels & Cycle::QUERY != 0
+            {
+                cycle.set(Cycle::QUERY);
+            }
+        }
+    }
+    fn handle_visible(
+        &mut self,
+        state: Presentation,
+        discovery: Option<Instant>,
+        search_refresh: &Refresh,
+        disk_refresh: &Refresh,
+        cycle: &mut Cycle,
+    ) {
+        let before = self.presentation;
+        self.presentation = state;
+        self.log
+            .debug(|| json!({"event":"presentation","state":format!("{state:?}")}));
+        if state != Presentation::Occluded
+            && (before == Presentation::Occluded || state == Presentation::Active)
+        {
+            cycle.set(Cycle::PUMP);
+            if search_refresh.dirty || self.query_is_stale() {
+                cycle.set(Cycle::QUERY);
+            }
+            if disk_refresh.dirty {
+                cycle.set(Cycle::DISK);
+            }
+            if discovery.is_some_and(|last| last.elapsed() >= Duration::from_secs(5)) {
+                cycle.set(Cycle::MOUNTS);
+            }
+        }
     }
     fn handle_task(
         &mut self,
@@ -121,29 +169,16 @@ impl Worker {
             Task::Stop => return false,
             Task::Wake => cycle.set(Cycle::PUMP),
             Task::RefreshMounts => cycle.set(Cycle::MOUNTS),
+            Task::TimeChanged => self.handle_time_changed(cycle),
             Task::Panels(mask) => {
                 cycle.set((mask & !self.panels) & (Cycle::QUERY | Cycle::DISK));
                 self.panels = mask;
+                if mask & Cycle::QUERY != 0 && self.query_is_stale() {
+                    cycle.set(Cycle::QUERY);
+                }
             }
             Task::Visible(state) => {
-                let before = self.presentation;
-                self.presentation = state;
-                self.log
-                    .debug(|| json!({"event":"presentation","state":format!("{state:?}")}));
-                if state != Presentation::Occluded
-                    && (before == Presentation::Occluded || state == Presentation::Active)
-                {
-                    cycle.set(Cycle::PUMP);
-                    if search_refresh.dirty {
-                        cycle.set(Cycle::QUERY);
-                    }
-                    if disk_refresh.dirty {
-                        cycle.set(Cycle::DISK);
-                    }
-                    if discovery.is_some_and(|last| last.elapsed() >= Duration::from_secs(5)) {
-                        cycle.set(Cycle::MOUNTS);
-                    }
-                }
+                self.handle_visible(state, discovery, search_refresh, disk_refresh, cycle);
             }
             Task::Query(f, t) => {
                 self.filter = f;
@@ -182,7 +217,9 @@ impl Worker {
                 }
             }
             Task::MarkTrashed(items) => {
-                self.apply_mark_trashed(items);
+                if self.apply_mark_trashed(items) {
+                    cycle.set(Cycle::QUERY);
+                }
             }
             Task::RestoreTrashed(items) => {
                 if self.apply_restore_trashed(items) {
@@ -273,6 +310,13 @@ impl Worker {
                 self.wake_pending.store(false, Atomic::Release);
             }
             pump_more = self.pump(&mut search_refresh, &mut disk_refresh);
+            let time_expired = self.presentation == Presentation::Active
+                && self.ui_visible.load(Atomic::Acquire)
+                && self.panels & Cycle::QUERY != 0
+                && self.query_is_stale();
+            if time_expired {
+                cycle.set(Cycle::QUERY);
+            }
             let want_query = cycle.has(Cycle::QUERY);
             let want_disk = cycle.has(Cycle::DISK);
             search_refresh.dirty |= want_query;
@@ -288,7 +332,7 @@ impl Worker {
             let interval = super::REFRESH_COALESCE;
             let run_search = self.panels & Cycle::QUERY != 0
                 && search_refresh.due_after(Instant::now(), want_query, interval)
-                && self.search();
+                && self.search(time_expired);
             if run_search {
                 search_refresh.published(Instant::now());
             }
@@ -317,10 +361,23 @@ impl Worker {
             }
         }
     }
-    fn search(&mut self) -> bool {
+    fn query_is_stale(&self) -> bool {
+        self.query.as_ref().is_some_and(|q| {
+            q.is_time_dependent()
+                && (self.query_deadline.is_some_and(|d| Instant::now() >= d)
+                    || q.is_stale(self.clock.now()))
+        })
+    }
+
+    fn search(&mut self, time_refresh: bool) -> bool {
         self.metrics.searches.fetch_add(1, Atomic::Relaxed);
         let start = Instant::now();
-        let result = parser::parse_with(&self.filter.text, self.filter.options);
+        let clock = Arc::clone(&self.clock);
+        let result = parser::parse_with_at(&self.filter.text, self.filter.options, &*clock);
+        self.query_deadline = result.as_ref().ok().and_then(|q| {
+            q.initial_refresh_delay()
+                .map(|delay| Instant::now() + delay)
+        });
         self.query = result.as_ref().map_or_else(|_| None, |q| Some(q.clone()));
         let mut highlights = parser::Highlights::default();
         let (rows, error) = match result {
@@ -337,13 +394,12 @@ impl Worker {
                     Ok(h) => highlights = h,
                     Err(e) => self.notify(Notice::Error(e.to_string())),
                 }
-                let col = self.filter.column;
-                let order = self.filter.order;
+                let sort = self.filter.sort;
                 let g = &self.generation;
                 let ticket = self.ticket;
                 let prepared =
                     self.multi
-                        .prepare(indices.iter().copied(), &query, col, order, g, ticket);
+                        .prepare_sorted(indices.iter().copied(), &query, sort, g, ticket);
                 let retired: Vec<_> = indices
                     .into_iter()
                     .flat_map(fs_index::VolumeIndex::take_retired_sorts)
@@ -360,8 +416,34 @@ impl Worker {
             return false;
         }
         let mut c = self.catalog.write().expect("catalog");
+        let unchanged_time_refresh = time_refresh
+            && error.is_none()
+            && c.query_error.is_none()
+            && !c.rows_pending
+            && rows.len() == c.rows.len()
+            && {
+                let n = rows.len().min(64);
+                let mut same = rows
+                    .page(0..n, |id| c.volumes[&id].index())
+                    .eq(c.rows.page(0..n, |id| c.volumes[&id].index()));
+                if same && rows.len() > n {
+                    let tail = rows.len() - n;
+                    same = rows
+                        .page(tail..rows.len(), |id| c.volumes[&id].index())
+                        .eq(c.rows.page(tail..rows.len(), |id| c.volumes[&id].index()));
+                }
+                same
+            };
+        if unchanged_time_refresh {
+            drop(c);
+            drop((rows, highlights));
+            return false;
+        }
         let old = std::mem::replace(&mut c.rows, rows);
         c.rows_pending = false;
+        if time_refresh {
+            c.epoch += 1;
+        }
         let old_highlights = std::mem::replace(&mut c.highlights, highlights);
         c.query_error = error;
         c.elapsed = start.elapsed();

@@ -11,6 +11,8 @@ pub(crate) mod viewport;
 
 #[cfg(test)]
 pub(crate) use geometry::mesh;
+#[cfg(all(test, not(debug_assertions)))]
+pub(crate) use lod::LodFrame;
 
 use super::{
     View,

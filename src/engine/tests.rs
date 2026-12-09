@@ -267,6 +267,8 @@ fn rendered(
         },
         model,
         widths: ui_kit::tokens::COLUMNS,
+        created_width: 140.,
+        show_created_column: false,
         tree_name_width: None,
         catalog,
         strings: &EN,
@@ -586,6 +588,207 @@ fn hidden_worker_keeps_index_live_and_flushes_projection_on_unhide() -> Result<(
     engine.shutdown()
 }
 
+struct AtomicClock(std::sync::Mutex<(chrono::DateTime<chrono::FixedOffset>, i32)>);
+
+impl AtomicClock {
+    fn new(ts: i64, offset_secs: i32) -> Self {
+        let off = chrono::FixedOffset::east_opt(offset_secs).unwrap();
+        let dt = chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&off);
+        Self(std::sync::Mutex::new((dt, offset_secs)))
+    }
+    fn set(&self, ts: i64, offset_secs: i32) {
+        let off = chrono::FixedOffset::east_opt(offset_secs).unwrap();
+        let dt = chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&off);
+        *self.0.lock().unwrap() = (dt, offset_secs);
+    }
+}
+
+impl fs_query::time::TimeSource for AtomicClock {
+    fn now(&self) -> chrono::DateTime<chrono::FixedOffset> {
+        self.0.lock().unwrap().0
+    }
+    fn day_start(&self, date: chrono::NaiveDate) -> Option<i64> {
+        use chrono::TimeZone;
+        let off = chrono::FixedOffset::east_opt(self.0.lock().unwrap().1)?;
+        Some(
+            off.from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
+                .earliest()?
+                .timestamp(),
+        )
+    }
+}
+
+#[test]
+fn relative_time_query_auto_refreshes_on_clock_advance_and_pauses_while_hidden() -> Result<()> {
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let root = home.join("reltime");
+    fs::create_dir(&root)?;
+    let file = root.join("sample.txt");
+    fs::write(&file, b"hello")?;
+    let mtime = std::os::unix::fs::MetadataExt::mtime(&fs::metadata(&file)?);
+
+    // Start 4 minutes 58 seconds after the file's mtime so `dm:last5min` initially matches.
+    let clock = Arc::new(AtomicClock::new(mtime + 298, 0));
+    let id = VolumeId(0);
+    let ctx = egui::Context::default();
+    let mut engine = Engine::with_target_and_clock(
+        &ctx,
+        &home,
+        super::IndexTarget::Scoped(vec![root.clone()]),
+        clock.clone(),
+    )?;
+    let set_visible = engine.visibility_notifier();
+    let notify_time = engine.time_change_notifier();
+    engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
+
+    let mut filter = Filter::default();
+    filter.enabled.insert(id);
+    filter.text = "file: dm:last5min".into();
+    let ticket = engine.query(filter)?;
+    until(&engine, |c| c.ticket == ticket && c.rows.len() == 1)?;
+
+    // Hide the app, advance clock past the 5-minute window, and notify a clock change:
+    // hidden worker must NOT run background searches while occluded.
+    set_visible(false);
+    let searches_while_hidden = engine
+        .metrics
+        .searches
+        .load(std::sync::atomic::Ordering::Relaxed);
+    clock.set(mtime + 310, 0);
+    notify_time();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        engine
+            .metrics
+            .searches
+            .load(std::sync::atomic::Ordering::Relaxed),
+        searches_while_hidden,
+        "hidden worker must not execute relative-time searches"
+    );
+
+    // Unhiding immediately re-evaluates the stale relative-time query with zero user input.
+    set_visible(true);
+    until(&engine, |c| c.rows.is_empty())?;
+
+    // Clock jump backward brings the file back inside `last5min` when notified.
+    clock.set(mtime + 100, 0);
+    notify_time();
+    until(&engine, |c| c.rows.len() == 1)?;
+
+    // Unchanged rolling tick must re-evaluate without bumping `catalog.epoch` (zero UI flicker).
+    let epoch_before = engine.catalog.read().expect("catalog").epoch;
+    let searches_before = engine
+        .metrics
+        .searches
+        .load(std::sync::atomic::Ordering::Relaxed);
+    clock.set(mtime + 120, 0);
+    notify_time();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while engine
+        .metrics
+        .searches
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == searches_before
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        engine
+            .metrics
+            .searches
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > searches_before,
+        "expected time refresh to re-evaluate query"
+    );
+    assert_eq!(
+        engine.catalog.read().expect("catalog").epoch,
+        epoch_before,
+        "unchanged time refresh must not bump catalog.epoch"
+    );
+
+    engine.shutdown()
+}
+
+#[test]
+fn relevance_sort_ranks_exact_stem_pinyin_and_typo_across_volumes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let vol_a = home.join("vol_a");
+    let vol_b = home.join("vol_b");
+    fs::create_dir_all(&vol_a)?;
+    fs::create_dir_all(&vol_b)?;
+    fs::write(vol_a.join("safari"), b"exact")?;
+    fs::write(vol_a.join("my_old_safari_backup_cache_2025.log"), b"sub")?;
+    fs::write(vol_b.join("safari.app"), b"stem")?;
+    fs::write(vol_b.join("safri.txt"), b"typo")?;
+    fs::write(vol_b.join("项目报告.pdf"), b"pinyin")?;
+
+    let ctx = egui::Context::default();
+    let mut engine = Engine::new(&ctx, &home, vec![vol_a.clone(), vol_b.clone()])?;
+    let id_a = VolumeId(1);
+    let id_b = VolumeId(2);
+    engine.load(id_a, fs_macos::volumes::inspect(&vol_a)?, true)?;
+    engine.load(id_b, fs_macos::volumes::inspect(&vol_b)?, true)?;
+    until(&engine, |c| {
+        c.index(id_a).is_some() && c.index(id_b).is_some()
+    })?;
+
+    // Empty query + Relevance falls back cleanly to deterministic Name ASC without error.
+    let mut empty = Filter::default();
+    empty.enabled.insert(id_a);
+    empty.enabled.insert(id_b);
+    empty.text = "file:".into();
+    empty.sort = fs_query::SearchSort::Relevance;
+    let ticket = engine.query(empty)?;
+    until(&engine, |c| {
+        c.ticket == ticket && !c.rows_pending && c.rows.len() == 5
+    })?;
+
+    // Relevance ranks exact (`safari`) & stem (`safari.app`) above deep substring & 1-edit typo (`safri.txt`).
+    let mut rel = Filter::default();
+    rel.enabled.insert(id_a);
+    rel.enabled.insert(id_b);
+    rel.text = "file: safari".into();
+    rel.options.typo = fs_query::parser::TypoMode::Edit1;
+    rel.sort = fs_query::SearchSort::Relevance;
+    let ticket = engine.query(rel)?;
+    until(&engine, |c| {
+        c.ticket == ticket && !c.rows_pending && c.rows.len() == 4
+    })?;
+    let names: Vec<String> = {
+        let c = engine.catalog.read().expect("catalog");
+        c.rows
+            .page(0..c.rows.len(), |v| c.index(v).unwrap())
+            .map(|k| String::from_utf8_lossy(c.index(k.volume).unwrap().name(k.entry)).into_owned())
+            .collect()
+    };
+    assert_eq!(names[0], "safari");
+    assert_eq!(names[1], "safari.app");
+    assert_eq!(names[3], "safri.txt");
+
+    // Pinyin + Relevance finds `项目报告.pdf`.
+    let mut py = Filter::default();
+    py.enabled.insert(id_a);
+    py.enabled.insert(id_b);
+    py.text = "file: xmbg".into();
+    py.options.fuzzy = true;
+    py.sort = fs_query::SearchSort::Relevance;
+    let ticket = engine.query(py)?;
+    until(&engine, |c| {
+        c.ticket == ticket && !c.rows_pending && c.rows.len() == 1
+    })?;
+
+    engine.shutdown()
+}
+
 fn pointer_button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
     egui::Event::PointerButton {
         pos,
@@ -698,6 +901,8 @@ impl TreemapMenuFixture {
             },
             model: &self.model,
             widths: [200., 280., 84., 84., 130., 80.],
+            created_width: 140.,
+            show_created_column: false,
             tree_name_width: None,
             catalog,
             strings: &crate::i18n::EN,
@@ -842,6 +1047,91 @@ fn treemap_context_menu_suppresses_tooltip_locks_target_and_survives_contention(
 
     drop(catalog);
     fx.engine.shutdown()
+}
+
+#[test]
+fn multi_volume_concurrent_search_converges_under_live_mutations() -> Result<()> {
+    use fs_index::sort::{SortColumn, SortOrder};
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let vol_a = home.join("vol_a");
+    let vol_b = home.join("vol_b");
+    fs::create_dir_all(&vol_a)?;
+    fs::create_dir_all(&vol_b)?;
+    fs::write(vol_a.join("Cafe\u{0301}_alpha.pdf"), b"a1")?;
+    fs::write(vol_b.join("Café_beta.pdf"), b"b1")?;
+
+    let ctx = egui::Context::default();
+    let mut engine = Engine::new(&ctx, &home, vec![vol_a.clone(), vol_b.clone()])?;
+    let id_a = VolumeId(1);
+    let id_b = VolumeId(2);
+    engine.load(id_a, fs_macos::volumes::inspect(&vol_a)?, true)?;
+    engine.load(id_b, fs_macos::volumes::inspect(&vol_b)?, true)?;
+    until(&engine, |c| {
+        c.index(id_a).is_some() && c.index(id_b).is_some()
+    })?;
+
+    // Concurrently mutate both volumes on disk while issuing rapid search & sort updates.
+    for i in 0..8usize {
+        fs::write(vol_a.join(format!("report_{i}.rs")), format!("a-{i}"))?;
+        fs::write(vol_b.join(format!("report_{i}.rs")), format!("b-{i}"))?;
+        let mut f = Filter::default();
+        f.enabled.insert(id_a);
+        f.enabled.insert(id_b);
+        f.text = if i % 2 == 0 {
+            "report".into()
+        } else {
+            "café".into()
+        };
+        f.sort = if i % 2 == 0 {
+            fs_query::SearchSort::Column(SortColumn::Created, SortOrder::Desc)
+        } else {
+            fs_query::SearchSort::Relevance
+        };
+        let _ = engine.query(f)?;
+    }
+    fs::remove_file(vol_a.join("report_0.rs"))?;
+    fs::rename(vol_b.join("report_1.rs"), vol_b.join("report_renamed.rs"))?;
+
+    let mut final_filter = Filter::default();
+    final_filter.enabled.insert(id_a);
+    final_filter.enabled.insert(id_b);
+    final_filter.text = "file: (café | report)".into();
+    final_filter.sort = fs_query::SearchSort::Column(SortColumn::Name, SortOrder::Asc);
+    let ticket = engine.query(final_filter)?;
+
+    // Expected final live files matching `(café | report)` across both volumes:
+    // vol_a: Cafe\u{0301}_alpha.pdf + report_1..7.rs (8)
+    // vol_b: Café_beta.pdf + report_0, report_renamed, report_2..7.rs (9) => total 17
+    until(&engine, |c| {
+        c.ticket == ticket && !c.rows_pending && c.rows.len() == 17
+    })?;
+    let catalog = engine.catalog.read().unwrap();
+    let got: Vec<(VolumeId, Vec<u8>)> = catalog
+        .rows
+        .page(0..catalog.rows.len(), |v| catalog.index(v).unwrap())
+        .map(|k| {
+            (
+                k.volume,
+                catalog.index(k.volume).unwrap().name(k.entry).to_vec(),
+            )
+        })
+        .collect();
+    assert!(
+        got.iter()
+            .any(|(v, n)| *v == id_b && n == b"report_renamed.rs"),
+        "expected renamed file on vol_b in multi-volume search results"
+    );
+    assert!(
+        !got.iter().any(|(v, n)| *v == id_b && n == b"report_1.rs"),
+        "old name on vol_b must not remain after rename"
+    );
+    assert!(
+        !got.iter().any(|(v, n)| *v == id_a && n == b"report_0.rs"),
+        "deleted file on vol_a must not remain"
+    );
+    drop(catalog);
+    engine.shutdown()
 }
 
 mod performance;

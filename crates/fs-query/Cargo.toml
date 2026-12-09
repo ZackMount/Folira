@@ -15,5 +15,6 @@ memchr="2"
 regex="1"
 chrono="0.4"
 thiserror="2"
+unicode-normalization.workspace=true
 [dev-dependencies]
 tempfile.workspace=true

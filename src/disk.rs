@@ -16,6 +16,7 @@ pub enum TreeSort {
     Items,
     Files,
     Folders,
+    Created,
     Modified,
 }
 
@@ -340,6 +341,7 @@ fn sort_tree_children(v: &Index, kids: &mut [Id], col: TreeSort, order: SortOrde
             TreeSort::Logical => v.logical(a).cmp(&v.logical(b)),
             TreeSort::Allocated => v.allocated(a).cmp(&v.allocated(b)),
             TreeSort::Items | TreeSort::Files | TreeSort::Folders => unreachable!(),
+            TreeSort::Created => v.created_raw(a).cmp(&v.created_raw(b)),
             TreeSort::Modified => v.modified(a).cmp(&v.modified(b)),
         };
         let ord = if order == SortOrder::Desc {

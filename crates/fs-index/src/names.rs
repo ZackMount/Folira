@@ -1,4 +1,4 @@
-use super::{EntryId, F, FxHashMap, Pod, Totals, VolumeIndex, Zeroable};
+use super::{EntryId, F, FxHashMap, Pod, Totals, VolumeIndex, Zeroable, fold, fold_into};
 use std::io;
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -91,6 +91,83 @@ impl Originals {
         self.count += 1;
         None
     }
+    /// Bulk-build `Originals` from `(EntryId, Span)` pairs arriving in strictly ascending
+    /// `EntryId` order. Allocates the exact final slab size class once per 64-slot page with
+    /// zero intermediate slab promotions or free-list fragmentation.
+    pub fn build_sorted<I>(&mut self, total_slots: usize, items: I)
+    where
+        I: IntoIterator<Item = (EntryId, Span)>,
+    {
+        self.pages.clear();
+        for slab in &mut self.slabs {
+            slab.spans.clear();
+            slab.free.clear();
+        }
+        self.count = 0;
+        let num_pages = total_slots.div_ceil(PAGE);
+        self.pages.resize(num_pages, OriginalPage::default());
+
+        let mut cur_page = usize::MAX;
+        let mut used = 0u64;
+        let mut buf = [Span::default(); PAGE];
+        let mut len = 0usize;
+
+        let flush = |pages: &mut [OriginalPage],
+                     slabs: &mut [Slab; 7],
+                     total_count: &mut usize,
+                     page_idx: usize,
+                     used_bits: u64,
+                     spans_buf: &[Span; PAGE],
+                     n: usize| {
+            if n == 0 {
+                return;
+            }
+            let class = n.next_power_of_two().trailing_zeros() as usize;
+            let slot = slabs[class].take(class);
+            let start = (slot as usize) << class;
+            slabs[class].spans[start..start + n].copy_from_slice(&spans_buf[..n]);
+            pages[page_idx] = OriginalPage {
+                used: used_bits,
+                slot,
+                class: class as u8,
+            };
+            *total_count += n;
+        };
+
+        for (id, span) in items {
+            let p = id.i() / PAGE;
+            if p != cur_page {
+                if cur_page != usize::MAX {
+                    flush(
+                        &mut self.pages,
+                        &mut self.slabs,
+                        &mut self.count,
+                        cur_page,
+                        used,
+                        &buf,
+                        len,
+                    );
+                }
+                cur_page = p;
+                used = 0;
+                len = 0;
+            }
+            used |= 1u64 << (id.i() % PAGE);
+            buf[len] = span;
+            len += 1;
+        }
+        if cur_page != usize::MAX {
+            flush(
+                &mut self.pages,
+                &mut self.slabs,
+                &mut self.count,
+                cur_page,
+                used,
+                &buf,
+                len,
+            );
+        }
+    }
     fn remove(&mut self, id: EntryId) -> Option<Span> {
         let page = self.pages.get_mut(id.i() / PAGE)?;
         let bit = 1 << (id.i() % PAGE);
@@ -156,26 +233,6 @@ pub(super) struct Names {
     scratch: Vec<u8>,
     pub(super) dead_lower: usize,
     dead_originals: usize,
-}
-pub(super) fn fold_into(bytes: &[u8], target: &mut Vec<u8>) {
-    target.clear();
-    if bytes.is_ascii() {
-        target.extend_from_slice(bytes);
-        target.make_ascii_lowercase();
-        return;
-    }
-    for chunk in bytes.utf8_chunks() {
-        for c in chunk.valid().chars().flat_map(char::to_lowercase) {
-            target.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-        }
-        target.extend_from_slice(chunk.invalid());
-    }
-}
-#[must_use]
-pub fn fold(bytes: &[u8]) -> Vec<u8> {
-    let mut v = Vec::new();
-    fold_into(bytes, &mut v);
-    v
 }
 impl Span {
     pub fn range(self) -> std::ops::Range<usize> {

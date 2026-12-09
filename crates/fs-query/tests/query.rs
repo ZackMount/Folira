@@ -58,7 +58,7 @@ fn hits(search: &mut Search, v: &mut VolumeIndex, s: &str) -> Result<Vec<u32>> {
         g.next(),
     )? {
         Matches::Cached(r) => (0..r.len()).map(|i| r.at(i).0).collect(),
-        Matches::Filtered(xs) => xs.iter().map(|x| x.0).collect(),
+        Matches::Filtered(xs) | Matches::Scored { ids: xs, .. } => xs.iter().map(|x| x.0).collect(),
     };
     ids.sort_unstable();
     Ok(ids)
@@ -240,6 +240,7 @@ fn desktop_modes_and_positive_highlights() -> Result<()> {
             regex: true,
             directories: Some(false),
             fuzzy: false,
+            ..Options::default()
         },
     )?;
     let Matches::Filtered(rows) =
@@ -278,6 +279,7 @@ fn disabling_regex_case_is_a_broader_query() -> Result<()> {
                 regex: true,
                 directories: None,
                 fuzzy: false,
+                ..Options::default()
             },
         )?;
         let Matches::Filtered(rows) =
@@ -413,6 +415,7 @@ fn bash_wildcard_globs_match_filenames_and_paths() -> Result<()> {
             regex: false,
             directories: None,
             fuzzy: false,
+            ..Options::default()
         },
     )?;
     let Matches::Filtered(rows) =

@@ -21,6 +21,9 @@
 **/__pycache__/
 *.py[cod]
 
+# Local engineering workflow & handoff docs
+/docs/
+
 # Editors & local scratch files
 .vscode/
 .idea/

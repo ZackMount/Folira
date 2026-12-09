@@ -626,7 +626,7 @@
 
       function fmtBytes(n) {
         if (n < 1024) return n + " B";
-        const units = ["KB", "MB", "GB", "TB"];
+        const units = ["KB", "MB", "GB", "TB", "PB", "EB"];
         let v = n / 1024;
         let i = 0;
         while (v >= 1024 && i < units.length - 1) {

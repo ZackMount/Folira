@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.1.8 - 2026-12-10
+
+### New
+
+- Add smooth Treemap zoom and pan with trackpad pinch, mouse wheel, right/middle-drag inertial panning, customizable keyboard shortcuts, progressive detail expansion as you zoom in, and a draggable minimap with quick zoom reset
+- Add a Denied Events inspector showing skipped protected directories per volume with a hover preview badge, category filters, detail view, and full keyboard navigation
+- Add Relevance (`Best`) sorting in Search to rank exact, stem, prefix, acronym, Pinyin, fuzzy, and typo matches ahead of weak substring hits across single and multiple volumes
+- Add creation time support across Search, Disk Tree, Inspector, and tooltips: toggle the Created column from the table header menu or Preferences, sort by Created date, and filter with `dc:`, `created:`, `birthtime:`, or `dc:unknown`
+- Add Unicode NFC/NFD normalization across filename, path, wildcard, and case-sensitive search so accented Latin, Japanese, Korean, and mixed-form filenames match reliably while preserving exact on-disk paths and match highlights
+- Add metadata flag filters (`hidden:`, `symlink:` / `link:`, `trashed:`) with autocomplete, inline syntax checks, and Inspector status badges
+- Add opt-in single-edit typo tolerance via `typo:` (such as `typo:chorme`) or a Preferences toggle (off by default, searchable in Preferences Search)
+- Automatically refresh relative time searches (`dm:today`, `dm:last5min`, `dc:last7d`, etc.) across calendar boundaries, clock or timezone changes, and system wake without losing focus, resetting scroll position, or waking the app while hidden
+
+### Improved
+
+- Refine blur-fade text transitions to animate only changed characters while keeping static prefixes sharp, add smooth native window exit animations, and add full keyboard navigation to the Permission Guide window
+- Align switches, buttons, and segmented controls flush-right with dedicated scrollbar clearance in Preferences so long setting labels remain fully readable without truncation
+- Speed up Name cold sorting by ~2x on realistic multi-million-item indexes and speed up index snapshot loading by ~17% while keeping 3M resident memory below 280 MB
+- Expand Pinyin polyphone coverage and cleanly support filenames longer than 128 bytes in fuzzy and Pinyin search
+- Harden file copy, cut, paste, Trash, Put Back, and permanent delete with parent-child deduplication, source-change detection during cross-volume moves, and clear partial-failure / cancellation notifications across all 8 languages
+- Unify binary size and transfer-rate formatting across Search, Disk Tree, Inspector, status bar, and LAN File Sharing, with exact decimal arithmetic and overflow validation in size filters
+- Automatically upgrade legacy v0.1.7 index caches on first launch so creation timestamps and Unicode search keys are rebuilt cleanly without touching preferences
+
+### Fixed
+
+- Fix launching in menu-bar background mode (`--background` / Launch at Login) failing argument validation on startup
+- Fix stale ghost directories when renaming a directory and moving a child folder out of it in rapid succession
+- Fix hardlink entries occasionally remaining indexed when multiple links to the same file are deleted together
+- Fix OS hidden file flags being lost when a file is renamed
+- Fix files without a filesystem creation date displaying 1970 or raw placeholder numbers instead of "Unknown" in Inspector and tooltips
+
 ## v0.1.7 - 2026-12-09
 
 ### New

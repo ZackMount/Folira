@@ -11,14 +11,18 @@ pub(super) fn trash_entry_live_on_disk(item: &TrashedItem) -> bool {
     let Ok(meta) = fs::symlink_metadata(&item.trash_path) else {
         return false;
     };
-    meta.ino() == item.inode && meta.dev() == item.device && meta.st_birthtime() == item.created
+    meta.ino() == item.inode
+        && meta.dev() == item.device
+        && crate::apfs::normalize_birthtime(meta.st_birthtime()) == item.created
 }
 
 pub(super) fn path_exists_same_object(path: &Path, item: &TrashedItem) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    meta.ino() == item.inode && meta.dev() == item.device && meta.st_birthtime() == item.created
+    meta.ino() == item.inode
+        && meta.dev() == item.device
+        && crate::apfs::normalize_birthtime(meta.st_birthtime()) == item.created
 }
 
 impl IndexCoordinator {

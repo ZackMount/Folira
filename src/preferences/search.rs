@@ -242,6 +242,18 @@ fn push_general_navigation(out: &mut Vec<SearchEntry>, state: &Settings) {
                     s.drag_transfer_reference
                 ),
             ),
+        ],
+    );
+    push_general_search(out, state);
+}
+
+fn push_general_search(out: &mut Vec<SearchEntry>, state: &Settings) {
+    let s = state.locale.strings();
+    let en = Locale::EN.strings();
+    push_general_rows(
+        out,
+        s.general,
+        &[
             (
                 SettingTarget::GeneralAutoSelectFirst,
                 s.auto_select_first,
@@ -267,6 +279,24 @@ fn push_general_navigation(out: &mut Vec<SearchEntry>, state: &Settings) {
                 format!(
                     "{} pinyin fuzzy chinese acronym 拼音 模糊 中文",
                     en.pinyin_fuzzy_search
+                ),
+            ),
+            (
+                SettingTarget::GeneralTypoTolerance,
+                s.typo_tolerance,
+                s.general_navigation,
+                format!(
+                    "{} typo spell fuzzy edit tolerance 拼写 容错 纠错 错别字",
+                    en.typo_tolerance
+                ),
+            ),
+            (
+                SettingTarget::GeneralShowCreatedColumn,
+                s.col_show_created,
+                s.general_navigation,
+                format!(
+                    "{} created date birthtime column search table 创建时间 创建日期 列",
+                    en.col_show_created
                 ),
             ),
             (
@@ -502,4 +532,60 @@ fn push_about(out: &mut Vec<SearchEntry>, state: &Settings) {
             en.check_updates
         ),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{preferences::Settings, updater::UpdateStatus};
+    use std::path::Path;
+
+    #[test]
+    fn preferences_search_finds_typo_and_created_column_settings() {
+        let update = UpdateStatus::Idle;
+        for code in ["en", "zh-CN"] {
+            let locale = Locale::by_code(code).expect("locale");
+            let state = Settings {
+                locale: crate::i18n::Language::Fixed(locale),
+                ..Settings::default()
+            };
+            let info = PrefsContext {
+                status: "ok",
+                table: &[],
+                update: &update,
+                registered: false,
+                launch_at_login: false,
+                home: Path::new("/tmp"),
+                active_exclusions: &[],
+            };
+            let typo_hits = search_preferences(&state, &info, "typo");
+            assert!(
+                typo_hits
+                    .iter()
+                    .any(|h| h.entry.target == SettingTarget::GeneralTypoTolerance),
+                "locale {code} missing GeneralTypoTolerance for 'typo'"
+            );
+            let typo_zh = search_preferences(&state, &info, "拼写容错");
+            assert!(
+                typo_zh
+                    .iter()
+                    .any(|h| h.entry.target == SettingTarget::GeneralTypoTolerance),
+                "locale {code} missing GeneralTypoTolerance for '拼写容错'"
+            );
+            let created_hits = search_preferences(&state, &info, "birthtime");
+            assert!(
+                created_hits
+                    .iter()
+                    .any(|h| h.entry.target == SettingTarget::GeneralShowCreatedColumn),
+                "locale {code} missing GeneralShowCreatedColumn for 'birthtime'"
+            );
+            let created_zh = search_preferences(&state, &info, "创建时间");
+            assert!(
+                created_zh
+                    .iter()
+                    .any(|h| h.entry.target == SettingTarget::GeneralShowCreatedColumn),
+                "locale {code} missing GeneralShowCreatedColumn for '创建时间'"
+            );
+        }
+    }
 }

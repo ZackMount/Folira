@@ -1,20 +1,23 @@
 mod clipboard;
 mod ds_store;
+mod transfer;
 mod trash;
 
 pub use clipboard::{
-    ClipboardFiles, clear_cut_marker, copy_files_to_pasteboard, cut_files_to_pasteboard,
-    has_pasteboard_files, paste_files_into_dir, read_files_from_pasteboard,
+    ClipboardFiles, PasteSource, clear_cut_marker, copy_files_to_pasteboard,
+    cut_files_to_pasteboard, has_pasteboard_files, paste_files_into_dir, paste_sources_into_dir,
+    read_files_from_pasteboard,
 };
 pub use ds_store::ds_store_put_back_path;
 pub use trash::{
-    TrashedItem, delete_permanently, is_trash_dir_path, is_trash_entry_path, restore_from_trash,
-    trash_items,
+    TrashedItem, delete_permanently, delete_permanently_batch, is_trash_dir_path,
+    is_trash_entry_path, restore_from_trash, restore_from_trash_verified, trash_items,
+    trash_items_batch,
 };
 
 use objc2::rc::Retained;
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSArray, NSURL};
+use objc2_foundation::{NSArray, NSError, NSPOSIXErrorDomain, NSURL, NSUnderlyingErrorKey};
 use std::{
     ffi::OsStr,
     fs, io,
@@ -115,6 +118,221 @@ fn unique_dest_path(dest_dir: &Path, file_name: &OsStr, is_dir: bool) -> PathBuf
     ))
 }
 
+/// Translate a Foundation `NSError` (checking both Cocoa error codes and nested
+/// `NSPOSIXErrorDomain` underlying errors) into an `io::Error` preserving `ErrorKind`.
+pub(crate) fn ns_error_to_io(context: &str, err: &NSError) -> io::Error {
+    let mut cur: Option<Retained<NSError>>;
+    let mut current: &NSError = err;
+    for _ in 0..4 {
+        let domain = current.domain();
+        let code = current.code();
+        // SAFETY: `NSPOSIXErrorDomain` is an immutable Foundation constant.
+        let posix_domain = unsafe { NSPOSIXErrorDomain };
+        if &*domain == posix_domain {
+            let kind = io::Error::from_raw_os_error(code as i32).kind();
+            return io::Error::new(kind, format!("{context}: {err}"));
+        }
+        let cocoa_kind = match code {
+            4 | 260 => Some(io::ErrorKind::NotFound),
+            257 | 513 | 642 => Some(io::ErrorKind::PermissionDenied),
+            516 => Some(io::ErrorKind::AlreadyExists),
+            640 => Some(io::ErrorKind::StorageFull),
+            _ => None,
+        };
+        if let Some(kind) = cocoa_kind {
+            return io::Error::new(kind, format!("{context}: {err}"));
+        }
+        // SAFETY: `NSUnderlyingErrorKey` is an immutable Foundation dictionary key.
+        let underlying_key = unsafe { NSUnderlyingErrorKey };
+        let next = current
+            .userInfo()
+            .objectForKey(underlying_key)
+            .and_then(|obj| obj.downcast::<NSError>().ok());
+        if let Some(next_err) = next {
+            cur = Some(next_err);
+            current = cur.as_deref().expect("just inserted");
+        } else {
+            break;
+        }
+    }
+    io::Error::other(format!("{context}: {err}"))
+}
+
+/// High-level reason classification for per-item file operation failures so GUI notifications
+/// can present accurate, localized messages without leaking opaque OS error numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureReason {
+    PermissionDenied,
+    NotFound,
+    OutOfSpace,
+    AlreadyExists,
+    TargetChanged,
+    SourceChanged,
+    InvalidCycle,
+    Other,
+}
+
+impl FailureReason {
+    #[must_use]
+    pub fn classify(err: &io::Error) -> Self {
+        let msg = err.to_string();
+        if msg.contains("Source changed during copy") {
+            return Self::SourceChanged;
+        }
+        if msg.contains("File changed:") || msg.contains("Trashed item changed:") {
+            return Self::TargetChanged;
+        }
+        if msg.contains("into itself or a descendant") {
+            return Self::InvalidCycle;
+        }
+        if err.raw_os_error() == Some(libc::ENOSPC) || err.kind() == io::ErrorKind::StorageFull {
+            return Self::OutOfSpace;
+        }
+        match err.kind() {
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            io::ErrorKind::NotFound => Self::NotFound,
+            io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Per-item error recorded during a batch file operation without discarding already-completed items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemFailure {
+    pub path: PathBuf,
+    pub kind: io::ErrorKind,
+    pub reason: FailureReason,
+    pub message: String,
+}
+
+impl ItemFailure {
+    pub(crate) fn from_io(path: PathBuf, err: &io::Error) -> Self {
+        Self {
+            path,
+            kind: err.kind(),
+            reason: FailureReason::classify(err),
+            message: err.to_string(),
+        }
+    }
+}
+
+/// Structured outcome for batch copy, move, trash, restore, and permanent-delete operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchOutcome<T> {
+    pub succeeded: Vec<T>,
+    pub failed: Vec<ItemFailure>,
+    pub skipped: Vec<PathBuf>,
+    pub cancelled: Vec<PathBuf>,
+}
+
+impl<T> Default for BatchOutcome<T> {
+    fn default() -> Self {
+        Self {
+            succeeded: Vec::new(),
+            failed: Vec::new(),
+            skipped: Vec::new(),
+            cancelled: Vec::new(),
+        }
+    }
+}
+
+impl<T> BatchOutcome<T> {
+    #[must_use]
+    pub const fn has_failures(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.failed.is_empty() && self.cancelled.is_empty()
+    }
+
+    /// Build a single `io::Error` summarizing all item failures, or `None` when none occurred.
+    #[must_use]
+    pub fn summary_error(&self) -> Option<io::Error> {
+        let first = self.failed.first()?;
+        let msg = if self.failed.len() == 1 {
+            format!("{}: {}", first.path.display(), first.message)
+        } else {
+            format!(
+                "{} items failed (first: {}: {})",
+                self.failed.len(),
+                first.path.display(),
+                first.message
+            )
+        };
+        Some(io::Error::new(first.kind, msg))
+    }
+}
+
+/// Normalize a path by canonicalizing its parent directory while preserving the final component
+/// verbatim (so symlinks are never dereferenced). Falls back to `path` if parent cannot be resolved.
+pub(crate) fn canonical_parent_join(path: &Path) -> PathBuf {
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    parent
+        .canonicalize()
+        .map_or_else(|_| path.to_path_buf(), |canon| canon.join(name))
+}
+
+/// Deduplicate identical paths and remove entries that are descendants of another selected
+/// directory so batch copy/move/trash/delete never double-processes nested selections.
+///
+/// Returns `(top_level, pruned)`.
+#[must_use]
+pub fn prune_descendant_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut keys: Vec<(usize, PathBuf, bool)> = paths
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let norm = canonical_parent_join(p);
+            let is_real_dir = fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+            (idx, norm, is_real_dir)
+        })
+        .collect();
+    // Sort parents before descendants while keeping deterministic order for siblings.
+    keys.sort_by(|a, b| {
+        a.1.components()
+            .count()
+            .cmp(&b.1.components().count())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut kept_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut keep_flags = vec![false; paths.len()];
+    for (idx, norm, is_real_dir) in keys {
+        let duplicate = seen.iter().any(|s| s == &norm);
+        let under_kept = kept_dirs
+            .iter()
+            .any(|dir| norm != *dir && norm.starts_with(dir));
+        if duplicate || under_kept {
+            continue;
+        }
+        keep_flags[idx] = true;
+        if is_real_dir {
+            kept_dirs.push(norm.clone());
+        }
+        seen.push(norm);
+    }
+
+    let mut top_level = Vec::new();
+    let mut pruned = Vec::new();
+    for (idx, path) in paths.iter().enumerate() {
+        if keep_flags[idx] {
+            top_level.push(path.clone());
+        } else {
+            pruned.push(path.clone());
+        }
+    }
+    (top_level, pruned)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub path: PathBuf,
@@ -128,7 +346,10 @@ impl Target {
     /// Rejects paths that no longer refer to the indexed object.
     pub fn verify(&self) -> io::Result<fs::Metadata> {
         let m = fs::symlink_metadata(&self.path)?;
-        if m.ino() != self.inode || m.dev() != self.device || m.st_birthtime() != self.created {
+        if m.ino() != self.inode
+            || m.dev() != self.device
+            || crate::apfs::normalize_birthtime(m.st_birthtime()) != self.created
+        {
             return Err(io::Error::other(format!(
                 "File changed: {}",
                 self.path.display()
@@ -203,7 +424,7 @@ fn test_target(path: &Path) -> io::Result<Target> {
         path: path.into(),
         inode: m.ino(),
         device: m.dev(),
-        created: m.st_birthtime(),
+        created: crate::apfs::normalize_birthtime(m.st_birthtime()),
     })
 }
 

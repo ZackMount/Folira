@@ -1,5 +1,5 @@
 use crate::{
-    executor::{Cancelled, Generation, Matches, Search},
+    executor::{Cancelled, Generation, Matches, Search, SearchSort},
     parser::Query,
 };
 use fs_index::{
@@ -14,8 +14,7 @@ pub struct VolumeSearch {
     recent: Vec<MergedOrder>,
 }
 struct MergedOrder {
-    column: SortColumn,
-    order: SortOrder,
+    sort: SearchSort,
     sources: Vec<Source>,
     root: Arc<Node>,
 }
@@ -23,18 +22,31 @@ struct MergedOrder {
 struct Source {
     volume: VolumeId,
     ids: Arc<Vec<EntryId>>,
+    scores: Option<Arc<Vec<u32>>>,
     reverse: bool,
 }
 impl Source {
+    fn index(&self, i: usize) -> usize {
+        if self.reverse {
+            self.ids.len() - 1 - i
+        } else {
+            i
+        }
+    }
     fn at(&self, i: usize) -> Key {
         Key {
             volume: self.volume,
-            entry: self.ids[if self.reverse {
-                self.ids.len() - 1 - i
-            } else {
-                i
-            }],
+            entry: self.ids[self.index(i)],
         }
+    }
+    fn at_scored(&self, i: usize) -> (Key, u32) {
+        let idx = self.index(i);
+        let key = Key {
+            volume: self.volume,
+            entry: self.ids[idx],
+        };
+        let score = self.scores.as_ref().map_or(0, |s| s[idx]);
+        (key, score)
     }
 }
 // Each merge level records one source bit per result and the rank at each
@@ -76,6 +88,23 @@ impl Node {
             }
         }
     }
+    fn at_scored(&self, i: usize) -> (Key, u32) {
+        match self {
+            Self::Leaf(source) => source.at_scored(i),
+            Self::Pair {
+                left, right, words, ..
+            } => {
+                let word = &words[i / 64];
+                let bit = 1u64 << (i % 64);
+                let rank = word.before + (word.right & (bit - 1)).count_ones() as usize;
+                if word.right & bit == 0 {
+                    left.at_scored(i - rank)
+                } else {
+                    right.at_scored(rank)
+                }
+            }
+        }
+    }
     fn for_each_source(&self, f: &mut impl FnMut(VolumeId, &[EntryId])) {
         match self {
             Self::Leaf(source) => f(source.volume, &source.ids),
@@ -88,36 +117,45 @@ impl Node {
 }
 struct Merge<'a> {
     indices: HashMap<VolumeId, &'a VolumeIndex>,
-    column: SortColumn,
-    order: SortOrder,
+    sort: SearchSort,
     left: Vec<u8>,
     right: Vec<u8>,
     generation: &'a Generation,
     ticket: u64,
 }
 impl Merge<'_> {
-    fn compare(&mut self, left: Key, right: Key) -> Ordering {
+    fn compare(&mut self, left: Key, left_score: u32, right: Key, right_score: u32) -> Ordering {
         let a = self.indices[&left.volume];
         let b = self.indices[&right.volume];
         let (x, y) = (left.entry, right.entry);
-        let cmp = match self.column {
-            SortColumn::Name => a.lower(x).cmp(b.lower(y)),
-            SortColumn::Path => {
-                a.write_path(x, true, &mut self.left);
-                b.write_path(y, true, &mut self.right);
-                self.left.cmp(&self.right)
+        match self.sort {
+            SearchSort::Relevance => right_score
+                .cmp(&left_score)
+                .then_with(|| a.lower(x).cmp(b.lower(y)))
+                .then_with(|| left.volume.cmp(&right.volume))
+                .then_with(|| x.cmp(&y)),
+            SearchSort::Column(column, order) => {
+                let cmp = match column {
+                    SortColumn::Name => a.lower(x).cmp(b.lower(y)),
+                    SortColumn::Path => {
+                        a.write_path(x, true, &mut self.left);
+                        b.write_path(y, true, &mut self.right);
+                        self.left.cmp(&self.right)
+                    }
+                    SortColumn::Extension => a.extension(a.ext(x)).cmp(b.extension(b.ext(y))),
+                    SortColumn::LogicalSize => a.logical(x).cmp(&b.logical(y)),
+                    SortColumn::AllocSize => a.allocated(x).cmp(&b.allocated(y)),
+                    SortColumn::Modified => a.modified(x).cmp(&b.modified(y)),
+                    SortColumn::Created => a.created_raw(x).cmp(&b.created_raw(y)),
+                };
+                let ordered = if order == SortOrder::Asc {
+                    cmp
+                } else {
+                    cmp.reverse()
+                };
+                ordered.then_with(|| left.volume.cmp(&right.volume))
             }
-            SortColumn::Extension => a.extension(a.ext(x)).cmp(b.extension(b.ext(y))),
-            SortColumn::LogicalSize => a.logical(x).cmp(&b.logical(y)),
-            SortColumn::AllocSize => a.allocated(x).cmp(&b.allocated(y)),
-            SortColumn::Modified => a.modified(x).cmp(&b.modified(y)),
-        };
-        let ordered = if self.order == SortOrder::Asc {
-            cmp
-        } else {
-            cmp.reverse()
-        };
-        ordered.then_with(|| left.volume.cmp(&right.volume))
+        }
     }
     fn build(&mut self, sources: &[Source]) -> Result<Arc<Node>, Cancelled> {
         if let [only] = sources {
@@ -138,9 +176,16 @@ impl Merge<'_> {
                 before: y,
             };
             for bit in 0..(len - start).min(64) {
-                if x == left.len()
-                    || y < right.len() && self.compare(left.at(x), right.at(y)).is_gt()
-                {
+                let take_right = if x == left.len() {
+                    true
+                } else if y < right.len() {
+                    let (lk, ls) = left.at_scored(x);
+                    let (rk, rs) = right.at_scored(y);
+                    self.compare(lk, ls, rk, rs).is_gt()
+                } else {
+                    false
+                };
+                if take_right {
                     word.right |= 1 << bit;
                     y += 1;
                 } else {
@@ -199,31 +244,56 @@ impl VolumeSearch {
         generation: &Generation,
         ticket: u64,
     ) -> Result<MergedRows, Cancelled> {
+        self.prepare_sorted(
+            indices,
+            query,
+            SearchSort::Column(column, order),
+            generation,
+            ticket,
+        )
+    }
+
+    /// Prepare a multi-volume merged view using either a column sort or query-context
+    /// [`SearchSort::Relevance`].
+    ///
+    /// # Errors
+    /// Returns cancellation if superseded during a volume search or cross-volume merge.
+    pub fn prepare_sorted<'a>(
+        &mut self,
+        indices: impl IntoIterator<Item = &'a VolumeIndex>,
+        query: &Query,
+        sort: SearchSort,
+        generation: &Generation,
+        ticket: u64,
+    ) -> Result<MergedRows, Cancelled> {
         generation.check(ticket)?;
         let mut sources = vec![];
         let mut volumes = HashMap::new();
+        let desc_cached = matches!(sort, SearchSort::Column(_, SortOrder::Desc));
         for index in indices {
             let volume = index.volume.id;
             volumes.insert(volume, index);
-            let (ids, reverse) = match self
+            let (ids, scores, reverse) = match self
                 .sessions
                 .entry(volume)
                 .or_default()
-                .run(index, query, column, order, generation, ticket)?
+                .run_sorted(index, query, sort, generation, ticket)?
             {
-                Matches::Cached(rows) => (rows.shared(), order == SortOrder::Desc),
-                Matches::Filtered(ids) => (ids, false),
+                Matches::Cached(rows) => (rows.shared(), None, desc_cached),
+                Matches::Filtered(ids) => (ids, None, false),
+                Matches::Scored { ids, scores } => (ids, Some(scores), false),
             };
             sources.push(Source {
                 volume,
                 ids,
+                scores,
                 reverse,
             });
         }
         self.sessions
             .retain(|id, _| sources.iter().any(|s| s.volume == *id));
         // A cached per-volume permutation has stable Arc identity. Reuse the
-        // interleaving only when every source (including direction) still matches.
+        // interleaving only when every source (including direction and scores) still matches.
         self.recent.retain(|entry| {
             entry.sources.len() == sources.len()
                 && entry
@@ -237,21 +307,23 @@ impl VolumeSearch {
             [only] => Some(Arc::new(Node::Leaf(only.clone()))),
             _ => {
                 let hit = self.recent.iter().position(|entry| {
-                    entry.column == column
-                        && entry.order == order
-                        && entry
-                            .sources
-                            .iter()
-                            .zip(&sources)
-                            .all(|(a, b)| a.reverse == b.reverse && Arc::ptr_eq(&a.ids, &b.ids))
+                    entry.sort == sort
+                        && entry.sources.iter().zip(&sources).all(|(a, b)| {
+                            a.reverse == b.reverse
+                                && Arc::ptr_eq(&a.ids, &b.ids)
+                                && match (&a.scores, &b.scores) {
+                                    (Some(sa), Some(sb)) => Arc::ptr_eq(sa, sb),
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                        })
                 });
                 let root = if let Some(i) = hit {
                     self.recent.remove(i).root
                 } else {
                     Merge {
                         indices: volumes,
-                        column,
-                        order,
+                        sort,
                         left: vec![],
                         right: vec![],
                         generation,
@@ -259,11 +331,9 @@ impl VolumeSearch {
                     }
                     .build(&sources)?
                 };
-                self.recent
-                    .retain(|entry| entry.column != column || entry.order != order);
+                self.recent.retain(|entry| entry.sort != sort);
                 self.recent.push(MergedOrder {
-                    column,
-                    order,
+                    sort,
                     sources,
                     root: root.clone(),
                 });
@@ -287,6 +357,19 @@ impl VolumeSearch {
         ticket: u64,
     ) -> Result<impl Iterator<Item = Key> + 'a, Cancelled> {
         let rows = self.prepare(store.values(), query, col, order, generation, ticket)?;
+        Ok(rows.page(0..rows.len(), |id| &store[&id]))
+    }
+    /// # Errors
+    /// Returns cancellation before publishing any partial result.
+    pub fn run_sorted<'a>(
+        &mut self,
+        store: &'a IndexStore,
+        query: &Query,
+        sort: SearchSort,
+        generation: &Generation,
+        ticket: u64,
+    ) -> Result<impl Iterator<Item = Key> + 'a, Cancelled> {
+        let rows = self.prepare_sorted(store.values(), query, sort, generation, ticket)?;
         Ok(rows.page(0..rows.len(), |id| &store[&id]))
     }
 }

@@ -114,7 +114,7 @@ impl View<'_> {
             return;
         }
         if !model.selected.is_empty() {
-            c::caption(
+            let cap = c::caption(
                 ui,
                 format!(
                     "{} {} · {}",
@@ -124,6 +124,7 @@ impl View<'_> {
                 ),
                 true,
             );
+            c::tooltip(cap, s.allocated_estimate_tip);
             return;
         }
         if tiles.is_open(Panel::Search) {
@@ -417,6 +418,8 @@ mod perf_tests {
                     },
                     model: env.model,
                     widths: settings.widths,
+                    created_width: settings.created_width,
+                    show_created_column: settings.general.search.columns.show_created_column,
                     tree_name_width: settings.tree_name_width,
                     catalog: Some(env.catalog),
                     strings: env.strings,

@@ -57,6 +57,8 @@ impl DiskHarness {
                 },
                 model: &self.model,
                 widths: theme::COLUMNS,
+                created_width: 140.,
+                show_created_column: false,
                 tree_name_width: self.settings.tree_name_width,
                 catalog: Some(&c),
                 strings,
@@ -410,8 +412,8 @@ fn disk_tree_custom_name_width_resizes_one_to_one_and_clamps_bounds() {
         ui_kit::tokens::Look::default(),
         ui_kit::tokens::Palette::new(false, ui_kit::tokens::Accent::Monochrome),
     );
-    let auto = table_spec(&ctx, 1000., None);
-    let wider = table_spec(&ctx, 1000., Some(560.));
+    let auto = table_spec(&ctx, 1000., None, false);
+    let wider = table_spec(&ctx, 1000., Some(560.), false);
     assert!((wider.widths[0] - 560.).abs() < 0.01);
     assert_eq!(
         wider.widths[1..],
@@ -422,9 +424,9 @@ fn disk_tree_custom_name_width_resizes_one_to_one_and_clamps_bounds() {
         wider.table_w > 1000.,
         "widening Name past pane width expands table for outer scroll"
     );
-    let too_small = table_spec(&ctx, 1000., Some(20.));
+    let too_small = table_spec(&ctx, 1000., Some(20.), false);
     assert!((too_small.widths[0] - MIN_NAME_WIDTH).abs() < 0.01);
-    let too_wide = table_spec(&ctx, 1000., Some(5000.));
+    let too_wide = table_spec(&ctx, 1000., Some(5000.), false);
     assert!((too_wide.widths[0] - theme::COLUMN_MAX).abs() < 0.01);
 }
 

@@ -105,10 +105,25 @@ pub(super) fn compare_names(v: &VolumeIndex, a: Id, b: Id) -> Ordering {
 struct Walk {
     pending: Vec<(Id, u8)>,
     groups: Vec<Vec<Id>>,
-    children: Vec<(Id, u8)>,
+    children: Vec<(u64, Id, u8)>,
 }
 const DIRECTORY: u8 = 1;
 const SHARED: u8 = 2;
+
+#[inline]
+fn sibling_prefix(bytes: &[u8], tag: u8) -> u64 {
+    if bytes.len() >= 8 {
+        u64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"))
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        if tag == DIRECTORY {
+            buf[bytes.len()] = b'/';
+        }
+        u64::from_be_bytes(buf)
+    }
+}
+
 impl Walk {
     fn expand(
         &mut self,
@@ -122,25 +137,28 @@ impl Walk {
                 if self.children.len().is_multiple_of(2048) {
                     check(cancel)?;
                 }
-                self.children.push((id, 0));
+                let lower = v.lower(id);
+                self.children.push((sibling_prefix(lower, 0), id, 0));
                 if v.is_dir(id) {
-                    self.children.push((id, DIRECTORY));
+                    self.children
+                        .push((sibling_prefix(lower, DIRECTORY), id, DIRECTORY));
                 }
             }
         }
-        let compare = |(a, ap): (Id, u8), (b, bp): (Id, u8)| {
-            let (x, y) = (v.lower(a), v.lower(b));
-            let n = x.len().min(y.len());
-            x[..n]
-                .cmp(&y[..n])
+        let compare = |(ka, a, ap): (u64, Id, u8), (kb, b, bp): (u64, Id, u8)| {
+            ka.cmp(&kb)
                 .then_with(|| {
-                    if x.len() == y.len() {
-                        return ap.cmp(&bp);
-                    }
-                    x.get(n)
-                        .copied()
-                        .or((ap == DIRECTORY).then_some(b'/'))
-                        .cmp(&y.get(n).copied().or((bp == DIRECTORY).then_some(b'/')))
+                    let (x, y) = (v.lower(a), v.lower(b));
+                    let n = x.len().min(y.len());
+                    x[..n].cmp(&y[..n]).then_with(|| {
+                        if x.len() == y.len() {
+                            return ap.cmp(&bp);
+                        }
+                        x.get(n)
+                            .copied()
+                            .or((ap == DIRECTORY).then_some(b'/'))
+                            .cmp(&y.get(n).copied().or((bp == DIRECTORY).then_some(b'/')))
+                    })
                 })
                 .then(a.cmp(&b))
         };
@@ -152,19 +170,21 @@ impl Walk {
         let mut i = self.children.len();
         while i > 0 {
             i -= 1;
-            let (id, tag) = self.children[i];
+            let (_, id, tag) = self.children[i];
             if tag == DIRECTORY
                 && i > 0
-                && self.children[i - 1].1 == DIRECTORY
-                && v.lower(self.children[i - 1].0) == v.lower(id)
+                && self.children[i - 1].2 == DIRECTORY
+                && self.children[i - 1].0 == self.children[i].0
+                && v.lower(self.children[i - 1].1) == v.lower(id)
             {
                 let mut group = vec![id];
                 while i > 0
-                    && self.children[i - 1].1 == DIRECTORY
-                    && v.lower(self.children[i - 1].0) == v.lower(id)
+                    && self.children[i - 1].2 == DIRECTORY
+                    && self.children[i - 1].0 == self.children[i].0
+                    && v.lower(self.children[i - 1].1) == v.lower(id)
                 {
                     i -= 1;
-                    group.push(self.children[i].0);
+                    group.push(self.children[i].1);
                 }
                 self.pending.push((Id(self.groups.len() as u32), SHARED));
                 self.groups.push(group);
@@ -227,7 +247,7 @@ pub(super) fn walk_order(
         } else {
             let roots = walk.roots(id, tag);
             let size = roots.count(v);
-            if (1..=65_536).contains(&size) {
+            if (1..=16_384).contains(&size) {
                 let (chunk, rest) = tail.split_at_mut(size);
                 jobs.push((roots, chunk));
                 tail = rest;

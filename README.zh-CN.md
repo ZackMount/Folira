@@ -26,7 +26,7 @@
 
 ### 文件搜索
 
-实时检索本机与外置卷中的文件及应用程序。支持智能筛选标签、多列排序、语法自动补全、错误提示，以及中文拼音与首字母匹配。
+实时检索本机与外置卷中的文件及应用程序，支持 Unicode NFC/NFD 等价匹配、中文拼音与词边界模糊匹配、可选拼写容错，以及相关性（「最相关」）与按列排序。提供智能筛选标签、语法自动补全、行内错误提示与相对时间自动刷新。
 
 <p align="center">
   <img src="assets/demos/search.webp" width="100%" alt="跨数百万索引条目的文件与应用实时检索" />
@@ -40,7 +40,7 @@
 
 ### 磁盘空间与矩形树图
 
-目录树、扩展名统计、Metal 矩形树图与检查器保持同步。可切换查看逻辑大小与 APFS 物理占用，点击扩展名高亮对应区块，双击目录进入下级层级。
+目录树、扩展名统计、Metal 矩形树图与检查器保持同步。可切换查看逻辑大小与 APFS 物理占用，点击扩展名高亮对应区块，支持树图无级缩放、惯性平移与可拖拽小地图定位，双击目录进入下级层级。
 
 <p align="center">
   <img src="assets/demos/disk-treemap.webp" width="100%" alt="目录树、扩展名统计与 Metal 矩形树图联动浏览" />
@@ -130,12 +130,14 @@
 | 扩展名 | `ext:png;jpg;webp` | 多个扩展名用 `;` 或 `,` 分隔 |
 | 逻辑大小 | `size:>100mb`、`size:10mb..1gb` | 按文件或目录逻辑大小筛选 |
 | 磁盘占用 | `alloc:>500mb`、`disk:<100mb` | 按 APFS 实际物理磁盘占用筛选 |
-| 修改时间 | `dm:today`、`dm:last7d`、`dm:2026-01..2026-06` | 支持预设、相对时间与日历区间 |
+| 修改时间 | `dm:today`、`dm:last5min`、`dm:2026-01..2026-06` | 支持预设、自动刷新的相对时间与日历区间 |
+| 创建时间 | `dc:today`、`dc:last7d`、`dc:unknown` | 按文件创建时间（`dc:`、`created:`、`birthtime:`）或未知创建时间筛选 |
 | 路径 / 父目录 | `path:DerivedData`、`parent:Downloads` | 匹配完整路径或直接父目录 |
-| 类型与状态 | `file:`、`folder:`、`empty:`、`dataless:` | 文件、目录、空条目或 iCloud 云端占位项 |
+| 类型与状态 | `file:`、`folder:`、`empty:`、`dataless:`、`hidden:`、`symlink:`、`trashed:` | 文件、目录、空条目、iCloud 占位项、隐藏项、符号链接或废纸篓项目 |
 | 重复项 | `dup:name`、`dup:size` | 查找同名文件或相同大小的文件 |
-| 正则 / 大小写 / 整词 | `regex:^DSC\d{5}\.arw$`、`case:Makefile`、`ww:shader` | 正则、区分大小写或整词匹配 |
+| 正则 / 大小写 / 整词 | `regex:^DSC\d{5}\.arw$`、`case:Makefile`、`ww:shader` | 正则、区分大小写（NFC）或整词匹配 |
 | 中文拼音 | `fabufangan ext:pdf` | 支持全拼或拼音首字母匹配中文文件名 |
+| 拼写容错 | `typo:chorme` | 按需启用单字符拼写容错（亦可在偏好设置中全局开启） |
 
 ---
 

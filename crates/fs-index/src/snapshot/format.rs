@@ -1,9 +1,14 @@
-//! Compact parallel chunked `AEFS0003` snapshot container.
+//! Compact parallel chunked `AEFS0004` snapshot container.
 //!
 //! Eliminates redundant on-disk columns (`names.lower`, `names.originals`/`exceptions` duplicates,
 //! `span.offset`, `span.ext`, directory rollup sizes, and dead tombstone bytes), applies APFS
 //! correlation predictors (`allocated` 4 KiB block residual and `created - modified` delta) plus
 //! `ZigZag` Delta + Byte-Shuffle transforms before parallel 1 MiB `zstd` compression.
+//!
+//! Version 4 (`AEFS0004`) supersedes v0.1.7's `AEFS0003` because v0.1.7 stored unknown birthtimes
+//! as `modified` and wrote non-NFC folded names/extensions; rejecting `AEFS0003` with
+//! `SnapshotError::VersionMismatch(3)` guarantees a clean one-time automatic rescan with zero
+//! stale metadata while preserving all user settings.
 
 use super::{
     Corrupted, Id, Result, SnapshotError, Volume, VolumeIndex,
@@ -20,8 +25,9 @@ use std::{
     io::{self, BufWriter, Read, Write},
 };
 
-pub(super) const MAGIC: &[u8; 8] = b"AEFS0003";
-pub(super) const VERSION: u32 = 3;
+pub(super) const MAGIC: &[u8; 8] = b"AEFS0004";
+pub(super) const VERSION: u32 = 4;
+pub(super) const LEGACY_MAGICS: &[&[u8; 8]] = &[b"AEFS0001", b"AEFS0002", b"AEFS0003"];
 
 const CHUNK_SIZE: usize = 1024 * 1024;
 const MIN_CHUNK_SIZE: usize = 64 * 1024;
@@ -237,6 +243,9 @@ fn parse_meta<'a>(
     index.init_names()?;
     for i in 0..ext_count {
         let key = cursor.bytes()?;
+        if !key.is_ascii() && crate::fold(key).as_slice() != key {
+            return Err(Corrupted);
+        }
         if usize::from(index.names.intern(key)?) != i {
             return Err(Corrupted);
         }
@@ -337,34 +346,30 @@ fn decode_columns(index: &mut VolumeIndex, meta: &Meta, slices: &[&[u8]], n: usi
     )?;
 
     let tomb = F::TOMBSTONE.bits();
-    let mut parent_ids = Vec::with_capacity(n);
-    let mut allocated_c = Vec::with_capacity(n);
-    let mut created_c = Vec::with_capacity(n);
     for i in 0..n {
         let f = flags[i];
         if f & tomb != 0 {
-            parent_ids.push(Id::NONE);
+            parent[i] = Id::NONE.0;
             logical_c[i] = 0;
-            allocated_c.push(0);
+            alloc_res[i] = 0;
             modified_c[i] = 0;
-            created_c.push(0);
+            created_diff[i] = 0;
             inode[i] = 0;
         } else {
-            parent_ids.push(Id(parent[i]));
-            allocated_c.push(alloc_res[i].wrapping_add(predict_allocated(logical_c[i], f)));
-            created_c.push(modified_c[i].wrapping_add(created_diff[i]));
+            alloc_res[i] = alloc_res[i].wrapping_add(predict_allocated(logical_c[i], f));
+            created_diff[i] = modified_c[i].wrapping_add(created_diff[i]);
         }
     }
 
     rebuild_names(index, &raw_names, &name_lens, &flags)?;
 
     let mut wide_cursor = Cursor { data: &wide_buf };
-    index.c.parent = parent_ids;
+    index.c.parent = parent.into_iter().map(Id).collect();
     index.c.flags = flags;
     index.c.logical = unpack_wide(logical_c, meta.wide_counts[0], &mut wide_cursor)?;
-    index.c.allocated = unpack_wide(allocated_c, meta.wide_counts[1], &mut wide_cursor)?;
+    index.c.allocated = unpack_wide(alloc_res, meta.wide_counts[1], &mut wide_cursor)?;
     index.c.modified = unpack_wide(modified_c, meta.wide_counts[2], &mut wide_cursor)?;
-    index.c.created = unpack_wide(created_c, meta.wide_counts[3], &mut wide_cursor)?;
+    index.c.created = unpack_wide(created_diff, meta.wide_counts[3], &mut wide_cursor)?;
     index.c.inode = inode;
     Ok(())
 }

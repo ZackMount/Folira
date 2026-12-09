@@ -70,15 +70,31 @@ impl Frame {
                 .show(ctx, |ui| {
                     let bounds =
                         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 600.));
+                    let lod = crate::panels::treemap::LodFrame {
+                        blocks: Arc::new(
+                            blocks
+                                .iter()
+                                .copied()
+                                .map(crate::map::LodBlock::from_base)
+                                .collect(),
+                        ),
+                        flat_blocks: Arc::clone(blocks),
+                        group_alphas: std::collections::HashMap::new(),
+                        departing: Vec::new(),
+                    };
                     crate::panels::treemap::draw_blocks(
                         ui,
                         index,
                         crate::panels::treemap::DrawTarget {
-                            blocks,
+                            base_blocks: blocks,
+                            lod: &lod,
                             layout_size: bounds.size(),
                             bounds,
+                            camera: crate::panels::treemap::viewport::CameraView::identity(bounds),
+                            prev_camera: None,
                             hovered: None,
                             panel_focused: false,
+                            animate: false,
                         },
                         model,
                     );
