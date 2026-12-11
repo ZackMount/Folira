@@ -2,6 +2,7 @@ use super::super::shift_horiz_delta;
 use crate::{
     browser::{Op, name},
     disk::{Metric, Object, Request, TreeSort},
+    preferences::TreeNameWidth,
 };
 use egui::{Context, Id, Rect, Sense, Ui, pos2, vec2};
 use fs_index::{VolumeIndex, sort::SortOrder};
@@ -15,12 +16,19 @@ use ui_kit::{
 pub(super) const TREE_PREFIX_W: f32 = 4. + 20. + 9. + theme::ICON * 0.5 + 2.;
 /// Minimum width allowed for the Disk Tree `Name` column.
 pub(super) const MIN_NAME_WIDTH: f32 = 120.;
+/// Pane resize distance (pt) over which a custom `Name` width smoothly relaxes back to
+/// `auto_name_w` so shrinking never truncates trailing columns and widening leaves no dead gap.
+const RESIZE_ADAPT_SPAN: f32 = 80.;
+/// Magnetic snap margin (pt) around `auto_name_w` while dragging the `Name` column divider.
+pub(super) const AUTO_SNAP_MARGIN: f32 = 8.;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TableSpec {
     pub widths: [f32; 9],
     pub table_w: f32,
+    pub avail_w: f32,
     pub auto_name_w: f32,
+    pub auto_active: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -81,12 +89,11 @@ pub(super) fn min_table_width(ctx: &Context) -> f32 {
     (MIN_NAME_WIDTH + 96. + 2. * size_col).ceil()
 }
 
-pub(super) fn table_spec_with_metrics(
+fn layout_columns(
     metrics: (f32, f32, f32),
     avail_w: f32,
-    custom_name: Option<f32>,
     force_created: bool,
-) -> TableSpec {
+) -> ([f32; 8], f32, f32) {
     let (size_col, count_col, date_col) = metrics;
     let base_w = avail_w.max((MIN_NAME_WIDTH + 96. + 2. * size_col).ceil());
     let share = (base_w * 0.16).clamp(96., 144.);
@@ -124,24 +131,76 @@ pub(super) fn table_spec_with_metrics(
     } else {
         0.
     };
-    let right_sum = share + 2. * size_col + items + 2. * counts + created + modified;
+    let right = [
+        share, size_col, size_col, items, counts, counts, created, modified,
+    ];
+    let right_sum: f32 = right.iter().sum();
     let auto_name_w = (base_w - right_sum).max(MIN_NAME_WIDTH);
-    let name_w = custom_name.map_or(auto_name_w, |w| w.clamp(MIN_NAME_WIDTH, theme::COLUMN_MAX));
+    (right, right_sum, auto_name_w)
+}
+
+fn resolve_name_width(
+    metrics: (f32, f32, f32),
+    avail_w: f32,
+    auto_name_w: f32,
+    custom_name: Option<TreeNameWidth>,
+    force_created: bool,
+) -> (f32, bool) {
+    let Some(pref) = custom_name else {
+        return (auto_name_w, true);
+    };
+    let width = pref.width.clamp(MIN_NAME_WIDTH, theme::COLUMN_MAX);
+    let delta = avail_w - pref.anchor_w;
+    if delta.abs() <= 0.5 {
+        return (width, (width - auto_name_w).abs() <= 0.5);
+    }
+    let (_, _, anchor_auto) = layout_columns(metrics, pref.anchor_w, force_created);
+    let t = (delta.abs() / RESIZE_ADAPT_SPAN).clamp(0., 1.);
+    let effective = if width > anchor_auto {
+        if delta > 0. {
+            // Widened override + growing pane: drain overflow cleanly, then expand with auto.
+            width.max(auto_name_w)
+        } else {
+            // Widened override + shrinking pane: relax toward auto so trailing columns never clip.
+            width + (auto_name_w - width) * t
+        }
+    } else if delta < 0. {
+        // Narrowed override + shrinking pane: drain trailing gap, then shrink 1:1 with auto.
+        width.min(auto_name_w)
+    } else {
+        // Narrowed override + growing pane: relax toward auto so maximizing fills edge-to-edge.
+        width + (auto_name_w - width) * t
+    };
+    let effective = effective.clamp(MIN_NAME_WIDTH, theme::COLUMN_MAX);
+    (effective, (effective - auto_name_w).abs() <= 0.5)
+}
+
+pub(super) fn table_spec_with_metrics(
+    metrics: (f32, f32, f32),
+    avail_w: f32,
+    custom_name: Option<TreeNameWidth>,
+    force_created: bool,
+) -> TableSpec {
+    let (right, right_sum, auto_name_w) = layout_columns(metrics, avail_w, force_created);
+    let (name_w, auto_active) =
+        resolve_name_width(metrics, avail_w, auto_name_w, custom_name, force_created);
     let widths = [
-        name_w, share, size_col, size_col, items, counts, counts, created, modified,
+        name_w, right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
     ];
     let table_w = (name_w + right_sum).max(avail_w);
     TableSpec {
         widths,
         table_w,
+        avail_w,
         auto_name_w,
+        auto_active,
     }
 }
 
 pub(super) fn table_spec(
     ctx: &Context,
     avail_w: f32,
-    custom_name: Option<f32>,
+    custom_name: Option<TreeNameWidth>,
     force_created: bool,
 ) -> TableSpec {
     table_spec_with_metrics(col_metrics(ctx), avail_w, custom_name, force_created)
@@ -302,6 +361,7 @@ pub(super) fn row_toggle_x(
 fn draw_header_menu(
     ui: &mut Ui,
     disk: &Request,
+    auto_name: bool,
     strings: &crate::i18n::Strings,
     out: &mut Vec<Op>,
 ) {
@@ -327,23 +387,38 @@ fn draw_header_menu(
             ui.close();
         }
     }
+    c::menu_divider(ui);
+    if c::menu_item(
+        ui,
+        strings.col_auto_name_width,
+        c::MenuItemSpec {
+            checked: Some(auto_name),
+            ..Default::default()
+        },
+    )
+    .clicked()
+    {
+        out.push(Op::TreeNameWidth(None));
+        ui.close();
+    }
 }
 
 pub(super) fn draw_header(
     ui: &mut Ui,
     spec: &TableSpec,
     pan_id: Id,
-    custom_name: Option<f32>,
+    custom_name: Option<TreeNameWidth>,
     disk: &Request,
     strings: &crate::i18n::Strings,
     out: &mut Vec<Op>,
 ) {
     let p = palette(ui.ctx());
-    let (header, _response) = ui.allocate_exact_size(
+    let (header, header_res) = ui.allocate_exact_size(
         vec2(spec.table_w, theme::header_height(ui.ctx())),
-        Sense::hover(),
+        Sense::click(),
     );
     c::table_header(ui, header);
+    header_res.context_menu(|ui| draw_header_menu(ui, disk, spec.auto_active, strings, out));
     let share_col = if disk.metric == Metric::Allocated {
         TreeSort::Allocated
     } else {
@@ -395,7 +470,7 @@ pub(super) fn draw_header(
         if hit_res.clicked() {
             out.push(Op::TreeSort(sort_col));
         }
-        hit_res.context_menu(|ui| draw_header_menu(ui, disk, strings, out));
+        hit_res.context_menu(|ui| draw_header_menu(ui, disk, spec.auto_active, strings, out));
         if i == 0 {
             let edge = Rect::from_center_size(rect.right_center(), vec2(8., rect.height()));
             let res = ui
@@ -407,22 +482,30 @@ pub(super) fn draw_header(
                 .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
             c::column_edge(ui, rect, res.hovered() || res.dragged());
             if res.double_clicked() {
-                let pan = load_pan(ui.ctx(), pan_id);
-                let fitted = pan.content_w.clamp(MIN_NAME_WIDTH, theme::COLUMN_MAX);
-                let next = if fitted > MIN_NAME_WIDTH + 1.
-                    && custom_name.is_none_or(|w| (w - fitted).abs() > 2.)
-                    && (fitted - spec.auto_name_w).abs() > 2.
-                {
-                    Some(fitted)
-                } else {
+                let next = if custom_name.is_some() && !spec.auto_active {
+                    // Already customized away from auto width: double-click immediately restores
+                    // responsive auto-fit so users are never trapped in a fixed width.
                     None
+                } else {
+                    let pan = load_pan(ui.ctx(), pan_id);
+                    let fitted = pan.content_w.clamp(MIN_NAME_WIDTH, theme::COLUMN_MAX);
+                    if fitted > MIN_NAME_WIDTH + 1. && (fitted - spec.auto_name_w).abs() > 2. {
+                        Some(TreeNameWidth::new(fitted, spec.avail_w))
+                    } else {
+                        None
+                    }
                 };
                 out.push(Op::TreeNameWidth(next));
             } else if res.dragged()
                 && let Some(pos) = res.interact_pointer_pos()
             {
                 let next = (pos.x - rect.left()).clamp(MIN_NAME_WIDTH, theme::COLUMN_MAX);
-                out.push(Op::TreeNameWidth(Some(next)));
+                let pref = if (next - spec.auto_name_w).abs() <= AUTO_SNAP_MARGIN {
+                    None
+                } else {
+                    Some(TreeNameWidth::new(next, spec.avail_w))
+                };
+                out.push(Op::TreeNameWidth(pref));
             }
         }
     }

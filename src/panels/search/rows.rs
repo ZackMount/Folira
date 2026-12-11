@@ -72,6 +72,7 @@ struct VisibleSearchRow {
     cols: [Rect; 7],
     specs: [SearchColumnSpec; 7],
     col_count: usize,
+    selection_stroke: Option<c::SelectionStroke>,
 }
 
 fn prepare_search_row(
@@ -91,7 +92,7 @@ fn prepare_search_row(
     let id = key.entry;
     let list_active =
         view.focus.active_panel == Some(Panel::Search) && view.focus.search == SearchFocus::Results;
-    row_selection_overlay(
+    let selection_stroke = row_selection_overlay(
         ui,
         rect,
         place.selection,
@@ -122,6 +123,7 @@ fn prepare_search_row(
         cols,
         specs,
         col_count,
+        selection_stroke,
     })
 }
 
@@ -357,7 +359,7 @@ pub(super) fn render_visible_search_rows(
     );
     let exit = sync_search_exit(ui.ctx(), view, catalog, l.v_id, &visible);
     let primary_y_offset = primary_row.map_or(0., |row| exit.offset_above_row(row, row_h));
-    c::list_backdrop_with_offset(
+    let backdrop_stroke = c::list_backdrop_with_offset(
         ui,
         l.v_id,
         &c::ListBackdrop {
@@ -372,10 +374,11 @@ pub(super) fn render_visible_search_rows(
         },
         primary_y_offset,
     );
+    let mut row_strokes = Vec::new();
     if range.start < real_end {
         let real = range.start..real_end;
         let mut batched = Vec::with_capacity(real.len());
-        // Pass 1: allocate rows, paint untextured selection/hover overlays, handle input.
+        // Pass 1: allocate rows, paint untextured selection/hover fills, handle input.
         for (i, key) in real.clone().zip(catalog.page(real)) {
             exit.paint_before_row(ui, i, l.width, row_h, view.widths[0]);
             if !catalog.live(key) && exit.is_active() {
@@ -388,29 +391,25 @@ pub(super) fn render_visible_search_rows(
                 presence.sample(entry_presence_key(key), view.model.selected.contains(key))
             };
             let (enter_alpha, enter_dy) = exit.enter_sample(key);
-            if let Some(prepared) = prepare_search_row(
-                view,
-                ui,
-                catalog,
-                RowPlace {
-                    index: i,
-                    is_single_primary,
-                    marquee_active,
-                    selection,
-                    enter_alpha,
-                    enter_dy,
-                    width: l.width,
-                    scroll_id: l.v_id,
-                },
-                key,
-                out,
-            ) {
+            let place = RowPlace {
+                index: i,
+                is_single_primary,
+                marquee_active,
+                selection,
+                enter_alpha,
+                enter_dy,
+                width: l.width,
+                scroll_id: l.v_id,
+            };
+            if let Some(prepared) = prepare_search_row(view, ui, catalog, place, key, out) {
+                row_strokes.extend(prepared.selection_stroke);
                 batched.push(prepared);
             }
         }
         paint_batched_search_rows(view, ui, catalog, &batched);
     }
     exit.paint_trailing(ui, real_end, l.width, row_h, view.widths[0]);
+    c::paint_selection_strokes(ui.painter(), backdrop_stroke, row_strokes);
     exit.finish(ui.ctx());
     presence.finish();
     for _ in real_end..range.end {

@@ -658,6 +658,7 @@
   "sort_relevance_tip": "Ordenar por relevancia (exacto, prefijo, límite de palabra, pinyin, difuso, errata)",
   "sort_by_relevance": "Ordenar por relevancia",
   "col_show_created": "Mostrar columna Creado",
+  "col_auto_name_width": "Ajustar automáticamente la columna Nombre",
   "typo_tolerance": "Búsqueda con tolerancia a erratas (1 edición)",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "Fecha de creación",

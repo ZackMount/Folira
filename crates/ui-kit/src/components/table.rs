@@ -21,6 +21,75 @@ fn row_pill_rect(r: Rect) -> Rect {
     )
 }
 
+/// Deferred rounded border stroke for a selection pill, painted *after* row icons and text so the
+/// selection outline is never sliced by opaque native icons while its fill stays underneath.
+#[derive(Clone, Copy, Debug)]
+#[must_use]
+pub struct SelectionStroke {
+    rect: Rect,
+    radius: f32,
+    stroke: egui::Stroke,
+}
+
+impl SelectionStroke {
+    pub fn paint(self, painter: &egui::Painter) {
+        painter.rect_stroke(
+            self.rect,
+            self.radius,
+            self.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Paint deferred backdrop and per-row selection pill strokes on Layer 2 above row icons and text.
+pub fn paint_selection_strokes(
+    painter: &egui::Painter,
+    backdrop: Option<SelectionStroke>,
+    rows: impl IntoIterator<Item = SelectionStroke>,
+) {
+    if let Some(stroke) = backdrop {
+        stroke.paint(painter);
+    }
+    for stroke in rows {
+        stroke.paint(painter);
+    }
+}
+
+fn paint_selection_fill(
+    painter: &egui::Painter,
+    pill: Rect,
+    p: tokens::Palette,
+    active_focus: bool,
+    t: f32,
+) -> Option<SelectionStroke> {
+    if !pill.is_positive() {
+        return None;
+    }
+    let radius = 5.5_f32;
+    // Keep synced selections in inactive panes (e.g. Disk Tree synced from Treemap) clearly
+    // highlighted over both `p.base` and `p.mantle` zebra rows, while active focus stays bolder.
+    let (bg, border_w, border_col) = if active_focus {
+        (
+            mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 }),
+            1.5_f32,
+            p.accent[0].gamma_multiply(if p.dark { 0.76 } else { 0.72 }),
+        )
+    } else {
+        (
+            mix(p.base, p.accent[0], if p.dark { 0.19 } else { 0.13 }),
+            1.25_f32,
+            p.accent[0].gamma_multiply(if p.dark { 0.52 } else { 0.48 }),
+        )
+    };
+    painter.rect_filled(pill, radius, bg.gamma_multiply(t));
+    Some(SelectionStroke {
+        rect: pill,
+        radius,
+        stroke: egui::Stroke::new(border_w, border_col.gamma_multiply(t)),
+    })
+}
+
 fn paint_selection_chrome(
     painter: &egui::Painter,
     r: Rect,
@@ -28,10 +97,10 @@ fn paint_selection_chrome(
     active_focus: bool,
     velocity_norm: f32,
     appear: f32,
-) {
+) -> Option<SelectionStroke> {
     let t = appear.clamp(0., 1.);
     if t <= 0.002 {
-        return;
+        return None;
     }
     let base_pill = row_pill_rect(r);
     let v = velocity_norm.clamp(-1., 1.);
@@ -53,32 +122,7 @@ fn paint_selection_chrome(
         )
     };
     let pill = stretched.shrink2(vec2(inset_x, inset_y));
-    if !pill.is_positive() {
-        return;
-    }
-    let radius = 5.5_f32;
-    // Keep synced selections in inactive panes (e.g. Disk Tree synced from Treemap) clearly
-    // highlighted over both `p.base` and `p.mantle` zebra rows, while active focus stays bolder.
-    let (bg, border_w, border_col) = if active_focus {
-        (
-            mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 }),
-            1.5_f32,
-            p.accent[0].gamma_multiply(if p.dark { 0.76 } else { 0.72 }),
-        )
-    } else {
-        (
-            mix(p.base, p.accent[0], if p.dark { 0.19 } else { 0.13 }),
-            1.25_f32,
-            p.accent[0].gamma_multiply(if p.dark { 0.52 } else { 0.48 }),
-        )
-    };
-    painter.rect(
-        pill,
-        radius,
-        bg.gamma_multiply(t),
-        egui::Stroke::new(border_w, border_col.gamma_multiply(t)),
-        egui::StrokeKind::Inside,
-    );
+    paint_selection_fill(painter, pill, p, active_focus, t)
 }
 
 pub struct ListBackdrop {
@@ -100,16 +144,24 @@ pub fn list_selection_glide_id(id: Id) -> Id {
     id.with("sel-glide")
 }
 
-/// Paint zebra stripes for visible rows and a critically-damped gliding macOS selection pill
-/// behind the row text. Anchors all geometry directly to `first_row_top` with `f64` content
-/// arithmetic so multi-million-row tables never suffer `f32` cancellation drift.
-pub fn list_backdrop(ui: &Ui, id: Id, spec: &ListBackdrop) {
-    list_backdrop_with_offset(ui, id, spec, 0.);
+/// Paint zebra stripes for visible rows and the fill of a critically-damped gliding macOS
+/// selection pill behind row icons/text. Returns the pill's [`SelectionStroke`] so callers can
+/// paint the border on top after row content. Anchors all geometry directly to `first_row_top`
+/// with `f64` content arithmetic so multi-million-row tables never suffer `f32` cancellation drift.
+#[must_use]
+pub fn list_backdrop(ui: &Ui, id: Id, spec: &ListBackdrop) -> Option<SelectionStroke> {
+    list_backdrop_with_offset(ui, id, spec, 0.)
 }
 
 /// Variant of [`list_backdrop`] shifting the primary selection pill target vertically by
 /// `primary_y_offset` so it stays locked to its row while deleted rows above collapse smoothly.
-pub fn list_backdrop_with_offset(ui: &Ui, id: Id, spec: &ListBackdrop, primary_y_offset: f32) {
+#[must_use]
+pub fn list_backdrop_with_offset(
+    ui: &Ui,
+    id: Id,
+    spec: &ListBackdrop,
+    primary_y_offset: f32,
+) -> Option<SelectionStroke> {
     let p = palette(ui.ctx());
     let painter = ui.painter();
     for i in spec.visible.clone() {
@@ -129,7 +181,7 @@ pub fn list_backdrop_with_offset(ui: &Ui, id: Id, spec: &ListBackdrop, primary_y
     let Some(primary) = spec.primary else {
         ScalarTrack::forget(ui.ctx(), glide_id);
         ScalarTrack::forget(ui.ctx(), appear_id);
-        return;
+        return None;
     };
     let handoff = SelectionPresence::take_single_handoff(ui.ctx(), id);
     let appear = match handoff {
@@ -169,7 +221,9 @@ pub fn list_backdrop_with_offset(ui: &Ui, id: Id, spec: &ListBackdrop, primary_y
             spec.active_focus,
             frame.velocity_norm,
             appear,
-        );
+        )
+    } else {
+        None
     }
 }
 
@@ -185,46 +239,29 @@ fn paint_selection_chrome_presence(
     p: tokens::Palette,
     active_focus: bool,
     sample: SelectionPresenceSample,
-) {
+) -> Option<SelectionStroke> {
     let t = sample.progress.clamp(0., 1.);
     if t <= 0.002 {
-        return;
+        return None;
     }
     let base_pill = row_pill_rect(r);
     // Keep enter/exit expansion strictly inside the row's own bounds so adjacent rows never overlap.
     let inset_x = (1. - t) * if sample.entering { 8.0 } else { 6.0 };
     let inset_y = (1. - t) * 2.5;
     let pill = base_pill.shrink2(vec2(inset_x, inset_y));
-    if !pill.is_positive() {
-        return;
-    }
-    let (bg, border_w, border_col) = if active_focus {
-        (
-            mix(p.base, p.accent[0], if p.dark { 0.26 } else { 0.16 }),
-            1.5_f32,
-            p.accent[0].gamma_multiply(if p.dark { 0.76 } else { 0.72 }),
-        )
-    } else {
-        (
-            mix(p.base, p.accent[0], if p.dark { 0.19 } else { 0.13 }),
-            1.25_f32,
-            p.accent[0].gamma_multiply(if p.dark { 0.52 } else { 0.48 }),
-        )
-    };
-    let fill = bg.gamma_multiply(t);
-    let stroke = egui::Stroke::new(border_w, border_col.gamma_multiply(t));
-    painter.rect(pill, 5.5_f32, fill, stroke, egui::StrokeKind::Inside);
+    paint_selection_fill(painter, pill, p, active_focus, t)
 }
 
-/// Paint animated per-row selection enter/exit pills and non-competing hover wash on top of
-/// [`list_backdrop`].
+/// Paint animated per-row selection enter/exit fills and non-competing hover wash on top of
+/// [`list_backdrop`], returning the deferred [`SelectionStroke`] to paint above row icons/text.
+#[must_use]
 pub fn table_row_selection_overlay(
     ui: &Ui,
     r: Rect,
     hover: bool,
     selection: SelectionPresenceSample,
     active_focus: bool,
-) {
+) -> Option<SelectionStroke> {
     let p = palette(ui.ctx());
     if hover && !selection.entering {
         let base_alpha = if p.dark { 0.55 } else { 0.65 };
@@ -235,17 +272,38 @@ pub fn table_row_selection_overlay(
         }
     }
     if selection.visible() {
-        paint_selection_chrome_presence(ui.painter(), r, p, active_focus, selection);
+        let stroke = paint_selection_chrome_presence(ui.painter(), r, p, active_focus, selection);
         if hover && selection.entering {
             let sheen = if p.dark { 0.07 } else { 0.055 } * selection.progress;
             ui.painter()
                 .rect_filled(row_pill_rect(r), 5.5, p.accent[0].gamma_multiply(sheen));
         }
+        return stroke;
     }
+    None
 }
 
-/// Paint per-row hover tint or additional multi-selection highlight on top of [`list_backdrop`].
-pub fn table_row_overlay(ui: &Ui, r: Rect, hover: bool, extra_selected: bool, active_focus: bool) {
+/// Paint a subtle rounded hover tint on an unselected table row on top of [`list_backdrop`].
+pub fn table_row_hover(ui: &Ui, r: Rect, hover: bool) {
+    if !hover {
+        return;
+    }
+    let p = palette(ui.ctx());
+    let alpha = if p.dark { 0.55 } else { 0.65 };
+    ui.painter()
+        .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
+}
+
+/// Paint per-row hover tint or additional multi-selection fill on top of [`list_backdrop`],
+/// returning any deferred [`SelectionStroke`] to paint above row icons/text.
+#[must_use]
+pub fn table_row_overlay(
+    ui: &Ui,
+    r: Rect,
+    hover: bool,
+    extra_selected: bool,
+    active_focus: bool,
+) -> Option<SelectionStroke> {
     let selection = if extra_selected {
         SelectionPresenceSample {
             progress: 1.,
@@ -254,11 +312,18 @@ pub fn table_row_overlay(ui: &Ui, r: Rect, hover: bool, extra_selected: bool, ac
     } else {
         SelectionPresenceSample::INACTIVE
     };
-    table_row_selection_overlay(ui, r, hover, selection, active_focus);
+    table_row_selection_overlay(ui, r, hover, selection, active_focus)
 }
 
-pub fn table_row(ui: &Ui, r: Rect, index: usize, hover: bool, selected: bool) {
-    table_row_focused(ui, r, index, hover, selected, true);
+#[must_use]
+pub fn table_row(
+    ui: &Ui,
+    r: Rect,
+    index: usize,
+    hover: bool,
+    selected: bool,
+) -> Option<SelectionStroke> {
+    table_row_focused(ui, r, index, hover, selected, true)
 }
 
 #[derive(Clone, Copy)]
@@ -386,6 +451,7 @@ pub fn show_virtual_rows<R>(
     }
 }
 
+#[must_use]
 pub fn table_row_focused(
     ui: &Ui,
     r: Rect,
@@ -393,7 +459,7 @@ pub fn table_row_focused(
     hover: bool,
     selected: bool,
     active_focus: bool,
-) {
+) -> Option<SelectionStroke> {
     let p = palette(ui.ctx());
     let base = if index.is_multiple_of(2) {
         p.mantle
@@ -402,10 +468,13 @@ pub fn table_row_focused(
     };
     ui.painter().rect_filled(r, 0., base);
     if selected {
-        paint_selection_chrome(ui.painter(), r, p, active_focus, 0., 1.);
-    } else if hover {
-        let alpha = if p.dark { 0.55 } else { 0.65 };
-        ui.painter()
-            .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
+        paint_selection_chrome(ui.painter(), r, p, active_focus, 0., 1.)
+    } else {
+        if hover {
+            let alpha = if p.dark { 0.55 } else { 0.65 };
+            ui.painter()
+                .rect_filled(row_pill_rect(r), 5.5, p.surface0.gamma_multiply(alpha));
+        }
+        None
     }
 }

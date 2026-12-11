@@ -53,7 +53,7 @@ pub struct View<'a> {
     pub widths: [f32; 6],
     pub created_width: f32,
     pub show_created_column: bool,
-    pub tree_name_width: Option<f32>,
+    pub tree_name_width: Option<crate::preferences::TreeNameWidth>,
     pub catalog: Option<&'a Catalog>,
     pub strings: &'static Strings,
     pub table: &'a [Spec],
@@ -251,14 +251,8 @@ pub(super) fn entry_presence_key(key: Key) -> u64 {
     (u64::from(key.volume.0) << 32) | u64::from(key.entry.0)
 }
 
-pub(super) fn row_overlay(
-    ui: &Ui,
-    r: Rect,
-    extra_selected: bool,
-    hovered: bool,
-    active_focus: bool,
-) {
-    c::table_row_overlay(ui, r, hovered, extra_selected, active_focus);
+pub(super) fn row_hover(ui: &Ui, r: Rect, hovered: bool) {
+    c::table_row_hover(ui, r, hovered);
 }
 
 pub(super) fn row_selection_overlay(
@@ -267,8 +261,8 @@ pub(super) fn row_selection_overlay(
     selection: ui_kit::motion::SelectionPresenceSample,
     hovered: bool,
     active_focus: bool,
-) {
-    c::table_row_selection_overlay(ui, r, hovered, selection, active_focus);
+) -> Option<c::SelectionStroke> {
+    c::table_row_selection_overlay(ui, r, hovered, selection, active_focus)
 }
 
 #[derive(Clone, Copy)]

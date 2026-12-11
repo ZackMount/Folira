@@ -658,6 +658,7 @@
   "sort_relevance_tip": "依符合相關性排序（精確、前綴、詞邊界、拼音、模糊、容錯）",
   "sort_by_relevance": "依相關性排序",
   "col_show_created": "顯示建立時間欄",
+  "col_auto_name_width": "名稱欄自適應寬度",
   "typo_tolerance": "全域拼寫容錯搜尋（1 處編輯）",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "建立時間篩選",

@@ -224,7 +224,7 @@ pub(super) fn render_denied_list(
                 ui.spacing_mut().item_spacing.y = 0.;
                 let row_w = ui.available_width().max(160.);
                 let first_top = ui.cursor().top();
-                c::list_backdrop(
+                let backdrop_stroke = c::list_backdrop(
                     ui,
                     list_id,
                     &c::ListBackdrop {
@@ -252,6 +252,9 @@ pub(super) fn render_denied_list(
                         reveal_action = Some(DenialsAction::RevealPath(entry.path.clone()));
                     }
                 }
+                if let Some(stroke) = backdrop_stroke {
+                    stroke.paint(ui.painter());
+                }
             },
         );
         ScrollMetrics {
@@ -276,7 +279,7 @@ fn render_denied_row(
     let (rect, res) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
     let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !is_sel {
-        c::table_row_overlay(ui, rect, res.hovered(), false, true);
+        c::table_row_hover(ui, rect, res.hovered());
     }
 
     let perm_text = permission_label(entry.missing, s);

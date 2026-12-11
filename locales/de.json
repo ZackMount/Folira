@@ -658,6 +658,7 @@
   "sort_relevance_tip": "Nach Trefferrelevanz sortieren (exakt, Präfix, Wortgrenze, Pinyin, Fuzzy, Tippfehler)",
   "sort_by_relevance": "Nach Relevanz sortieren",
   "col_show_created": "Spalte „Erstellt“ anzeigen",
+  "col_auto_name_width": "Spalte „Name“ automatisch anpassen",
   "typo_tolerance": "Tippfehler-Toleranzsuche (1 Korrektur)",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "Erstellungsdatum",

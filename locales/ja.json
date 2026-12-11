@@ -658,6 +658,7 @@
   "sort_relevance_tip": "一致の関連度で並べ替え（完全・前方・単語境界・ピンイン・あいまい・誤字）",
   "sort_by_relevance": "関連度で並べ替え",
   "col_show_created": "作成日列を表示",
+  "col_auto_name_width": "名前列の幅を自動調整",
   "typo_tolerance": "誤字許容検索（1文字編集）",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "作成日時フィルタ",

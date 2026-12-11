@@ -1,8 +1,8 @@
 use super::{
     layout::{
-        MIN_NAME_WIDTH, NamePanState, TREE_PREFIX_W, columns, consume_name_wheel, indent_step,
-        load_pan, measure_visible_name_span, min_table_width, row_toggle_x, sample_base_depth,
-        store_pan, table_spec,
+        AUTO_SNAP_MARGIN, MIN_NAME_WIDTH, NamePanState, TREE_PREFIX_W, columns, consume_name_wheel,
+        indent_step, load_pan, measure_visible_name_span, min_table_width, row_toggle_x,
+        sample_base_depth, store_pan, table_spec,
     },
     tree_request_matches,
 };
@@ -13,6 +13,7 @@ use crate::{
     engine::Engine,
     i18n::Locale,
     panels::{View, events::View as EventsView},
+    preferences::TreeNameWidth,
 };
 use egui::{Context, Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
 use fs_index::{EntryId, VolumeId};
@@ -263,6 +264,69 @@ fn build_disk_harness(root: &std::path::Path, home: &std::path::Path) -> (DiskHa
     )
 }
 
+fn assert_disk_tree_pill_layers(
+    out: &egui::FullOutput,
+    pal: ui_kit::theme::Palette,
+    map_top: f32,
+    pick_i: usize,
+) {
+    let fill_hit = out
+        .shapes
+        .iter()
+        .enumerate()
+        .find_map(|(idx, s)| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.stroke.width == 0.
+                    && r.corner_radius.nw >= 5
+                    && r.fill != egui::Color32::TRANSPARENT
+                    && r.rect.width() > 300.
+                    && (r.rect.height() - (theme::ROW - 2.)).abs() < 2.
+                    && r.rect.center().y < map_top =>
+            {
+                Some((idx, r.rect, r.fill))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing disk tree pill fill for pick={pick_i}"));
+    let stroke_hit = out
+        .shapes
+        .iter()
+        .enumerate()
+        .find_map(|(idx, s)| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.stroke.width >= 1.2
+                    && r.fill == egui::Color32::TRANSPARENT
+                    && r.rect.width() > 300.
+                    && (r.rect.height() - (theme::ROW - 2.)).abs() < 2.
+                    && r.rect.center().y < map_top =>
+            {
+                Some((idx, r.rect))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing disk tree pill stroke for pick={pick_i}"));
+    assert_ne!(fill_hit.2, pal.mantle);
+    assert_ne!(fill_hit.2, pal.base);
+    assert!(
+        (fill_hit.1.center().y - stroke_hit.1.center().y).abs() < 0.05,
+        "fill and stroke rects must stay aligned"
+    );
+    let icon_in_between = out.shapes.iter().enumerate().any(|(idx, s)| {
+        matches!(
+            &s.shape,
+            egui::Shape::Mesh(m)
+                if idx > fill_hit.0
+                    && idx < stroke_hit.0
+                    && m.calc_bounds().center().y < map_top
+        )
+    });
+    assert!(
+        icon_in_between,
+        "selection fill ({}) must paint below row icons and stroke ({}) above them",
+        fill_hit.0, stroke_hit.0
+    );
+}
+
 #[test]
 fn treemap_select_paints_selection_pill_in_disk_tree() {
     let tmp = tempfile::tempdir().unwrap();
@@ -344,23 +408,7 @@ fn treemap_select_paints_selection_pill_in_disk_tree() {
             Some(block.id)
         );
         assert!(harness.model.disk.as_ref().unwrap().expanded.is_empty());
-        let fill = out
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Rect(r)
-                    if r.stroke.width >= 1.2
-                        && r.rect.width() > 300.
-                        && (r.rect.height() - (theme::ROW - 2.)).abs() < 2.
-                        && r.rect.center().y < map_origin.y =>
-                {
-                    Some(r.fill)
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing disk tree pill for pick={pick_i}"));
-        assert_ne!(fill, harness.pal.mantle);
-        assert_ne!(fill, harness.pal.base);
+        assert_disk_tree_pill_layers(&out, harness.pal, map_origin.y, pick_i);
     }
     assert_eq!(
         harness.model.selected.primary.map(|k| k.entry),
@@ -413,8 +461,9 @@ fn disk_tree_custom_name_width_resizes_one_to_one_and_clamps_bounds() {
         ui_kit::tokens::Palette::new(false, ui_kit::tokens::Accent::Monochrome),
     );
     let auto = table_spec(&ctx, 1000., None, false);
-    let wider = table_spec(&ctx, 1000., Some(560.), false);
+    let wider = table_spec(&ctx, 1000., Some(TreeNameWidth::new(560., 1000.)), false);
     assert!((wider.widths[0] - 560.).abs() < 0.01);
+    assert!(!wider.auto_active);
     assert_eq!(
         wider.widths[1..],
         auto.widths[1..],
@@ -424,10 +473,293 @@ fn disk_tree_custom_name_width_resizes_one_to_one_and_clamps_bounds() {
         wider.table_w > 1000.,
         "widening Name past pane width expands table for outer scroll"
     );
-    let too_small = table_spec(&ctx, 1000., Some(20.), false);
+    let too_small = table_spec(&ctx, 1000., Some(TreeNameWidth::new(20., 1000.)), false);
     assert!((too_small.widths[0] - MIN_NAME_WIDTH).abs() < 0.01);
-    let too_wide = table_spec(&ctx, 1000., Some(5000.), false);
+    let too_wide = table_spec(&ctx, 1000., Some(TreeNameWidth::new(5000., 1000.)), false);
     assert!((too_wide.widths[0] - theme::COLUMN_MAX).abs() < 0.01);
+}
+
+#[test]
+fn disk_tree_custom_name_width_adapts_on_window_resize_without_gap_or_truncation() {
+    let ctx = Context::default();
+    ui_kit::tokens::apply(
+        &ctx,
+        ui_kit::tokens::Look::default(),
+        ui_kit::tokens::Palette::new(false, ui_kit::tokens::Accent::Monochrome),
+    );
+
+    // Case 1: User narrowed Name in a maximized pane (1600 pt), then shrinks or widens window.
+    let narrowed = Some(TreeNameWidth::new(370., 1600.));
+    let at_anchor = table_spec(&ctx, 1600., narrowed, false);
+    assert!((at_anchor.widths[0] - 370.).abs() < 0.01);
+    assert!(!at_anchor.auto_active);
+
+    // Shrinking into split-pane widths must never truncate trailing columns.
+    for w in [1300., 1100., 1050., 950., 700., 500.] {
+        let spec = table_spec(&ctx, w, narrowed, false);
+        assert!(
+            spec.table_w <= w + 0.5,
+            "shrinking from narrowed override to {w} must not overflow: table_w={}",
+            spec.table_w
+        );
+    }
+    let split = table_spec(&ctx, 1050., narrowed, false);
+    assert!(split.auto_active);
+    assert!((split.widths[0] - split.auto_name_w).abs() < 0.01);
+
+    // Widening past the adaptation span fills edge-to-edge with zero trailing dead void.
+    let widened = table_spec(&ctx, 1700., narrowed, false);
+    assert!(widened.auto_active);
+    let sum: f32 = widened.widths.iter().sum();
+    assert!((sum - 1700.).abs() < 0.5);
+
+    // Case 2: User widened Name in a split pane (1050 pt), then maximizes or shrinks window.
+    let expanded = Some(TreeNameWidth::new(450., 1050.));
+    let at_split = table_spec(&ctx, 1050., expanded, false);
+    assert!((at_split.widths[0] - 450.).abs() < 0.01);
+    assert!(at_split.table_w > 1050.);
+
+    // Small 1 px shrink stays continuous with no jarring jump.
+    let tiny_shrink = table_spec(&ctx, 1049., expanded, false);
+    assert!((tiny_shrink.widths[0] - 450.).abs() < 10.);
+
+    // Maximizing expands cleanly to full width with zero blank trailing void.
+    let maximized = table_spec(&ctx, 1600., expanded, false);
+    assert!(maximized.auto_active);
+    let max_sum: f32 = maximized.widths.iter().sum();
+    assert!((max_sum - 1600.).abs() < 0.5);
+
+    // Shrinking past the adaptation span converges to auto so trailing columns never clip.
+    for w in [950., 800., 600.] {
+        let spec = table_spec(&ctx, w, expanded, false);
+        assert!(spec.auto_active, "width {w} should converge to auto");
+        assert!(
+            spec.table_w <= w + 0.5,
+            "shrinking from widened override to {w} must not clip: table_w={}",
+            spec.table_w
+        );
+    }
+}
+
+#[test]
+fn disk_tree_settled_resize_clears_converged_custom_width() {
+    let ctx = Context::default();
+    ui_kit::tokens::apply(
+        &ctx,
+        ui_kit::tokens::Look::default(),
+        ui_kit::tokens::Palette::new(false, ui_kit::tokens::Accent::Monochrome),
+    );
+    let strings = Locale::default().strings();
+    let sharing = Sharing::new();
+    let monitor = Monitor::default();
+    let model = Model::default();
+    let mut pref = Some(TreeNameWidth::new(370., 1600.));
+
+    let run = |t: f64, avail_w: f32, pref: Option<TreeNameWidth>, events: Vec<Event>| -> Vec<Op> {
+        let mut out = Vec::new();
+        let view = View {
+            sharing: &sharing,
+            events: EventsView {
+                monitor: &monitor,
+                store: None,
+                drops: 0,
+                exporting: false,
+                strings,
+                focused: false,
+            },
+            model: &model,
+            widths: theme::COLUMNS,
+            created_width: 140.,
+            show_created_column: false,
+            tree_name_width: pref,
+            catalog: None,
+            strings,
+            table: &[],
+            access: crate::panels::AccessState::FullDisk,
+            focus: PanelFocus::default(),
+            drag: crate::preferences::DragConfig::default(),
+            can_paste_files: false,
+        };
+        let _ = ctx.run(
+            RawInput {
+                time: Some(t),
+                events,
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(avail_w, 400.))),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let spec = table_spec(ctx, avail_w, pref, false);
+                        super::reconcile_settled_name_width(ui, &view, &spec, &mut out);
+                    });
+            },
+        );
+        out
+    };
+
+    // At anchor width (1600 pt), custom override stays preserved across frames.
+    assert!(run(1.0, 1600., pref, vec![]).is_empty());
+    assert!(run(1.1, 1600., pref, vec![]).is_empty());
+
+    // Mid-drag resize to 1050 pt (pointer still down) must not clear the override prematurely.
+    let press = vec![Event::PointerButton {
+        pos: pos2(1050., 200.),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }];
+    assert!(run(1.2, 1050., pref, press).is_empty());
+    assert!(run(1.3, 1050., pref, vec![]).is_empty());
+
+    // Once released and settled at 1050 pt (where `spec.auto_active` is true), stale override clears.
+    let release = vec![Event::PointerButton {
+        pos: pos2(1050., 200.),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }];
+    for op in run(1.4, 1050., pref, release) {
+        if let Op::TreeNameWidth(next) = op {
+            pref = next;
+        }
+    }
+    assert_eq!(
+        pref, None,
+        "settling at a resized pane width that converged to auto must clear stale custom width"
+    );
+}
+
+struct HeaderHarness {
+    ctx: Context,
+    avail_w: f32,
+    pan_id: egui::Id,
+    disk: Request,
+}
+
+impl HeaderHarness {
+    fn new(avail_w: f32) -> Self {
+        let ctx = Context::default();
+        ui_kit::tokens::apply(
+            &ctx,
+            ui_kit::tokens::Look::default(),
+            ui_kit::tokens::Palette::new(false, ui_kit::tokens::Accent::Monochrome),
+        );
+        let index = fs_index::VolumeIndex::new(
+            fs_index::Volume {
+                id: VolumeId(0),
+                mount: "/".into(),
+                uuid: String::new(),
+                name: String::new(),
+            },
+            fs_index::Metadata::default(),
+        )
+        .unwrap();
+        let pan_id = egui::Id::new("hdr-test-pan");
+        store_pan(
+            &ctx,
+            pan_id,
+            NamePanState {
+                offset: 0.,
+                content_w: 180.,
+                body_rect: Rect::NOTHING,
+                active: false,
+            },
+        );
+        Self {
+            ctx,
+            avail_w,
+            pan_id,
+            disk: Request::new(&index),
+        }
+    }
+
+    fn step(&self, time: f64, pref: Option<TreeNameWidth>, events: Vec<Event>) -> Vec<Op> {
+        let strings = Locale::default().strings();
+        let spec = table_spec(&self.ctx, self.avail_w, pref, false);
+        let mut emitted = Vec::new();
+        let _ = self.ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(self.avail_w, 200.))),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        super::layout::draw_header(
+                            ui,
+                            &spec,
+                            self.pan_id,
+                            pref,
+                            &self.disk,
+                            strings,
+                            &mut emitted,
+                        );
+                    });
+            },
+        );
+        emitted
+    }
+}
+
+#[test]
+fn disk_tree_divider_double_click_and_snap_restore_auto() {
+    let hdr = HeaderHarness::new(1000.);
+    let auto_spec = table_spec(&hdr.ctx, hdr.avail_w, None, false);
+    let custom = Some(TreeNameWidth::new(420., hdr.avail_w));
+    let custom_spec = table_spec(&hdr.ctx, hdr.avail_w, custom, false);
+    let edge_y = theme::header_height(&hdr.ctx) * 0.5;
+    let custom_edge = pos2(custom_spec.widths[0], edge_y);
+    let click = |pos| {
+        vec![
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    let _ = hdr.step(1.0, custom, vec![Event::PointerMoved(custom_edge)]);
+    let _ = hdr.step(1.05, custom, click(custom_edge));
+    let emitted = hdr.step(1.15, custom, click(custom_edge));
+    assert!(
+        emitted
+            .iter()
+            .any(|op| matches!(op, Op::TreeNameWidth(None))),
+        "double-clicking a customized Name divider must immediately restore auto mode"
+    );
+
+    // Dragging the divider back within `AUTO_SNAP_MARGIN` of `auto_name_w` snaps cleanly to `None`.
+    let snap_target = pos2(auto_spec.auto_name_w + AUTO_SNAP_MARGIN * 0.5, edge_y);
+    let _ = hdr.step(2.0, custom, vec![Event::PointerMoved(custom_edge)]);
+    let _ = hdr.step(
+        2.05,
+        custom,
+        vec![Event::PointerButton {
+            pos: custom_edge,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let emitted = hdr.step(2.1, custom, vec![Event::PointerMoved(snap_target)]);
+    assert!(
+        emitted
+            .iter()
+            .any(|op| matches!(op, Op::TreeNameWidth(None))),
+        "dragging divider within snap margin of auto width must restore auto mode"
+    );
 }
 
 #[test]

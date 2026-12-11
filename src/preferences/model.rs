@@ -346,6 +346,68 @@ impl Default for GeneralSettings {
     }
 }
 
+/// Anchored Disk Tree `Name` column override so a manual drag stays exact at its anchor pane width
+/// while adapting cleanly when the window or split pane is resized.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TreeNameWidth {
+    pub width: f32,
+    pub anchor_w: f32,
+}
+
+impl TreeNameWidth {
+    pub const fn new(width: f32, anchor_w: f32) -> Self {
+        Self { width, anchor_w }
+    }
+}
+
+fn deserialize_tree_name_width<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<TreeNameWidth>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct TreeNameWidthVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TreeNameWidthVisitor {
+        type Value = Option<TreeNameWidth>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null, a legacy numeric width, or an anchored { width, anchor_w } object")
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        // Legacy v0.1.7/v0.1.8 configs stored a bare pixel width without a pane anchor; drop it
+        // cleanly back to auto-adaptive mode so previously stuck tables recover on upgrade.
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            TreeNameWidth::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+
+    deserializer.deserialize_any(TreeNameWidthVisitor)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -359,8 +421,8 @@ pub struct Settings {
     pub widths: [f32; 6],
     #[serde(default = "default_created_width")]
     pub created_width: f32,
-    #[serde(default)]
-    pub tree_name_width: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_tree_name_width")]
+    pub tree_name_width: Option<TreeNameWidth>,
     #[serde(default)]
     pub permissions: permissions::PermissionSettings,
     #[serde(default = "default_true")]
@@ -429,9 +491,12 @@ impl Settings {
         } else {
             default_created_width()
         };
-        state.tree_name_width = state
-            .tree_name_width
-            .filter(|w| w.is_finite() && (120.0..=theme::COLUMN_MAX).contains(w));
+        state.tree_name_width = state.tree_name_width.filter(|w| {
+            w.width.is_finite()
+                && w.anchor_w.is_finite()
+                && (120.0..=theme::COLUMN_MAX).contains(&w.width)
+                && w.anchor_w >= 1.0
+        });
         let l = state.look;
         ensure!(state.tiles.valid(), "Invalid workspace tree");
         ensure!(

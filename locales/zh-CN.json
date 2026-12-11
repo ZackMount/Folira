@@ -658,6 +658,7 @@
   "sort_relevance_tip": "按匹配相关性排序（精确、前缀、词边界、拼音、模糊、容错）",
   "sort_by_relevance": "按相关性排序",
   "col_show_created": "显示创建时间列",
+  "col_auto_name_width": "名称列自适应宽度",
   "typo_tolerance": "全局拼写容错搜索（1 处编辑）",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "创建时间筛选",

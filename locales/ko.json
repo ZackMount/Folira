@@ -658,6 +658,7 @@
   "sort_relevance_tip": "일치 관련도순 정렬(정확, 접두사, 단어 경계, 병음, 퍼지, 오타)",
   "sort_by_relevance": "관련도순 정렬",
   "col_show_created": "생성일 열 표시",
+  "col_auto_name_width": "이름 열 너비 자동 맞춤",
   "typo_tolerance": "오타 허용 검색(편집 1회)",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "생성 시간 필터",

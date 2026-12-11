@@ -658,6 +658,7 @@
   "sort_relevance_tip": "Sort by match relevance (exact, prefix, boundary, Pinyin, fuzzy, typo)",
   "sort_by_relevance": "Sort by Relevance",
   "col_show_created": "Show Created column",
+  "col_auto_name_width": "Auto-fit Name column",
   "typo_tolerance": "Typo-tolerant search (1 edit)",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "Creation time",

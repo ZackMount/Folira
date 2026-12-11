@@ -658,6 +658,7 @@
   "sort_relevance_tip": "Trier par pertinence (exact, préfixe, limite de mot, pinyin, flou, faute de frappe)",
   "sort_by_relevance": "Trier par pertinence",
   "col_show_created": "Afficher la colonne Création",
+  "col_auto_name_width": "Ajuster automatiquement la colonne Nom",
   "typo_tolerance": "Recherche tolérante aux fautes (1 écart)",
   "help_created_k": "dc:last7d  dc:unknown",
   "help_created_v": "Date de création",

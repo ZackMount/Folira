@@ -697,7 +697,7 @@ fn step_nested_list_backdrop(
                             total_rows,
                             explicit_offset,
                             |ui, range| {
-                                list_backdrop(
+                                let stroke = list_backdrop(
                                     ui,
                                     scroll_id,
                                     &ListBackdrop {
@@ -718,17 +718,40 @@ fn step_nested_list_backdrop(
                                         target_row_rect = Some(r);
                                     }
                                 }
+                                if let Some(stroke) = stroke {
+                                    stroke.paint(ui.painter());
+                                }
                             },
                         );
                     });
             });
     });
     let repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    let fills: Vec<(Rect, Color32)> = out
+        .shapes
+        .iter()
+        .filter_map(|item| match &item.shape {
+            egui::Shape::Rect(r)
+                if r.stroke.width == 0.
+                    && r.corner_radius.nw >= 5
+                    && r.fill != Color32::TRANSPARENT =>
+            {
+                Some((r.rect, r.fill))
+            }
+            _ => None,
+        })
+        .collect();
     let rects = out
         .shapes
         .iter()
         .filter_map(|item| match &item.shape {
-            egui::Shape::Rect(r) if r.stroke.width > 0. => Some((r.rect, r.fill, r.stroke.width)),
+            egui::Shape::Rect(r) if r.stroke.width > 0. => {
+                let fill = fills
+                    .iter()
+                    .find(|(fr, _)| (fr.center().y - r.rect.center().y).abs() < 0.5)
+                    .map_or(Color32::TRANSPARENT, |(_, c)| *c);
+                Some((r.rect, fill, r.stroke.width))
+            }
             _ => None,
         })
         .collect();
@@ -786,7 +809,7 @@ fn list_backdrop_stays_pixel_aligned_at_four_million_rows_across_live_shifts() {
                         ui.spacing_mut().item_spacing.y = 0.;
                         ui.add_space(38.0);
                         let vis = first..(first + 12);
-                        list_backdrop(
+                        let stroke = list_backdrop(
                             ui,
                             id,
                             &ListBackdrop {
@@ -805,6 +828,9 @@ fn list_backdrop_stays_pixel_aligned_at_four_million_rows_across_live_shifts() {
                             if i == primary {
                                 target_row_rect = r;
                             }
+                        }
+                        if let Some(stroke) = stroke {
+                            stroke.paint(ui.painter());
                         }
                     });
             },
@@ -1224,7 +1250,7 @@ fn step_multi_select_rows(
                 let single_idx = (!per_row).then(|| selected.first().copied()).flatten();
                 let single_key = single_idx.map(|i| i as u64);
                 let mut presence = SelectionPresence::begin(ctx, list_id, rev, single_key);
-                list_backdrop(
+                let backdrop_stroke = list_backdrop(
                     ui,
                     list_id,
                     &ListBackdrop {
@@ -1238,6 +1264,7 @@ fn step_multi_select_rows(
                         active_focus: true,
                     },
                 );
+                let mut strokes = Vec::new();
                 for i in 0..6 {
                     let (r, _) = ui.allocate_exact_size(vec2(440., row_h), Sense::hover());
                     row_rects.push(r);
@@ -1247,16 +1274,40 @@ fn step_multi_select_rows(
                     } else {
                         presence.sample(i as u64, selected.contains(&i))
                     };
-                    table_row_selection_overlay(ui, r, false, sample, true);
+                    if let Some(stroke) = table_row_selection_overlay(ui, r, false, sample, true) {
+                        strokes.push(stroke);
+                    }
+                }
+                if let Some(stroke) = backdrop_stroke {
+                    stroke.paint(ui.painter());
+                }
+                for stroke in strokes {
+                    stroke.paint(ui.painter());
                 }
                 presence.finish();
             });
     });
+    let fills: Vec<(Rect, u8)> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.stroke.width == 0. && r.corner_radius.nw >= 5 => {
+                Some((r.rect, r.fill.a()))
+            }
+            _ => None,
+        })
+        .collect();
     let pills = out
         .shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.stroke.width >= 1.2 => Some((r.rect, r.fill.a())),
+            egui::Shape::Rect(r) if r.stroke.width >= 1.2 => {
+                let alpha = fills
+                    .iter()
+                    .find(|(fr, _)| (fr.center().y - r.rect.center().y).abs() < 0.5)
+                    .map_or(0, |(_, a)| *a);
+                Some((r.rect, alpha))
+            }
             _ => None,
         })
         .collect();
@@ -1518,7 +1569,7 @@ fn list_scroll_spring_stays_synced_to_gliding_selection_during_fast_hold() {
                         let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(560., viewport));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clip));
                         child.set_clip_rect(clip);
-                        list_backdrop(
+                        if let Some(stroke) = list_backdrop(
                             &child,
                             list_id,
                             &ListBackdrop {
@@ -1531,7 +1582,9 @@ fn list_scroll_spring_stays_synced_to_gliding_selection_during_fast_hold() {
                                 primary: Some(primary),
                                 active_focus: true,
                             },
-                        );
+                        ) {
+                            stroke.paint(child.painter());
+                        }
                     });
             },
         );
@@ -1601,7 +1654,7 @@ fn step_edge_steady_list(
                     let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(560., viewport));
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clip));
                     child.set_clip_rect(clip);
-                    list_backdrop(
+                    if let Some(stroke) = list_backdrop(
                         &child,
                         list_id,
                         &ListBackdrop {
@@ -1614,7 +1667,9 @@ fn step_edge_steady_list(
                             primary: Some(primary),
                             active_focus: true,
                         },
-                    );
+                    ) {
+                        stroke.paint(child.painter());
+                    }
                 });
         },
     );
@@ -1795,7 +1850,7 @@ impl VirtualRowsRig {
                             self.total_with_pad,
                             explicit,
                             |ui, range| {
-                                list_backdrop(
+                                let stroke = list_backdrop(
                                     ui,
                                     self.v_id,
                                     &ListBackdrop {
@@ -1817,6 +1872,9 @@ impl VirtualRowsRig {
                                     if r == primary {
                                         target_row_y = Some(rect.top());
                                     }
+                                }
+                                if let Some(stroke) = stroke {
+                                    stroke.paint(ui.painter());
                                 }
                             },
                         );
@@ -2289,5 +2347,104 @@ fn text_input_width_stays_fixed_across_empty_short_and_long_text() {
             (x - trailing_xs[0]).abs() < 0.01,
             "case {idx}: trailing button shifted horizontally: {trailing_xs:?}"
         );
+    }
+}
+
+#[test]
+fn selection_pill_layers_fill_below_icons_and_stroke_above_icons() {
+    let ctx = egui::Context::default();
+    let p = tokens::Palette::new(false, tokens::Accent::Monochrome);
+    tokens::apply(&ctx, tokens::Look::default(), p);
+    let row_h = tokens::ROW;
+
+    let run = |multi: bool| {
+        let list_id = egui::Id::new(("sel-layer-order", multi));
+        ctx.run(
+            egui::RawInput {
+                time: Some(1.0),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 160.))),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        let backdrop_stroke = list_backdrop(
+                            ui,
+                            list_id,
+                            &ListBackdrop {
+                                left: ui.cursor().left(),
+                                first_row_top: ui.cursor().top(),
+                                first_row_index: 0,
+                                width: 360.,
+                                row_h,
+                                visible: 0..3,
+                                primary: (!multi).then_some(1),
+                                active_focus: true,
+                            },
+                        );
+                        let mut rows = Vec::new();
+                        let mut row_strokes = Vec::new();
+                        for i in 0..3 {
+                            let (r, _) = ui.allocate_exact_size(vec2(360., row_h), Sense::hover());
+                            if multi && i == 1 {
+                                let sample = crate::motion::SelectionPresenceSample {
+                                    progress: 1.,
+                                    entering: true,
+                                };
+                                if let Some(s) =
+                                    table_row_selection_overlay(ui, r, false, sample, true)
+                                {
+                                    row_strokes.push(s);
+                                }
+                            }
+                            rows.push(r);
+                        }
+                        // Layer 1: row icon painted between fill (Layer 0) and stroke (Layer 2).
+                        let icon_pos = rows[1].left_center() + vec2(tokens::PAD, 0.);
+                        ui.painter().circle_filled(icon_pos, 6., p.red);
+                        paint_selection_strokes(ui.painter(), backdrop_stroke, row_strokes);
+                    });
+            },
+        )
+    };
+
+    for multi in [false, true] {
+        let out = run(multi);
+        let fill = out
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.width == 0.
+                        && r.corner_radius.nw >= 5
+                        && r.fill != Color32::TRANSPARENT =>
+                {
+                    Some((i, r.rect))
+                }
+                _ => None,
+            })
+            .expect("selection fill");
+        let icon_idx = out
+            .shapes
+            .iter()
+            .position(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.fill == p.red))
+            .expect("row icon");
+        let stroke = out
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width >= 1.2 && r.fill == Color32::TRANSPARENT => {
+                    Some((i, r.rect))
+                }
+                _ => None,
+            })
+            .expect("selection stroke");
+        assert!(fill.0 < icon_idx && icon_idx < stroke.0);
+        assert!((fill.1.center().y - stroke.1.center().y).abs() < 0.01);
+        assert!((fill.1.width() - stroke.1.width()).abs() < 0.01);
     }
 }

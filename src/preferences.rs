@@ -15,7 +15,7 @@ mod spotlight;
 
 pub use model::{
     DockSettings, DragBehavior, DragConfig, DragModifier, DragTransferMode, MiddleClickFileAction,
-    SearchEnterMode, SearchSettings, Settings,
+    SearchEnterMode, SearchSettings, Settings, TreeNameWidth,
 };
 #[cfg(test)]
 pub use model::{SavedSearchSort, SavedSortColumn, SavedSortOrder};
@@ -454,6 +454,7 @@ mod tests {
     use crate::{
         commands::Panel,
         i18n::{Language, Locale},
+        preferences::TreeNameWidth,
     };
     use ui_kit::theme::{Accent, ThemeMode};
 
@@ -475,6 +476,29 @@ mod tests {
         state.tiles.detach(Panel::Inspector);
         state.save(&path)?;
         assert_eq!(Settings::load(&path)?, state);
+        Ok(())
+    }
+    #[test]
+    fn legacy_bare_tree_name_width_resets_to_auto_and_anchored_round_trips() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let state = Settings {
+            tree_name_width: Some(TreeNameWidth::new(370., 1050.)),
+            ..Settings::default()
+        };
+        state.save(&path)?;
+        assert_eq!(
+            Settings::load(&path)?.tree_name_width,
+            state.tree_name_width
+        );
+
+        // Simulate a legacy v0.1.7/v0.1.8 settings file containing a bare pixel width.
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        raw["tree_name_width"] = serde_json::json!(370.0);
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw)?)?;
+        let migrated = Settings::load(&path)?;
+        assert_eq!(migrated.tree_name_width, None);
+        assert_eq!(migrated.widths, state.widths);
         Ok(())
     }
     #[test]

@@ -107,8 +107,27 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
             });
             ui.ctx()
                 .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
+            reconcile_settled_name_width(ui, view, &spec, out);
         },
     );
+}
+
+/// Once a settled pane/window resize has converged a custom `Name` width back to `auto_name_w`,
+/// clear the stale anchor so subsequent resizes remain fully adaptive.
+fn reconcile_settled_name_width(ui: &Ui, view: &View<'_>, spec: &TableSpec, out: &mut Vec<Op>) {
+    let width_key = ui.id().with("disk-tree-prev-avail-w");
+    let prev_avail_w = ui.ctx().data(|d| d.get_temp::<f32>(width_key));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(width_key, spec.avail_w));
+    if let Some(pref) = view.tree_name_width
+        && spec.auto_active
+        && (spec.avail_w - pref.anchor_w).abs() > 1.
+        && prev_avail_w.is_some_and(|prev| (prev - spec.avail_w).abs() <= 0.5)
+        && !ui.ctx().input(|i| i.pointer.any_down())
+        && !out.iter().any(|op| matches!(op, Op::TreeNameWidth(_)))
+    {
+        out.push(Op::TreeNameWidth(None));
+    }
 }
 
 fn tree_request_matches(catalog: &Catalog, disk: &Request) -> bool {

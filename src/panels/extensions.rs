@@ -1,6 +1,6 @@
 use super::{
     ScrollMetrics, View, cancel_scroll_on_manual_input, chase_row_scroll, percentage_bar,
-    percentage_label, percentage_split, percentage_val_width, row_overlay, step_row_scroll,
+    percentage_label, percentage_split, percentage_val_width, row_hover, step_row_scroll,
 };
 use crate::{
     app::navigation::{EXT_PAGE_ROWS_KEY, ExtensionsFocus},
@@ -114,7 +114,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         catalog.disk.extensions.len(),
         explicit_offset,
         |ui, range| {
-            c::list_backdrop(
+            let backdrop_stroke = c::list_backdrop(
                 ui,
                 scroll_id,
                 &c::ListBackdrop {
@@ -145,6 +145,9 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                 }
             }
             paint_batched_ext_rows(ui, index, strings, p, &batched);
+            if let Some(stroke) = backdrop_stroke {
+                stroke.paint(ui.painter());
+            }
         },
     );
     let page_rows = ((output.inner_rect.height() / row_h).floor() as usize).max(1);
@@ -232,13 +235,7 @@ fn prepare_ext_row(
         stats.logical
     };
     let selected = model.extension == Some(id);
-    row_overlay(
-        ui,
-        row,
-        false,
-        res.hovered() && !selected,
-        view.focus.active_panel == Some(Panel::Extensions),
-    );
+    row_hover(ui, row, res.hovered() && !selected);
     let cols = columns(row, layout.density);
     c::swatch(
         ui,

@@ -130,7 +130,7 @@ pub enum Op {
     ToggleCreatedColumn(bool),
     Width(usize, f32),
     CreatedWidth(f32),
-    TreeNameWidth(Option<f32>),
+    TreeNameWidth(Option<crate::preferences::TreeNameWidth>),
     Focused,
     InputBlurred,
     Scrolled,

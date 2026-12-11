@@ -192,62 +192,55 @@ pub(super) fn render_visible_tree_rows(
         .backdrop_primary
         .map_or(0., |row| exit.offset_above_row(row, pass.row_h));
     let left_edge = ui.cursor().left();
-    c::list_backdrop_with_offset(
-        ui,
-        pass.scroll_id,
-        &c::ListBackdrop {
-            left: left_edge,
-            first_row_top: ui.cursor().top(),
-            first_row_index: range.start,
-            width: pass.width,
-            row_h: pass.row_h,
-            visible: visible.clone(),
-            primary: pass.backdrop_primary,
-            active_focus: pass.list_active,
-        },
-        primary_y_offset,
-    );
+    let backdrop = c::ListBackdrop {
+        left: left_edge,
+        first_row_top: ui.cursor().top(),
+        first_row_index: range.start,
+        width: pass.width,
+        row_h: pass.row_h,
+        visible: visible.clone(),
+        primary: pass.backdrop_primary,
+        active_focus: pass.list_active,
+    };
+    let backdrop_stroke =
+        c::list_backdrop_with_offset(ui, pass.scroll_id, &backdrop, primary_y_offset);
     let pct_val_w = percentage_val_width(ui.ctx());
     let mut batched = Vec::with_capacity(visible.len());
     for i in range {
-        if i < pass.total_rows {
-            exit.paint_before_row(ui, i, pass.width, pass.row_h, name_col_w);
-            let (object, _) = catalog.disk.tree[i];
-            if !object.current(index) && exit.is_active() {
-                continue;
-            }
-            let key = Key {
-                volume: disk.volume,
-                entry: object.id,
-            };
-            let is_single_primary = !pass.per_row_mode && pass.backdrop_primary == Some(i);
-            let selection = if is_single_primary {
-                SelectionPresenceSample::INACTIVE
-            } else {
-                presence.sample(entry_presence_key(key), model.selected.contains(key))
-            };
-            let (enter_alpha, enter_dy) = exit.enter_sample(key);
-            if let Some(prepared) = prepare_tree_row(
-                view,
-                ui,
-                out,
-                TreeRowSpec {
-                    index: i,
-                    widths: pass.widths,
-                    width: pass.width,
-                    is_single_primary,
-                    marquee_active: pass.marquee_active,
-                    selection,
-                    enter_alpha,
-                    enter_dy,
-                    shift,
-                    pct_val_w,
-                },
-            ) {
-                batched.push(prepared);
-            }
-        } else {
+        if i >= pass.total_rows {
             clear_tree_blank_click(ui, vec2(pass.width, pass.row_h), pass.marquee_active, out);
+            continue;
+        }
+        exit.paint_before_row(ui, i, pass.width, pass.row_h, name_col_w);
+        let (object, _) = catalog.disk.tree[i];
+        if !object.current(index) && exit.is_active() {
+            continue;
+        }
+        let key = Key {
+            volume: disk.volume,
+            entry: object.id,
+        };
+        let is_single_primary = !pass.per_row_mode && pass.backdrop_primary == Some(i);
+        let selection = if is_single_primary {
+            SelectionPresenceSample::INACTIVE
+        } else {
+            presence.sample(entry_presence_key(key), model.selected.contains(key))
+        };
+        let (enter_alpha, enter_dy) = exit.enter_sample(key);
+        let row_spec = TreeRowSpec {
+            index: i,
+            widths: pass.widths,
+            width: pass.width,
+            is_single_primary,
+            marquee_active: pass.marquee_active,
+            selection,
+            enter_alpha,
+            enter_dy,
+            shift,
+            pct_val_w,
+        };
+        if let Some(prepared) = prepare_tree_row(view, ui, out, row_spec) {
+            batched.push(prepared);
         }
     }
     exit.paint_trailing(ui, real_end, pass.width, pass.row_h, name_col_w);
@@ -258,6 +251,11 @@ pub(super) fn render_visible_tree_rows(
         view.strings,
         (left_edge, left_edge + name_col_w),
         &batched,
+    );
+    c::paint_selection_strokes(
+        ui.painter(),
+        backdrop_stroke,
+        batched.iter().filter_map(|row| row.selection_stroke),
     );
     presence.finish();
     let spare = (pass.v_height - (pass.total_rows + pass.pad_rows) as f32 * pass.row_h).max(0.);
@@ -293,6 +291,7 @@ struct VisibleTreeRow {
     cols: [Rect; 9],
     pct_value: Rect,
     ratio: f32,
+    selection_stroke: Option<c::SelectionStroke>,
 }
 
 fn paint_batched_tree_rows(
@@ -445,7 +444,7 @@ fn prepare_tree_row(
     let res = ui.interact(hit, ui.id().with(("entry", id)), Sense::click_and_drag());
     let list_active =
         view.focus.active_panel == Some(Panel::Tree) && view.focus.tree == TreeFocus::List;
-    row_selection_overlay(
+    let selection_stroke = row_selection_overlay(
         ui,
         rect,
         spec.selection,
@@ -505,6 +504,7 @@ fn prepare_tree_row(
         cols,
         pct_value,
         ratio,
+        selection_stroke,
     })
 }
 

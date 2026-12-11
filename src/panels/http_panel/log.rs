@@ -1,4 +1,4 @@
-use super::super::{Op, ScrollMetrics, View, row_overlay, shift_horiz_delta};
+use super::super::{Op, ScrollMetrics, View, row_hover, shift_horiz_delta};
 use crate::{app::sharing::Action as A, browser::bytes, commands::Panel};
 use egui::{Id, Rect, ScrollArea, Sense, Ui, vec2};
 use ui_kit::{
@@ -310,7 +310,7 @@ fn history_rows(
                     .position(|r| r.id == sel)
                     .map(|o| range.start + o)
             });
-            c::list_backdrop(
+            let backdrop_stroke = c::list_backdrop(
                 ui,
                 v_id,
                 &c::ListBackdrop {
@@ -334,10 +334,12 @@ fn history_rows(
                         row_h,
                         is_new: row.id > animate_from,
                         selected: selected_idx == Some(idx),
-                        focused,
                     },
                     state,
                 );
+            }
+            if let Some(stroke) = backdrop_stroke {
+                stroke.paint(ui.painter());
             }
         },
     );
@@ -357,7 +359,6 @@ struct LogRowSpec<'a> {
     row_h: f32,
     is_new: bool,
     selected: bool,
-    focused: bool,
 }
 
 fn paint_log_row(ui: &mut Ui, spec: LogRowSpec<'_>, state: &mut LogViewState) {
@@ -368,18 +369,11 @@ fn paint_log_row(ui: &mut Ui, spec: LogRowSpec<'_>, state: &mut LogViewState) {
         row_h,
         is_new,
         selected,
-        focused,
     } = spec;
     let p = palette(ui.ctx());
     let (r, res) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
     let enter = Presence::item_enter(ui.ctx(), Id::new(("http-log-enter", row.id)), is_new, 10.);
-    row_overlay(
-        ui,
-        r,
-        false,
-        res.hovered() && !selected,
-        selected && focused,
-    );
+    row_hover(ui, r, res.hovered() && !selected);
     if res.clicked() {
         state.selected_id = Some(row.id);
         state.follow = false;

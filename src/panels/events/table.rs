@@ -212,7 +212,7 @@ impl View<'_> {
             |ui, range| {
                 let real_end = range.end.min(total);
                 let visible = range.start.min(real_end)..real_end;
-                c::list_backdrop(
+                let backdrop_stroke = c::list_backdrop(
                     ui,
                     v_id,
                     &c::ListBackdrop {
@@ -245,17 +245,12 @@ impl View<'_> {
                         width,
                         deep,
                         is_new: seq > animate_from,
-                        selection: if self.monitor.selected_seq == Some(seq) {
-                            if self.focused {
-                                RowSelection::Active
-                            } else {
-                                RowSelection::Muted
-                            }
-                        } else {
-                            RowSelection::None
-                        },
+                        selected: self.monitor.selected_seq == Some(seq),
                     };
                     ui.push_id(seq, |ui| row(ui, spec, out));
+                }
+                if let Some(stroke) = backdrop_stroke {
+                    stroke.paint(ui.painter());
                 }
             },
         );
@@ -376,13 +371,6 @@ fn columns(r: Rect, deep: bool) -> [Rect; 8] {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RowSelection {
-    None,
-    Muted,
-    Active,
-}
-
 #[derive(Clone, Copy)]
 struct RowSpec<'a> {
     strings: &'a Strings,
@@ -391,7 +379,7 @@ struct RowSpec<'a> {
     width: f32,
     deep: bool,
     is_new: bool,
-    selection: RowSelection,
+    selected: bool,
 }
 
 fn paint_origin_cells(
@@ -474,13 +462,7 @@ fn row(ui: &mut Ui, spec: RowSpec<'_>, out: &mut Vec<Op>) {
         spec.is_new,
         10.,
     );
-    super::super::row_overlay(
-        ui,
-        rect,
-        false,
-        res.hovered() && spec.selection == RowSelection::None,
-        spec.selection == RowSelection::Active,
-    );
+    super::super::row_hover(ui, rect, res.hovered() && !spec.selected);
     if res.clicked() {
         send(out, Action::Select(Some(spec.seq)));
     }
