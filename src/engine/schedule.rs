@@ -16,6 +16,15 @@ pub(super) struct Schedule {
     recent: BTreeMap<PathBuf, (Instant, usize)>,
 }
 impl Schedule {
+    pub fn rebind(&mut self, c: &fs_macos::coordinator::IndexCoordinator) {
+        self.waiting.retain(|path, pending| {
+            if !c.covers(path) {
+                return false;
+            }
+            pending.repair = c.repair(path.clone(), pending.repair.reason);
+            true
+        });
+    }
     pub fn full(&self) -> bool {
         self.waiting.len() >= 4096
     }

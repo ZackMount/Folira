@@ -24,7 +24,7 @@ impl Selection {
                 break;
             }
             if let Some(v) = c.index(vol)
-                && v.revision().0 == set.identity()
+                && set.current(v)
             {
                 set.collect_live_limit(v, vol, limit, &mut out);
             }
@@ -51,7 +51,7 @@ impl Selection {
                 .get(&vol)
                 .ok_or_else(|| anyhow::anyhow!("{changed_msg}"))?;
             let v = loaded.index();
-            ensure!(v.revision().0 == set.identity(), "{changed_msg}");
+            ensure!(set.current(v), "{changed_msg}");
             set.collect_live(v, vol, &mut out);
         }
         Ok(out)
@@ -94,7 +94,7 @@ impl Selection {
                 .get(&vol)
                 .ok_or_else(|| anyhow::anyhow!("{changed_msg}"))?;
             let v = loaded.index();
-            ensure!(v.revision().0 == set.identity(), "{changed_msg}");
+            ensure!(set.current(v), "{changed_msg}");
             set.collect_top_level(v, vol, &mut out);
         }
         Ok(out)

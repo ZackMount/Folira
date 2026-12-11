@@ -1,4 +1,4 @@
-mod lod;
+pub(crate) mod lod;
 pub use lod::{LodBlock, LodGroupKey, Rect64, hit_lod, refine_for_viewport};
 
 use crate::disk::{Metric, Ordering};

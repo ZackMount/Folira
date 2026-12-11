@@ -1,3 +1,5 @@
+mod combined;
+pub use combined::{Input, QueryError, combined_at};
 mod highlights;
 mod values;
 
@@ -395,7 +397,9 @@ fn term<T: TimeSource + ?Sized>(
 }
 
 /// Optional typo-tolerance mode for plain search terms (opt-in; off by default).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub enum TypoMode {
     #[default]
     Off,
@@ -410,7 +414,10 @@ impl TypoMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
+#[serde(default)]
 pub struct Options {
     pub case: bool,
     pub regex: bool,

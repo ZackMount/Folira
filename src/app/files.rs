@@ -26,13 +26,14 @@ use std::{
 pub use trash::{Confirmation, DeleteMode};
 pub struct Files {
     pub model: Model,
+    pub searches: crate::unified::Store,
     pub engine: Engine,
     pub confirmation: Option<Confirmation>,
     pub(super) pending_notices: Vec<crate::notifications::Message>,
     default_hide_folders: bool,
     default_fuzzy: bool,
     default_typo: fs_query::parser::TypoMode,
-    last_column_sort: (Col, Order),
+    pub(crate) last_column_sort: (Col, Order),
 
     next_id: u16,
 
@@ -75,17 +76,18 @@ impl Files {
             fs_query::parser::TypoMode::Off
         };
         let mut model = Model::default();
-        model.filter.options.directories = search.hide_folders_in_search.then_some(false);
-        model.filter.options.fuzzy = search.matching.pinyin_fuzzy_search;
-        model.filter.options.typo = typo;
-        model.filter.sort = search.search_sort.into();
+        model.filter.state.options.directories = search.hide_folders_in_search.then_some(false);
+        model.filter.state.options.fuzzy = search.matching.pinyin_fuzzy_search;
+        model.filter.state.options.typo = typo;
+        model.filter.state.sort = search.search_sort.into();
         let last_column_sort = (
             search.last_column_sort.0.into(),
             search.last_column_sort.1.into(),
         );
-        engine.query(model.filter.clone())?;
+        model.ticket = engine.query(model.filter.clone())?;
         Ok(Self {
             model,
+            searches: crate::unified::Store::open(home),
             engine,
             confirmation: None,
             pending_notices: Vec::new(),
@@ -109,12 +111,12 @@ impl Files {
     }
     pub fn set_hide_folders_default(&mut self, hide: bool) -> Result<()> {
         self.default_hide_folders = hide;
-        self.model.filter.options.directories = hide.then_some(false);
+        self.model.filter.state.options.directories = hide.then_some(false);
         self.query()
     }
     pub fn set_fuzzy_default(&mut self, fuzzy: bool) -> Result<()> {
         self.default_fuzzy = fuzzy;
-        self.model.filter.options.fuzzy = fuzzy;
+        self.model.filter.state.options.fuzzy = fuzzy;
         self.query()
     }
     pub fn set_typo_default(&mut self, enabled: bool) -> Result<()> {
@@ -124,7 +126,7 @@ impl Files {
             fs_query::parser::TypoMode::Off
         };
         self.default_typo = typo;
-        self.model.filter.options.typo = typo;
+        self.model.filter.state.options.typo = typo;
         self.query()
     }
     #[must_use]
@@ -160,7 +162,14 @@ impl Files {
         if target_changed {
             self.engine.set_target(target.clone())?;
         }
-        if scope_changed {
+        if scope_changed || target_changed {
+            for &id in self.model.cards.keys() {
+                self.engine.remove(id)?;
+            }
+            self.model.selected.clear();
+            self.model.disk = None;
+            self.model.extension = None;
+            self.engine.disk(None)?;
             let mut ids: Vec<VolumeId> = self
                 .model
                 .filter
@@ -184,6 +193,7 @@ impl Files {
                 }
                 self.scan(id, false)?;
             }
+            self.query()?;
         }
         Ok(())
     }
@@ -346,9 +356,18 @@ impl Files {
                 return Err(anyhow::anyhow!(e.to_string()));
             }
         };
+        self.sync_results(&c, auto_select_first)?;
+        if ui_kit::macos::presentation() == ui_kit::macos::Presentation::Active
+            && self.model.cards.values().any(|c| c.progress.is_some())
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        Ok(messages)
+    }
+    fn sync_results(&mut self, c: &Catalog, auto_select_first: bool) -> Result<()> {
         if c.epoch != self.epoch {
             self.epoch = c.epoch;
-            self.model.selected.retain(&c);
+            self.model.selected.retain(c);
             let valid = self.model.disk.as_ref().is_some_and(|d| {
                 c.index(d.volume).is_some_and(|v| {
                     v.revision().0 == d.instance && d.root.current(v) && v.is_dir(d.root.id)
@@ -373,23 +392,29 @@ impl Files {
                 self.model.extension = None;
             }
         }
-        if self.model.auto_select_pending && !c.rows_pending {
+        if self.model.ticket == c.ticket && !c.rows_pending && !c.result_dirty {
+            self.model
+                .filter
+                .state
+                .scope
+                .clone_from(&c.published.state.scope);
+        }
+        if self.model.auto_select_pending
+            && self.model.ticket == c.ticket
+            && !c.rows_pending
+            && !c.result_dirty
+        {
             self.model.auto_select_pending = false;
             if auto_select_first && !c.rows.is_empty() && self.model.selected.primary.is_none() {
                 let first = c.at(0);
                 if c.live(first) {
                     self.model
                         .selected
-                        .select(&c, first, Some(0), egui::Modifiers::NONE);
+                        .select(c, first, Some(0), egui::Modifiers::NONE);
                 }
             }
         }
-        if ui_kit::macos::presentation() == ui_kit::macos::Presentation::Active
-            && self.model.cards.values().any(|c| c.progress.is_some())
-        {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-        Ok(messages)
+        Ok(())
     }
     fn choose(&mut self, c: &Catalog, id: VolumeId) -> Result<()> {
         if let Some(prev) = &self.model.disk
@@ -458,16 +483,17 @@ impl Files {
         match op {
             Op::Run(cmd) => return Ok(Some(cmd)),
             Op::Text(text) => {
-                self.model.filter.text = text;
+                self.model.filter.state.text = text;
                 self.query()?;
             }
             Op::Options(options) => {
-                self.model.filter.options = options;
+                self.model.filter.state.options = options;
                 self.query()?;
             }
             Op::Preset(text) => {
-                self.model.filter.text = text.into();
-                self.model.filter.options =
+                self.model.filter.state = crate::unified::SearchState::default();
+                self.model.filter.state.text = text.into();
+                self.model.filter.state.options =
                     if text.contains("folder:") || text.contains("DerivedData") {
                         fs_query::parser::Options {
                             fuzzy: self.default_fuzzy,
@@ -478,12 +504,13 @@ impl Files {
                         self.default_options()
                     };
                 self.last_column_sort = (Col::AllocSize, Order::Desc);
-                self.model.filter.sort = fs_query::SearchSort::Column(Col::AllocSize, Order::Desc);
+                self.model.filter.state.sort =
+                    fs_query::SearchSort::Column(Col::AllocSize, Order::Desc);
                 self.query()?;
                 return Ok(Some(Command::FocusSearch));
             }
             Op::Sort(col) => {
-                let f = &mut self.model.filter;
+                let f = &mut self.model.filter.state;
                 let next_order = match f.sort {
                     fs_query::SearchSort::Column(cur_col, cur_ord) if cur_col == col => {
                         if cur_ord == Order::Asc {
@@ -500,7 +527,7 @@ impl Files {
                 self.query()?;
             }
             Op::SortRelevance => {
-                let f = &mut self.model.filter;
+                let f = &mut self.model.filter.state;
                 f.sort = match f.sort {
                     fs_query::SearchSort::Relevance => fs_query::SearchSort::Column(
                         self.last_column_sort.0,

@@ -72,7 +72,7 @@ fn scan_search_selection_live_updates_and_restore() -> Result<()> {
         (request, Stamp::new(v, entry))
     };
     engine.disk(Some(request))?;
-    filter.text = "星河".into();
+    filter.state.text = "星河".into();
     let ticket = engine.query(filter.clone())?;
     until(&engine, |c| {
         c.ticket == ticket && c.rows.len() == 1 && c.disk.tree.len() == 4
@@ -650,7 +650,12 @@ fn relative_time_query_auto_refreshes_on_clock_advance_and_pauses_while_hidden()
 
     let mut filter = Filter::default();
     filter.enabled.insert(id);
-    filter.text = "file: dm:last5min".into();
+    filter.state.text = "file:".into();
+    filter.state.filter = Some(crate::unified::Definition {
+        id: crate::unified::FilterId::Custom(1),
+        name: "Recent".into(),
+        expression: "dm:last5min".into(),
+    });
     let ticket = engine.query(filter)?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 1)?;
 
@@ -745,8 +750,8 @@ fn relevance_sort_ranks_exact_stem_pinyin_and_typo_across_volumes() -> Result<()
     let mut empty = Filter::default();
     empty.enabled.insert(id_a);
     empty.enabled.insert(id_b);
-    empty.text = "file:".into();
-    empty.sort = fs_query::SearchSort::Relevance;
+    empty.state.text = "file:".into();
+    empty.state.sort = fs_query::SearchSort::Relevance;
     let ticket = engine.query(empty)?;
     until(&engine, |c| {
         c.ticket == ticket && !c.rows_pending && c.rows.len() == 5
@@ -756,9 +761,9 @@ fn relevance_sort_ranks_exact_stem_pinyin_and_typo_across_volumes() -> Result<()
     let mut rel = Filter::default();
     rel.enabled.insert(id_a);
     rel.enabled.insert(id_b);
-    rel.text = "file: safari".into();
-    rel.options.typo = fs_query::parser::TypoMode::Edit1;
-    rel.sort = fs_query::SearchSort::Relevance;
+    rel.state.text = "file: safari".into();
+    rel.state.options.typo = fs_query::parser::TypoMode::Edit1;
+    rel.state.sort = fs_query::SearchSort::Relevance;
     let ticket = engine.query(rel)?;
     until(&engine, |c| {
         c.ticket == ticket && !c.rows_pending && c.rows.len() == 4
@@ -778,9 +783,9 @@ fn relevance_sort_ranks_exact_stem_pinyin_and_typo_across_volumes() -> Result<()
     let mut py = Filter::default();
     py.enabled.insert(id_a);
     py.enabled.insert(id_b);
-    py.text = "file: xmbg".into();
-    py.options.fuzzy = true;
-    py.sort = fs_query::SearchSort::Relevance;
+    py.state.text = "file: xmbg".into();
+    py.state.options.fuzzy = true;
+    py.state.sort = fs_query::SearchSort::Relevance;
     let ticket = engine.query(py)?;
     until(&engine, |c| {
         c.ticket == ticket && !c.rows_pending && c.rows.len() == 1
@@ -1078,12 +1083,12 @@ fn multi_volume_concurrent_search_converges_under_live_mutations() -> Result<()>
         let mut f = Filter::default();
         f.enabled.insert(id_a);
         f.enabled.insert(id_b);
-        f.text = if i % 2 == 0 {
+        f.state.text = if i % 2 == 0 {
             "report".into()
         } else {
             "café".into()
         };
-        f.sort = if i % 2 == 0 {
+        f.state.sort = if i % 2 == 0 {
             fs_query::SearchSort::Column(SortColumn::Created, SortOrder::Desc)
         } else {
             fs_query::SearchSort::Relevance
@@ -1096,8 +1101,8 @@ fn multi_volume_concurrent_search_converges_under_live_mutations() -> Result<()>
     let mut final_filter = Filter::default();
     final_filter.enabled.insert(id_a);
     final_filter.enabled.insert(id_b);
-    final_filter.text = "file: (café | report)".into();
-    final_filter.sort = fs_query::SearchSort::Column(SortColumn::Name, SortOrder::Asc);
+    final_filter.state.text = "file: (café | report)".into();
+    final_filter.state.sort = fs_query::SearchSort::Column(SortColumn::Name, SortOrder::Asc);
     let ticket = engine.query(final_filter)?;
 
     // Expected final live files matching `(café | report)` across both volumes:
@@ -1135,3 +1140,5 @@ fn multi_volume_concurrent_search_converges_under_live_mutations() -> Result<()>
 }
 
 mod performance;
+
+mod unified;

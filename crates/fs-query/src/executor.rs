@@ -1,4 +1,7 @@
 mod plan;
+mod scope;
+use scope::Candidates;
+pub use scope::Domain;
 
 use crate::{
     parser::{Expr, Query},
@@ -47,7 +50,7 @@ pub struct Cancelled;
 /// [`SearchSort::Column`] uses static per-column sort caches on [`Index`];
 /// [`SearchSort::Relevance`] computes query-specific match quality scores on demand
 /// without polluting static index sort caches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SearchSort {
     Column(SortColumn, SortOrder),
     Relevance,
@@ -71,6 +74,7 @@ struct Previous {
 }
 #[derive(Default)]
 pub struct Search {
+    candidates: Option<Candidates>,
     previous: Option<Previous>,
 }
 fn is_files_only_query(expr: &Expr) -> bool {
@@ -137,6 +141,7 @@ impl Search {
     }
 
     fn collect_candidates(
+        &self,
         index: &Index,
         query: &Query,
         prior: Option<&Previous>,
@@ -144,8 +149,9 @@ impl Search {
         generation: &Generation,
         ticket: u64,
     ) -> Result<Vec<Id>, Cancelled> {
-        let prior_ids = prior.map(|old| &old.ids);
-        let len = prior_ids.map_or_else(|| index.slots(), |xs| xs.len());
+        let scope = self.candidates.as_ref().map(|c| c.ids.as_slice());
+        let prior_ids = prior.map(|old| old.ids.as_slice()).or(scope);
+        let len = prior_ids.map_or_else(|| index.slots(), <[Id]>::len);
         let plan = Plan::compile(
             &query.expr,
             prior.map(|old| &old.query.expr),
@@ -153,7 +159,7 @@ impl Search {
                 index,
                 generation,
                 ticket,
-                scope: None,
+                scope,
                 candidates: len,
                 allow_dir_table: true,
             },
@@ -216,7 +222,23 @@ impl Search {
         generation: &Generation,
         ticket: u64,
     ) -> Result<Matches, Cancelled> {
+        self.run_in(index, query, sort, generation, ticket, Domain::Volume)
+    }
+
+    /// Execute with absolute path semantics on a domain resolved against this index.
+    /// # Errors
+    /// Returns cancellation if superseded or the domain no longer exists.
+    pub fn run_in(
+        &mut self,
+        index: &Index,
+        query: &Query,
+        sort: SearchSort,
+        generation: &Generation,
+        ticket: u64,
+        domain: Domain,
+    ) -> Result<Matches, Cancelled> {
         generation.check(ticket)?;
+        self.bind(index, domain, generation, ticket)?;
         let ranker = match sort {
             SearchSort::Relevance => relevance::Scorer::compile(query),
             SearchSort::Column(..) => None,
@@ -225,7 +247,8 @@ impl Search {
             SearchSort::Column(col, order) => (col, order),
             SearchSort::Relevance => (SortColumn::Name, SortOrder::Asc),
         };
-        if ranker.is_none()
+        if self.candidates.is_none()
+            && ranker.is_none()
             && let Some(cached) = try_cached(
                 index,
                 &query.expr,
@@ -274,7 +297,7 @@ impl Search {
             && changed.is_empty()
             && prior
                 .is_some_and(|old| old.sort == SearchSort::Column(fallback_col.0, fallback_col.1));
-        let mut ids = Self::collect_candidates(index, query, prior, &changed, generation, ticket)?;
+        let mut ids = self.collect_candidates(index, query, prior, &changed, generation, ticket)?;
         generation.check(ticket)?;
         if let Some(ranker) = &ranker {
             let (sorted_ids, sorted_scores) =

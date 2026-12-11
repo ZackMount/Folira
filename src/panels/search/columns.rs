@@ -22,7 +22,7 @@ pub(super) struct SearchColumnSpec {
 fn show_created(view: &View<'_>) -> bool {
     view.show_created_column
         || matches!(
-            view.model.filter.sort,
+            view.model.filter.state.sort,
             fs_query::SearchSort::Column(Col::Created, _)
         )
 }
@@ -177,7 +177,7 @@ pub(super) fn header(
         ui.allocate_exact_size(vec2(width, theme::header_height(ui.ctx())), Sense::click());
     c::table_header(ui, rect);
     let header_menu = |ui: &mut Ui, out: &mut Vec<Op>| {
-        let is_rel = model.filter.sort == fs_query::SearchSort::Relevance;
+        let is_rel = model.filter.state.sort == fs_query::SearchSort::Relevance;
         if c::menu_item(
             ui,
             strings.sort_by_relevance,
@@ -210,7 +210,7 @@ pub(super) fn header(
     header_res.context_menu(|ui| header_menu(ui, out));
     let cell_rects = cells(rect, &specs, count);
     for (i, (&cell_rect, &spec)) in cell_rects[..count].iter().zip(&specs[..count]).enumerate() {
-        let active_order = match model.filter.sort {
+        let active_order = match model.filter.state.sort {
             fs_query::SearchSort::Column(col, ord) if col == spec.col => Some(ord),
             _ => None,
         };

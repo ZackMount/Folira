@@ -167,6 +167,9 @@ impl Worker {
             #[cfg(test)]
             Task::CheckpointDue(id) => self.activity.checkpoint_due(id),
             Task::Stop => return false,
+            Task::PolicyApplied(revision) => {
+                self.catalog.write().expect("catalog").policy = revision;
+            }
             Task::Wake => cycle.set(Cycle::PUMP),
             Task::RefreshMounts => cycle.set(Cycle::MOUNTS),
             Task::TimeChanged => self.handle_time_changed(cycle),
@@ -181,7 +184,7 @@ impl Worker {
                 self.handle_visible(state, discovery, search_refresh, disk_refresh, cycle);
             }
             Task::Query(f, t) => {
-                self.filter = f;
+                self.filter = *f;
                 self.ticket = t;
                 cycle.set(Cycle::QUERY);
             }
@@ -333,7 +336,11 @@ impl Worker {
             let run_search = self.panels & Cycle::QUERY != 0
                 && search_refresh.due_after(Instant::now(), want_query, interval)
                 && self.search(time_expired);
-            if run_search {
+            if run_search
+                || (time_expired
+                    && self.generation.check(self.ticket).is_ok()
+                    && !self.query_is_stale())
+            {
                 search_refresh.published(Instant::now());
             }
             let project = self.ui_visible.load(Atomic::Acquire)
@@ -373,38 +380,47 @@ impl Worker {
         self.metrics.searches.fetch_add(1, Atomic::Relaxed);
         let start = Instant::now();
         let clock = Arc::clone(&self.clock);
-        let result = parser::parse_with_at(&self.filter.text, self.filter.options, &*clock);
-        self.query_deadline = result.as_ref().ok().and_then(|q| {
-            q.initial_refresh_delay()
-                .map(|delay| Instant::now() + delay)
-        });
+        let state = &self.filter.state;
+        let result = parser::combined_at(
+            &state.text,
+            state.effective_options(),
+            state.expression(),
+            state.extension.as_ref().map(|e| e.value.as_slice()),
+            &*clock,
+        );
+        self.query_deadline = result.as_ref().map_or_else(
+            |_| None,
+            |q| {
+                q.initial_refresh_delay()
+                    .map(|delay| Instant::now() + delay)
+            },
+        );
+        let c = self.catalog.read().expect("catalog");
+        let resolution = self.filter.resolve(&c);
         self.query = result.as_ref().map_or_else(|_| None, |q| Some(q.clone()));
         let mut highlights = parser::Highlights::default();
         let (rows, error) = match result {
             Err(e) => (Rows::default(), Some(e)),
             Ok(query) => {
-                let c = self.catalog.read().expect("catalog");
-                let indices: Vec<_> = c
-                    .volumes
+                let indices: Vec<_> = resolution
+                    .bindings
                     .iter()
-                    .filter(|(id, _)| self.filter.enabled.contains(id))
-                    .map(|(_, v)| v.index())
+                    .map(|b| (c.volumes[&b.volume].index(), b.domain))
                     .collect();
                 match query.highlights() {
                     Ok(h) => highlights = h,
                     Err(e) => self.notify(Notice::Error(e.to_string())),
                 }
-                let sort = self.filter.sort;
+                let sort = self.filter.state.sort;
                 let g = &self.generation;
                 let ticket = self.ticket;
                 let prepared =
                     self.multi
-                        .prepare_sorted(indices.iter().copied(), &query, sort, g, ticket);
+                        .prepare_domains(indices.iter().copied(), &query, sort, g, ticket);
                 let retired: Vec<_> = indices
                     .into_iter()
-                    .flat_map(fs_index::VolumeIndex::take_retired_sorts)
+                    .flat_map(|(v, _)| v.take_retired_sorts())
                     .collect();
-                drop(c);
                 drop(retired);
                 let Ok(rows) = prepared else {
                     return false;
@@ -412,28 +428,22 @@ impl Worker {
                 (rows, None)
             }
         };
-        if self.generation.check(self.ticket).is_err() {
-            return false;
-        }
-        let mut c = self.catalog.write().expect("catalog");
         let unchanged_time_refresh = time_refresh
+            && c.ticket == self.ticket
+            && c.resolution == resolution
+            && !c.result_dirty
             && error.is_none()
             && c.query_error.is_none()
             && !c.rows_pending
             && rows.len() == c.rows.len()
-            && {
-                let n = rows.len().min(64);
-                let mut same = rows
-                    .page(0..n, |id| c.volumes[&id].index())
-                    .eq(c.rows.page(0..n, |id| c.volumes[&id].index()));
-                if same && rows.len() > n {
-                    let tail = rows.len() - n;
-                    same = rows
-                        .page(tail..rows.len(), |id| c.volumes[&id].index())
-                        .eq(c.rows.page(tail..rows.len(), |id| c.volumes[&id].index()));
-                }
-                same
-            };
+            && rows
+                .page(0..rows.len(), |id| c.volumes[&id].index())
+                .eq(c.page(0..c.rows.len()));
+        drop(c);
+        let mut c = self.catalog.write().expect("catalog");
+        if self.generation.check(self.ticket).is_err() {
+            return false;
+        }
         if unchanged_time_refresh {
             drop(c);
             drop((rows, highlights));
@@ -445,7 +455,12 @@ impl Worker {
             c.epoch += 1;
         }
         let old_highlights = std::mem::replace(&mut c.highlights, highlights);
-        c.query_error = error;
+        c.published = self.filter.clone();
+        c.resolution = resolution;
+        c.publication += 1;
+        c.result_dirty = false;
+        c.error_input = error.as_ref().map(|e| e.input);
+        c.query_error = error.map(|e| e.error);
         c.elapsed = start.elapsed();
         c.ticket = self.ticket;
         drop(c);

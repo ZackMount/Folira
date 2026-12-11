@@ -140,7 +140,7 @@ fn select_all_search_and_tree_cover_all_rows_and_support_bulk_shift_and_toggle()
         assert_eq!(sel.len(), end - 59);
     }
 
-    filter.text = "ext:rlib".into();
+    filter.state.text = "ext:rlib".into();
     let ticket = engine.query(filter).unwrap();
     let batch_req = {
         let c = engine.catalog.read().unwrap();

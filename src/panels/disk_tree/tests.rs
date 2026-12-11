@@ -329,6 +329,7 @@ fn assert_disk_tree_pill_layers(
 
 #[test]
 fn treemap_select_paints_selection_pill_in_disk_tree() {
+    let _registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let root = home.join("scope");

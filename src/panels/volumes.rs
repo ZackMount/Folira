@@ -271,8 +271,11 @@ fn presets(view: &View, ui: &mut Ui, slots: &mut ControlSlots, out: &mut Vec<Op>
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(Space::XS, Space::XS);
             for &(label, query) in group {
-                let opts = view.model.filter.options;
-                let active = view.model.filter.text == query
+                let opts = view.model.filter.state.options;
+                let active = view.model.filter.state.scope == crate::unified::Scope::Global
+                    && view.model.filter.state.filter.is_none()
+                    && view.model.filter.state.extension.is_none()
+                    && view.model.filter.state.text == query
                     && !opts.case
                     && !opts.regex
                     && (!query.is_empty() || opts.directories != Some(true));

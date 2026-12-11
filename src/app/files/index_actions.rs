@@ -1,6 +1,7 @@
 use super::{Catalog, Command, Files, Id, Object, Op, Order, Strings, VolumeId};
 use super::{Col, actions};
 use crate::disk::Metric;
+use crate::unified::{Depth, Extension, Location, Origin, Root, Scope, SearchState};
 use anyhow::{Context as _, Result, ensure};
 use std::collections::HashSet;
 
@@ -95,24 +96,26 @@ impl Files {
                 ensure!(c.epoch == self.epoch, s.changed);
                 let d = self.model.disk.as_ref().context(s.no_volume)?;
                 let v = c.index(d.volume).context(s.no_volume)?;
-                let default_opts = self.default_options();
+                ensure!(
+                    v.revision().0 == d.instance && (id as usize) < v.extension_stats().len(),
+                    s.changed
+                );
                 let filter = &mut self.model.filter;
-                filter.text = if id == 0 {
-                    r#"file: regex:"^(?:[^.]*|\.[^.]*|.*\.)$""#.into()
-                } else {
-                    format!(
-                        "ext:\"{}\"",
-                        std::str::from_utf8(v.extension(id))?.replace('"', "\\\"")
-                    )
+                filter.state = SearchState {
+                    scope: Scope::Volumes(vec![Root::capture(v)]),
+                    extension: Some(Extension {
+                        origin: Origin::Volume,
+                        value: v.extension(id).to_vec(),
+                    }),
+                    ..SearchState::default()
                 };
-                filter.options = default_opts;
-                filter.enabled = HashSet::from([d.volume]);
+                filter.enabled.insert(d.volume);
                 let col = if d.metric == Metric::Allocated {
                     Col::AllocSize
                 } else {
                     Col::LogicalSize
                 };
-                filter.sort = fs_query::SearchSort::Column(col, Order::Desc);
+                filter.state.sort = fs_query::SearchSort::Column(col, Order::Desc);
                 self.last_column_sort = (col, Order::Desc);
                 self.query()?;
                 return Ok(Some(Command::FocusSearch));
@@ -297,26 +300,12 @@ impl Files {
             d.expanded.clear();
             self.engine.disk(Some(d.clone()))?;
         }
-        let dir_path = crate::browser::path(v, dir);
-        if let Some(text) = dir_path.to_str() {
-            self.model.filter.text = if dir == Id::ROOT {
-                String::new()
-            } else {
-                format!("path:\"{}\"", text.replace('"', "\\\""))
-            };
-            let keep_hide_folders =
-                (self.model.filter.options.directories == Some(false)).then_some(false);
-            let keep_fuzzy = self.model.filter.options.fuzzy;
-            let keep_typo = self.model.filter.options.typo;
-            self.model.filter.options = fs_query::parser::Options {
-                directories: keep_hide_folders,
-                fuzzy: keep_fuzzy,
-                typo: keep_typo,
-                ..fs_query::parser::Options::default()
-            };
-            self.model.filter.enabled = HashSet::from([vol]);
-            self.query()?;
-        }
+        self.model
+            .filter
+            .state
+            .set_scope(Scope::Folder(Location::at(v, dir), Depth::Recursive));
+        self.model.filter.enabled.insert(vol);
+        self.query()?;
         Ok(())
     }
 

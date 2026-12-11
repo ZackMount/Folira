@@ -337,7 +337,12 @@ pub(super) fn show(
     let top_exts = collect_top_extensions(view, text_str);
     let ext_refs: Vec<&str> = top_exts.iter().map(String::as_str).collect();
     let live_menu = if focused && !dismissed && !egui::Popup::is_any_open(&ctx) {
-        complete(text_str, cursor_byte, view.model.filter.options, &ext_refs)
+        complete(
+            text_str,
+            cursor_byte,
+            view.model.filter.state.options,
+            &ext_refs,
+        )
     } else {
         None
     };

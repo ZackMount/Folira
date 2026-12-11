@@ -73,7 +73,7 @@ impl App {
             return;
         }
         if esc {
-            if self.files.model.filter.text.is_empty() {
+            if self.files.model.filter.state.text.is_empty() {
                 crate::app::macos::hide_main(crate::NAME);
             } else {
                 self.dispatch(ctx, Action::Browse(Op::Text(String::new())));
@@ -90,7 +90,7 @@ impl App {
         let Ok(c) = catalog.try_read() else {
             return;
         };
-        if c.rows_pending || c.rows.is_empty() {
+        if c.ticket != self.files.model.ticket || c.result_id().is_none() || c.rows.is_empty() {
             return;
         }
         let target_row = if down {
@@ -116,6 +116,9 @@ impl App {
         drop(c);
         if let Err(e) = sync_res {
             self.error(ctx, &e);
+        }
+        if enter && let Err(e) = crate::unified::record(&mut self.files) {
+            crate::logging::warn("search_history", &format!("{e:?}"));
         }
         if reveal_pressed {
             clear_egui_focus(ctx);

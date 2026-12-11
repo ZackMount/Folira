@@ -84,11 +84,13 @@ fn two_scopes_throttle_sort_and_suspend_hidden_projections() -> Result<()> {
     }
     let filter = Filter {
         enabled: ids.into_iter().collect(),
-        sort: fs_query::SearchSort::Column(
-            SortColumn::LogicalSize,
-            fs_index::sort::SortOrder::Desc,
-        ),
-        ..Filter::default()
+        state: crate::unified::SearchState {
+            sort: fs_query::SearchSort::Column(
+                SortColumn::LogicalSize,
+                fs_index::sort::SortOrder::Desc,
+            ),
+            ..Default::default()
+        },
     };
     let ticket = engine.query(filter.clone())?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 2)?;
@@ -244,8 +246,8 @@ fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<
     let monitor = crate::app::events::Monitor::default();
     let mut model = crate::browser::Model::default();
     model.filter.enabled.insert(id);
-    model.filter.options.fuzzy = true;
-    model.filter.sort = fs_query::SearchSort::Relevance;
+    model.filter.state.options.fuzzy = true;
+    model.filter.state.sort = fs_query::SearchSort::Relevance;
     render_search_frame(&ctx, &engine, &sharing, &monitor, &model, 0.1);
 
     let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
@@ -259,7 +261,7 @@ fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<
     let mut e2e_us = Vec::with_capacity(queries.len());
     for (idx, q) in queries.iter().enumerate() {
         while wake_rx.try_recv().is_ok() {}
-        model.filter.text = (*q).into();
+        model.filter.state.text = (*q).into();
         let t0 = Instant::now();
         let ticket = engine.query(model.filter.clone())?;
         let deadline = Instant::now() + Duration::from_secs(5);

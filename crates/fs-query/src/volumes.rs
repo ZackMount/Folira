@@ -1,5 +1,5 @@
 use crate::{
-    executor::{Cancelled, Generation, Matches, Search, SearchSort},
+    executor::{Cancelled, Domain, Generation, Matches, Search, SearchSort},
     parser::Query,
 };
 use fs_index::{
@@ -202,7 +202,7 @@ impl Merge<'_> {
         }))
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MergedRows {
     root: Option<Arc<Node>>,
 }
@@ -225,6 +225,17 @@ impl MergedRows {
         let root = self.root.clone();
         let end = range.end.min(self.len());
         (range.start..end).map(move |i| root.as_ref().expect("nonempty page").at(i))
+    }
+    /// Shared per-volume membership. The order is independent of merge direction.
+    #[must_use]
+    pub fn source(&self, volume: VolumeId) -> Option<Arc<Vec<EntryId>>> {
+        fn find(node: &Node, id: VolumeId) -> Option<Arc<Vec<EntryId>>> {
+            match node {
+                Node::Leaf(s) => (s.volume == id).then(|| s.ids.clone()),
+                Node::Pair { left, right, .. } => find(left, id).or_else(|| find(right, id)),
+            }
+        }
+        find(self.root.as_ref()?, volume)
     }
     pub fn for_each_source(&self, mut f: impl FnMut(VolumeId, &[EntryId])) {
         if let Some(root) = &self.root {
@@ -266,18 +277,37 @@ impl VolumeSearch {
         generation: &Generation,
         ticket: u64,
     ) -> Result<MergedRows, Cancelled> {
+        self.prepare_domains(
+            indices.into_iter().map(|v| (v, Domain::Volume)),
+            query,
+            sort,
+            generation,
+            ticket,
+        )
+    }
+
+    /// # Errors
+    /// Returns cancellation if superseded or a resolved domain was invalidated.
+    pub fn prepare_domains<'a>(
+        &mut self,
+        indices: impl IntoIterator<Item = (&'a VolumeIndex, Domain)>,
+        query: &Query,
+        sort: SearchSort,
+        generation: &Generation,
+        ticket: u64,
+    ) -> Result<MergedRows, Cancelled> {
         generation.check(ticket)?;
         let mut sources = vec![];
         let mut volumes = HashMap::new();
         let desc_cached = matches!(sort, SearchSort::Column(_, SortOrder::Desc));
-        for index in indices {
+        for (index, domain) in indices {
             let volume = index.volume.id;
             volumes.insert(volume, index);
             let (ids, scores, reverse) = match self
                 .sessions
                 .entry(volume)
                 .or_default()
-                .run_sorted(index, query, sort, generation, ticket)?
+                .run_in(index, query, sort, generation, ticket, domain)?
             {
                 Matches::Cached(rows) => (rows.shared(), None, desc_cached),
                 Matches::Filtered(ids) => (ids, None, false),

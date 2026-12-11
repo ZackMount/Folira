@@ -8,7 +8,7 @@ use std::{
 mod name;
 mod path;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortColumn {
     Name,
     Path,
@@ -18,7 +18,7 @@ pub enum SortColumn {
     Created,
     Extension,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortOrder {
     Asc,
     Desc,

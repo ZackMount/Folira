@@ -146,20 +146,7 @@ fn prepare_h_scroll(
 
 fn search_context_hash(filter: &crate::engine::Filter) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    filter.text.hash(&mut h);
-    filter.options.case.hash(&mut h);
-    filter.options.regex.hash(&mut h);
-    filter.options.directories.hash(&mut h);
-    filter.options.fuzzy.hash(&mut h);
-    filter.options.typo.hash(&mut h);
-    match filter.sort {
-        fs_query::SearchSort::Column(col, order) => {
-            0_u8.hash(&mut h);
-            (col as u8).hash(&mut h);
-            (order as u8).hash(&mut h);
-        }
-        fs_query::SearchSort::Relevance => 1_u8.hash(&mut h),
-    }
+    filter.state.hash(&mut h);
     let mut enabled: Vec<u16> = filter.enabled.iter().map(|v| v.0).collect();
     enabled.sort_unstable();
     enabled.hash(&mut h);

@@ -1,0 +1,484 @@
+use super::{Depth, Location, Unavailable};
+use crate::{
+    browser::Selection,
+    engine::{Catalog, Loaded},
+};
+use crossbeam_channel::{Receiver, bounded};
+use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
+use fs_macos::coordinator::State;
+use fs_query::executor::Generation;
+use std::{
+    io,
+    sync::{
+        Arc, RwLock, RwLockReadGuard,
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Release},
+        },
+    },
+    thread,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Unavailable(Unavailable),
+    Stale,
+    Cancelled,
+    Hidden,
+    Busy,
+    Invalid,
+    Io(io::ErrorKind),
+    Worker,
+}
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e.kind())
+    }
+}
+impl From<Unavailable> for Error {
+    fn from(e: Unavailable) -> Self {
+        Self::Unavailable(e)
+    }
+}
+pub type Outcome<T> = Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResultId {
+    pub ticket: u64,
+    pub publication: u64,
+}
+impl Catalog {
+    pub fn result_id(&self) -> Option<ResultId> {
+        (!self.result_dirty
+            && !self.rows_pending
+            && self.publication != 0
+            && self.query_error.is_none()
+            && self.resolution.unavailable.is_none())
+        .then_some(ResultId {
+            ticket: self.ticket,
+            publication: self.publication,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub volume: VolumeId,
+    pub index: (u64, u64),
+    pub trash: u64,
+    pub state: State,
+    pub denials: u64,
+    pub incomplete: bool,
+}
+impl Revision {
+    fn new(l: &Loaded) -> Self {
+        let c = &l.coordinator;
+        let v = l.index();
+        Self {
+            volume: v.volume.id,
+            index: v.revision(),
+            trash: v.trash_epoch(),
+            state: c.state,
+            denials: c.denials.revision(),
+            incomplete: !c.complete() || c.state != State::Live,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub revisions: Vec<Revision>,
+    pub result: Option<ResultId>,
+    pub selection: Option<u64>,
+    pub incomplete: bool,
+    policy: u64,
+}
+
+struct Control {
+    cancel: AtomicBool,
+    done: AtomicUsize,
+}
+pub struct Job<T> {
+    pub snapshot: Snapshot,
+    pub total: usize,
+    control: Arc<Control>,
+    pub finished: Receiver<Outcome<T>>,
+}
+impl<T> Job<T> {
+    pub fn cancel(&self) {
+        self.control.cancel.store(true, Release);
+    }
+    #[must_use]
+    pub fn progress(&self) -> usize {
+        self.control.done.load(Acquire)
+    }
+}
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[derive(Clone)]
+pub struct Jobs {
+    catalog: Arc<RwLock<Catalog>>,
+    visible: Arc<AtomicBool>,
+    generation: Arc<Generation>,
+    count: Arc<AtomicUsize>,
+    policy: Arc<AtomicU64>,
+    suspension: Arc<AtomicU64>,
+    ctx: egui::Context,
+    pub(super) cache: super::stats::Cache,
+}
+impl Jobs {
+    pub(crate) fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        visible: Arc<AtomicBool>,
+        generation: Arc<Generation>,
+        ctx: egui::Context,
+    ) -> Self {
+        Self {
+            catalog,
+            visible,
+            generation,
+            count: Arc::default(),
+            policy: Arc::default(),
+            suspension: Arc::default(),
+            ctx,
+            cache: Arc::default(),
+        }
+    }
+    pub(crate) fn invalidate(&self) -> u64 {
+        let revision = self.policy.fetch_add(1, AcqRel) + 1;
+        self.clear();
+        revision
+    }
+    pub(crate) fn clear(&self) {
+        self.suspension.fetch_add(1, AcqRel);
+        self.cache.lock().expect("stats cache").take();
+    }
+    pub(super) fn catalog(&self) -> Outcome<RwLockReadGuard<'_, Catalog>> {
+        self.catalog.try_read().map_err(|e| match e {
+            std::sync::TryLockError::Poisoned(_) => Error::Worker,
+            std::sync::TryLockError::WouldBlock => Error::Busy,
+        })
+    }
+    fn check(&self, c: &Catalog, s: &Snapshot) -> Outcome<()> {
+        if s.policy != c.policy
+            || s.policy != self.policy.load(Acquire)
+            || s.result.is_some_and(|r| {
+                c.result_id() != Some(r) || self.generation.check(r.ticket).is_err()
+            })
+            || s.revisions.iter().any(|r| {
+                c.volumes
+                    .get(&r.volume)
+                    .is_none_or(|l| Revision::new(l) != *r)
+            })
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    /// # Errors
+    /// Returns Busy during a write, or Stale for an obsolete result, policy, index or selection.
+    pub fn validate(&self, s: &Snapshot, selection: Option<&Selection>) -> Outcome<()> {
+        if s.selection.is_some() && s.selection != selection.map(Selection::revision) {
+            return Err(Error::Stale);
+        }
+        self.check(&*self.catalog()?, s)
+    }
+    pub(super) fn capture(
+        &self,
+        c: &Catalog,
+        ids: impl IntoIterator<Item = VolumeId>,
+        result: Option<ResultId>,
+    ) -> Outcome<Snapshot> {
+        if !self.visible.load(Acquire) {
+            return Err(Error::Hidden);
+        }
+        let mut revisions = Vec::new();
+        for id in ids {
+            if revisions.iter().any(|r: &Revision| r.volume == id) {
+                continue;
+            }
+            let loaded = c.volumes.get(&id).ok_or(Unavailable::Offline)?;
+            let r = Revision::new(loaded);
+            if r.state == State::NeedsRescan {
+                return Err(Unavailable::NeedsRescan.into());
+            }
+            revisions.push(r);
+        }
+        let incomplete =
+            revisions.iter().any(|r| r.incomplete) || (result.is_some() && c.resolution.incomplete);
+        let stamp = Snapshot {
+            revisions,
+            result,
+            selection: None,
+            incomplete,
+            policy: self.policy.load(Acquire),
+        };
+        self.check(c, &stamp)?;
+        Ok(stamp)
+    }
+    pub(super) fn start<T: Send + 'static>(
+        &self,
+        snapshot: Snapshot,
+        total: usize,
+        task: impl FnOnce(&Work) -> Outcome<T> + Send + 'static,
+    ) -> Outcome<Job<T>> {
+        if !self.visible.load(Acquire) {
+            return Err(Error::Hidden);
+        }
+        self.count
+            .try_update(AcqRel, Acquire, |n| (n < 4).then_some(n + 1))
+            .map_err(|_| Error::Busy)?;
+        let control = Arc::new(Control {
+            cancel: AtomicBool::new(false),
+            done: AtomicUsize::new(0),
+        });
+        let work = Work {
+            control: control.clone(),
+            jobs: self.clone(),
+            snapshot: snapshot.clone(),
+            suspension: self.suspension.load(Acquire),
+        };
+        let (tx, finished) = bounded(1);
+        let permit = Permit(self.count.clone());
+        thread::Builder::new()
+            .name("Folira search data".into())
+            .spawn(move || {
+                let result = task(&work);
+                drop(permit);
+                if tx.send(result).is_ok() && work.jobs.visible.load(Acquire) {
+                    work.jobs.ctx.request_repaint();
+                }
+            })?;
+        Ok(Job {
+            snapshot,
+            total,
+            control,
+            finished,
+        })
+    }
+}
+struct Permit(Arc<AtomicUsize>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AcqRel);
+    }
+}
+
+pub(super) struct Work {
+    jobs: Jobs,
+    control: Arc<Control>,
+    pub snapshot: Snapshot,
+    suspension: u64,
+}
+impl Work {
+    pub fn read(&self) -> Outcome<RwLockReadGuard<'_, Catalog>> {
+        let c = self.jobs.catalog.read().map_err(|_| Error::Worker)?;
+        if self.control.cancel.load(Acquire)
+            || !self.jobs.visible.load(Acquire)
+            || self.suspension != self.jobs.suspension.load(Acquire)
+        {
+            return Err(Error::Cancelled);
+        }
+        self.jobs.check(&c, &self.snapshot)?;
+        Ok(c)
+    }
+    pub fn advance(&self, count: usize) {
+        self.control.done.fetch_add(count, Release);
+    }
+    pub fn complete<T>(&self, value: T) -> Outcome<T> {
+        drop(self.read()?);
+        Ok(value)
+    }
+}
+pub(super) const CHUNK: usize = 2048;
+pub(super) enum Rows {
+    Results,
+    Folder(Key, Depth),
+    Selected(Box<Selection>),
+}
+impl Jobs {
+    pub(super) fn results(&self, c: &Catalog, id: ResultId) -> Outcome<Snapshot> {
+        self.capture(c, c.resolution.bindings.iter().map(|b| b.volume), Some(id))
+    }
+    pub(super) fn selected(&self, c: &Catalog, selection: &Selection) -> Outcome<(Snapshot, Rows)> {
+        let (volumes, frozen) = selection.freeze(c).ok_or(Error::Stale)?;
+        let mut stamp = self.capture(c, volumes, None)?;
+        stamp.selection = Some(selection.revision());
+        Ok((stamp, Rows::Selected(Box::new(frozen))))
+    }
+    pub(super) fn folder(
+        &self,
+        c: &Catalog,
+        location: &Location,
+        depth: Depth,
+    ) -> Outcome<(Snapshot, Rows)> {
+        let key = location.resolve(c)?;
+        if !c.volumes[&key.volume].index().is_dir(key.entry) {
+            return Err(Unavailable::NotDirectory.into());
+        }
+        Ok((
+            self.capture(c, [key.volume], None)?,
+            Rows::Folder(key, depth),
+        ))
+    }
+}
+impl Rows {
+    pub fn len(&self, c: &Catalog) -> usize {
+        match self {
+            Self::Results => c.rows.len(),
+            Self::Selected(s) => s.len(),
+            Self::Folder(key, depth) => {
+                let v = c.volumes[&key.volume].index();
+                if *depth == Depth::Children {
+                    return v.child_count(key.entry) as usize;
+                }
+                let t = v.totals(key.entry);
+                t.files as usize + t.dirs as usize
+            }
+        }
+    }
+    // Release the catalog before every I/O flush. The DFS cursor stores only the next child
+    // and climbs the parent chain, so a million siblings need no stack of pending paths.
+    pub fn walk<T>(
+        &self,
+        work: &Work,
+        visit: impl FnMut(&Catalog, &[Key]) -> Outcome<T>,
+        mut flush: impl FnMut(T) -> Outcome<()>,
+    ) -> Outcome<()> {
+        self.each(work, visit, |n, data| {
+            flush(data)?;
+            work.advance(n);
+            Ok(())
+        })
+    }
+    pub fn walk_untracked(
+        &self,
+        work: &Work,
+        visit: impl FnMut(&Catalog, &[Key]) -> Outcome<()>,
+    ) -> Outcome<()> {
+        self.each(work, visit, |_, ()| Ok(()))
+    }
+    fn each<T>(
+        &self,
+        work: &Work,
+        mut visit: impl FnMut(&Catalog, &[Key]) -> Outcome<T>,
+        mut flush: impl FnMut(usize, T) -> Outcome<()>,
+    ) -> Outcome<()> {
+        let mut keys = Vec::with_capacity(CHUNK);
+        let mut emit = |c: RwLockReadGuard<'_, Catalog>, keys: &mut Vec<Key>| {
+            let data = visit(&c, keys)?;
+            drop(c);
+            flush(keys.len(), data)?;
+            keys.clear();
+            Ok::<(), Error>(())
+        };
+        match self {
+            Self::Results => {
+                let n = work.read()?.rows.len();
+                for start in (0..n).step_by(CHUNK) {
+                    let c = work.read()?;
+                    keys.extend(c.page(start..start + CHUNK));
+                    emit(c, &mut keys)?;
+                }
+            }
+            Self::Folder(root, depth) => {
+                if *depth == Depth::Recursive
+                    && let Some(mask) = large_tree(work, *root)?
+                {
+                    let volume = root.volume;
+                    let n = work.read()?.volumes[&volume].index().slots();
+                    for start in (0..n).step_by(CHUNK) {
+                        let c = work.read()?;
+                        let v = c.volumes[&volume].index();
+                        keys.extend(
+                            (start..n.min(start + CHUNK))
+                                .map(|i| Id(i as u32))
+                                .filter(|&id| mask.contains(v, id))
+                                .map(|entry| Key { volume, entry }),
+                        );
+                        if !keys.is_empty() {
+                            emit(c, &mut keys)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                let mut next = work.read()?.volumes[&root.volume]
+                    .index()
+                    .children(root.entry)
+                    .next();
+                while next.is_some() {
+                    let c = work.read()?;
+                    let v = c.volumes[&root.volume].index();
+                    for _ in 0..CHUNK {
+                        let Some(entry) = next else {
+                            break;
+                        };
+                        keys.push(Key {
+                            volume: root.volume,
+                            entry,
+                        });
+                        next = successor(v, entry, root.entry, *depth);
+                    }
+                    emit(c, &mut keys)?;
+                }
+            }
+            Self::Selected(selection) => {
+                for r in &work.snapshot.revisions {
+                    let volume = r.volume;
+                    let n = work.read()?.volumes[&volume].index().slots();
+                    for start in (0..n).step_by(CHUNK) {
+                        let c = work.read()?;
+                        let v = c.volumes[&volume].index();
+                        keys.extend(
+                            (start..n.min(start + CHUNK))
+                                .map(|i| Key {
+                                    volume,
+                                    entry: Id(i as u32),
+                                })
+                                .filter(|&key| v.live(key.entry) && selection.contains(key)),
+                        );
+                        if !keys.is_empty() {
+                            emit(c, &mut keys)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn successor(v: &Index, mut id: Id, root: Id, depth: Depth) -> Option<Id> {
+    if depth == Depth::Recursive
+        && v.is_dir(id)
+        && let Some(child) = v.children(id).next()
+    {
+        return Some(child);
+    }
+    loop {
+        if let Some(next) = v.next_sibling(id) {
+            return Some(next);
+        }
+        id = v.parent(id);
+        if id == root {
+            return None;
+        }
+    }
+}
+
+fn large_tree(w: &Work, root: Key) -> Outcome<Option<fs_index::DirectoryMask>> {
+    let c = w.read()?;
+    let v = c.volumes[&root.volume].index();
+    let n = v.slots();
+    let Some(mut mask) = fs_index::DirectoryMask::for_large_tree(v, root.entry) else {
+        return Ok(None);
+    };
+    drop(c);
+    for start in (0..n).step_by(CHUNK) {
+        let c = w.read()?;
+        mask.observe(c.volumes[&root.volume].index(), start..n.min(start + CHUNK));
+    }
+    Ok(Some(mask))
+}

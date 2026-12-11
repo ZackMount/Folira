@@ -100,7 +100,7 @@ impl<'a> Scorer<'a> {
         }
     }
 
-    pub(crate) fn score(&self, index: &Index, id: Id, scratch: &mut PathScratch) -> u32 {
+    pub(crate) fn score(&self, index: &Index, id: Id, scratch: &mut PathScratch<'a>) -> u32 {
         score_node(&self.0, index, id, scratch)
     }
 }
@@ -232,7 +232,12 @@ fn score_pinyin_quality(orig: &[u8], query: &[u8], is_dir: bool) -> u32 {
     base + tightness_bonus(matched_bytes, stem_len, 400)
 }
 
-fn score_node(node: &ScoreNode<'_>, index: &Index, id: Id, scratch: &mut PathScratch) -> u32 {
+fn score_node<'a>(
+    node: &ScoreNode<'a>,
+    index: &Index,
+    id: Id,
+    scratch: &mut PathScratch<'a>,
+) -> u32 {
     match node {
         ScoreNode::All(xs) => xs.iter().fold(0u32, |acc, x| {
             acc.saturating_add(score_node(x, index, id, scratch))
@@ -328,7 +333,7 @@ fn score_node(node: &ScoreNode<'_>, index: &Index, id: Id, scratch: &mut PathScr
         }
         ScoreNode::Regex(re) => {
             let name = index.name(id);
-            re.find(name).map_or(0, |m| {
+            scratch.regex(re).find(name).map_or(0, |m| {
                 4_500 + tightness_bonus(m.len(), name.len().max(1), 400)
             })
         }

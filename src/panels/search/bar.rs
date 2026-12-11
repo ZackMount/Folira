@@ -54,8 +54,8 @@ fn trailing_filter_width(ctx: &egui::Context, strings: &crate::i18n::Strings) ->
 pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
     let model = view.model;
-    let mut text = model.filter.text.clone();
-    let report = search_lint::cached_lint(ui.ctx(), &text, model.filter.options);
+    let mut text = model.filter.state.text.clone();
+    let report = search_lint::cached_lint(ui.ctx(), &text, model.filter.state.options);
     let highlights = search_lint::input_highlights(&report);
     let border_tone = search_lint::border_tone(&report);
     ui.horizontal_wrapped(|ui| {
@@ -139,8 +139,8 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     });
     search_lint::diagnostic_strip(
         ui,
-        &model.filter.text,
-        model.filter.options,
+        &model.filter.state.text,
+        model.filter.state.options,
         &report,
         strings,
         out,
@@ -150,7 +150,7 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
 fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
     let model = view.model;
-    let mut options = model.filter.options;
+    let mut options = model.filter.state.options;
     let filter_slot = |slot: u8| {
         view.focus.active_panel == Some(Panel::Search)
             && view.focus.search == SearchFocus::Filter(slot)
@@ -192,7 +192,7 @@ fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     if mode_res.clicked() || (mode_f && view.focus.activate) {
         options.directories = next_dirs;
     }
-    let is_rel = model.filter.sort == fs_query::SearchSort::Relevance;
+    let is_rel = model.filter.state.sort == fs_query::SearchSort::Relevance;
     let rel_res = c::tooltip(
         c::pill(ui, strings.sort_relevance, is_rel),
         strings.sort_relevance_tip,
@@ -202,7 +202,7 @@ fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     if rel_res.clicked() || (rel_f && view.focus.activate) {
         out.push(Op::SortRelevance);
     }
-    if options != model.filter.options {
+    if options != model.filter.state.options {
         out.push(Op::Options(options));
     }
 }
@@ -307,10 +307,10 @@ mod tests {
                 (long_query.as_str(), Some(false), true, false),
             ];
             for (idx, &(query, dirs, case, regex)) in cases.iter().enumerate() {
-                model.filter.text = query.to_owned();
-                model.filter.options.directories = dirs;
-                model.filter.options.case = case;
-                model.filter.options.regex = regex;
+                model.filter.state.text = query.to_owned();
+                model.filter.state.options.directories = dirs;
+                model.filter.state.options.case = case;
+                model.filter.state.options.regex = regex;
                 let (row_h, rect, _) =
                     run_bar_frame(&ctx, s, &model, &sharing, &monitor, idx as f64 * 0.1, None);
                 let expected = *baseline_w.get_or_insert(rect.width());
@@ -327,7 +327,7 @@ mod tests {
             }
 
             // Keyboard focus on Filter(2) (3-state mode), Filter(3) (Relevance), and Filter(4) ("?") must dwell-open tooltips.
-            model.filter.text.clear();
+            model.filter.state.text.clear();
             c::set_keyboard_focus_visible(&ctx, true);
             for (slot, expected_tip) in [
                 (2_u8, s.filter_mode_tip),

@@ -1,8 +1,5 @@
 use crate::disk::Projection;
-use fs_index::{
-    GlobalEntryId as Key, VolumeId, VolumeIndex as Index,
-    sort::{SortColumn as Col, SortOrder as Order},
-};
+use fs_index::{GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
 use fs_macos::{
     coordinator::IndexCoordinator,
     volumes::{Mount, VolumeErrorKind},
@@ -59,27 +56,20 @@ impl Loaded {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
-    pub options: parser::Options,
-    pub text: String,
-    pub sort: fs_query::SearchSort,
+    pub state: crate::unified::SearchState,
     pub enabled: HashSet<VolumeId>,
-}
-
-impl Default for Filter {
-    fn default() -> Self {
-        Self {
-            options: parser::Options::default(),
-            text: String::new(),
-            sort: fs_query::SearchSort::Column(Col::AllocSize, Order::Desc),
-            enabled: HashSet::new(),
-        }
-    }
 }
 
 #[derive(Default)]
 pub struct Catalog {
+    pub(crate) policy: u64,
+    pub published: Filter,
+    pub resolution: crate::unified::Resolution,
+    pub publication: u64,
+    pub result_dirty: bool,
+    pub error_input: Option<parser::Input>,
     pub volumes: BTreeMap<VolumeId, Loaded>,
     pub rows: Rows,
     pub highlights: parser::Highlights,

@@ -23,8 +23,14 @@ impl App {
             let text = path
                 .to_str()
                 .context(self.state.locale.strings().err_invalid_path)?;
-            self.files.model.filter.text = format!("path:\"{}\"", text.replace('"', "\\\""));
-            self.files.model.filter.options = fs_query::parser::Options {
+            self.files
+                .model
+                .filter
+                .state
+                .set_scope(crate::unified::Scope::Global);
+            self.files.model.filter.state.filter = None;
+            self.files.model.filter.state.text = format!("path:\"{}\"", text.replace('"', "\\\""));
+            self.files.model.filter.state.options = fs_query::parser::Options {
                 fuzzy: self.state.general.search.matching.pinyin_fuzzy_search,
                 typo: if self.state.general.search.matching.typo_tolerance {
                     fs_query::parser::TypoMode::Edit1

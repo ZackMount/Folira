@@ -2,7 +2,7 @@ mod actions;
 pub(crate) mod denials;
 mod dialogs;
 pub(crate) mod events;
-mod files;
+pub(crate) mod files;
 mod frame;
 mod lifecycle;
 pub(crate) mod navigation;

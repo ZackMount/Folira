@@ -10,7 +10,7 @@ use std::{
 /// Maximum additional LOD blocks synthesized inside the zoomed viewport per cache rebuild.
 const LOD_EXTRA_LIMIT: usize = 4096;
 /// Maximum nested aggregate subdivision passes for a single directory in one LOD rebuild.
-const MAX_AGG_NEST: u8 = 12;
+pub(crate) const MAX_AGG_NEST: u8 = 12;
 
 /// High-precision (`f64`) `1x` canvas-local rectangle so unbounded zoom (up to single-file fill at
 /// `10^6x+`) stays sub-pixel exact without `f32` quantization jitter.
@@ -294,7 +294,7 @@ pub fn refine_for_viewport(
         push_mapped_children(&mut blocks, parent.rect64, inv_zoom, group, &mut scratch);
         // Track newly explicit children of an expanded aggregate so nested tail aggregates never
         // duplicate already-revealed siblings.
-        if b.aggregate {
+        if b.aggregate || blocks[before..].iter().any(|child| child.block.aggregate) {
             let set = explicit_by_parent.entry(b.id).or_default();
             for child in blocks.iter().skip(before) {
                 if !child.block.aggregate {

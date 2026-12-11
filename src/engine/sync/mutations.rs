@@ -27,6 +27,10 @@ impl Worker {
                     && loaded.coordinator.mark_trashed(item)
                 {
                     any = true;
+                    c.result_dirty |= self
+                        .query
+                        .as_ref()
+                        .is_some_and(fs_query::parser::Query::depends_on_trash);
                 }
             }
         }
@@ -69,7 +73,16 @@ impl Worker {
                     }
                 }
             }
+            if any_flag
+                && self
+                    .query
+                    .as_ref()
+                    .is_some_and(fs_query::parser::Query::depends_on_trash)
+            {
+                c.result_dirty = true;
+            }
             if structural {
+                c.result_dirty = true;
                 c.epoch += 1;
             }
         }
@@ -103,6 +116,7 @@ impl Worker {
                 }
             }
             if removed {
+                c.result_dirty = true;
                 c.epoch += 1;
             }
         }
@@ -142,19 +156,17 @@ impl Worker {
                     loaded.cache =
                         snapshot_cache_path(home, &uuid, &mount, scoped, excluded, scope);
                     let touched = delta.pruned > 0 || delta.restored_files > 0;
-                    if touched {
-                        c.epoch += 1;
-                        c.rows_pending = true;
-                        any_changed = true;
-                    }
-                    let has_repairs = !delta.repairs.is_empty();
-                    drop(c);
+                    // A covering repair may be walking an ancestor under the old policy.
+                    // Requeue the same root using the updated policy before accepting more pages.
                     if let Some(vol) = self.activity.volumes.get_mut(&id) {
-                        if let Some(active) = &vol.active
-                            && excluded.iter().any(|p| active.path.starts_with(p))
-                        {
-                            let old = vol.active.take().expect("active");
-                            self.activity.retiring.push((id, old.stream.cancel()));
+                        let coordinator = &loaded.coordinator;
+                        vol.queue.rebind(coordinator);
+                        if let Some(active) = vol.active.take() {
+                            self.activity.retiring.push((id, active.stream.cancel()));
+                            if coordinator.covers(&active.path) {
+                                vol.queue
+                                    .enqueue(coordinator.repair(active.path, "policy"), now);
+                            }
                         }
                         for repair in delta.repairs {
                             vol.queue.enqueue(repair, now);
@@ -163,12 +175,16 @@ impl Worker {
                             vol.changes = vol.changes.saturating_add(MIN_CHANGES);
                         }
                     }
-                    if has_repairs {
-                        any_changed = true;
+                    if touched {
+                        c.epoch += 1;
+                        c.rows_pending = true;
                     }
+                    c.result_dirty = true;
+                    any_changed = true;
                 }
                 Err(e) => {
                     let removed = c.volumes.remove(&id);
+                    c.result_dirty = true;
                     c.epoch += 1;
                     c.rows_pending = true;
                     drop(c);

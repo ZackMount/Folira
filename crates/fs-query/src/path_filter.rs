@@ -225,7 +225,8 @@ impl ParentDirPlan {
 
 /// Per-worker 1-slot parent path cache for fallback path/glob evaluation.
 /// Sibling entries are largely contiguous in `VolumeIndex`, eliminating most `parent` climbs.
-pub(crate) struct PathScratch {
+pub(crate) struct PathScratch<'r> {
+    patterns: Vec<(&'r regex::bytes::Regex, regex::bytes::Regex)>,
     buf: Vec<u8>,
     nfc_buf: Vec<u8>,
     cached_parent: Id,
@@ -235,9 +236,10 @@ pub(crate) struct PathScratch {
     needs_sep: bool,
 }
 
-impl Default for PathScratch {
+impl Default for PathScratch<'_> {
     fn default() -> Self {
         Self {
+            patterns: Vec::new(),
             buf: Vec::with_capacity(256),
             nfc_buf: Vec::new(),
             cached_parent: Id::NONE,
@@ -249,7 +251,20 @@ impl Default for PathScratch {
     }
 }
 
-impl PathScratch {
+impl<'r> PathScratch<'r> {
+    // Regex clones share compiled code but give each Rayon task its own search cache.
+    pub(crate) fn regex(&mut self, re: &'r regex::bytes::Regex) -> &regex::bytes::Regex {
+        let i = self
+            .patterns
+            .iter()
+            .position(|(source, _)| std::ptr::eq(*source, re))
+            .unwrap_or_else(|| {
+                self.patterns.push((re, re.clone()));
+                self.patterns.len() - 1
+            });
+        &self.patterns[i].1
+    }
+
     pub(crate) fn target_bytes<'a>(
         &'a mut self,
         index: &'a Index,

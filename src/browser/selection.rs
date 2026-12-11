@@ -107,6 +107,40 @@ impl Selection {
         (self.contains(key) && stamp.current(v)).then_some(key)
     }
 
+    pub(crate) fn all_paths(&self, volume: VolumeId) -> bool {
+        matches!(self.bulk.get(&volume), Some(VolumeSet::All { .. }))
+    }
+    pub(crate) fn freeze(&self, c: &Catalog) -> Option<(Vec<VolumeId>, Self)> {
+        if self
+            .items
+            .iter()
+            .any(|(k, s)| !c.index(k.volume).is_some_and(|v| s.current(v)))
+            || self
+                .bulk
+                .iter()
+                .any(|(&vol, set)| !c.index(vol).is_some_and(|v| set.current(v)))
+        {
+            return None;
+        }
+        let mut volumes: Vec<_> = self
+            .items
+            .keys()
+            .map(|k| k.volume)
+            .chain(self.bulk.keys().copied())
+            .collect();
+        volumes.sort_unstable();
+        volumes.dedup();
+        Some((
+            volumes,
+            Self {
+                items: self.items.clone(),
+                bulk: self.bulk.clone(),
+                revision: self.revision,
+                summary: self.summary,
+                ..Self::default()
+            },
+        ))
+    }
     pub fn clear(&mut self) {
         self.items.clear();
         self.bulk.clear();
@@ -156,6 +190,7 @@ impl Selection {
         }
         if modifiers.shift
             && !c.rows_pending
+            && !c.result_dirty
             && let (Some(end), Some((start, anchor))) = (row, self.anchor)
             && end < c.rows.len()
             && start < c.rows.len()
@@ -249,7 +284,7 @@ impl Selection {
     /// Truly select every row in the current Search results with no item cap.
     /// Full-volume queries use `O(1)` memory; filtered queries use a `1 bit / slot` bitset.
     pub fn select_all_search(&mut self, c: &Catalog) {
-        if c.rows_pending || c.rows.is_empty() {
+        if c.rows_pending || c.result_dirty || c.rows.is_empty() {
             return;
         }
         self.marquee_base = None;

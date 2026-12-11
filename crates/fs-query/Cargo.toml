@@ -8,6 +8,7 @@ repository.workspace = true
 [lints]
 workspace = true
 [dependencies]
+serde.workspace=true
 fs-index.workspace=true
 rayon.workspace=true
 rustc-hash.workspace=true

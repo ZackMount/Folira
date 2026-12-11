@@ -35,6 +35,7 @@ mod names;
 mod rollup;
 pub mod snapshot;
 pub mod sort;
+mod subtree;
 mod trash;
 use directories::Directories;
 pub use fold::{fold, fold_into, nfc, nfc_into};
@@ -44,6 +45,7 @@ use names::{Names, Span};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use sort::SortedViews;
 use std::hash::BuildHasher;
+pub use subtree::DirectoryMask;
 bitflags::bitflags! {
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct EntryFlags:u16{
@@ -111,6 +113,8 @@ pub struct VolumeIndex {
     dirs: Directories,
     wide_dirs: FxHashMap<EntryId, HashTable<EntryId>>,
     free: Vec<EntryId>,
+    reused: std::collections::VecDeque<EntryId>,
+    reuse_epoch: u64,
     inodes: HashTable<EntryId>,
 
     views: SortedViews,
@@ -133,6 +137,8 @@ impl VolumeIndex {
             dirs: Directories::default(),
             wide_dirs: FxHashMap::default(),
             free: Vec::new(),
+            reused: std::collections::VecDeque::new(),
+            reuse_epoch: 0,
             inodes: HashTable::new(),
 
             views: SortedViews::default(),
@@ -241,6 +247,20 @@ impl VolumeIndex {
         out
     }
     #[must_use]
+    pub fn reuse_epoch(&self) -> u64 {
+        self.reuse_epoch
+    }
+    /// A consumer older than the bounded journal must discard its slot mask.
+    pub fn reused_since(&self, epoch: u64) -> Option<impl Iterator<Item = EntryId> + '_> {
+        let n = self.reuse_epoch.checked_sub(epoch)? as usize;
+        Some(
+            self.reused
+                .iter()
+                .skip(self.reused.len().checked_sub(n)?)
+                .copied(),
+        )
+    }
+    #[must_use]
     pub fn slots(&self) -> usize {
         self.c.flags.len()
     }
@@ -330,6 +350,10 @@ impl VolumeIndex {
     pub fn next_sibling(&self, id: EntryId) -> Option<EntryId> {
         let next = self.c.next[id.i()];
         (next != EntryId::NONE).then_some(next)
+    }
+    #[must_use]
+    pub fn child_count(&self, id: EntryId) -> u32 {
+        self.dirs[&id].direct
     }
     pub fn children(&self, id: EntryId) -> impl Iterator<Item = EntryId> + '_ {
         std::iter::successors(self.dirs.get(id).map(|d| d.first), |n| {
@@ -426,6 +450,13 @@ impl VolumeIndex {
         (0..self.slots() as u32)
             .map(EntryId)
             .filter(|&n| self.live(n))
+    }
+    /// Slow path for rebinding a saved location after a move or rebuild.
+    pub fn by_inode(&self, inode: u64) -> impl Iterator<Item = EntryId> + '_ {
+        self.c.inode.iter().enumerate().filter_map(move |(i, &x)| {
+            let id = EntryId(i as u32);
+            (x == inode && self.live(id)).then_some(id)
+        })
     }
     fn inode_hash(&self, n: EntryId) -> u64 {
         hash_inode(self.c.inode[n.i()], self.c.flags[n.i()])

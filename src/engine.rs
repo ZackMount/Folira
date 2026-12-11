@@ -49,6 +49,7 @@ enum Task {
     CheckpointDue(VolumeId),
     Load(VolumeId, Arc<ScanProgress>, Result<Box<Loaded>>),
     Remove(VolumeId),
+    PolicyApplied(u64),
     SetTarget(IndexTarget),
     UpdateExclusions {
         excluded: Vec<PathBuf>,
@@ -59,7 +60,7 @@ enum Task {
     MarkTrashed(Vec<(VolumeId, TrashedItem)>),
     RestoreTrashed(Vec<(VolumeId, PathBuf, PathBuf)>),
     RemoveTrashed(Vec<(VolumeId, PathBuf)>),
-    Query(Filter, u64),
+    Query(Box<Filter>, u64),
     Disk(Option<Request>),
     Wake,
     RefreshMounts,
@@ -70,6 +71,7 @@ enum Task {
 }
 
 pub struct Engine {
+    pub jobs: crate::unified::Jobs,
     pub timeline: crate::timeline::Timeline,
     pub catalog: Arc<RwLock<Catalog>>,
     pub notices: Receiver<Notice>,
@@ -166,6 +168,12 @@ impl Engine {
             IndexTarget::Paused | IndexTarget::FullDisk => apfs::AccessScope::default(),
         };
         Ok(Self {
+            jobs: crate::unified::Jobs::new(
+                catalog.clone(),
+                ui_visible.clone(),
+                generation.clone(),
+                ctx.clone(),
+            ),
             timeline,
             catalog,
             notices,
@@ -203,11 +211,15 @@ impl Engine {
     ) -> impl Fn(ui_kit::macos::Presentation) + Send + Sync + 'static {
         let tx = self.tx.clone();
         let visible = self.ui_visible.clone();
+        let jobs = self.jobs.clone();
         let generation = self.generation.clone();
         move |state| {
             let presented = state != ui_kit::macos::Presentation::Occluded;
             generation.set_suspended(!presented);
             visible.store(presented, Atomic::Release);
+            if !presented {
+                jobs.clear();
+            }
             if tx.send(Task::Visible(state)).is_err() && presented {
                 eprintln!("presentation receiver closed");
             }
@@ -253,7 +265,7 @@ impl Engine {
     pub fn update_exclusions(&mut self, paths: &[PathBuf]) -> Result<()> {
         self.set_exclusions(paths);
         let excluded = self.effective_excluded();
-        self.send(Task::UpdateExclusions {
+        self.change_policy(Task::UpdateExclusions {
             excluded,
             scope: self.access_scope.clone(),
             home: self.home.clone(),
@@ -318,7 +330,7 @@ impl Engine {
             return Ok(());
         }
         self.target = target.clone();
-        self.send(Task::SetTarget(target))
+        self.change_policy(Task::SetTarget(target))
     }
 
     pub fn cancel_scan(&mut self, id: VolumeId) {
@@ -327,6 +339,13 @@ impl Engine {
                 p.cancelled.store(true, Atomic::Relaxed);
             }
         }
+    }
+
+    fn change_policy(&self, task: Task) -> Result<()> {
+        // Revoke outstanding work before enqueueing. New work waits for the index owner.
+        let revision = self.jobs.invalidate();
+        self.send(task)?;
+        self.send(Task::PolicyApplied(revision))
     }
 
     fn send(&self, task: Task) -> Result<()> {
@@ -341,7 +360,7 @@ impl Engine {
 
     pub fn query(&self, filter: Filter) -> Result<u64> {
         let ticket = self.generation.next();
-        self.send(Task::Query(filter, ticket))?;
+        self.send(Task::Query(Box::new(filter), ticket))?;
         Ok(ticket)
     }
 
@@ -355,7 +374,7 @@ impl Engine {
                 p.cancelled.store(true, Atomic::Relaxed);
             }
         }
-        self.send(Task::Remove(id))
+        self.change_policy(Task::Remove(id))
     }
 
     pub fn load(&mut self, id: VolumeId, mount: Mount, fresh: bool) -> Result<Arc<ScanProgress>> {
@@ -417,6 +436,7 @@ impl Engine {
         let Some(worker) = self.worker.take() else {
             return Ok(());
         };
+        self.jobs.invalidate();
         self.generation.next();
         for (_, p, _) in &self.scans {
             p.cancelled.store(true, Atomic::Relaxed);
@@ -516,6 +536,10 @@ struct Worker {
     order: Ordering,
     home: PathBuf,
 }
+
+// FSEvents registration and cursor RPCs compete across native GUI fixtures.
+#[cfg(test)]
+pub(crate) static DISK_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests;

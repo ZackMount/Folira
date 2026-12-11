@@ -14,6 +14,7 @@ mod panels;
 mod preferences;
 mod shell;
 mod timeline;
+pub mod unified;
 mod updater;
 
 pub(crate) const NAME: &str = "Folira";

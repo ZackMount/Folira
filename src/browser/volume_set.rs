@@ -32,11 +32,14 @@ pub(super) enum VolumeSet {
     /// Every live entry on the volume (except `excluded`) is selected in `O(1)` memory.
     All {
         identity: u64,
+        reuse: u64,
         excluded: HashSet<Id>,
+        slots: usize,
     },
     /// Dense `1 bit / EntryId` bitset (`~512 KB` for 4M entries) with `O(1)` lookup and toggle.
     Bits {
         identity: u64,
+        reuse: u64,
         words: Vec<u64>,
         count: usize,
         files: usize,
@@ -55,7 +58,9 @@ impl VolumeSet {
         if ids.len() == v.count() {
             return Some(Self::All {
                 identity: v.revision().0,
+                reuse: v.reuse_epoch(),
                 excluded: HashSet::new(),
+                slots: v.slots(),
             });
         }
         let mut words = vec![0u64; v.slots().div_ceil(64)];
@@ -78,6 +83,7 @@ impl VolumeSet {
         }
         (count > 0).then_some(Self::Bits {
             identity: v.revision().0,
+            reuse: v.reuse_epoch(),
             words,
             count,
             files,
@@ -91,6 +97,7 @@ impl VolumeSet {
     pub(super) fn empty_bits(v: &Index) -> Self {
         Self::Bits {
             identity: v.revision().0,
+            reuse: v.reuse_epoch(),
             words: vec![0u64; v.slots().div_ceil(64)],
             count: 0,
             files: 0,
@@ -106,6 +113,7 @@ impl VolumeSet {
             Self::All { .. } => *self = Self::empty_bits(v),
             Self::Bits {
                 identity,
+                reuse,
                 words,
                 count,
                 files,
@@ -115,6 +123,7 @@ impl VolumeSet {
                 has_dirs,
             } => {
                 *identity = v.revision().0;
+                *reuse = v.reuse_epoch();
                 let needed = v.slots().div_ceil(64);
                 words.fill(0);
                 if words.len() < needed {
@@ -136,9 +145,18 @@ impl VolumeSet {
         }
     }
 
+    pub(super) fn current(&self, v: &Index) -> bool {
+        v.revision().0 == self.identity()
+            && match self {
+                Self::All { slots, reuse, .. } => *slots == v.slots() && *reuse == v.reuse_epoch(),
+                Self::Bits { reuse, .. } => *reuse == v.reuse_epoch(),
+            }
+    }
     pub(super) fn contains(&self, id: Id) -> bool {
         match self {
-            Self::All { excluded, .. } => !excluded.contains(&id),
+            Self::All {
+                excluded, slots, ..
+            } => (id.0 as usize) < *slots && !excluded.contains(&id),
             Self::Bits { words, .. } => bits_get(words, id),
         }
     }
@@ -212,6 +230,42 @@ impl VolumeSet {
     pub(super) fn retain(&mut self, v: &Index) -> bool {
         if v.revision().0 != self.identity() {
             return false;
+        }
+        if let Self::All {
+            slots,
+            reuse,
+            excluded,
+            ..
+        } = self
+            && (*slots != v.slots() || *reuse != v.reuse_epoch())
+        {
+            let mut words = vec![u64::MAX; slots.div_ceil(64)];
+            if !slots.is_multiple_of(64) {
+                *words.last_mut().expect("partial word") = (1 << (*slots % 64)) - 1;
+            }
+            for &id in excluded.iter() {
+                bits_clear(&mut words, id);
+            }
+            *self = Self::Bits {
+                identity: v.revision().0,
+                reuse: *reuse,
+                words,
+                count: 0,
+                files: 0,
+                dirs: 0,
+                logical_sum: 0,
+                allocated_sum: 0,
+                has_dirs: false,
+            };
+        }
+        if let Self::Bits { words, reuse, .. } = self {
+            let Some(ids) = v.reused_since(*reuse) else {
+                return false;
+            };
+            for id in ids {
+                bits_clear(words, id);
+            }
+            *reuse = v.reuse_epoch();
         }
         match self {
             Self::All { excluded, .. } => {

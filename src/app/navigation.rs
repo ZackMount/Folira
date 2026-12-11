@@ -381,8 +381,8 @@ impl App {
         let search_id = ctx.data(|d| d.get_temp::<Id>(Id::new(SEARCH_INPUT_ID_KEY)));
         let focused_text = ctx.memory(egui::Memory::focused);
         let search_focused = search_id.is_some() && focused_text == search_id;
-        let text_is_non_empty =
-            focused_text.is_some() && (!search_focused || !self.files.model.filter.text.is_empty());
+        let text_is_non_empty = focused_text.is_some()
+            && (!search_focused || !self.files.model.filter.state.text.is_empty());
 
         let mut action = None;
         for (cmd, global, allow_repeat) in PANE_NAV_BINDINGS {
@@ -518,7 +518,7 @@ impl App {
             return false;
         }
         if !typed.is_empty() {
-            let mut next = self.files.model.filter.text.clone();
+            let mut next = self.files.model.filter.state.text.clone();
             next.push_str(&typed);
             self.dispatch(ctx, Action::Browse(Op::Text(next)));
         }

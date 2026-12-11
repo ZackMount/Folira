@@ -283,7 +283,7 @@ impl App {
                 self.state.general.search.columns.show_created_column = show;
                 if !show
                     && matches!(
-                        self.files.model.filter.sort,
+                        self.files.model.filter.state.sort,
                         fs_query::SearchSort::Column(fs_index::sort::SortColumn::Created, _)
                     )
                 {
@@ -348,7 +348,7 @@ impl App {
         None
     }
     fn sync_saved_search_sort(&mut self) {
-        self.state.general.search.search_sort = self.files.model.filter.sort.into();
+        self.state.general.search.search_sort = self.files.model.filter.state.sort.into();
         let (col, ord) = self.files.last_column_sort();
         self.state.general.search.last_column_sort = (col.into(), ord.into());
     }

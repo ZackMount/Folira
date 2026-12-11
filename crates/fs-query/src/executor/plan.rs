@@ -295,7 +295,7 @@ impl<'a> Plan<'a> {
         &self,
         index: &Index,
         id: Id,
-        scratch: &mut PathScratch,
+        scratch: &mut PathScratch<'a>,
         root: Option<Id>,
     ) -> bool {
         match self {
@@ -348,7 +348,7 @@ impl<'a> Plan<'a> {
                 };
                 (*low..=*high).contains(&value)
             }
-            Self::Regex(r) => r.is_match(index.name(id)),
+            Self::Regex(r) => scratch.regex(r).is_match(index.name(id)),
             Self::Glob(k, g) => scratch
                 .target_bytes(index, id, *k, root)
                 .is_some_and(|b| g.matches_bytes(b)),

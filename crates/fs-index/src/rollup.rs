@@ -143,6 +143,11 @@ impl VolumeIndex {
     }
     fn allocate(&mut self) -> io::Result<Id> {
         if let Some(n) = self.free.pop() {
+            self.reuse_epoch += 1;
+            if self.reused.len() == 4096 {
+                self.reused.pop_front();
+            }
+            self.reused.push_back(n);
             return Ok(n);
         }
         let n = Id(u32::try_from(self.slots()).map_err(io::Error::other)?);

@@ -123,6 +123,37 @@ impl Worker {
         if changed {
             catalog.epoch += 1;
         }
+        let sort_affected = match self.filter.state.sort {
+            fs_query::SearchSort::Column(col, _) => columns.affects(old, col),
+            fs_query::SearchSort::Relevance => columns.entries != old.entries,
+        };
+        let scoped = !matches!(self.filter.state.scope, crate::unified::Scope::Global);
+        let refresh = self.filter.enabled.contains(&id)
+            && ((changed
+                && (scoped
+                    || sort_affected
+                    || self
+                        .query
+                        .as_ref()
+                        .is_some_and(|q| q.affected(old, columns))))
+                || (trash_changed
+                    && self
+                        .query
+                        .as_ref()
+                        .is_some_and(fs_query::parser::Query::depends_on_trash))
+                || transition == Some(State::NeedsRescan)
+                || (scoped && error.is_some()));
+        if transition.is_some() || error.is_some() {
+            catalog.resolution.incomplete =
+                (matches!(catalog.published.state.scope, crate::unified::Scope::Global)
+                    && catalog.published.enabled.len() != catalog.resolution.bindings.len())
+                    || catalog.resolution.bindings.iter().any(|b| {
+                        catalog.volumes.get(&b.volume).is_none_or(|l| {
+                            !l.coordinator.complete() || l.coordinator.state != State::Live
+                        })
+                    });
+        }
+        catalog.result_dirty |= refresh;
         drop(catalog);
         let elapsed = start.elapsed().as_micros() as u64;
         if repair {
@@ -131,33 +162,12 @@ impl Worker {
             self.metrics.max_write_us.fetch_max(elapsed, Relaxed);
         }
         delta.mark(Delta::TRASH, trash_changed);
-        if trash_changed
-            && self.filter.enabled.contains(&id)
-            && self
-                .query
-                .as_ref()
-                .is_some_and(fs_query::parser::Query::depends_on_trash)
-        {
-            delta.mark(Delta::SEARCH, true);
-        }
+        delta.mark(Delta::SEARCH, refresh);
         if changed {
             delta.changed += edits;
             delta.mark(
                 Delta::DISK,
                 self.disk.as_ref().is_some_and(|r| r.volume == id),
-            );
-            let sort_affected = match self.filter.sort {
-                fs_query::SearchSort::Column(col, _) => columns.affects(old, col),
-                fs_query::SearchSort::Relevance => columns.entries != old.entries,
-            };
-            delta.mark(
-                Delta::SEARCH,
-                self.filter.enabled.contains(&id)
-                    && (sort_affected
-                        || self
-                            .query
-                            .as_ref()
-                            .is_some_and(|q| q.affected(old, columns))),
             );
         }
         if let Some(state) = transition {
@@ -209,6 +219,7 @@ impl Worker {
                     let loaded = &catalog.volumes[&id];
                     let c = &loaded.coordinator;
                     if c.state == State::NeedsRescan {
+                        search.dirty |= self.filter.enabled.contains(&id);
                         let cache = loaded.cache.clone();
                         drop(catalog);
                         let watch = self
