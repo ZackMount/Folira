@@ -107,6 +107,14 @@ impl Selection {
         (self.contains(key) && stamp.current(v)).then_some(key)
     }
 
+    pub(crate) fn explicit_keys(&self) -> Option<Vec<Key>> {
+        if !self.bulk.is_empty() {
+            return None;
+        }
+        let mut keys: Vec<_> = self.items.keys().copied().collect();
+        keys.sort_unstable_by_key(|k| (k.volume, k.entry));
+        Some(keys)
+    }
     pub(crate) fn all_paths(&self, volume: VolumeId) -> bool {
         matches!(self.bulk.get(&volume), Some(VolumeSet::All { .. }))
     }
@@ -159,6 +167,7 @@ impl Selection {
     }
 
     pub fn retain(&mut self, c: &Catalog) {
+        let count = self.len();
         self.marquee_search_range = None;
         self.marquee_tree_range = None;
         self.marquee_deferred_summary = false;
@@ -170,7 +179,11 @@ impl Selection {
             let next = self.first_live_key(c);
             self.set_primary(c, next);
         }
-        self.refresh_summary(c);
+        self.refresh_summary_inner(c, false);
+        // Retention can only remove keys. Metadata edits do not change membership.
+        if self.len() != count {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn select(
@@ -424,10 +437,12 @@ impl Selection {
 
     fn refresh_summary(&mut self, c: &Catalog) {
         self.refresh_summary_inner(c, false);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn refresh_summary_live(&mut self, c: &Catalog) {
         self.refresh_summary_inner(c, true);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn refresh_summary_inner(&mut self, c: &Catalog, fast_bulk: bool) {
@@ -476,7 +491,6 @@ impl Selection {
         self.marquee_deferred_summary = deferred;
         self.summary = summary;
         self.single_volume = (!multi_vol).then_some(single_vol).flatten();
-        self.revision = self.revision.wrapping_add(1);
     }
 }
 

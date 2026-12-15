@@ -6,6 +6,7 @@ use crate::{
 use ui_kit::{
     components as c,
     layers::OverlayHost,
+    macos::workspace,
     tokens::{Space, Tone},
     viewport::{AuxiliarySpec, auxiliary_window},
 };
@@ -89,6 +90,7 @@ impl App {
                     status,
                     update: self.updater.status(),
                     registered,
+                    history_enabled: self.files.searches.data().history_settings().0,
                     launch_at_login: self.launch_at_login,
                     home: &self.home,
                     active_exclusions: self.files.engine.exclusions(),
@@ -308,22 +310,23 @@ impl App {
     fn handle_denials_action(&mut self, ctx: &Context, da: denials::DenialsAction) -> bool {
         match da {
             denials::DenialsAction::Close => return true,
-            denials::DenialsAction::OpenFullDiskSettings => {
-                if let Err(e) = fs_macos::permissions::open_settings() {
-                    self.error_with(ctx, "permission", &e.into());
+            denials::DenialsAction::OpenFullDiskSettings
+            | denials::DenialsAction::OpenFilesAndFoldersSettings => {
+                let url = if matches!(da, denials::DenialsAction::OpenFullDiskSettings) {
+                    super::permission_guide::FULL_DISK_SETTINGS
                 } else {
-                    self.probe_on_focus = true;
-                }
-            }
-            denials::DenialsAction::OpenFilesAndFoldersSettings => {
-                if let Err(e) = fs_macos::permissions::open_files_and_folders_settings() {
+                    super::permission_guide::FILES_SETTINGS
+                };
+                if let Err(e) = workspace::open_url(url) {
                     self.error_with(ctx, "permission", &e.into());
                 } else {
                     self.probe_on_focus = true;
                 }
             }
             denials::DenialsAction::RevealPath(path) => {
-                if let Err(e) = fs_macos::actions::reveal_existing_or_ancestor(&path) {
+                if let Err(e) = fs_macos::actions::existing_or_ancestor(&path)
+                    .and_then(|target| workspace::reveal_in_finder(&[target]))
+                {
                     self.error_with(ctx, "app", &e.into());
                 }
             }

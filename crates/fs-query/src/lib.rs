@@ -15,3 +15,4 @@ mod unicode;
 pub mod volumes;
 
 pub use executor::SearchSort;
+pub use relevance::rank_text;

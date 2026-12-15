@@ -172,7 +172,10 @@ impl Engine {
                 catalog.clone(),
                 ui_visible.clone(),
                 generation.clone(),
-                ctx.clone(),
+                {
+                    let ctx = ctx.clone();
+                    Arc::new(move || ctx.request_repaint())
+                },
             ),
             timeline,
             catalog,

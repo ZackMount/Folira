@@ -15,10 +15,10 @@ pub use library::*;
 pub use scope::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Origin {
-    #[default]
     Results,
+    #[default]
     Volume,
     Folder,
 }
@@ -104,18 +104,41 @@ pub fn apply(files: &mut crate::app::files::Files, state: SearchState) -> anyhow
     files.query()?;
     Ok(files.model.ticket)
 }
+/// Record an explicit confirmation even when the search has no matches.
 /// # Errors
-/// Propagates search library write errors.
+/// Returns persistence errors from the local search library.
 pub fn record(files: &mut crate::app::files::Files) -> Result<(), EditError> {
-    let state = &files.model.filter.state;
-    if state.text.trim().is_empty()
-        && state.filter.is_none()
-        && state.extension.is_none()
-        && state.scope == Scope::Global
-    {
-        return Ok(());
+    files.searches.record_query(&files.model.filter.state)
+}
+impl Store {
+    pub(crate) fn record_query(&mut self, state: &SearchState) -> Result<(), EditError> {
+        if state.recordable() && self.data().history().first() != Some(state) {
+            self.apply(Edit::Record(state.clone()))?;
+        }
+        Ok(())
     }
-    files.searches.apply(Edit::Record(state.clone()))
+}
+impl SearchState {
+    pub(crate) fn recordable(&self) -> bool {
+        !self.text.trim().is_empty()
+            || self.filter.is_some()
+            || self.extension.is_some()
+            || self.scope != Scope::Global
+    }
+    pub(crate) fn valid_query(&self) -> bool {
+        self.check_query().is_ok()
+    }
+    fn check_query(&self) -> Result<(), EditError> {
+        fs_query::parser::combined_at(
+            &self.text,
+            self.effective_options(),
+            self.expression(),
+            self.extension.as_ref().map(|e| e.value.as_slice()),
+            &fs_query::time::LocalTimeSource,
+        )
+        .map(|_| ())
+        .map_err(|e| EditError::InvalidExpression(e.error))
+    }
 }
 
 #[cfg(test)]

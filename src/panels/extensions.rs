@@ -1,14 +1,16 @@
 use super::{
-    ScrollMetrics, View, cancel_scroll_on_manual_input, chase_row_scroll, percentage_bar,
-    percentage_label, percentage_split, percentage_val_width, row_hover, step_row_scroll,
+    ScrollMetrics, View, percentage_bar, percentage_label, percentage_split, percentage_val_width,
+    prepare_list_scroll, row_hover,
 };
 use crate::{
     app::navigation::{EXT_PAGE_ROWS_KEY, ExtensionsFocus},
-    browser::{Op, bytes, compact_count, ext, fraction, grouped},
+    app::search::{self, Action, ExportKind},
+    browser::{Op, bytes, compact_count, fraction, grouped},
     commands::Panel,
     disk::{ExtSort, Metric},
+    unified::{Amount, ExtensionRow, Origin},
 };
-use egui::{Rect, ScrollArea, Sense, Ui, Vec2, vec2};
+use egui::{Rect, Sense, Ui, Vec2, vec2};
 use fs_index::sort::SortOrder;
 use ui_kit::{
     components as c,
@@ -34,52 +36,82 @@ impl Density {
     }
 }
 
-fn prepare_ext_scroll(
-    ui: &Ui,
-    scroll_id: egui::Id,
-    row_h: f32,
-    total_rows: usize,
-    scroll_ext: Option<usize>,
-    selected_idx: Option<usize>,
-    out: &mut Vec<Op>,
-) -> (ScrollArea, Option<f64>) {
-    let spring_id = scroll_id.with("scroll-spring");
-    let metrics = ScrollMetrics::load(
-        ui.ctx(),
-        scroll_id.with("metrics"),
-        ui.available_height().max(row_h),
-    );
-    cancel_scroll_on_manual_input(ui.ctx(), spring_id, metrics.rect, scroll_ext.is_some());
-    if let Some(target_row) = scroll_ext {
-        chase_row_scroll(ui.ctx(), scroll_id, spring_id, metrics, target_row, row_h);
-        out.push(Op::ExtScrolled);
+enum Distribution<'a> {
+    Ready(&'a [ExtensionRow]),
+    Projected(&'a fs_index::VolumeIndex, &'a [u16]),
+}
+impl Distribution<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Ready(rows) => rows.len(),
+            Self::Projected(_, ids) => ids.len(),
+        }
     }
-    let scroll = ScrollArea::vertical()
-        .id_salt(scroll_id)
-        .auto_shrink([false, false]);
-    let max_scroll = (total_rows as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
-    let explicit = step_row_scroll(
-        ui.ctx(),
-        scroll_id,
-        spring_id,
-        scroll_ext.or(selected_idx),
-        row_h,
-        metrics.viewport,
-        max_scroll,
-    );
-    (scroll, explicit)
+    fn value(&self, i: usize) -> &[u8] {
+        match self {
+            Self::Ready(rows) => &rows[i].value,
+            Self::Projected(v, ids) => v.extension(ids[i]),
+        }
+    }
+    fn amount(&self, i: usize) -> Amount {
+        match self {
+            Self::Ready(rows) => rows[i].amount,
+            Self::Projected(v, ids) => {
+                let total = v.extension_stats()[ids[i] as usize];
+                Amount {
+                    logical: total.logical,
+                    allocated: total.allocated,
+                    files: u64::from(total.files),
+                }
+            }
+        }
+    }
+}
+fn distribution<'a>(view: &'a View<'_>) -> Option<(Distribution<'a>, u64)> {
+    let d = view.model.disk.as_ref()?;
+    let c = view.catalog?;
+    if let Some(report) = view.model.insights.extensions() {
+        return Some((
+            Distribution::Ready(&report.rows),
+            report.summary.direct.bytes(d.metric),
+        ));
+    }
+    // During FSEvents coalescing keep the previous order and read only visible rows.
+    if view.model.insights.origin == Origin::Volume {
+        let v = c.index(d.volume)?;
+        return Some((
+            Distribution::Projected(v, &c.disk.extensions),
+            d.metric.bytes(v, fs_index::EntryId::ROOT),
+        ));
+    }
+    None
 }
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
     let p = palette(ui.ctx());
     let model = view.model;
-    let catalog = view.catalog.expect("ready");
     let disk = model.disk.as_ref().expect("ready");
-    let index = catalog.volumes[&disk.volume].index();
     ui.spacing_mut().item_spacing.y = 0.;
+    source_picker(view, ui, out);
+    let Some((report, total)) = distribution(view) else {
+        let status = if let Some(e) = model.insights.error.as_ref() {
+            search::error_text(e, strings)
+        } else if let Some(reason) = view.catalog.and_then(|c| c.resolution.unavailable) {
+            search::unavailable(reason, strings)
+        } else if view.catalog.is_some_and(|c| c.query_error.is_some()) {
+            strings.query_syntax_error_title
+        } else {
+            strings.updating
+        };
+        c::small(ui, status);
+        return;
+    };
     controls(view, ui, out);
-    let total = disk.metric.bytes(index, fs_index::EntryId::ROOT);
+    if report.len() == 0 {
+        c::empty_state(ui, c::Icon::Stack, strings.no_files, "", None);
+        return;
+    }
     let width = ui.available_width();
     let density = Density::from_width(width);
     header_row(ui, width, density, disk, strings, p, out);
@@ -87,17 +119,21 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let metrics_key = scroll_id.with("metrics");
     let row_h = theme::row_height(ui.ctx());
     let selected_idx = model
-        .extension
-        .and_then(|id| catalog.disk.extensions.iter().position(|&x| x == id));
-    let (scroll, explicit_offset) = prepare_ext_scroll(
+        .insights
+        .picked
+        .as_ref()
+        .and_then(|id| (0..report.len()).find(|&i| report.value(i) == id));
+    let (scroll, explicit_offset) = prepare_list_scroll(
         ui,
         scroll_id,
         row_h,
-        catalog.disk.extensions.len(),
+        report.len(),
         model.selected.scroll_ext,
         selected_idx,
-        out,
     );
+    if model.selected.scroll_ext.is_some() {
+        out.push(Op::ExtScrolled);
+    }
     let pct_val_w = percentage_val_width(ui.ctx());
     let layout = ExtLayout {
         width,
@@ -111,7 +147,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         ui,
         scroll_id,
         row_h,
-        catalog.disk.extensions.len(),
+        report.len(),
         explicit_offset,
         |ui, range| {
             let backdrop_stroke = c::list_backdrop(
@@ -132,19 +168,13 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
             let mut batched = Vec::with_capacity(range.len());
             // Pass 1: allocate rows, paint untextured hover overlays, swatches, and share bars.
             for i in range {
-                if let Some(prepared) = prepare_ext_row(
-                    view,
-                    ui,
-                    index,
-                    catalog.disk.extensions[i],
-                    layout,
-                    &color_table,
-                    out,
-                ) {
+                if let Some(prepared) =
+                    prepare_ext_row(view, ui, &report, i, layout, &color_table, out)
+                {
                     batched.push(prepared);
                 }
             }
-            paint_batched_ext_rows(ui, index, strings, p, &batched);
+            paint_batched_ext_rows(ui, &report, strings, p, &batched);
             if let Some(stroke) = backdrop_stroke {
                 stroke.paint(ui.painter());
             }
@@ -170,29 +200,29 @@ struct ExtLayout {
 }
 
 struct VisibleExtRow {
-    id: u16,
+    id: usize,
     name_col: Rect,
     pct_value: Option<Rect>,
     size_col: Rect,
     files_col: Rect,
     ratio: f32,
     bytes: u64,
-    files: u32,
+    files: u64,
 }
 
 fn paint_batched_ext_rows(
     ui: &Ui,
-    index: &fs_index::VolumeIndex,
+    report: &Distribution<'_>,
     strings: &'static crate::i18n::Strings,
     p: ui_kit::tokens::Palette,
     batched: &[VisibleExtRow],
 ) {
     // Pass 2: batch all CoreText extension names, percentages, sizes, and counts.
     for row in batched {
-        let label = if row.id == 0 {
+        let label = if report.value(row.id).is_empty() {
             strings.no_ext_short.to_owned()
         } else {
-            ext(index, row.id, strings)
+            search::extension_label(report.value(row.id), strings)
         };
         c::compact_cell(ui, row.name_col, &label, p.text, false);
         if let Some(pct_rect) = row.pct_value {
@@ -203,7 +233,7 @@ fn paint_batched_ext_rows(
             c::compact_cell(
                 ui,
                 row.files_col,
-                &compact_count(u64::from(row.files)),
+                &compact_count(row.files),
                 p.subtext,
                 true,
             );
@@ -214,8 +244,8 @@ fn paint_batched_ext_rows(
 fn prepare_ext_row(
     view: &View<'_>,
     ui: &mut Ui,
-    index: &fs_index::VolumeIndex,
-    id: u16,
+    data: &Distribution<'_>,
+    id: usize,
     layout: ExtLayout,
     color_table: &ui_kit::tokens::TreemapColorTable,
     out: &mut Vec<Op>,
@@ -223,7 +253,8 @@ fn prepare_ext_row(
     let strings = view.strings;
     let model = view.model;
     let disk = model.disk.as_ref().expect("ready");
-    let stats = index.extension_stats()[id as usize];
+    let stats = data.amount(id);
+    let value = data.value(id);
     let row_h = theme::row_height(ui.ctx());
     let (row, res) = ui.allocate_exact_size(vec2(layout.width, row_h), Sense::click());
     if stats.files == 0 {
@@ -234,7 +265,7 @@ fn prepare_ext_row(
     } else {
         stats.logical
     };
-    let selected = model.extension == Some(id);
+    let selected = model.insights.picked.as_deref() == Some(value);
     row_hover(ui, row, res.hovered() && !selected);
     let cols = columns(row, layout.density);
     c::swatch(
@@ -243,7 +274,7 @@ fn prepare_ext_row(
             cols[0].left_center() + vec2(theme::SWATCH, 0.),
             Vec2::splat(theme::SWATCH),
         ),
-        color_table.color_for(index.extension(id)),
+        color_table.color_for(value),
     );
     let mut name_col = cols[0];
     name_col.min.x += theme::ICON + 2.;
@@ -256,13 +287,13 @@ fn prepare_ext_row(
         None
     };
     if res.clicked() {
-        out.push(Op::Extension((!selected).then_some(id)));
+        out.push(Op::Extension((!selected).then(|| value.to_vec())));
     }
     if res.double_clicked() {
-        out.push(Op::FindExtension(id));
+        out.push(Action::FindExtension(value.to_vec()).op());
     }
     if res.hovered() {
-        let name = ext(index, id, strings);
+        let name = search::extension_label(value, strings);
         let res = c::tooltip(
             res,
             format!(
@@ -274,9 +305,9 @@ fn prepare_ext_row(
                 strings.files
             ),
         );
-        view.extension_menu(&res, id, out);
+        view.extension_menu(&res, value, out);
     } else {
-        view.extension_menu(&res, id, out);
+        view.extension_menu(&res, value, out);
     }
     Some(VisibleExtRow {
         id,
@@ -346,24 +377,82 @@ fn header_row(
     }
 }
 
+fn source_picker(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+    let s = view.strings;
+    let data = &view.model.insights;
+    let options = [
+        (Origin::Volume, s.source_volume),
+        (Origin::Folder, s.source_folder),
+        (Origin::Results, s.source_results),
+    ];
+    c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
+        ui.spacing_mut().item_spacing.y = theme::Space::XS;
+        let capacity = ui.available_width();
+        ui.horizontal(|ui| {
+            let active = view.focus.active_panel == Some(Panel::Extensions);
+            let focused = active && view.focus.extensions == ExtensionsFocus::Control(0);
+            let button = ui
+                .scope(|ui| {
+                    let mut selected = data.origin;
+                    if c::segmented_or_menu(
+                        ui,
+                        "ext-source",
+                        &mut selected,
+                        &options,
+                        (capacity - 40.).max(theme::BUTTON),
+                    ) {
+                        out.push(Action::Origin(selected).op());
+                    }
+                })
+                .response;
+            c::paint_focus_ring_if(ui, button.rect, theme::Radius::CONTROL, focused);
+            if focused && view.focus.activate {
+                let next = match data.origin {
+                    Origin::Volume => Origin::Folder,
+                    Origin::Folder => Origin::Results,
+                    Origin::Results => Origin::Volume,
+                };
+                out.push(Action::Origin(next).op());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let export = c::icon_button(ui, c::Icon::Export, s.export_list, false);
+                let focused = active && view.focus.extensions == ExtensionsFocus::Control(1);
+                c::paint_focus_ring_if(ui, export.rect, theme::Radius::CONTROL, focused);
+                if export.clicked() || focused && view.focus.activate {
+                    out.push(Action::Export(ExportKind::Extensions).op());
+                }
+            });
+        });
+        let stats = data.extensions();
+        let description = stats.map(|v| search::description(&v.base, s));
+        c::animated_inline(ui, "extension-source", (data.origin, &description), |ui| {
+            if let (Some(stats), Some(name)) = (stats, description.as_deref()) {
+                source_summary(ui, stats, s, name);
+            } else {
+                source_line(ui, "—", "", false, s);
+            }
+        });
+    });
+}
+
 fn controls(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
-    let selected = view.model.extension;
+    let selected = view.model.insights.picked.as_ref();
     c::animated_reveal(ui, "ext-controls", selected.is_some(), |ui| {
         c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.y = theme::Space::XS;
                 let active_ext =
                     selected.is_some() && view.focus.active_panel == Some(Panel::Extensions);
-                let find_f = active_ext && view.focus.extensions == ExtensionsFocus::Control(0);
+                let find_f = active_ext && view.focus.extensions == ExtensionsFocus::Control(2);
                 let find_btn = c::secondary(ui, strings.find_ext);
                 c::paint_focus_ring_if(ui, find_btn.rect, theme::Radius::CONTROL, find_f);
                 if let Some(id) = selected
                     && (find_btn.clicked() || (find_f && view.focus.activate))
                 {
-                    out.push(Op::FindExtension(id));
+                    out.push(Action::FindExtension(id.clone()).op());
                 }
-                let clear_f = active_ext && view.focus.extensions == ExtensionsFocus::Control(1);
+                let clear_f = active_ext && view.focus.extensions == ExtensionsFocus::Control(3);
                 let clear_btn = c::ghost(ui, strings.clear);
                 c::paint_focus_ring_if(ui, clear_btn.rect, theme::Radius::CONTROL, clear_f);
                 if selected.is_some() && (clear_btn.clicked() || (clear_f && view.focus.activate)) {
@@ -404,9 +493,72 @@ fn columns(rect: Rect, density: Density) -> [Rect; 4] {
     })
 }
 
+fn source_summary(
+    ui: &mut Ui,
+    stats: &crate::unified::Stats,
+    s: &crate::i18n::Strings,
+    name: &str,
+) {
+    let amount = stats.summary.direct;
+    let tip = format!(
+        "{} · {} {} · {} {} · {} {}",
+        name,
+        grouped(amount.files as usize),
+        s.files,
+        bytes(amount.logical),
+        s.logical,
+        bytes(amount.allocated),
+        s.allocated
+    );
+    let label = format!("{}  ·  {name}", bytes(amount.bytes(stats.order.metric)));
+    source_line(ui, &label, &tip, stats.snapshot.incomplete, s);
+}
+
+fn source_line(ui: &mut Ui, label: &str, tip: &str, partial: bool, s: &crate::i18n::Strings) {
+    // The index can finish catching up between two frames. Keep the table anchored.
+    let height = c::badge_size(ui.ctx(), "!")
+        .y
+        .max(ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            if partial {
+                c::tooltip(c::badge(ui, "!", theme::Tone::Warning), s.partial_index);
+            }
+            c::tooltip(c::truncate_label(ui, label, palette(ui.ctx()).subtext), tip);
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_rows_stay_anchored_while_index_coverage_changes() {
+        for text_size in [11., 13., 18.] {
+            let ctx = egui::Context::default();
+            let look = theme::Look {
+                text_size,
+                ..Default::default()
+            };
+            theme::apply(&ctx, look, theme::Palette::new(false, look.accent));
+            let mut positions = vec![];
+            for (partial, label) in [(false, "—"), (true, "36 GB"), (false, "36 GB")] {
+                drop(ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        source_line(ui, label, "", partial, &crate::i18n::EN);
+                        positions.push(ui.cursor().top());
+                    });
+                }));
+            }
+            assert!(
+                positions.windows(2).all(|p| (p[1] - p[0]).abs() < 0.01),
+                "{positions:?}"
+            );
+        }
+    }
 
     #[test]
     fn responsive_single_row_columns_never_overlap_at_any_width() {

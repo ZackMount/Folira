@@ -1,14 +1,15 @@
-use crate::{browser::Op, i18n::Strings, panels::View};
-use egui::{Align, Context, Id, Key, Modifiers, Rect, Sense, Ui, pos2, vec2};
-use fs_query::complete::{
-    CompletionItem, CompletionKind, CompletionMenu, DescKey, apply_completion, complete,
+use crate::{
+    app::search::Action,
+    browser::Op,
+    panels::View,
+    unified::{Library, SearchState},
 };
-use ui_kit::{
-    components as c, layers,
-    motion::ScalarTrack,
-    text,
-    theme::{Radius, Space, TextRole, mix, palette},
-};
+use egui::{Context, Id, Key, Modifiers, Rect, Ui};
+use fs_query::complete::{CompletionItem, apply_completion, complete};
+use std::{ops::Range, sync::Arc};
+use ui_kit::{components as c, layers};
+mod row;
+use row::paint_row;
 
 const STATE_KEY: &str = "folira-search-autocomplete";
 const POPOVER_KEY: &str = "folira-search-autocomplete-popover";
@@ -20,7 +21,12 @@ struct AutocompleteState {
     user_selected: bool,
     dismissed_for: Option<(String, usize)>,
     last_query: String,
-    last_menu: Option<CompletionMenu>,
+    last_menu: Option<Arc<[Suggestion]>>,
+    history: Option<HistoryMatches>,
+    recent: bool,
+    composing: Option<Id>,
+    pointer: Option<egui::Pos2>,
+    menu_rect: Option<Rect>,
     last_anchor: Option<Rect>,
     pending_cursor: Option<(String, usize)>,
 }
@@ -41,6 +47,7 @@ pub(crate) fn dismiss(ctx: &Context) {
     ctx.data_mut(|d| {
         let st = d.get_temp_mut_or_default::<AutocompleteState>(Id::new(STATE_KEY));
         st.open = false;
+        st.recent = false;
         st.user_selected = false;
         st.dismissed_for = Some((st.last_query.clone(), st.last_query.len()));
     });
@@ -56,53 +63,6 @@ fn char_to_byte(text_str: &str, char_idx: usize) -> usize {
 fn byte_to_char(text_str: &str, byte_idx: usize) -> usize {
     let clamped = byte_idx.min(text_str.len());
     text_str[..clamped].chars().count()
-}
-
-fn desc_text(key: DescKey, s: &Strings) -> &'static str {
-    match key {
-        DescKey::Ext => s.ac_ext,
-        DescKey::Dm => s.ac_dm,
-        DescKey::Dc => s.ac_dc,
-        DescKey::Size => s.ac_size,
-        DescKey::Alloc => s.ac_alloc,
-        DescKey::Path => s.ac_path,
-        DescKey::Parent => s.ac_parent,
-        DescKey::File => s.ac_file,
-        DescKey::Folder => s.ac_folder,
-        DescKey::Empty => s.ac_empty,
-        DescKey::Dataless => s.ac_dataless,
-        DescKey::Hidden => s.ac_hidden,
-        DescKey::Symlink => s.ac_symlink,
-        DescKey::Trashed => s.ac_trashed,
-        DescKey::Depth => s.ac_depth,
-        DescKey::Dup => s.ac_dup,
-        DescKey::Regex => s.ac_regex,
-        DescKey::Case => s.ac_case,
-        DescKey::WholeWord => s.ac_ww,
-        DescKey::Typo => s.ac_typo,
-        DescKey::DateToday => s.ac_today,
-        DescKey::DateYesterday => s.ac_yesterday,
-        DescKey::DateLast24h => s.ac_24h,
-        DescKey::DateLast7d => s.ac_7d,
-        DescKey::DateLast30d => s.ac_30d,
-        DescKey::DateThisWeek => s.ac_thisweek,
-        DescKey::DateThisMonth => s.ac_thismonth,
-        DescKey::DateThisYear => s.ac_thisyear,
-        DescKey::DateRange => s.ac_date_range,
-        DescKey::DateUnknown => s.ac_date_unknown,
-        DescKey::SizeGt100mb => s.ac_size_100mb,
-        DescKey::SizeGt1gb => s.ac_size_1gb,
-        DescKey::SizeGt10mb => s.ac_size_10mb,
-        DescKey::SizeLt1mb => s.ac_size_lt_1mb,
-        DescKey::SizeRange => s.ac_size_range,
-        DescKey::SizeEmpty => s.ac_size_empty,
-        DescKey::SizeUnit => s.ac_size_unit,
-        DescKey::DupName => s.ac_dup_name,
-        DescKey::DupSize => s.ac_dup_size,
-        DescKey::DepthLevel => s.ac_depth_level,
-        DescKey::Extension => s.ac_extension,
-        DescKey::PathExample => s.ac_path_example,
-    }
 }
 
 fn collect_top_extensions(view: &View<'_>, text_str: &str) -> Vec<String> {
@@ -150,258 +110,351 @@ fn set_edit_cursor(ctx: &Context, edit_id: Id, char_pos: usize) {
     }
 }
 
+#[derive(Clone)]
+enum Suggestion {
+    Syntax(CompletionItem, Range<usize>),
+    History(SearchState),
+}
+#[derive(Clone)]
+struct HistoryMatches {
+    revision: u64,
+    query: String,
+    active: SearchState,
+    locale: &'static str,
+    indices: Vec<usize>,
+}
+fn history_title<'a>(
+    state: &'a SearchState,
+    strings: &crate::i18n::Strings,
+) -> std::borrow::Cow<'a, str> {
+    if state.text.trim().is_empty() {
+        crate::app::search::description(state, strings).into()
+    } else {
+        state.text.as_str().into()
+    }
+}
+impl AutocompleteState {
+    fn ranked(
+        &mut self,
+        lib: &Library,
+        text: &str,
+        active: &SearchState,
+        strings: &crate::i18n::Strings,
+    ) -> &[usize] {
+        let revision = lib.history_revision();
+        let options = active.options;
+        if self.history.as_ref().is_none_or(|h| {
+            h.revision != revision
+                || h.query != text
+                || &h.active != active
+                || h.locale != strings.recent_searches
+        }) {
+            let titles: Vec<_> = lib
+                .history()
+                .iter()
+                .map(|s| history_title(s, strings))
+                .collect();
+            let candidates = titles
+                .iter()
+                .enumerate()
+                .map(|(i, label)| (i, label.as_ref()));
+            let mut query = active.clone();
+            text.clone_into(&mut query.text);
+            let key = query.library_key();
+            let mut indices = fs_query::rank_text(text, options, candidates, 9);
+            indices.retain(|&i| lib.history()[i].library_key() != key);
+            self.history = Some(HistoryMatches {
+                revision,
+                query: text.to_owned(),
+                active: active.clone(),
+                locale: strings.recent_searches,
+                indices,
+            });
+        }
+        &self.history.as_ref().expect("ranked").indices
+    }
+    fn suggestions(&mut self, view: &View<'_>, text: &str, cursor: usize) -> Vec<Suggestion> {
+        let exts = collect_top_extensions(view, text);
+        let refs: Vec<_> = exts.iter().map(String::as_str).collect();
+        let active = &view.model.filter.state;
+        let mut items = vec![];
+        if let Some(menu) = complete(text, cursor, active.options, &refs) {
+            items.extend(
+                menu.items
+                    .into_iter()
+                    .map(|v| Suggestion::Syntax(v, menu.replace_range.clone())),
+            );
+        }
+        if (!text.is_empty() || self.recent)
+            && cursor == text.len()
+            && let Some(lib) = view.library
+            && lib.history_settings().0
+        {
+            let ranked = self
+                .ranked(lib, text, active, view.strings)
+                .iter()
+                .map(|&i| &lib.history()[i]);
+            let reserve = if items.is_empty() { 8 } else { 3 };
+            let records: Vec<_> = ranked
+                .take(reserve)
+                .cloned()
+                .map(Suggestion::History)
+                .collect();
+            items.truncate(8 - records.len());
+            items.extend(records);
+        }
+        items
+    }
+}
+
 fn accept_item(
     ctx: &Context,
-    edit_res: &egui::Response,
-    text_str: &str,
-    menu: &CompletionMenu,
-    idx: usize,
+    edit: &egui::Response,
+    text: &str,
+    item: &Suggestion,
     state: &mut AutocompleteState,
     out: &mut Vec<Op>,
 ) {
-    let item = &menu.items[idx.min(menu.items.len() - 1)];
-    let (next_text, next_byte) = apply_completion(text_str, menu.replace_range.clone(), item);
-    let next_char = byte_to_char(&next_text, next_byte);
-    set_edit_cursor(ctx, edit_res.id, next_char);
-    edit_res.request_focus();
-    state.pending_cursor = Some((next_text.clone(), next_char));
+    let (next, pos) = match item {
+        Suggestion::Syntax(item, range) => {
+            let (value, byte) = apply_completion(text, range.clone(), item);
+            let pos = byte_to_char(&value, byte);
+            out.push(Op::Text(value.clone()));
+            (value, pos)
+        }
+        Suggestion::History(saved) => {
+            out.push(Action::Apply(saved.clone()).op());
+            (saved.text.clone(), saved.text.chars().count())
+        }
+    };
+    set_edit_cursor(ctx, edit.id, pos);
+    edit.request_focus();
+    state.open = false;
+    state.recent = false;
     state.selected = 0;
     state.user_selected = false;
-    state.dismissed_for = None;
-    out.push(Op::Text(next_text));
+    state.last_query.clone_from(&next);
+    state.dismissed_for =
+        matches!(item, Suggestion::History(_)).then(|| (next.clone(), next.len()));
+    state.pending_cursor = Some((next, pos));
     ctx.request_repaint();
 }
 
-fn paint_row(
-    ui: &mut Ui,
-    item: &CompletionItem,
-    desc: &str,
-    selected: bool,
-    row_w: f32,
-) -> egui::Response {
-    let p = palette(ui.ctx());
-    let row_h = (text::line_height(ui.ctx(), TextRole::Body, false).ceil() + 8.).max(26.);
-    let (rect, res) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
-    let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hot = ScalarTrack::hover(ui.ctx(), res.id.with("ac-hot"), selected || res.hovered());
-    if hot > 0.01 {
-        let fill = if selected {
-            mix(p.surface0, p.accent[0], 0.14)
-        } else {
-            p.surface0
-        };
-        ui.painter()
-            .rect_filled(rect, Radius::CONTROL, fill.gamma_multiply(hot));
-    }
-    let left_pad = 8.;
-    let right_pad = 8.;
-    let tab_hint_w = if selected {
-        let hw = text::measure_line(ui.ctx(), "Tab", TextRole::MonoSmall, false)
-            .width_pt
-            .ceil()
-            + 12.;
-        let badge = Rect::from_center_size(
-            pos2(rect.right() - right_pad - hw * 0.5, rect.center().y),
-            vec2(hw, (row_h - 8.).max(16.)),
-        );
-        ui.painter().rect_filled(badge, 4., p.surface1);
-        text::paint_line(
-            ui.painter(),
-            badge,
-            Align::Center,
-            "Tab",
-            TextRole::MonoSmall,
-            false,
-            p.subtext,
-        );
-        hw + Space::SM
-    } else {
-        0.
-    };
-    let label_color = match item.kind {
-        CompletionKind::Modifier => p.accent[0],
-        CompletionKind::Value => p.text,
-    };
-    let label_w = text::measure_line(ui.ctx(), &item.label, TextRole::Mono, true)
-        .width_pt
-        .ceil()
-        .min((row_w * 0.55).max(80.));
-    let label_rect = Rect::from_min_max(
-        pos2(rect.left() + left_pad, rect.top()),
-        pos2(rect.left() + left_pad + label_w, rect.bottom()),
-    );
-    text::paint_truncated(
-        ui.painter(),
-        label_rect,
-        Align::Min,
-        &item.label,
-        TextRole::Mono,
-        true,
-        label_color,
-    );
-    let desc_left = label_rect.right() + Space::MD;
-    let desc_right = (rect.right() - right_pad - tab_hint_w).max(desc_left + 1.);
-    if desc_right > desc_left + 8. {
-        let desc_rect =
-            Rect::from_min_max(pos2(desc_left, rect.top()), pos2(desc_right, rect.bottom()));
-        text::paint_truncated(
-            ui.painter(),
-            desc_rect,
-            Align::Max,
-            desc,
-            TextRole::Caption,
-            false,
-            p.subtext,
-        );
-    }
-    res
+#[derive(Default, Clone, Copy)]
+pub(super) struct PopupKey {
+    delta: isize,
+    accept: bool,
+    dismiss: bool,
 }
 
-fn handle_popup_keys(
-    ctx: &Context,
-    edit_res: &egui::Response,
-    text_str: &str,
-    cursor_byte: usize,
-    menu: &CompletionMenu,
-    state: &mut AutocompleteState,
-    out: &mut Vec<Op>,
-) -> bool {
-    state.selected = state.selected.min(menu.items.len() - 1);
-    let (down, up, tab, enter, esc) = ctx.input_mut(|i| {
-        (
-            i.consume_key(Modifiers::NONE, Key::ArrowDown),
-            i.consume_key(Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(Modifiers::NONE, Key::Tab),
-            state.user_selected && i.consume_key(Modifiers::NONE, Key::Enter),
-            i.consume_key(Modifiers::NONE, Key::Escape),
-        )
+// A single-line TextEdit consumes Return and may move the caret on arrows.
+// Route keys before drawing it, only for an already visible, focused menu.
+pub(super) fn before_input(ctx: &Context) -> PopupKey {
+    let input_id =
+        ctx.data(|d| d.get_temp::<Id>(Id::new(crate::app::navigation::SEARCH_INPUT_ID_KEY)));
+    let focused = input_id.is_some() && ctx.memory(egui::Memory::focused) == input_id;
+    let (open, selected, mut composing) = ctx
+        .data(|d| d.get_temp::<AutocompleteState>(Id::new(STATE_KEY)))
+        .map_or((false, false, false), |s| {
+            (s.open, s.user_selected, s.composing.is_some())
+        });
+    let ime = ctx.input(|i| {
+        let mut active = false;
+        for event in &i.events {
+            if let egui::Event::Ime(e) = event {
+                match e {
+                    egui::ImeEvent::Preedit(text) => {
+                        composing = !text.is_empty();
+                        active = true;
+                    }
+                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                        composing = false;
+                        active = true;
+                    }
+                    egui::ImeEvent::Enabled => (),
+                }
+            }
+        }
+        active
     });
-    if esc {
-        state.dismissed_for = Some((text_str.to_owned(), cursor_byte));
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<AutocompleteState>(Id::new(STATE_KEY))
+            .composing = input_id.filter(|_| composing && focused);
+    });
+    if !open || ime || composing || !focused || egui::Popup::is_any_open(ctx) {
+        return PopupKey::default();
+    }
+    let keys = ctx.input_mut(|i| {
+        let mut delta = 0;
+        i.events.retain(|e| {
+            if let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } = e
+                && modifiers.is_none()
+            {
+                match key {
+                    Key::ArrowUp => delta -= 1,
+                    Key::ArrowDown => delta += 1,
+                    _ => return true,
+                }
+                return false;
+            }
+            true
+        });
+        let dismiss = i.consume_key(Modifiers::NONE, Key::Escape);
+        let accept = i.consume_key(Modifiers::NONE, Key::Tab)
+            || ((selected || delta != 0) && i.consume_key(Modifiers::NONE, Key::Enter));
+        PopupKey {
+            delta,
+            accept,
+            dismiss,
+        }
+    });
+    if keys.delta != 0 || keys.accept || keys.dismiss {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    keys
+}
+
+fn choose(
+    state: &mut AutocompleteState,
+    key: PopupKey,
+    items: &[Suggestion],
+    cursor: usize,
+) -> bool {
+    let n = items.len();
+    state.selected = state.selected.min(n - 1);
+    if key.dismiss {
+        state.dismissed_for = Some((state.last_query.clone(), cursor));
         state.user_selected = false;
-        ctx.request_repaint();
+        state.recent = false;
         return false;
     }
-    if tab || enter {
-        accept_item(ctx, edit_res, text_str, menu, state.selected, state, out);
-    } else if down {
-        state.selected = (state.selected + 1) % menu.items.len();
+    if key.delta != 0 {
+        let base = if state.user_selected {
+            state.selected.cast_signed()
+        } else if key.delta > 0 {
+            -1
+        } else {
+            0
+        };
+        state.selected = (base + key.delta)
+            .rem_euclid(n.cast_signed())
+            .cast_unsigned();
         state.user_selected = true;
-        ctx.request_repaint();
-    } else if up {
-        state.selected = (state.selected + menu.items.len() - 1) % menu.items.len();
-        state.user_selected = true;
-        ctx.request_repaint();
     }
-    true
+    key.accept
 }
-
 pub(super) fn show(
     view: &View<'_>,
     ui: &Ui,
-    edit_res: &egui::Response,
-    text_str: &str,
+    edit: &egui::Response,
+    text: &str,
+    key: PopupKey,
     out: &mut Vec<Op>,
 ) {
     let ctx = ui.ctx().clone();
-    let mut state = ctx
-        .data(|d| d.get_temp::<AutocompleteState>(Id::new(STATE_KEY)))
-        .unwrap_or_default();
-
-    if let Some((expected, char_pos)) = state.pending_cursor.clone()
-        && expected == text_str
+    let id = Id::new(STATE_KEY);
+    let mut state =
+        ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<AutocompleteState>(id)));
+    if let Some((expected, pos)) = state.pending_cursor.take()
+        && expected == text
     {
-        set_edit_cursor(&ctx, edit_res.id, char_pos);
-        edit_res.request_focus();
-        state.pending_cursor = None;
+        set_edit_cursor(&ctx, edit.id, pos);
+        edit.request_focus();
     }
-
-    let focused = edit_res.has_focus();
-    let cursor_char = egui::TextEdit::load_state(&ctx, edit_res.id)
+    let cursor = egui::TextEdit::load_state(&ctx, edit.id)
         .and_then(|s| s.cursor.char_range())
-        .map_or_else(|| text_str.chars().count(), |r| r.primary.index);
-    let cursor_byte = char_to_byte(text_str, cursor_char);
-
-    if state.last_query != text_str {
-        text_str.clone_into(&mut state.last_query);
+        .map_or(text.len(), |r| char_to_byte(text, r.primary.index));
+    let (pointer, press) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+    let inside =
+        state.open && pointer.is_some_and(|p| state.menu_rect.is_some_and(|r| r.contains(p)));
+    let focus = edit.has_focus() || inside && press;
+    let moved = pointer != state.pointer;
+    state.pointer = pointer;
+    if state.last_query != text || edit.clicked() {
+        text.clone_into(&mut state.last_query);
         state.selected = 0;
         state.user_selected = false;
         state.dismissed_for = None;
+        state.recent = text.is_empty() && edit.clicked();
     }
-
     let dismissed = state
         .dismissed_for
         .as_ref()
-        .is_some_and(|(t, c)| t == text_str && *c == cursor_byte);
-
-    let top_exts = collect_top_extensions(view, text_str);
-    let ext_refs: Vec<&str> = top_exts.iter().map(String::as_str).collect();
-    let live_menu = if focused && !dismissed && !egui::Popup::is_any_open(&ctx) {
-        complete(
-            text_str,
-            cursor_byte,
-            view.model.filter.state.options,
-            &ext_refs,
-        )
-    } else {
-        None
-    };
-
-    let anchor = c::text_input_frame_rect(&ctx, edit_res.id).unwrap_or(edit_res.rect);
-    let mut visible = live_menu.is_some();
-    if let Some(menu) = &live_menu {
-        visible = handle_popup_keys(&ctx, edit_res, text_str, cursor_byte, menu, &mut state, out);
-        state.last_menu = Some(menu.clone());
-        state.last_anchor = Some(anchor);
+        .is_some_and(|(s, c)| s == text && *c == cursor);
+    let mut live =
+        if focus && state.composing.is_none() && !dismissed && !egui::Popup::is_any_open(&ctx) {
+            state.suggestions(view, text, cursor)
+        } else {
+            vec![]
+        };
+    let mut visible = !live.is_empty();
+    if visible {
+        if choose(&mut state, key, &live, cursor) {
+            accept_item(&ctx, edit, text, &live[state.selected], &mut state, out);
+            visible = false;
+        } else if key.dismiss {
+            visible = false;
+        }
+        state.last_menu = Some(std::mem::take(&mut live).into());
+        state.last_anchor = Some(c::text_input_frame_rect(&ctx, edit.id).unwrap_or(edit.rect));
     }
-
     state.open = visible;
-    let render_menu = live_menu.or_else(|| state.last_menu.clone());
-    let render_anchor = state.last_anchor.unwrap_or(anchor);
-    let mut clicked_idx = None;
-    let mut hovered_idx = None;
-    let pointer_pressed = ctx.input(|i| i.pointer.primary_pressed());
-    if let Some(menu) = &render_menu {
-        let width = render_anchor.width().clamp(260., 420.);
-        layers::popover(
-            &ctx,
-            Id::new(POPOVER_KEY),
-            render_anchor,
-            width,
-            visible,
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 2.;
-                let row_w = ui.available_width();
-                for (idx, item) in menu.items.iter().enumerate() {
-                    let desc = desc_text(item.desc, view.strings);
-                    let res = paint_row(ui, item, desc, idx == state.selected, row_w);
-                    if visible && res.hovered() {
-                        hovered_idx = Some(idx);
-                        if pointer_pressed {
-                            clicked_idx = Some(idx);
-                        }
+    if !visible
+        && state.history.as_ref().is_some_and(|h| {
+            view.library
+                .is_none_or(|lib| !lib.history_settings().0 || lib.history_revision() != h.revision)
+        })
+    {
+        state.history = None;
+        state.last_menu = None;
+    }
+    if let Some(menu) = state.last_menu.clone()
+        && let Some(anchor) = state.last_anchor
+    {
+        let size = anchor.width().clamp(300., 520.);
+        let mut clicked = None;
+        let mut rect = None;
+        layers::popover(&ctx, Id::new(POPOVER_KEY), anchor, size, visible, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.;
+            for (i, item) in menu.iter().enumerate() {
+                let key_hint = (i == state.selected).then_some(if state.user_selected {
+                    c::Icon::Return
+                } else {
+                    c::Icon::Tab
+                });
+                let res = paint_row(ui, item, view.strings, key_hint);
+                if visible && res.hovered() {
+                    if moved && key.delta == 0 && state.selected != i {
+                        state.selected = i;
+                        ctx.request_repaint();
                     }
-                    if visible && res.clicked() {
-                        clicked_idx = Some(idx);
+                    if press || res.clicked() {
+                        clicked = Some(i);
                     }
                 }
-            },
-        );
+            }
+            rect = Some(ui.min_rect());
+        });
+        state.menu_rect = rect;
+        if rect.is_none() {
+            state.last_menu = None;
+        }
+        if let Some(i) = clicked {
+            accept_item(&ctx, edit, text, &menu[i], &mut state, out);
+        }
     }
-    if let Some(idx) = hovered_idx
-        && state.selected != idx
-    {
-        state.selected = idx;
-        ctx.request_repaint();
-    }
-    if let Some(idx) = clicked_idx
-        && let Some(menu) = &render_menu
-    {
-        accept_item(&ctx, edit_res, text_str, menu, idx, &mut state, out);
-    }
-    if !visible && !focused {
+    if !focus {
         state.selected = 0;
         state.user_selected = false;
+        state.recent = false;
     }
-    ctx.data_mut(|d| d.insert_temp(Id::new(STATE_KEY), state));
+    ctx.data_mut(|d| d.insert_temp(id, state));
 }
+
+#[cfg(test)]
+mod tests;

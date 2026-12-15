@@ -276,6 +276,7 @@ fn rendered(
         access: crate::panels::AccessState::FullDisk,
         focus: crate::app::navigation::PanelFocus::default(),
         drag: crate::preferences::DragConfig::default(),
+        library: None,
         can_paste_files: false,
     };
     let output = ctx.run(
@@ -303,6 +304,18 @@ fn rendered(
         })
         .count();
     (ui_kit::text::take_captured(ctx).join(" "), text_meshes)
+}
+
+fn publish_warmed_views(engine: &Engine, model: &mut crate::browser::Model) -> Result<()> {
+    // A passive change publishes both dirty views when either deadline expires.
+    // Start both intervals after cold CoreText and atlas initialization.
+    let request = model.disk.as_mut().expect("disk fixture");
+    request.size.x = 800.;
+    model.ticket = engine.query(model.filter.clone())?;
+    engine.disk(Some(request.clone()))?;
+    until_step(engine, "publish warmed views", |c| {
+        c.ticket == model.ticket && !c.rows_pending && c.disk.request.as_ref() == Some(request)
+    })
 }
 
 #[test]
@@ -337,7 +350,7 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
     engine.disk(Some(request.clone()))?;
     until(&engine, |c| c.disk.tree.len() == 3)?;
     let mut model = Model {
-        disk: Some(request.clone()),
+        disk: Some(request),
         filter,
         ticket,
         ..Model::default()
@@ -350,12 +363,7 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
             assert!(text.contains("hds") && meshes > 0, "{panel:?}: {text}");
         }
     }
-    // Reset the 1500ms coalescing clock AFTER cold CoreText font/atlas warmup so slow CI
-    // runners get the full coalescing window before testing background mutation coalescing.
-    request.size.x = 800.;
-    model.disk = Some(request.clone());
-    engine.disk(Some(request.clone()))?;
-    until(&engine, |c| c.disk.request.as_ref() == Some(&request))?;
+    publish_warmed_views(&engine, &mut model)?;
     let old = engine.catalog.read().unwrap().disk.clone();
     fs::remove_file(removed)?;
     fs::write(root.join("added.gguf"), vec![3; 16384])?;
@@ -737,6 +745,7 @@ fn relevance_sort_ranks_exact_stem_pinyin_and_typo_across_volumes() -> Result<()
     fs::write(vol_b.join("项目报告.pdf"), b"pinyin")?;
 
     let ctx = egui::Context::default();
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&ctx, &home, vec![vol_a.clone(), vol_b.clone()])?;
     let id_a = VolumeId(1);
     let id_b = VolumeId(2);
@@ -745,6 +754,7 @@ fn relevance_sort_ranks_exact_stem_pinyin_and_typo_across_volumes() -> Result<()
     until(&engine, |c| {
         c.index(id_a).is_some() && c.index(id_b).is_some()
     })?;
+    drop(registration);
 
     // Empty query + Relevance falls back cleanly to deterministic Name ASC without error.
     let mut empty = Filter::default();
@@ -915,6 +925,7 @@ impl TreemapMenuFixture {
             access: crate::panels::AccessState::FullDisk,
             focus: crate::app::navigation::PanelFocus::default(),
             drag: crate::preferences::DragConfig::default(),
+            library: None,
             can_paste_files: false,
         };
         let _ = self.ctx.run(

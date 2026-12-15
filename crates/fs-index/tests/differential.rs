@@ -320,6 +320,23 @@ impl RefTree {
                 let id = self.prod_id[&key];
                 let expected = expected_totals.get(&key).copied().unwrap_or_default();
                 assert_eq!(index.totals(id), expected, "dir totals key={key} {}", ctx());
+                for allocated in [false, true] {
+                    let size = |entry| {
+                        if allocated {
+                            index.allocated(entry)
+                        } else {
+                            index.logical(entry)
+                        }
+                    };
+                    let minimum = index.child_bounds(id)[usize::from(allocated)] / 2 + 1;
+                    if let Some(winner) = index.sole_large_child(id, allocated, minimum) {
+                        let actual: Vec<_> = index
+                            .children(id)
+                            .filter(|&child| size(child) >= minimum)
+                            .collect();
+                        assert_eq!(actual, [winner], "pruning key={key} {}", ctx());
+                    }
+                }
             }
         }
         for (ext_id, stats) in index.extension_stats().iter().enumerate() {

@@ -1,9 +1,9 @@
 use super::HexColor;
 use super::extensions::{
-    EXT_AI_MODEL, EXT_APP_BINARY, EXT_ARCHIVE, EXT_AUDIO, EXT_CODE, EXT_DISK_IMAGE, EXT_DOCUMENT,
-    EXT_GAME_PACK, EXT_IMAGE, EXT_VIDEO, EXT_VIRTUAL_DISK, format_extensions, parse_extensions,
-    preview_extension_tokens,
+    EXT_AI_MODEL, EXT_APP_BINARY, EXT_CODE, EXT_DISK_IMAGE, EXT_GAME_PACK, EXT_VIRTUAL_DISK,
+    format_extensions, parse_extensions, preview_extension_tokens,
 };
+use crate::file_types::{EXT_ARCHIVE, EXT_AUDIO, EXT_DOCUMENT, EXT_IMAGE, EXT_VIDEO};
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};

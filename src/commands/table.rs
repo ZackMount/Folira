@@ -138,6 +138,7 @@ pub fn table(
     add(Close, Window, s.close.into(), shift(Key::W));
     add(DockAll, Window, s.dock_all.into(), shift(Key::M));
     add(Reset, Window, s.reset.into(), opt_shift_cmd(Key::R));
+    rows.extend(search_commands(s, overrides, selected));
     rows.extend(nav_commands(s, overrides, tiles.len() > 1));
     rows.extend(pane_nav_commands(s, overrides));
     rows.extend(map_commands(s, overrides));
@@ -411,5 +412,29 @@ fn event_commands(s: &Strings, overrides: &ShortcutMap) -> impl Iterator<Item = 
         default_binding,
         alternate: None,
         enabled: true,
+    })
+}
+
+fn search_commands(
+    s: &Strings,
+    overrides: &ShortcutMap,
+    selected: bool,
+) -> impl Iterator<Item = Spec> {
+    super::SearchTool::ALL.into_iter().map(move |tool| {
+        let command = Command::SearchTool(tool);
+        let default_binding = Some(tool.binding());
+        Spec {
+            command,
+            group: if tool.needs_item() {
+                Group::File
+            } else {
+                Group::View
+            },
+            label: tool.label(s).into(),
+            binding: resolve_binding(command, default_binding, overrides),
+            default_binding,
+            enabled: !tool.needs_item() || selected,
+            alternate: None,
+        }
     })
 }

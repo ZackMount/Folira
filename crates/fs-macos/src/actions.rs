@@ -3,11 +3,7 @@ mod ds_store;
 mod transfer;
 mod trash;
 
-pub use clipboard::{
-    ClipboardFiles, PasteSource, clear_cut_marker, copy_files_to_pasteboard,
-    cut_files_to_pasteboard, has_pasteboard_files, paste_files_into_dir, paste_sources_into_dir,
-    read_files_from_pasteboard,
-};
+pub use clipboard::{PasteSource, paste_files_into_dir, paste_sources_into_dir};
 pub use ds_store::ds_store_put_back_path;
 pub use trash::{
     TrashedItem, delete_permanently, delete_permanently_batch, is_trash_dir_path,
@@ -16,8 +12,7 @@ pub use trash::{
 };
 
 use objc2::rc::Retained;
-use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSArray, NSError, NSPOSIXErrorDomain, NSURL, NSUnderlyingErrorKey};
+use objc2_foundation::{NSError, NSPOSIXErrorDomain, NSURL, NSUnderlyingErrorKey};
 use std::{
     ffi::OsStr,
     fs, io,
@@ -32,51 +27,27 @@ fn url(path: &Path) -> io::Result<Retained<NSURL>> {
     NSURL::from_file_path(path).ok_or_else(|| io::Error::other("invalid file URL"))
 }
 
-pub(crate) fn open(url: &NSURL) -> io::Result<()> {
-    let ws = NSWorkspace::sharedWorkspace();
-    if ws.openURL(url) {
-        return Ok(());
-    }
-    // When no application is registered for a document/package (e.g. a `.hdd` VM bundle),
-    // Launch Services already presents macOS's native "no application set to open" alert.
-    if ws.URLForApplicationToOpenURL(url).is_none() {
-        return Ok(());
-    }
-    Err(io::Error::other("Launch Services rejected URL"))
-}
-
+/// Find the closest accessible entry when a protected parent hides the requested file.
 /// # Errors
-/// Reports invalid paths and Launch Services refusal.
-pub fn open_path(path: &Path) -> io::Result<()> {
-    open(&*url(path)?)
-}
-
-/// # Errors
-/// Reports invalid file URLs.
-pub fn reveal_in_finder(paths: &[PathBuf]) -> io::Result<()> {
-    let urls = paths
-        .iter()
-        .map(|p| url(p))
-        .collect::<io::Result<Vec<_>>>()?;
-    NSWorkspace::sharedWorkspace()
-        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
-    Ok(())
-}
-
-/// Reveal `path` in Finder, falling back to the nearest readable ancestor when `path`
-/// itself sits inside an unreadable parent directory.
-///
-/// # Errors
-/// Reports invalid file URLs.
-pub fn reveal_existing_or_ancestor(path: &Path) -> io::Result<()> {
+/// Reports unexpected filesystem errors or an inaccessible root.
+pub fn existing_or_ancestor(path: &Path) -> io::Result<&Path> {
     let mut candidate = path;
-    while fs::symlink_metadata(candidate).is_err() {
-        let Some(parent) = candidate.parent() else {
-            break;
-        };
-        candidate = parent;
+    loop {
+        match fs::symlink_metadata(candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                candidate = candidate.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    reveal_in_finder(&[candidate.to_path_buf()])
 }
 
 fn split_copy_name(file_name: &str, is_dir: bool) -> (&str, Option<&str>) {
@@ -430,8 +401,20 @@ fn test_target(path: &Path) -> io::Result<Target> {
 
 #[cfg(test)]
 mod tests {
-    use super::{protected, test_target};
+    use super::{existing_or_ancestor, protected, test_target};
     use std::{fs, io, os::unix::fs::symlink, path::Path};
+
+    #[test]
+    fn reveal_resolves_only_a_missing_suffix_and_preserves_symlinks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let link = root.join("unavailable");
+        symlink(root.join("missing"), &link)?;
+        assert_eq!(existing_or_ancestor(&link)?, link);
+        assert_eq!(existing_or_ancestor(&link.join("child"))?, link);
+        assert_eq!(existing_or_ancestor(&root.join("missing/child"))?, root);
+        Ok(())
+    }
 
     #[test]
     fn protected_components_are_case_insensitive() {

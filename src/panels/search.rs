@@ -2,6 +2,8 @@ mod autocomplete;
 mod bar;
 mod columns;
 mod rows;
+mod tools;
+pub(crate) use tools::last_filter_slot;
 
 pub(crate) use autocomplete::{
     dismiss as autocomplete_dismiss, is_open as autocomplete_open,
@@ -37,7 +39,9 @@ struct SearchRowsLayout {
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
+        ui.spacing_mut().item_spacing.y = theme::Space::XS;
         bar::input(view, ui, out);
+        tools::show(view, ui, out);
     });
     let current = view.catalog.filter(|c| !c.rows_pending);
     if current.is_none()
@@ -45,6 +49,14 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         && marquee::is_list_marquee_active(ui.ctx(), ui.id().with("search-v-scroll"))
     {
         ui.ctx().request_repaint();
+    }
+    if view.model.insights.results().is_some()
+        && ui.available_height() > 118.
+        && ui.available_width() < 660.
+    {
+        c::surface(ui, c::SurfaceKind::Canvas, theme::Space::XS, |ui| {
+            tools::footer(view, ui);
+        });
     }
     let stage = ui.available_rect_before_wrap();
     let v_id = ui.id().with("search-v-scroll");
@@ -196,7 +208,7 @@ fn render_empty_results(
             total_rows: 0,
         },
         Vec::new,
-        |k| !catalog.live(k),
+        Some(&|k| !catalog.live(k)),
     );
     if exit.is_active() {
         let avail_w = ui.available_width().floor().max(1.);
@@ -232,6 +244,18 @@ fn results(view: &View, ui: &mut Ui, v_id: egui::Id, out: &mut Vec<Op>, current:
         }
         return;
     };
+    if let Some(reason) = catalog.resolution.unavailable {
+        if c::empty_state(
+            ui,
+            Icon::Folder,
+            strings.scope_lost,
+            crate::app::search::unavailable(reason, strings),
+            Some(strings.everywhere),
+        ) {
+            out.push(crate::app::search::Action::Scope(crate::unified::Scope::Global).op());
+        }
+        return;
+    }
     if catalog.query_error.is_some() {
         c::empty_state(
             ui,

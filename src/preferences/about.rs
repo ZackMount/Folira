@@ -394,6 +394,7 @@ mod tests {
                                 status: "",
                                 update: status,
                                 registered: true,
+                                history_enabled: true,
                                 launch_at_login: false,
                                 home: std::path::Path::new("/Users/tester"),
                                 active_exclusions: &[],

@@ -1,4 +1,3 @@
-use objc2_foundation::{NSString, NSURL};
 use std::{
     fs::{self, File},
     io,
@@ -214,29 +213,6 @@ fn classify_folder_error(err: &io::Error) -> FolderAccess {
 #[must_use]
 pub fn directory_exists_silent(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
-}
-
-/// Open macOS System Settings -> Privacy & Security -> Full Disk Access.
-///
-/// # Errors
-/// Reports refusal to open System Settings.
-pub fn open_settings() -> io::Result<()> {
-    open_privacy_pane("Privacy_AllFiles")
-}
-
-/// Open macOS System Settings -> Privacy & Security -> Files & Folders.
-///
-/// # Errors
-/// Reports refusal to open System Settings.
-pub fn open_files_and_folders_settings() -> io::Result<()> {
-    open_privacy_pane("Privacy_FilesAndFolders")
-}
-
-fn open_privacy_pane(anchor: &str) -> io::Result<()> {
-    let url_str = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
-    let s = NSString::from_str(&url_str);
-    let url = NSURL::URLWithString(&s).ok_or_else(|| io::Error::other("invalid settings URL"))?;
-    crate::actions::open(&url)
 }
 
 #[cfg(test)]

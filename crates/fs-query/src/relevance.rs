@@ -20,19 +20,8 @@ use std::cmp::Ordering;
 enum ScoreNode<'a> {
     All(Vec<Self>),
     Any(Vec<Self>),
-    Text {
-        target: Target,
-        finder: Finder<'a>,
-        query: &'a [u8],
-        query_mask: u64,
-        ascii_query: bool,
-        word_fuzzy: bool,
-        allow_typo: bool,
-    },
-    Glob {
-        target: Target,
-        glob: &'a Glob,
-    },
+    Text(Target, Box<TextTerm<'a>>),
+    Glob { target: Target, glob: &'a Glob },
     Regex(&'a regex::bytes::Regex),
 }
 
@@ -74,24 +63,14 @@ impl<'a> Scorer<'a> {
             | Expr::Ext(_)
             | Expr::Number(..)
             | Expr::Dup(_) => None,
-            Expr::Text(target, bytes) => {
-                let ascii_query = !bytes.is_empty() && bytes.is_ascii();
-                let allow_fuzzy = matches!(target, Target::FuzzyName | Target::FuzzyTypoName);
-                let allow_typo = matches!(target, Target::TypoName | Target::FuzzyTypoName);
-                Some(ScoreNode::Text {
-                    target: *target,
-                    finder: Finder::new(bytes),
-                    query: bytes,
-                    query_mask: if ascii_query && (allow_fuzzy || allow_typo) {
-                        fuzzy::ascii_mask(bytes)
-                    } else {
-                        0
-                    },
-                    ascii_query,
-                    word_fuzzy: allow_fuzzy && fuzzy::is_fuzzy_query(bytes),
-                    allow_typo: allow_typo && typo::is_typo_query(bytes),
-                })
-            }
+            Expr::Text(target, bytes) => Some(ScoreNode::Text(
+                *target,
+                Box::new(TextTerm::new(
+                    bytes,
+                    matches!(target, Target::FuzzyName | Target::FuzzyTypoName),
+                    matches!(target, Target::TypoName | Target::FuzzyTypoName),
+                )),
+            )),
             Expr::Glob(target, glob) => Some(ScoreNode::Glob {
                 target: *target,
                 glob,
@@ -232,6 +211,121 @@ fn score_pinyin_quality(orig: &[u8], query: &[u8], is_dir: bool) -> u32 {
     base + tightness_bonus(matched_bytes, stem_len, 400)
 }
 
+struct TextTerm<'a> {
+    finder: Finder<'a>,
+    query: &'a [u8],
+    query_mask: u64,
+    word_fuzzy: bool,
+    allow_typo: bool,
+    allow_pinyin: bool,
+}
+impl<'a> TextTerm<'a> {
+    fn new(bytes: &'a [u8], allow_fuzzy: bool, allow_typo: bool) -> Self {
+        let ascii_query = !bytes.is_empty() && bytes.is_ascii();
+        Self {
+            finder: Finder::new(bytes),
+            query: bytes,
+            query_mask: if ascii_query && (allow_fuzzy || allow_typo) {
+                fuzzy::ascii_mask(bytes)
+            } else {
+                0
+            },
+            word_fuzzy: allow_fuzzy && fuzzy::is_fuzzy_query(bytes),
+            allow_typo: allow_typo && typo::is_typo_query(bytes),
+            allow_pinyin: ascii_query && allow_fuzzy,
+        }
+    }
+    fn score(&self, lower: &[u8], orig: &[u8], is_dir: bool, case_sensitive: bool) -> u32 {
+        let Self {
+            finder,
+            query,
+            query_mask,
+            word_fuzzy,
+            allow_typo,
+            allow_pinyin,
+        } = self;
+        if let Some(pos) = finder.find(lower) {
+            return score_exact_name(lower, orig, query, pos, is_dir, case_sensitive);
+        }
+        if *allow_pinyin || *allow_typo {
+            if *allow_pinyin
+                && pinyin::has_cjk(orig)
+                && let Ok(name_str) = std::str::from_utf8(orig)
+                && pinyin::matches(name_str, query)
+            {
+                return score_pinyin_quality(orig, query, is_dir);
+            }
+            if *word_fuzzy && fuzzy::matches_word_fuzzy(orig, query, *query_mask) {
+                return score_word_fuzzy_quality(orig, query, is_dir);
+            }
+            if *allow_typo && let Some(tm) = typo::find_typo_match(orig, query, *query_mask) {
+                let stem_len = stem_slice(orig, is_dir).len().max(1);
+                return match tm {
+                    TypoMatch::FullWord { start, .. } => {
+                        let bonus = if start == 0 { 150 } else { 0 };
+                        1_800 + bonus + tightness_bonus(query.len(), stem_len, 200)
+                    }
+                    TypoMatch::PrefixWord { start, .. } => {
+                        let bonus = if start == 0 { 100 } else { 0 };
+                        1_400 + bonus + tightness_bonus(query.len(), stem_len, 200)
+                    }
+                };
+            }
+        }
+        0
+    }
+}
+
+/// Rank literal saved queries with the same match quality as file names.
+/// Operators are part of the displayed text here, so a partial expression is searchable.
+#[must_use]
+pub fn rank_text<'a>(
+    query: &str,
+    options: crate::parser::Options,
+    items: impl Iterator<Item = (usize, &'a str)>,
+    limit: usize,
+) -> Vec<usize> {
+    let case = options.case || options.regex;
+    let normalized = |s: &str| {
+        if case {
+            s.as_bytes().to_vec()
+        } else {
+            fs_index::fold(s.as_bytes())
+        }
+    };
+    let needle = normalized(query.trim());
+    if needle.is_empty() {
+        return items.take(limit).map(|(i, _)| i).collect();
+    }
+    let make = |q| {
+        TextTerm::new(
+            q,
+            !case && options.fuzzy,
+            !case && options.typo.is_enabled(),
+        )
+    };
+    let phrase = make(&needle);
+    let words: Vec<_> = needle
+        .split(u8::is_ascii_whitespace)
+        .filter(|w| !w.is_empty())
+        .map(make)
+        .collect();
+    let mut ranks = Vec::new();
+    for (id, raw) in items {
+        let lower = normalized(raw);
+        let score = |term: &TextTerm<'_>| term.score(&lower, raw.as_bytes(), false, case);
+        let mut value = score(&phrase);
+        if value == 0 && words.len() > 1 && !options.regex {
+            value = words.iter().map(score).min().unwrap_or(0).min(3999);
+        }
+        if value != 0 {
+            ranks.push((std::cmp::Reverse(value), id));
+        }
+    }
+    ranks.sort_unstable();
+    ranks.into_iter().take(limit).map(|(_, id)| id).collect()
+}
+
 fn score_node<'a>(
     node: &ScoreNode<'a>,
     index: &Index,
@@ -247,53 +341,13 @@ fn score_node<'a>(
             .map(|x| score_node(x, index, id, scratch))
             .max()
             .unwrap_or(0),
-        ScoreNode::Text {
-            target,
-            finder,
-            query,
-            query_mask,
-            ascii_query,
-            word_fuzzy,
-            allow_typo,
-        } => {
+        ScoreNode::Text(target, term) => {
             let is_dir = index.is_dir(id);
+            let finder = &term.finder;
+            let query = term.query;
             match target {
                 Target::Name | Target::FuzzyName | Target::TypoName | Target::FuzzyTypoName => {
-                    let lower = index.lower(id);
-                    let orig = index.name(id);
-                    if let Some(pos) = finder.find(lower) {
-                        return score_exact_name(lower, orig, query, pos, is_dir, false);
-                    }
-                    if *ascii_query {
-                        let allow_pinyin =
-                            matches!(target, Target::FuzzyName | Target::FuzzyTypoName);
-                        if allow_pinyin
-                            && pinyin::has_cjk(orig)
-                            && let Ok(name_str) = std::str::from_utf8(orig)
-                            && pinyin::matches(name_str, query)
-                        {
-                            return score_pinyin_quality(orig, query, is_dir);
-                        }
-                        if *word_fuzzy && fuzzy::matches_word_fuzzy(orig, query, *query_mask) {
-                            return score_word_fuzzy_quality(orig, query, is_dir);
-                        }
-                        if *allow_typo
-                            && let Some(tm) = typo::find_typo_match(orig, query, *query_mask)
-                        {
-                            let stem_len = stem_slice(orig, is_dir).len().max(1);
-                            return match tm {
-                                TypoMatch::FullWord { start, .. } => {
-                                    let bonus = if start == 0 { 150 } else { 0 };
-                                    1_800 + bonus + tightness_bonus(query.len(), stem_len, 200)
-                                }
-                                TypoMatch::PrefixWord { start, .. } => {
-                                    let bonus = if start == 0 { 100 } else { 0 };
-                                    1_400 + bonus + tightness_bonus(query.len(), stem_len, 200)
-                                }
-                            };
-                        }
-                    }
-                    0
+                    term.score(index.lower(id), index.name(id), is_dir, false)
                 }
                 Target::Case => {
                     let Some(bytes) = scratch.target_bytes(index, id, Target::Case, None) else {

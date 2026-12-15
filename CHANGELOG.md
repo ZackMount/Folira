@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.1.9 - 2026-12-15
+
+### New
+
+- Search selected volumes, a folder and its subfolders, or just its direct children.
+- Save custom filters and bookmark searches with their scope, options, and sort order.
+- Pick recent searches from the search field, ranked by relevance.
+- Jump between search results and their locations on disk.
+- Compare file types across a volume, a folder, or search results.
+- Export file lists and file type summaries as CSV, or save file paths as plain text.
+
+### Improved
+
+- Search Library supports keyboard navigation and smooth list transitions. Saving the same search reopens its bookmark.
+- Inspector shows matching file sizes and counts nested selections once.
+- The Disk Tree name column adapts to the available space.
+
+### Fixed
+
+- Disk views stay visible during frequent file changes.
+- Finishing a file move preserves newer clipboard contents.
+- Bulk selections stay accurate when files are deleted and replaced.
+
 ## v0.1.8 - 2026-12-10
 
 ### New

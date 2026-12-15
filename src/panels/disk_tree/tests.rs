@@ -1,3 +1,4 @@
+mod live;
 use super::{
     layout::{
         AUTO_SNAP_MARGIN, MIN_NAME_WIDTH, NamePanState, TREE_PREFIX_W, columns, consume_name_wheel,
@@ -33,9 +34,22 @@ struct DiskHarness {
 
 impl DiskHarness {
     fn step(&mut self, t: f64, events: Vec<Event>) -> egui::FullOutput {
+        let catalog = self.engine.catalog.clone();
+        let c = catalog.read().unwrap();
+        let (out, actions) = self.render(t, events, Some(&c));
+        drop(c);
+        self.apply_actions(actions);
+        out
+    }
+
+    fn render(
+        &mut self,
+        t: f64,
+        events: Vec<Event>,
+        catalog: Option<&crate::engine::Catalog>,
+    ) -> (egui::FullOutput, Vec<crate::shell::Action>) {
         let strings = Locale::default().strings();
         let mut actions = vec![];
-        let c = self.engine.catalog.read().unwrap();
         self.focus.active_panel = self.settings.tiles.focused();
         let table = crate::commands::table(
             self.settings.locale.resolve(),
@@ -61,12 +75,13 @@ impl DiskHarness {
                 created_width: 140.,
                 show_created_column: false,
                 tree_name_width: self.settings.tree_name_width,
-                catalog: Some(&c),
+                catalog,
                 strings,
                 table: &table,
                 access: crate::panels::AccessState::FullDisk,
                 focus: self.focus,
                 drag: self.settings.general.drag_config(),
+                library: None,
                 can_paste_files: false,
             },
             unread: false,
@@ -91,9 +106,7 @@ impl DiskHarness {
             },
             |ctx| actions = view.draw(ctx, 72., &mut self.settings),
         );
-        drop(c);
-        self.apply_actions(actions);
-        out
+        (out, actions)
     }
 
     fn apply_actions(&mut self, actions: Vec<crate::shell::Action>) {
@@ -579,6 +592,7 @@ fn disk_tree_settled_resize_clears_converged_custom_width() {
             access: crate::panels::AccessState::FullDisk,
             focus: PanelFocus::default(),
             drag: crate::preferences::DragConfig::default(),
+            library: None,
             can_paste_files: false,
         };
         let _ = ctx.run(

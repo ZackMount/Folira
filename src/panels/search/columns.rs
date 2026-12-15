@@ -132,17 +132,7 @@ pub(super) fn column_specs(view: &View<'_>) -> ([SearchColumnSpec; 7], usize) {
     (specs, if show_created(view) { 7 } else { 6 })
 }
 
-fn col_label(col: Col, strings: &crate::i18n::Strings) -> &'static str {
-    match col {
-        Col::Name => strings.name,
-        Col::Path => strings.path,
-        Col::LogicalSize => strings.logical,
-        Col::AllocSize => strings.allocated,
-        Col::Created => strings.created,
-        Col::Modified => strings.modified,
-        Col::Extension => strings.extension,
-    }
-}
+use crate::app::search::col_label;
 
 pub(super) fn cells(rect: Rect, specs: &[SearchColumnSpec; 7], count: usize) -> [Rect; 7] {
     let mut left = rect.left();

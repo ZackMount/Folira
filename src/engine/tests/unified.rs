@@ -1,9 +1,5 @@
 use super::{Duration, Engine, Filter, Id, Request, Result, Selection, VolumeId, fs, until};
-use crate::{
-    disk::{Metric, Object},
-    map::{Block, LodBlock},
-    unified::*,
-};
+use crate::{disk::Metric, unified::*};
 use fs_index::GlobalEntryId as Key;
 use fs_query::SearchSort;
 use std::{path::PathBuf, sync::Arc};
@@ -295,6 +291,7 @@ fn stream_export_escape_no_replace_and_empty() -> Result<()> {
         "ext.csv",
     ));
     assert_eq!(extensions.rows, result.rows.len());
+    let snapshot = export(ExportFrom::Snapshot(id), Format::Txt, "snapshot.txt");
     let empty = fx.query(SearchState {
         text: "nothing_found".into(),
         ..SearchState::default()
@@ -307,6 +304,12 @@ fn stream_export_escape_no_replace_and_empty() -> Result<()> {
         ))
         .bytes,
         6
+    );
+    assert_eq!(finish(snapshot).rows, 12);
+    let saved = fs::read_to_string(fx.home.join("snapshot.txt"))?;
+    assert_eq!(
+        contents.lines().collect::<std::collections::BTreeSet<_>>(),
+        saved.lines().collect::<std::collections::BTreeSet<_>>()
     );
     let failure = export(ExportFrom::Results(empty), Format::Txt, "missing/path");
     assert_eq!(
@@ -323,54 +326,8 @@ fn stream_export_escape_no_replace_and_empty() -> Result<()> {
     Ok(())
 }
 #[test]
-fn aggregate_lod_subtracts_only_revealed_siblings_and_hidden_jobs_stop() -> Result<()> {
+fn hidden_jobs_stop() -> Result<()> {
     let fx = Fixture::new()?;
-    let result = fx.query(SearchState {
-        text: "ext:pdf".into(),
-        ..SearchState::default()
-    })?;
-    let (d, root, a, nested) = {
-        let c = fx.engine.catalog.read().unwrap();
-        let v = c.index(A).unwrap();
-        let root = v.child(Id::ROOT, b"box").unwrap();
-        let mut d = Request::new(v);
-        d.metric = Metric::Logical;
-        d.root = Object::new(v, root);
-        (
-            d,
-            root,
-            v.child(root, b"a.PDF").unwrap(),
-            v.child(root, b"nested").unwrap(),
-        )
-    };
-    let hits = finish(fx.engine.jobs.highlights(result, &d).unwrap());
-    let block = |id, weight, aggregate, lod_group| {
-        let mut b = LodBlock::from_base(Block {
-            id,
-            rect: egui::Rect::EVERYTHING,
-            expanded: false,
-            aggregate,
-            weight,
-        });
-        b.lod_group = lod_group;
-        b
-    };
-    let group = Some((root, true, 0));
-    let blocks = [
-        block(root, 11, false, None),
-        block(root, 11, true, None),
-        block(a, 3, false, group),
-        block(root, 8, true, group),
-        block(nested, 8, false, Some((root, true, 1))),
-    ];
-    let projected = hits
-        .project(&fx.engine.catalog.read().unwrap(), &d, &blocks)
-        .unwrap();
-    assert!(projected[0].descendants && !projected[0].direct);
-    assert_eq!(projected[1].covered_bytes, 6);
-    assert!(projected[2].direct);
-    assert_eq!(projected[3].covered_bytes, 3);
-    assert!(projected[3].partial && projected[4].descendants);
     fx.engine.visibility_notifier()(false);
     assert!(matches!(
         fx.engine.jobs.stats(Source::Volume(A), Order::default()),

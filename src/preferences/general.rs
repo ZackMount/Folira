@@ -12,6 +12,7 @@ pub(super) fn show(
     ui: &mut Ui,
     state: &mut Settings,
     launch_at_login: bool,
+    mut history_enabled: bool,
     nav: &mut PrefsNav,
     edits: &mut Vec<Edit>,
 ) {
@@ -68,6 +69,13 @@ pub(super) fn show(
 
     ui.separator();
     navigation_section(ui, state, nav);
+    nav.spot_row(ui, ST::GeneralRecordHistory, |ui, nav| {
+        c::setting_row(ui, s.record_searches, |ui| {
+            if nav.switch_slot(ui, &mut history_enabled, s.record_searches) {
+                edits.push(Edit::RememberSearches(history_enabled));
+            }
+        });
+    });
 }
 
 fn navigation_section(ui: &mut Ui, state: &mut Settings, nav: &mut PrefsNav) {
@@ -358,7 +366,8 @@ mod tests {
                 |ctx| {
                     let mut nav = super::super::nav::PrefsNav::default();
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let r = ui.scope(|ui| show(ui, &mut state, true, &mut nav, &mut edits));
+                        let r =
+                            ui.scope(|ui| show(ui, &mut state, true, true, &mut nav, &mut edits));
                         used_w = r.response.rect.width();
                     });
                 },

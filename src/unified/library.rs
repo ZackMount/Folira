@@ -1,15 +1,17 @@
+mod identity;
 use super::SearchState;
+use crate::file_types::{EXT_ARCHIVE, EXT_AUDIO, EXT_DOCUMENT, EXT_IMAGE, EXT_VIDEO};
 use fs_query::{
     lint::{self, LintReport},
     parser::{self, Options, ParseError},
 };
+pub(crate) use identity::name_key;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
 };
-use ui_kit::theme::TreemapCategory as Category;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FilterId {
@@ -30,22 +32,35 @@ pub struct Definition {
     pub expression: String,
 }
 impl FilterId {
+    pub(crate) fn original_name(self) -> Option<&'static str> {
+        match self {
+            Self::All => Some("All"),
+            Self::Applications => Some("Applications"),
+            Self::Documents => Some("Documents"),
+            Self::Images => Some("Images"),
+            Self::Audio => Some("Audio"),
+            Self::Videos => Some("Videos"),
+            Self::Archives => Some("Archives"),
+            Self::Folders => Some("Folders"),
+            Self::Custom(_) => None,
+        }
+    }
     fn builtin(self) -> Definition {
-        let ext = |category: Category| format!("ext:{}", category.default_extensions().join(";"));
-        let (name, expression) = match self {
-            Self::All => ("All", String::new()),
-            Self::Applications => ("Applications", "folder: *.app".into()),
-            Self::Documents => ("Documents", ext(Category::Document)),
-            Self::Images => ("Images", ext(Category::Image)),
-            Self::Audio => ("Audio", ext(Category::Audio)),
-            Self::Videos => ("Videos", ext(Category::Video)),
-            Self::Archives => ("Archives", ext(Category::Archive)),
-            Self::Folders => ("Folders", "folder:".into()),
+        let ext = |extensions: &[&str]| format!("ext:{}", extensions.join(";"));
+        let expression = match self {
+            Self::All => String::new(),
+            Self::Applications => "folder: *.app".into(),
+            Self::Documents => ext(EXT_DOCUMENT),
+            Self::Images => ext(EXT_IMAGE),
+            Self::Audio => ext(EXT_AUDIO),
+            Self::Videos => ext(EXT_VIDEO),
+            Self::Archives => ext(EXT_ARCHIVE),
+            Self::Folders => "folder:".into(),
             Self::Custom(_) => unreachable!(),
         };
         Definition {
             id: self,
-            name: name.into(),
+            name: self.original_name().expect("built-in").into(),
             expression,
         }
     }
@@ -80,7 +95,10 @@ pub enum FilterStatus {
 }
 #[derive(Debug)]
 pub enum Edit {
-    CreateFilter { name: String, expression: String },
+    CreateFilter {
+        name: String,
+        expression: String,
+    },
     UpdateFilter(Definition),
     DeleteFilter(FilterId),
     MoveFilter(FilterId, usize),
@@ -88,9 +106,20 @@ pub enum Edit {
     Record(SearchState),
     DeleteHistory(usize),
     ClearHistory,
-    History { enabled: bool, limit: usize },
-    CreateBookmark { name: String, state: SearchState },
+    History {
+        enabled: bool,
+        limit: usize,
+    },
+    CreateBookmark {
+        name: String,
+        state: SearchState,
+    },
     UpdateBookmark(u64, SearchState),
+    ReplaceBookmark {
+        id: u64,
+        name: String,
+        state: SearchState,
+    },
     RenameBookmark(u64, String),
     DeleteBookmark(u64),
     MoveBookmark(u64, usize),
@@ -98,6 +127,9 @@ pub enum Edit {
 #[derive(Debug)]
 pub enum EditError {
     InvalidName,
+    DuplicateName,
+    DuplicateFilter,
+    DuplicateBookmark,
     InvalidExpression(ParseError),
     Lint(LintReport),
     InvalidIndex,
@@ -112,6 +144,10 @@ pub struct Library {
     next: u64,
     filters: Vec<Definition>,
     history: Vec<SearchState>,
+    #[serde(skip)]
+    history_revision: u64,
+    #[serde(skip)]
+    revision: u64,
     bookmarks: Vec<Bookmark>,
     recording: bool,
     limit: usize,
@@ -123,6 +159,8 @@ impl Default for Library {
             next: 1,
             filters: FilterId::defaults(),
             history: vec![],
+            history_revision: 0,
+            revision: 0,
             bookmarks: vec![],
             recording: true,
             limit: 100,
@@ -143,6 +181,12 @@ fn validate_name(name: &str) -> Result<(), EditError> {
 }
 fn validate_filter(f: &Definition) -> Result<(), EditError> {
     validate_name(&f.name)?;
+    if f.id != FilterId::All && f.expression.trim().is_empty() {
+        return Err(EditError::InvalidExpression(ParseError {
+            offset: 0,
+            message: "empty filter".into(),
+        }));
+    }
     if f.id == FilterId::All && !f.expression.is_empty() {
         return Err(EditError::Reserved);
     }
@@ -176,6 +220,14 @@ impl Library {
     #[must_use]
     pub fn bookmarks(&self) -> &[Bookmark] {
         &self.bookmarks
+    }
+    #[must_use]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+    #[must_use]
+    pub(crate) fn history_revision(&self) -> u64 {
+        self.history_revision
     }
     #[must_use]
     pub fn history_settings(&self) -> (bool, usize) {
@@ -219,21 +271,95 @@ impl Library {
         self.next = id.checked_add(1).ok_or(EditError::IdExhausted)?;
         Ok(id)
     }
+    fn update_bookmark(
+        &mut self,
+        id: u64,
+        name: Option<&str>,
+        state: Option<SearchState>,
+    ) -> Result<bool, EditError> {
+        let i = self.bookmark_pos(id)?;
+        let current = &self.bookmarks[i];
+        let name = name.map(str::trim).filter(|&n| n != current.name);
+        if let Some(name) = name {
+            validate_name(name)?;
+            if self.bookmark_name_taken(name, Some(id)) {
+                return Err(EditError::DuplicateName);
+            }
+        }
+        if let Some(state) = &state {
+            state.check_query()?;
+            let key = state.library_key();
+            if self
+                .bookmarks
+                .iter()
+                .any(|b| b.id != id && b.state.library_key() == key)
+            {
+                return Err(EditError::DuplicateBookmark);
+            }
+        }
+        if name.is_none() && state.as_ref().is_none_or(|s| s == &current.state) {
+            return Ok(false);
+        }
+        if let Some(name) = name {
+            name.clone_into(&mut self.bookmarks[i].name);
+        }
+        if let Some(state) = state {
+            self.bookmarks[i].state = state;
+        }
+        Ok(true)
+    }
+    fn save_filter(&mut self, filter: &Definition, at: Option<usize>) -> Result<bool, EditError> {
+        let filter = Definition {
+            id: filter.id,
+            name: filter.name.trim().to_owned(),
+            expression: filter.expression.trim().to_owned(),
+        };
+        if at.is_some_and(|i| self.filters[i] == filter) {
+            return Ok(false);
+        }
+        validate_filter(&filter)?;
+        self.check_filter(&filter)?;
+        if let Some(i) = at {
+            self.filters[i] = filter;
+        } else {
+            self.allocate()?;
+            self.filters.push(filter);
+        }
+        Ok(true)
+    }
+    fn record(&mut self, state: SearchState) -> bool {
+        if !self.recording
+            || self.limit == 0
+            || !state.recordable()
+            || !state.valid_query()
+            || self.history.first() == Some(&state)
+        {
+            return false;
+        }
+        let key = state.library_key();
+        if let Some(i) = self.history.iter().position(|s| s.library_key() == key) {
+            self.history.remove(i);
+        }
+        self.history.insert(0, state);
+        self.history.truncate(self.limit);
+        true
+    }
     fn edit(&mut self, change: Edit) -> Result<bool, EditError> {
         match change {
             Edit::CreateFilter { name, expression } => {
                 let f = Definition {
-                    id: FilterId::Custom(self.allocate()?),
+                    id: FilterId::Custom(self.next),
                     name,
                     expression,
                 };
-                validate_filter(&f)?;
-                self.filters.push(f);
+                return self.save_filter(&f, None);
             }
             Edit::UpdateFilter(f) => {
+                if f.id == FilterId::All {
+                    return Err(EditError::Reserved);
+                }
                 let i = self.filter_pos(f.id)?;
-                validate_filter(&f)?;
-                self.filters[i] = f;
+                return self.save_filter(&f, Some(i));
             }
             Edit::DeleteFilter(id) => {
                 if id == FilterId::All {
@@ -244,33 +370,32 @@ impl Library {
             }
             Edit::MoveFilter(id, to) => {
                 let i = self.filter_pos(id)?;
+                if i == to {
+                    return Ok(false);
+                }
                 reorder(&mut self.filters, i, to)?;
             }
             Edit::ResetBuiltins => {
-                let mut defs = FilterId::defaults();
-                defs.extend(
-                    self.filters
-                        .drain(..)
-                        .filter(|d| matches!(d.id, FilterId::Custom(_))),
-                );
-                self.filters = defs;
-            }
-            Edit::Record(state) => {
-                if !self.recording || self.limit == 0 || self.history.first() == Some(&state) {
-                    return Ok(false);
+                let defaults = FilterId::defaults();
+                self.filters.retain(|d| matches!(d.id, FilterId::Custom(_)));
+                for f in &defaults {
+                    self.check_filter(f)?;
                 }
-                self.history.retain(|s| s != &state);
-                self.history.insert(0, state);
-                self.history.truncate(self.limit);
+                self.filters.splice(..0, defaults);
             }
+            Edit::Record(state) => return Ok(self.record(state)),
             Edit::DeleteHistory(i) => {
                 if i >= self.history.len() {
                     return Err(EditError::InvalidIndex);
                 }
                 self.history.remove(i);
             }
+            Edit::ClearHistory if self.history.is_empty() => return Ok(false),
             Edit::ClearHistory => self.history.clear(),
             Edit::History { enabled, limit } => {
+                if self.recording == enabled && self.limit == limit {
+                    return Ok(false);
+                }
                 self.recording = enabled;
                 self.limit = limit;
                 if enabled {
@@ -279,17 +404,24 @@ impl Library {
             }
             Edit::CreateBookmark { name, state } => {
                 validate_name(&name)?;
+                state.check_query()?;
+                if self.saved_search(&state).is_some() {
+                    return Ok(false);
+                }
+                if self.bookmark_name_taken(&name, None) {
+                    return Err(EditError::DuplicateName);
+                }
                 let id = self.allocate()?;
-                self.bookmarks.push(Bookmark { id, name, state });
+                self.bookmarks.push(Bookmark {
+                    id,
+                    name: name.trim().to_owned(),
+                    state,
+                });
             }
-            Edit::RenameBookmark(id, name) => {
-                validate_name(&name)?;
-                let i = self.bookmark_pos(id)?;
-                self.bookmarks[i].name = name;
-            }
-            Edit::UpdateBookmark(id, state) => {
-                let i = self.bookmark_pos(id)?;
-                self.bookmarks[i].state = state;
+            Edit::RenameBookmark(id, name) => return self.update_bookmark(id, Some(&name), None),
+            Edit::UpdateBookmark(id, state) => return self.update_bookmark(id, None, Some(state)),
+            Edit::ReplaceBookmark { id, name, state } => {
+                return self.update_bookmark(id, Some(&name), Some(state));
             }
             Edit::DeleteBookmark(id) => {
                 let i = self.bookmark_pos(id)?;
@@ -297,6 +429,9 @@ impl Library {
             }
             Edit::MoveBookmark(id, to) => {
                 let i = self.bookmark_pos(id)?;
+                if i == to {
+                    return Ok(false);
+                }
                 reorder(&mut self.bookmarks, i, to)?;
             }
         }
@@ -345,7 +480,8 @@ impl Store {
             Err(e) => Some(Recovery::Unreadable(e.kind())),
             Ok(data) => match serde_json::from_slice::<Library>(&data) {
                 Ok(lib) if lib.version != 1 => Some(Recovery::Unsupported(lib.version)),
-                Ok(lib) if lib.valid() => {
+                Ok(mut lib) if lib.valid() => {
+                    lib.coalesce();
                     store.library = lib;
                     None
                 }
@@ -381,21 +517,24 @@ impl Store {
             return Err(EditError::Reserved);
         }
         let mut next = self.library.clone();
+        let history_change = matches!(
+            change,
+            Edit::ClearHistory | Edit::History { .. } | Edit::DeleteHistory(_) | Edit::Record(_)
+        );
         if next.edit(change)? {
+            next.revision = next.revision.wrapping_add(1);
+            if history_change {
+                next.history_revision = next.history_revision.wrapping_add(1);
+            }
             self.save(&next).map_err(EditError::Write)?;
             self.library = next;
         }
         Ok(())
     }
     fn save(&self, next: &Library) -> io::Result<()> {
-        let parent = self.path.parent().expect("support folder");
-        fs::create_dir_all(parent)?;
-        let file = tempfile::NamedTempFile::new_in(parent)?;
-        let bytes = serde_json::to_vec(next)?;
-        file.as_file().write_all_at(&bytes, 0)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path).map_err(|e| e.error)?;
-        Ok(())
+        crate::persistence::replace(&self.path, &serde_json::to_vec(next)?)
     }
 }
-use std::os::unix::fs::FileExt;
+
+#[cfg(test)]
+mod tests;

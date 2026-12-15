@@ -78,6 +78,7 @@ fn two_scopes_throttle_sort_and_suspend_hidden_projections() -> Result<()> {
     for root in &roots {
         fs::create_dir(root)?;
     }
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&egui::Context::default(), &home, roots.to_vec())?;
     for (id, root) in ids.into_iter().zip(&roots) {
         engine.load(id, fs_macos::volumes::inspect(root)?, false)?;
@@ -94,6 +95,7 @@ fn two_scopes_throttle_sort_and_suspend_hidden_projections() -> Result<()> {
     };
     let ticket = engine.query(filter.clone())?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 2)?;
+    drop(registration);
     let metrics = &engine.metrics;
     let baseline = metrics.searches.load(Relaxed);
     let start = Instant::now();
@@ -197,6 +199,7 @@ fn render_search_frame(
         access: crate::panels::AccessState::FullDisk,
         focus: crate::app::navigation::PanelFocus::default(),
         drag: crate::preferences::DragConfig::default(),
+        library: None,
         can_paste_files: false,
     };
     let mut ops = Vec::new();
@@ -238,9 +241,11 @@ fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<
     let ctx = egui::Context::default();
     let look = ui_kit::theme::Look::default();
     ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(true, look.accent));
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
     until(&engine, |c| c.index(id).is_some())?;
+    drop(registration);
 
     let sharing = crate::app::sharing::Sharing::new();
     let monitor = crate::app::events::Monitor::default();

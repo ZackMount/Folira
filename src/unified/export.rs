@@ -51,6 +51,8 @@ pub enum Format {
 }
 pub enum ExportFrom<'a> {
     Results(ResultId),
+    /// Preserve the published order while the user continues searching. Index changes still invalidate it.
+    Snapshot(ResultId),
     Selection(&'a Selection),
     Folder(Location, Depth),
     Extensions(Arc<Stats>),
@@ -85,6 +87,11 @@ impl Jobs {
         let c = self.catalog()?;
         let (stamp, content) = match from {
             ExportFrom::Results(id) => (self.results(&c, id)?, Content::Entries(Rows::Results)),
+            ExportFrom::Snapshot(id) => {
+                let mut stamp = self.results(&c, id)?;
+                stamp.pinned = true;
+                (stamp, Content::Entries(Rows::Pinned(c.rows.clone())))
+            }
             ExportFrom::Selection(selection) => {
                 let (stamp, rows) = self.selected(&c, selection)?;
                 (stamp, Content::Entries(rows))

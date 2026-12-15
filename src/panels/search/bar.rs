@@ -66,12 +66,13 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         let avail = ui.available_width();
         let trailing_w = trailing_filter_width(ui.ctx(), strings);
         let width = (avail - trailing_w).max(avail.min(120.)).max(1.);
+        let key = autocomplete::before_input(ui.ctx());
         let edit = c::text_input(
             ui,
             &mut text,
             c::TextInputSpec {
                 width,
-                placeholder: "",
+                placeholder: strings.search_placeholder,
                 leading_icon: Some(Icon::Search),
                 clearable: true,
                 border_tone,
@@ -114,7 +115,7 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         if edit.changed() {
             out.push(Op::Text(text.clone()));
         }
-        autocomplete::show(view, ui, &edit, &text, out);
+        autocomplete::show(view, ui, &edit, &text, key, out);
         filter_pills(view, ui, out);
         let help = icon_button(ui, Icon::Help, "", false);
         let help = c::tooltip_card(help, 1, || {
@@ -167,7 +168,16 @@ fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     if rx_res.clicked() || (rx_f && view.focus.activate) {
         options.regex = !options.regex;
     }
-    let (mode_idx, next_dirs) = match options.directories {
+    let (mode_idx, next_dirs) = match model.filter.state.effective_options().directories {
+        None if model.filter.state.filter.as_ref().is_some_and(|f| {
+            matches!(
+                f.id,
+                crate::unified::FilterId::Applications | crate::unified::FilterId::Folders
+            )
+        }) =>
+        {
+            (2usize, None)
+        }
         None => (0usize, Some(false)),
         Some(false) => (1usize, Some(true)),
         Some(true) => (2usize, None),
@@ -190,7 +200,16 @@ fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let mode_f = filter_slot(2);
     c::paint_focus_ring_if(ui, mode_res.rect, mode_res.rect.height() * 0.5, mode_f);
     if mode_res.clicked() || (mode_f && view.focus.activate) {
-        options.directories = next_dirs;
+        if model.filter.state.filter.as_ref().is_some_and(|f| {
+            matches!(
+                f.id,
+                crate::unified::FilterId::Applications | crate::unified::FilterId::Folders
+            )
+        }) {
+            out.push(crate::app::search::Action::Filter(crate::unified::FilterId::All).op());
+        } else {
+            options.directories = next_dirs;
+        }
     }
     let is_rel = model.filter.state.sort == fs_query::SearchSort::Relevance;
     let rel_res = c::tooltip(
@@ -267,6 +286,7 @@ mod tests {
                         access: AccessState::FullDisk,
                         focus,
                         drag: DragConfig::default(),
+                        library: None,
                         can_paste_files: false,
                     };
                     let mut out = vec![];

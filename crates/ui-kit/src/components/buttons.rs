@@ -205,15 +205,59 @@ pub fn ghost(ui: &mut Ui, label: impl AsRef<str>) -> Response {
 
 /// Dropdown trigger button with left-aligned value text and a spring-rotated trailing chevron.
 pub fn select_button(ui: &mut Ui, label: impl AsRef<str>, open: bool, min_width: f32) -> Response {
+    select_trigger(
+        ui,
+        label.as_ref(),
+        None,
+        open,
+        min_width,
+        ui.available_width().max(60.),
+    )
+}
+
+pub fn option_button(ui: &mut Ui, which: Icon, label: &str, active: bool, limit: f32) -> Response {
+    let min = 76.;
+    let max = limit.max(tokens::BUTTON);
+    let target = (text::measure_line(ui.ctx(), label, TextRole::Body, false)
+        .width_pt
+        .ceil()
+        + 58.)
+        .max(min)
+        .min(max);
+    let id = ui.next_auto_id().with("option-width");
+    let stable = ui.ctx().data_mut(|d| {
+        let last = d.get_temp::<f32>(id.with("limit"));
+        d.insert_temp(id.with("limit"), max);
+        last.is_some_and(|w| (w - max).abs() < 0.5)
+    });
+    let width = ScalarTrack::spring_tracked_if(
+        ui.ctx(),
+        id,
+        target,
+        target,
+        crate::motion::Spring::Layout,
+        stable && tokens::look(ui.ctx()).motion.pages.page_transitions,
+    )
+    .0
+    .clamp(tokens::BUTTON, max);
+    select_trigger(ui, label, Some((which, active)), false, width, width)
+}
+
+fn select_trigger(
+    ui: &mut Ui,
+    label_str: &str,
+    leading: Option<(Icon, bool)>,
+    open: bool,
+    min_width: f32,
+    max_width: f32,
+) -> Response {
     let p = palette(ui.ctx());
     let enabled = ui.is_enabled();
-    let label_str = label.as_ref();
     let text_h = text::line_height(ui.ctx(), TextRole::Body, false).ceil();
-    let height = (text_h + 10.).max(28.);
+    let height = (text_h + 10.).max(tokens::BUTTON);
     let text_w = text::measure_line(ui.ctx(), label_str, TextRole::Body, false).width_pt;
-    let width = (text_w.ceil() + 38.)
-        .max(min_width)
-        .min(ui.available_width().max(60.));
+    let lead = if leading.is_some() { 20. } else { 0. };
+    let width = (text_w.ceil() + 38. + lead).max(min_width).min(max_width);
     let (r, res) = ui.allocate_exact_size(
         vec2(width, height),
         if enabled {
@@ -227,6 +271,7 @@ pub fn select_button(ui: &mut Ui, label: impl AsRef<str>, open: bool, min_width:
     } else {
         res
     };
+    let open = open || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&res));
     let hover = ScalarTrack::hover(
         ui.ctx(),
         res.id.with("hover"),
@@ -248,6 +293,23 @@ pub fn select_button(ui: &mut Ui, label: impl AsRef<str>, open: bool, min_width:
         mix(p.surface1, p.surface2, hover)
     };
     paint.rect(r, Radius::CONTROL, bg, (1., edge), egui::StrokeKind::Inside);
+    if let Some((which, active)) = leading {
+        let compact = width < 76.;
+        let center = if compact {
+            r.center()
+        } else {
+            r.left_center() + vec2(15., 0.)
+        };
+        icon(
+            &paint,
+            Rect::from_center_size(center, Vec2::splat(tokens::ICON)),
+            which,
+            if active { p.accent[0] } else { p.subtext },
+        );
+        if compact {
+            return tooltip(res, label_str);
+        }
+    }
     let chevron = Rect::from_center_size(r.right_center() - vec2(14., 0.), Vec2::splat(14.));
     super::rotated_icon_on(
         &paint,
@@ -259,7 +321,7 @@ pub fn select_button(ui: &mut Ui, label: impl AsRef<str>, open: bool, min_width:
         std::f32::consts::PI,
     );
     let content = Rect::from_min_max(
-        pos2(r.left() + 10., r.top()),
+        pos2(r.left() + 10. + lead, r.top()),
         pos2((r.right() - 26.).max(r.left() + 12.), r.bottom()),
     );
     let clipped = paint.with_clip_rect(content.intersect(paint.clip_rect()));

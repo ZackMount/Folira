@@ -1,7 +1,7 @@
+use super::actions;
 use super::{Catalog, Command, Files, Id, Object, Op, Order, Strings, VolumeId};
-use super::{Col, actions};
 use crate::disk::Metric;
-use crate::unified::{Depth, Extension, Location, Origin, Root, Scope, SearchState};
+use crate::unified::{Depth, Location, Scope};
 use anyhow::{Context as _, Result, ensure};
 use std::collections::HashSet;
 
@@ -19,7 +19,7 @@ impl Files {
             Op::EndMarquee => self.model.selected.end_marquee_with_catalog(c),
             Op::Extension(id) => {
                 if c.epoch == self.epoch {
-                    self.model.extension = id;
+                    self.model.insights.pick(id);
                 }
             }
             Op::SelectSearchRange { .. }
@@ -82,7 +82,10 @@ impl Files {
             }
             Op::Context(key, cmd) => {
                 ensure!(c.epoch == self.epoch, s.changed);
-                if !self.model.selected.contains(key) {
+                if !self.model.selected.contains(key)
+                    || matches!(cmd, Command::SearchTool(_) | Command::Analyze)
+                        && self.model.selected.primary != Some(key)
+                {
                     self.select(&c, key, None, egui::Modifiers::NONE, false, s)?;
                 }
                 return Ok(Some(cmd));
@@ -90,35 +93,7 @@ impl Files {
 
             Op::Extension(id) => {
                 ensure!(c.epoch == self.epoch, s.changed);
-                self.model.extension = id;
-            }
-            Op::FindExtension(id) => {
-                ensure!(c.epoch == self.epoch, s.changed);
-                let d = self.model.disk.as_ref().context(s.no_volume)?;
-                let v = c.index(d.volume).context(s.no_volume)?;
-                ensure!(
-                    v.revision().0 == d.instance && (id as usize) < v.extension_stats().len(),
-                    s.changed
-                );
-                let filter = &mut self.model.filter;
-                filter.state = SearchState {
-                    scope: Scope::Volumes(vec![Root::capture(v)]),
-                    extension: Some(Extension {
-                        origin: Origin::Volume,
-                        value: v.extension(id).to_vec(),
-                    }),
-                    ..SearchState::default()
-                };
-                filter.enabled.insert(d.volume);
-                let col = if d.metric == Metric::Allocated {
-                    Col::AllocSize
-                } else {
-                    Col::LogicalSize
-                };
-                filter.state.sort = fs_query::SearchSort::Column(col, Order::Desc);
-                self.last_column_sort = (col, Order::Desc);
-                self.query()?;
-                return Ok(Some(Command::FocusSearch));
+                self.model.insights.pick(id);
             }
             Op::Confirm => {
                 drop(c);
@@ -384,6 +359,7 @@ impl Files {
                     let mut next = self.model.request_for(target_v);
                     next.root = obj;
                     self.model.disk = Some(next);
+                    self.model.insights.reset_pick();
                     self.model.extension = None;
                     return self.engine.disk(self.model.disk.clone());
                 }
@@ -399,6 +375,7 @@ impl Files {
                     let mut next = self.model.request_for(target_v);
                     next.root = obj;
                     self.model.disk = Some(next);
+                    self.model.insights.reset_pick();
                     self.model.extension = None;
                     return self.engine.disk(self.model.disk.clone());
                 }

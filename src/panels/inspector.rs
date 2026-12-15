@@ -92,6 +92,12 @@ fn show_inner(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         c::clear_flow_height(ui.ctx(), heading_id);
         c::clear_flow_height(ui.ctx(), badges_id);
         c::clear_flow_height(ui.ctx(), meta_id);
+        if view.model.insights.results().is_some() {
+            c::surface(ui, c::SurfaceKind::Canvas, Space::SM, |ui| {
+                summaries(view, ui, out);
+            });
+            return;
+        }
         c::empty_state(
             ui,
             c::Icon::Info,
@@ -163,10 +169,73 @@ fn show_inner(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                     );
                     let trash_state = view.menu_trash_state(key);
                     actions(view, ui, strings, panel_w, trash_state, &mut slots, out);
+                    summaries(view, ui, out);
                 });
         });
     ui.ctx()
         .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Inspector), slots));
+}
+
+fn summaries(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+    use crate::app::search::{Action, ExportKind};
+    let s = view.strings;
+    let data = &view.model.insights;
+    for (label, summary, source) in [
+        (
+            s.selected_items,
+            data.coverage().copied(),
+            ExportKind::Selection,
+        ),
+        (
+            s.source_results,
+            data.results().map(|r| r.summary),
+            ExportKind::Results,
+        ),
+    ] {
+        let Some(summary) = summary else {
+            continue;
+        };
+        let result = source == ExportKind::Results;
+        let space = if result {
+            summary.direct
+        } else {
+            summary.covered
+        };
+        c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+            ui.horizontal(|ui| {
+                c::strong(ui, label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if c::icon_button(ui, c::Icon::Export, s.export_list, false).clicked() {
+                        out.push(Action::Export(source).op());
+                    }
+                });
+            });
+            let counts = format!(
+                "{} {}  ·  {} {}",
+                grouped(summary.direct.files as usize),
+                s.files,
+                grouped(summary.directories as usize),
+                s.folders
+            );
+            c::wrap_caption(ui, &counts, palette(ui.ctx()).subtext);
+            c::small(
+                ui,
+                if result {
+                    s.matched_files
+                } else {
+                    s.covered_space
+                },
+            );
+            meta_row(ui, s.logical, &bytes(space.logical), None, true);
+            meta_row(
+                ui,
+                s.allocated,
+                &bytes(space.allocated),
+                Some(s.allocated_estimate_tip.into()),
+                true,
+            );
+        });
+    }
 }
 
 struct HeaderInput<'a> {

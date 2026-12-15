@@ -330,26 +330,58 @@ pub fn animated_content_fade<R>(
     stage_rect: Rect,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    let clip_stage = page_clip_rect(ui.clip_rect(), stage_rect, PageAxis::Fade, true);
+    fade_content(ui, id, state_key, stage_rect.min, clip_stage, |ui| {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(id.with(("page-body", state_key)))
+                .max_rect(stage_rect)
+                .layout(*ui.layout()),
+        );
+        child.set_clip_rect(clip_stage);
+        let result = body(&mut child);
+        ui.advance_cursor_after_rect(child.min_rect());
+        result
+    })
+}
+
+/// Animate only the changed paint in a flow layout. Leave space allocation, widget
+/// identities and hit testing with the caller so popup anchors remain stable.
+pub fn animated_inline<R>(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    value: impl std::hash::Hash,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let id = ui.make_persistent_id(salt);
+    let key = Id::new(value).value();
+    let l = look(ui.ctx());
+    if l.reduce_motion || !l.motion.pages.page_transitions {
+        ui.ctx().data_mut(|d| d.remove::<FadeSwitchState>(id));
+        return body(ui);
+    }
+    let clip = ui.clip_rect();
+    let origin = ui.available_rect_before_wrap().min;
+    fade_content(ui, id, key, origin, clip, body)
+}
+
+fn fade_content<R>(
+    ui: &mut Ui,
+    id: Id,
+    state_key: u64,
+    origin: egui::Pos2,
+    clip_stage: Rect,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
     let mut state =
         ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<FadeSwitchState>(id)));
-    let clip_stage = page_clip_rect(ui.clip_rect(), stage_rect, PageAxis::Fade, true);
-
     let layer = ui.layer_id();
     let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(id.with(("page-body", state_key)))
-            .max_rect(stage_rect)
-            .layout(*ui.layout()),
-    );
-    child.set_clip_rect(clip_stage);
     let text_guard = begin_text_record();
-    let result = body(&mut child);
+    let result = body(ui);
     let curr_texts: Arc<[TextQuadMeta]> = text_guard.finish().into();
-    ui.advance_cursor_after_rect(child.min_rect());
-
     let (end, raw_captured): (ShapeIdx, Vec<ClippedShape>) = ctx.graphics_mut(|g| {
         let list = g.entry(layer);
         let end = list.next_idx();
@@ -362,7 +394,7 @@ pub fn animated_content_fade<R>(
         layer,
         start,
         end,
-        origin: stage_rect.min,
+        origin,
         clip: clip_stage,
     };
     if let Some(prev) = state.last_page
@@ -374,7 +406,7 @@ pub fn animated_content_fade<R>(
 
     apply_diffed_fade(ui, frame_ctx, &captured, &mut state);
 
-    state.last_origin = stage_rect.min;
+    state.last_origin = origin;
     state.last_clip = Some(clip_stage);
     state.last_textures = pin_shape_textures(&ctx, &captured);
     state.last_shapes = captured;

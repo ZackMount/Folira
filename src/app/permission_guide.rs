@@ -23,6 +23,11 @@ use ui_kit::{
     viewport::{AuxiliarySpec, auxiliary_window},
 };
 
+pub(super) const FULL_DISK_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+pub(super) const FILES_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders";
+
 const GUIDE_WIDTH: f32 = 528.;
 const GUIDE_MIN_HEIGHT: f32 = 220.;
 pub(super) const GUIDE_MAX_HEIGHT: f32 = 760.;
@@ -441,20 +446,17 @@ impl App {
             match action {
                 GuideAction::Close => {}
                 GuideAction::Run(cmd) => self.dispatch(ctx, Action::Run(cmd)),
-                GuideAction::DragApp => {
+                GuideAction::DragApp | GuideAction::RevealApp => {
                     if let Some(path) = bundle
-                        && !ui_kit::macos::drag::begin_file_drag(window_title, path)
+                        && (matches!(action, GuideAction::RevealApp)
+                            || !ui_kit::macos::drag::begin_file_drag(window_title, path))
+                        && let Err(error) = ui_kit::macos::workspace::reveal_in_finder(&[path])
                     {
-                        ui_kit::macos::drag::reveal_in_finder(path);
-                    }
-                }
-                GuideAction::RevealApp => {
-                    if let Some(path) = bundle {
-                        ui_kit::macos::drag::reveal_in_finder(path);
+                        self.error(ctx, &error.into());
                     }
                 }
                 GuideAction::OpenFilesSettings => {
-                    if let Err(e) = permissions::open_files_and_folders_settings() {
+                    if let Err(e) = ui_kit::macos::workspace::open_url(FILES_SETTINGS) {
                         self.error(ctx, &e.into());
                     } else {
                         self.probe_on_focus = true;

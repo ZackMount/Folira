@@ -26,7 +26,7 @@ struct LastShownStrip {
 }
 
 /// Cached query lint report for `(text, options)` so idle hover frames avoid re-linting.
-pub(super) fn cached_lint(ctx: &Context, text: &str, options: Options) -> LintReport {
+pub(crate) fn cached_lint(ctx: &Context, text: &str, options: Options) -> LintReport {
     let key = Id::new("folira-search-lint-cache");
     if let Some(entry) = ctx.data(|d| d.get_temp::<CachedLint>(key))
         && entry.text == text
@@ -50,7 +50,7 @@ pub(super) fn cached_lint(ctx: &Context, text: &str, options: Options) -> LintRe
 
 /// Convert `fs_query::lint` highlight spans into `ui_kit::components::InputHighlight` spans.
 #[must_use]
-pub(super) fn input_highlights(report: &LintReport) -> Vec<c::InputHighlight> {
+pub(crate) fn input_highlights(report: &LintReport) -> Vec<c::InputHighlight> {
     report
         .tokens
         .iter()
@@ -69,7 +69,7 @@ pub(super) fn input_highlights(report: &LintReport) -> Vec<c::InputHighlight> {
 
 /// Border tint tone for the search box when diagnostics are active.
 #[must_use]
-pub(super) fn border_tone(report: &LintReport) -> Option<Tone> {
+pub(crate) fn border_tone(report: &LintReport) -> Option<Tone> {
     if report.has_errors() {
         Some(Tone::Danger)
     } else if report.has_warnings() {
@@ -79,7 +79,7 @@ pub(super) fn border_tone(report: &LintReport) -> Option<Tone> {
     }
 }
 
-fn format_diagnostic_message(kind: &DiagnosticKind, s: &Strings) -> String {
+pub(crate) fn format_diagnostic_message(kind: &DiagnosticKind, s: &Strings) -> String {
     match kind {
         DiagnosticKind::MissingValue { modifier } => {
             s.lint_missing_value_tpl.replace("{name}", modifier)
@@ -255,7 +255,7 @@ fn diagnostic_row(
 
 /// Smoothly animated diagnostic strip displayed right beneath the Search input box whenever
 /// syntax errors or semantic warnings are present.
-pub(super) fn diagnostic_strip(
+pub(crate) fn diagnostic_strip(
     ui: &mut Ui,
     input: &str,
     options: Options,

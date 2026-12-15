@@ -11,7 +11,7 @@ use ui_kit::components as c;
 #[derive(Clone)]
 pub(super) enum OpenContextTarget {
     File(Key),
-    Extension(u16),
+    Extension(Vec<u8>),
     Event(PathBuf),
 }
 
@@ -169,6 +169,9 @@ impl View<'_> {
         ui.set_width(menu_w);
         ui.spacing_mut().item_spacing.y = 2.;
         for cmd in Command::FILE {
+            if cmd == Command::Analyze {
+                self.navigation_items(ui, key, out);
+            }
             if cmd == Command::RestoreFromTrash && !any_trashed {
                 continue;
             }
@@ -225,7 +228,45 @@ impl View<'_> {
         }
     }
 
-    fn extension_menu_body(&self, ui: &mut Ui, id: u16, out: &mut Vec<Op>) {
+    fn navigation_items(&self, ui: &mut Ui, key: Key, out: &mut Vec<Op>) {
+        use crate::commands::SearchTool as T;
+        let Some(c) = self.catalog.filter(|c| c.live(key)) else {
+            return;
+        };
+        let dir = c.volumes[&key.volume].index().is_dir(key.entry);
+        c::menu_divider(ui);
+        for (tool, icon) in [
+            (T::Inside, c::Icon::Search),
+            (T::Browse, c::Icon::Folder),
+            (T::Locate, c::Icon::Target),
+            (T::Exact, c::Icon::File),
+        ] {
+            if !dir && matches!(tool, T::Inside | T::Browse) {
+                continue;
+            }
+            let cmd = Command::SearchTool(tool);
+            let Some(spec) = crate::commands::spec_for(self.table, cmd) else {
+                continue;
+            };
+            let hint = spec.hint("");
+            if c::menu_item(
+                ui,
+                &spec.label,
+                c::MenuItemSpec {
+                    icon: Some(icon),
+                    shortcut: Some(&hint),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                out.push(Op::Context(key, cmd));
+                ui.close();
+            }
+        }
+    }
+
+    fn extension_menu_body(&self, ui: &mut Ui, id: &[u8], out: &mut Vec<Op>) {
         let label_w = ui_kit::text::measure_line(
             ui.ctx(),
             self.strings.find_ext,
@@ -246,7 +287,7 @@ impl View<'_> {
         )
         .clicked()
         {
-            out.push(Op::FindExtension(id));
+            out.push(crate::app::search::Action::FindExtension(id.to_vec()).op());
             ui.close();
         }
     }
@@ -256,10 +297,10 @@ impl View<'_> {
         record_context_menu(panel, res, open, || OpenContextTarget::File(key));
     }
 
-    pub(super) fn extension_menu(&self, res: &Response, id: u16, out: &mut Vec<Op>) {
+    pub(super) fn extension_menu(&self, res: &Response, id: &[u8], out: &mut Vec<Op>) {
         let open = show_context_popup(res, |ui| self.extension_menu_body(ui, id, out));
         record_context_menu(Panel::Extensions, res, open, || {
-            OpenContextTarget::Extension(id)
+            OpenContextTarget::Extension(id.to_vec())
         });
     }
 
@@ -280,7 +321,7 @@ impl View<'_> {
             }
             OpenContextTarget::Extension(id) => {
                 reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
-                    self.extension_menu_body(ui, *id, out);
+                    self.extension_menu_body(ui, id, out);
                 })
             }
             OpenContextTarget::Event(path) => {

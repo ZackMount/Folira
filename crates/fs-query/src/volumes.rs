@@ -226,17 +226,6 @@ impl MergedRows {
         let end = range.end.min(self.len());
         (range.start..end).map(move |i| root.as_ref().expect("nonempty page").at(i))
     }
-    /// Shared per-volume membership. The order is independent of merge direction.
-    #[must_use]
-    pub fn source(&self, volume: VolumeId) -> Option<Arc<Vec<EntryId>>> {
-        fn find(node: &Node, id: VolumeId) -> Option<Arc<Vec<EntryId>>> {
-            match node {
-                Node::Leaf(s) => (s.volume == id).then(|| s.ids.clone()),
-                Node::Pair { left, right, .. } => find(left, id).or_else(|| find(right, id)),
-            }
-        }
-        find(self.root.as_ref()?, volume)
-    }
     pub fn for_each_source(&self, mut f: impl FnMut(VolumeId, &[EntryId])) {
         if let Some(root) = &self.root {
             root.for_each_source(&mut f);

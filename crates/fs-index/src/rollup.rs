@@ -1,15 +1,14 @@
-use super::{Dir, EntryId as Id, F, Metadata, Totals, VolumeIndex};
+use super::{Dir, EntryId as Id, F, Metadata, Totals, VolumeIndex, directories::Bounds};
 use std::io;
 fn adjust<T: std::ops::AddAssign + std::ops::SubAssign>(dst: &mut T, x: T, add: bool) {
     if add { *dst += x } else { *dst -= x }
 }
-fn accumulate(sum: &mut Totals, upper: &mut [u64; 2], value: Totals) {
+fn accumulate(sum: &mut Totals, upper: &mut Bounds, id: Id, value: Totals) {
     sum.logical += value.logical;
     sum.allocated += value.allocated;
     sum.files += value.files;
     sum.dirs += value.dirs;
-    upper[0] = upper[0].max(value.logical);
-    upper[1] = upper[1].max(value.allocated);
+    upper.include(id, [value.logical, value.allocated]);
 }
 #[derive(Default)]
 pub(super) struct Batch {
@@ -26,6 +25,7 @@ impl VolumeIndex {
         let new = self.totals(child);
         let mut parent = self.parent(child);
         let mut bounds = [new.logical, new.allocated];
+        let mut source = child;
         while parent != Id::NONE {
             let logical = self.logical(parent) - old.logical + new.logical;
             let allocated = self.allocated(parent) - old.allocated + new.allocated;
@@ -33,7 +33,8 @@ impl VolumeIndex {
             dir.files = dir.files - old.files + new.files;
             dir.dirs = dir.dirs - old.dirs + new.dirs;
             dir.revision = self.generation + 1;
-            dir.upper = [dir.upper[0].max(bounds[0]), dir.upper[1].max(bounds[1])];
+            dir.bounds.include(source, bounds);
+            source = parent;
             self.c.logical.set(parent, logical);
             self.c.allocated.set(parent, allocated);
             self.mark_dirty(parent);
@@ -117,13 +118,14 @@ impl VolumeIndex {
             adjust(&mut s.files, 1, add);
         }
         let mut child = [t.logical, t.allocated];
+        let mut source = n;
         let mut p = self.parent(n);
         while p != Id::NONE {
             let d = self.dirs.get_mut(p).expect("parent directory");
             d.revision = self.generation + 1;
             if add {
-                d.upper[0] = d.upper[0].max(child[0]);
-                d.upper[1] = d.upper[1].max(child[1]);
+                d.bounds.include(source, child);
+                source = p;
             }
             adjust(&mut d.files, t.files, add);
             adjust(&mut d.dirs, t.dirs, add);
@@ -199,7 +201,7 @@ impl VolumeIndex {
                 n,
                 Dir {
                     revision: self.generation,
-                    upper: [0; 2],
+                    bounds: Bounds::EMPTY,
                     first: Id::NONE,
                     direct: 0,
                     files: 0,
@@ -305,7 +307,7 @@ impl VolumeIndex {
             Id::ROOT,
             self.dirs[&Id::ROOT].first,
             Totals::default(),
-            [0; 2],
+            Bounds::EMPTY,
         )];
         let mut visited = 0;
         while let Some((parent, next, totals, upper)) = stack.last_mut() {
@@ -313,7 +315,7 @@ impl VolumeIndex {
                 let dir = self.dirs.get_mut(*parent).expect("directory frame");
                 dir.files = totals.files;
                 dir.dirs = totals.dirs;
-                dir.upper = *upper;
+                dir.bounds = *upper;
                 dir.revision = self.generation + 1;
                 self.c.logical.set(*parent, totals.logical);
                 self.c.allocated.set(*parent, totals.allocated);
@@ -322,13 +324,18 @@ impl VolumeIndex {
                 if let Some((_, next, sum, bounds)) = stack.last_mut() {
                     let id = *next;
                     *next = self.c.next[id.i()];
-                    accumulate(sum, bounds, self.contribution(id));
+                    accumulate(sum, bounds, id, self.contribution(id));
                 }
                 continue;
             }
             let child = *next;
             if self.is_dir(child) {
-                stack.push((child, self.dirs[&child].first, Totals::default(), [0; 2]));
+                stack.push((
+                    child,
+                    self.dirs[&child].first,
+                    Totals::default(),
+                    Bounds::EMPTY,
+                ));
                 continue;
             }
             *next = self.c.next[child.i()];
@@ -338,7 +345,7 @@ impl VolumeIndex {
                 files: 1,
                 dirs: 0,
             };
-            accumulate(totals, upper, value);
+            accumulate(totals, upper, child, value);
             let ext = self.ext(child) as usize;
             let stats = &mut self.names.stats[ext];
             stats.logical += value.logical;

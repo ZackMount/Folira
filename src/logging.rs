@@ -253,7 +253,7 @@ pub fn reveal_log() -> io::Result<()> {
             .mode(0o600)
             .open(&path)?;
     }
-    fs_macos::actions::reveal_in_finder(&[path])
+    ui_kit::macos::workspace::reveal_in_finder(&[path])
 }
 
 /// Convert any internal `anyhow::Error` into a clean, localized user-facing message.

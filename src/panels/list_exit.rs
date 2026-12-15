@@ -193,15 +193,14 @@ pub(super) fn current_wholesale_epoch(ctx: &egui::Context, id: Id) -> u64 {
 /// - Wholesale viewport swap (`overlap == 0`): bumps `wholesale_epoch` for a single departing
 ///   blur-fade crossfade while incoming rows cascade in cleanly.
 /// - Steady frames and pure scrolling run in O(1) with zero allocations.
-pub(super) fn sync<FBuild, FGone>(
+pub(super) fn sync<FBuild>(
     ctx: &egui::Context,
     spec: ListExitSync,
     build_visible: FBuild,
-    mut is_gone: FGone,
+    live_exit: Option<&dyn Fn(Key) -> bool>,
 ) -> ListExitFrame
 where
     FBuild: FnOnce() -> Vec<TrackedRow>,
-    FGone: FnMut(Key) -> bool,
 {
     let state_id = spec.id.with("list-exit-state");
     let mut state =
@@ -243,14 +242,17 @@ where
         state.departing.clear();
         state.entering.clear();
     } else if motion_on && let Some(clock) = WaveClock::start(ctx) {
-        if same_context && small_scroll {
+        if same_context
+            && small_scroll
+            && let Some(is_gone) = live_exit
+        {
             spawn_departing(
                 &mut state,
                 &curr_map,
                 spec.scroll_row,
                 spec.total_rows,
                 clock,
-                &mut is_gone,
+                is_gone,
             );
             if state.data_rev != spec.data_rev && spec.scroll_row == state.scroll_row {
                 spawn_entering(&mut state, &current, clock, -6.0);
@@ -567,7 +569,7 @@ mod tests {
                         total_rows: len,
                     },
                     || rows.to_vec(),
-                    |k| k == gone,
+                    Some(&|k| k == gone),
                 );
                 res = (
                     frame.is_active(),

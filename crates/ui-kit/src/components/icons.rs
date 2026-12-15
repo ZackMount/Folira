@@ -50,10 +50,19 @@ pub enum Icon {
     AlertTriangle,
     Exclude,
     PutBack,
+    Bookmark,
+    History,
+    Tab,
+    Return,
+    Export,
+    Target,
+    Edit,
+    BookmarkAdd,
+    More,
 }
 
 impl Icon {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 48] = [
         Self::Search,
         Self::Grid,
         Self::Stack,
@@ -93,6 +102,15 @@ impl Icon {
         Self::AlertTriangle,
         Self::Exclude,
         Self::PutBack,
+        Self::Bookmark,
+        Self::History,
+        Self::Tab,
+        Self::Return,
+        Self::Export,
+        Self::Target,
+        Self::Edit,
+        Self::BookmarkAdd,
+        Self::More,
     ];
 
     /// Official macOS SF Symbol name rendered natively via `AppKit` `NSImage`.
@@ -137,6 +155,15 @@ impl Icon {
             Self::Shield => "lock.shield",
             Self::AlertTriangle => "exclamationmark.triangle",
             Self::Exclude => "nosign",
+            Self::Bookmark => "bookmark",
+            Self::History => "clock.arrow.circlepath",
+            Self::Tab => "arrow.right.to.line",
+            Self::Return => "return",
+            Self::Export => "square.and.arrow.down",
+            Self::Target => "scope",
+            Self::Edit => "pencil",
+            Self::BookmarkAdd => "bookmark.fill",
+            Self::More => "ellipsis.circle",
             Self::PutBack => "arrow.uturn.backward",
         }
     }

@@ -264,6 +264,15 @@ fn push_general_search(out: &mut Vec<SearchEntry>, state: &Settings) {
                 ),
             ),
             (
+                SettingTarget::GeneralRecordHistory,
+                s.record_searches,
+                s.general_navigation,
+                format!(
+                    "{} {} history recent queries 记录 搜索历史",
+                    en.record_searches, en.recent_searches
+                ),
+            ),
+            (
                 SettingTarget::GeneralHideFoldersInSearch,
                 s.hide_folders_in_search,
                 s.general_navigation,
@@ -554,6 +563,7 @@ mod tests {
                 table: &[],
                 update: &update,
                 registered: false,
+                history_enabled: true,
                 launch_at_login: false,
                 home: Path::new("/tmp"),
                 active_exclusions: &[],

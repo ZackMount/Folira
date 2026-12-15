@@ -62,12 +62,13 @@ impl App {
                 root
             }
         };
-        let disk = presented(Panel::Tree) || presented(Panel::Map) || presented(Panel::Extensions);
+        let demand =
+            super::search::Demand::new(&self.files.model, &self.search, &presented, hidden);
         let events = presented(Panel::Events);
         if let Err(e) =
             self.files
                 .engine
-                .panels(presented(Panel::Search), disk, presented(Panel::Volumes))
+                .panels(demand.search(), demand.disk(), presented(Panel::Volumes))
         {
             self.error(ctx, &e);
         }
@@ -109,6 +110,7 @@ impl App {
             }
             Err(e) => self.error_with(ctx, "engine", &e),
         }
+        self.poll_search(ctx, demand);
         let scan = self.scan_activity();
         if self.notices.track_scan(scan.as_ref())
             && let Ok(catalog) = self.files.engine.catalog.try_read()
@@ -230,7 +232,7 @@ impl App {
         let history = frame_read(ctx, &timeline.store);
         let can_paste_files = (ctx.input(|i| i.pointer.secondary_clicked())
             || egui::Popup::is_any_open(ctx))
-            && fs_macos::actions::has_pasteboard_files();
+            && macos::pasteboard::has_files();
         let view = shell::View {
             s,
             table,
@@ -255,6 +257,7 @@ impl App {
                 access: self.access_state(),
                 focus: self.nav,
                 drag: self.state.general.drag_config(),
+                library: Some(self.files.searches.data()),
                 can_paste_files,
             },
             unread: self.notices.unread() || self.scan_activity().is_some(),
@@ -266,11 +269,17 @@ impl App {
         drop(history);
         let mut remaining = Vec::with_capacity(actions.len());
         let mut live_errors = Vec::new();
+        let mut used_results = false;
         let mut hover = None;
         for action in actions {
             match action {
                 Action::Browse(crate::browser::Op::Hover(key)) => hover = key,
                 Action::Browse(op) if read.is_some() && op.is_live_selection() => {
+                    used_results |= matches!(
+                        op,
+                        crate::browser::Op::Select(_, Some(_), ..)
+                            | crate::browser::Op::SelectSearchRange { .. }
+                    );
                     if let Some(c) = read.as_deref()
                         && let Err(e) = self.files.apply_live_selection(ctx, c, op, s)
                     {
@@ -281,6 +290,9 @@ impl App {
             }
         }
         drop(read);
+        if used_results {
+            self.commit_search_history(ctx);
+        }
         for err in live_errors {
             self.error(ctx, &err);
         }

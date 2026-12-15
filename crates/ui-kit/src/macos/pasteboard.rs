@@ -1,0 +1,253 @@
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+    NSPasteboardWriting,
+};
+use objc2_foundation::{NSArray, NSString, NSURL};
+use std::{
+    ffi::OsStr,
+    io,
+    path::{Path, PathBuf},
+};
+
+const FILENAMES_PBOARD_TYPE: &str = "NSFilenamesPboardType";
+
+pub struct ClipboardFiles {
+    pub paths: Vec<PathBuf>,
+    pub cut_revision: Option<isize>,
+}
+
+pub(super) fn standardized_file_url_string(path: &Path) -> Option<Retained<NSString>> {
+    let ns_path = NSString::from_str(&path.to_string_lossy());
+    let url = NSURL::fileURLWithPath_isDirectory(&ns_path, path.is_dir());
+    let std_url = url.standardizedURL().unwrap_or(url);
+    std_url.absoluteString()
+}
+
+pub(super) fn file_pasteboard_item(path: &Path) -> Option<Retained<NSPasteboardItem>> {
+    let url_str = standardized_file_url_string(path)?;
+    let item = NSPasteboardItem::new();
+    // SAFETY: `NSPasteboardTypeFileURL` is an immutable process-lifetime AppKit constant.
+    let file_url_type = unsafe { NSPasteboardTypeFileURL };
+    if item.setString_forType(&url_str, file_url_type) {
+        Some(item)
+    } else {
+        None
+    }
+}
+
+pub(super) fn append_legacy_filenames(
+    board: &NSPasteboard,
+    paths: &[PathBuf],
+    marker: Option<&str>,
+) -> io::Result<()> {
+    let names: Vec<_> = paths
+        .iter()
+        .map(|p| NSString::from_str(&p.to_string_lossy()))
+        .collect();
+    let filenames = NSArray::from_retained_slice(&names);
+    let filenames_type = NSString::from_str(FILENAMES_PBOARD_TYPE);
+    let marker = marker.map(NSString::from_str);
+    let mut types = vec![filenames_type.clone()];
+    types.extend(marker.iter().cloned());
+    let types = NSArray::from_retained_slice(&types);
+    // SAFETY: No owner is passed and the NSArray of retained NSStrings is a
+    // valid property list. All the objects live through both synchronous calls.
+    let written = unsafe {
+        board.addTypes_owner(&types, None);
+        board.setPropertyList_forType(&filenames, &filenames_type)
+    };
+    if !written {
+        return Err(io::Error::other("pasteboard filenames write failed"));
+    }
+    if let Some(marker) = marker
+        && !board.setString_forType(&NSString::from_str("1"), &marker)
+    {
+        return Err(io::Error::other("pasteboard marker write failed"));
+    }
+    Ok(())
+}
+
+fn write_files_to_board(
+    board: &NSPasteboard,
+    paths: &[PathBuf],
+    marker: Option<&str>,
+) -> io::Result<()> {
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty file list",
+        ));
+    }
+    let mut writers = Vec::with_capacity(paths.len());
+    for path in paths {
+        let item = file_pasteboard_item(path)
+            .ok_or_else(|| io::Error::other("pasteboard file URL write failed"))?;
+        // Clipboard items also carry the filename as text. Drag items omit
+        // this representation so receiving apps attach files instead.
+        let name = path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy(), OsStr::to_string_lossy);
+        // SAFETY: NSPasteboardTypeString is an immutable process-lifetime AppKit constant.
+        let text_type = unsafe { NSPasteboardTypeString };
+        if !item.setString_forType(&NSString::from_str(&name), text_type) {
+            return Err(io::Error::other("pasteboard name write failed"));
+        }
+        writers.push(ProtocolObject::<dyn NSPasteboardWriting>::from_retained(
+            item,
+        ));
+    }
+    board.clearContents();
+    if !board.writeObjects(&NSArray::from_retained_slice(&writers)) {
+        return Err(io::Error::other("pasteboard write failed"));
+    }
+    append_legacy_filenames(board, paths, marker)
+}
+
+fn board_has_files(board: &NSPasteboard) -> bool {
+    // SAFETY: `NSPasteboardTypeFileURL` is an immutable process-lifetime AppKit constant.
+    let file_url_ty = unsafe { NSPasteboardTypeFileURL };
+    let file_types = NSArray::from_slice(&[file_url_ty]);
+    if board.canReadItemWithDataConformingToTypes(&file_types) {
+        return true;
+    }
+    let legacy = NSString::from_str(FILENAMES_PBOARD_TYPE);
+    board
+        .types()
+        .is_some_and(|types| (0..types.count()).any(|i| *types.objectAtIndex(i) == *legacy))
+}
+
+fn read_files_from_board(board: &NSPasteboard, marker: &str) -> io::Result<ClipboardFiles> {
+    let revision = board.changeCount();
+    let cut_revision = board
+        .stringForType(&NSString::from_str(marker))
+        .is_some()
+        .then_some(revision);
+    let mut paths = Vec::new();
+    let push_unique = |paths: &mut Vec<PathBuf>, path: PathBuf| {
+        if !path.as_os_str().is_empty() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    // SAFETY: `NSPasteboardTypeFileURL` is an immutable process-lifetime AppKit constant.
+    let file_url_ty = unsafe { NSPasteboardTypeFileURL };
+    if let Some(items) = board.pasteboardItems() {
+        for i in 0..items.count() {
+            let item = items.objectAtIndex(i);
+            if let Some(raw) = item.stringForType(file_url_ty)
+                && let Some(parsed) = NSURL::URLWithString(&raw)
+                && parsed.isFileURL()
+                && let Some(p) = parsed.filePathURL().unwrap_or(parsed).path()
+            {
+                push_unique(&mut paths, PathBuf::from(p.to_string()));
+            }
+        }
+    }
+    if paths.is_empty()
+        && let Some(plist) = board.propertyListForType(&NSString::from_str(FILENAMES_PBOARD_TYPE))
+        && let Some(arr) = plist.downcast_ref::<NSArray>()
+    {
+        for i in 0..arr.count() {
+            let obj = arr.objectAtIndex(i);
+            if let Some(s) = obj.downcast_ref::<NSString>() {
+                push_unique(&mut paths, PathBuf::from(s.to_string()));
+            }
+        }
+    }
+    if board.changeCount() != revision {
+        return Err(io::Error::other("pasteboard changed while reading files"));
+    }
+    Ok(ClipboardFiles {
+        paths,
+        cut_revision,
+    })
+}
+
+/// # Errors
+/// Reports an invalid file or rejected pasteboard representation.
+pub fn write_files(paths: &[PathBuf], marker: Option<&str>) -> io::Result<()> {
+    write_files_to_board(&NSPasteboard::generalPasteboard(), paths, marker)
+}
+
+#[must_use]
+pub fn has_files() -> bool {
+    board_has_files(&NSPasteboard::generalPasteboard())
+}
+
+/// # Errors
+/// Reports a pasteboard change while reading the list and its cut marker.
+pub fn read_files(marker: &str) -> io::Result<ClipboardFiles> {
+    read_files_from_board(&NSPasteboard::generalPasteboard(), marker)
+}
+
+fn clear_revision(board: &NSPasteboard, revision: isize) {
+    // A completed move must not clear a newer clipboard, even another cut.
+    if board.changeCount() == revision {
+        board.clearContents();
+    }
+}
+
+pub fn clear_if_unchanged(revision: isize) {
+    clear_revision(&NSPasteboard::generalPasteboard(), revision);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FILENAMES_PBOARD_TYPE, board_has_files, clear_revision, read_files_from_board,
+        write_files_to_board,
+    };
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+    use std::{fs, io};
+
+    const MARKER: &str = "test.files.cut";
+
+    #[test]
+    fn pasteboard_copy_and_cut_round_trip_standardized_urls_and_filenames() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let a = root.join("report final.pdf");
+        let b = root.join("附件.zip");
+        fs::write(&a, b"pdf")?;
+        fs::write(&b, b"zip")?;
+
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        board.clearContents();
+        assert!(!board_has_files(&board));
+
+        write_files_to_board(&board, &[a.clone(), b.clone()], None)?;
+        assert!(board_has_files(&board));
+        // SAFETY: Static AppKit pasteboard type constants.
+        let (file_ty, str_ty) = unsafe { (NSPasteboardTypeFileURL, NSPasteboardTypeString) };
+        let items = board.pasteboardItems().expect("items");
+        assert_eq!(items.count(), 2);
+        for i in 0..items.count() {
+            let item = items.objectAtIndex(i);
+            let u = item.stringForType(file_ty).expect("file url").to_string();
+            assert!(u.starts_with("file:///"), "expected path URL: {u}");
+            assert!(!u.contains("/.file/id="), "reference URL leaked: {u}");
+        }
+        assert!(board.stringForType(str_ty).is_some());
+        assert!(
+            board
+                .propertyListForType(&NSString::from_str(FILENAMES_PBOARD_TYPE))
+                .is_some()
+        );
+        let copied = read_files_from_board(&board, MARKER)?;
+        assert!(copied.cut_revision.is_none());
+        assert_eq!(copied.paths, vec![a.clone(), b.clone()]);
+
+        write_files_to_board(&board, std::slice::from_ref(&a), Some(MARKER))?;
+        let cut = read_files_from_board(&board, MARKER)?;
+        let revision = cut.cut_revision.expect("cut revision");
+        assert_eq!(cut.paths, vec![a]);
+        write_files_to_board(&board, std::slice::from_ref(&b), Some(MARKER))?;
+        clear_revision(&board, revision);
+        let newer = read_files_from_board(&board, MARKER)?;
+        assert_eq!(newer.paths, vec![b]);
+        clear_revision(&board, newer.cut_revision.expect("new cut"));
+        assert!(!board_has_files(&board));
+        Ok(())
+    }
+}

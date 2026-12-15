@@ -20,7 +20,15 @@ mod keycaps;
 mod layout;
 mod markdown;
 mod notice;
+mod pages;
+pub use pages::{
+    SidebarAction, page_card, page_scroll, page_window_height, sidebar_keys, sidebar_ui,
+    sidebar_width,
+};
 mod reveal;
+mod segmented;
+mod suggestion;
+pub use suggestion::suggestion_row;
 mod table;
 
 pub use breadcrumbs::{
@@ -29,7 +37,8 @@ pub use breadcrumbs::{
 };
 pub use buttons::{
     ButtonSpec, MenuItemSpec, Size, Variant, button, confirm_buttons, ghost, icon_button,
-    icon_button_danger, icon_button_enabled, menu_divider, menu_item, secondary, select_button,
+    icon_button_danger, icon_button_enabled, menu_divider, menu_item, option_button, secondary,
+    select_button,
 };
 pub use callout::status_callout;
 pub use chrome::{
@@ -40,8 +49,8 @@ pub use color_picker::{
     palette_strip,
 };
 pub use controls::{
-    CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, mono_pill, pill, segmented,
-    switch, workspace_pill, workspace_pill_height,
+    CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, mono_pill, pill, switch,
+    workspace_pill, workspace_pill_height,
 };
 pub use file_icons::{paint_entry_hero_icon, paint_entry_icon, paint_vector_entry_icon};
 pub use forms::*;
@@ -60,8 +69,10 @@ pub use markdown::{MarkdownBlock, MarkdownSpan, markdown_blocks, parse_markdown}
 pub use notice::{NoticeCardSpec, NoticeOutcome, drag_app_card, notice_card};
 pub use reveal::{
     PageAxis, animated_content_fade, animated_flow_height, animated_height,
-    animated_height_measured, animated_page_switch, animated_reveal, clear_flow_height,
+    animated_height_measured, animated_inline, animated_page_switch, animated_reveal,
+    clear_flow_height,
 };
+pub use segmented::{segmented, segmented_or_menu};
 pub use table::*;
 
 fn ink(
@@ -144,12 +155,19 @@ pub fn glyph(ui: &mut Ui, g: Icon, color: Color32) {
     icon(ui.painter(), r, g, color);
 }
 
+#[must_use]
+pub fn badge_size(ctx: &egui::Context, label: &str) -> Vec2 {
+    let m = text::measure_line(ctx, label, TextRole::MonoSmall, false);
+    vec2(m.width_pt.ceil() + 14., (m.height_pt.ceil() + 6.).max(20.))
+}
+
 pub fn badge(ui: &mut Ui, text_str: impl AsRef<str>, tone: Tone) -> Response {
     let label = text_str.as_ref();
-    let m = text::measure_line(ui.ctx(), label, TextRole::MonoSmall, false);
-    let w = m.width_pt.ceil() + 14.;
-    let h = (m.height_pt.ceil() + 6.).max(20.);
-    let (r, res) = ui.allocate_exact_size(vec2(w.min(ui.available_width()), h), Sense::hover());
+    let size = badge_size(ui.ctx(), label);
+    let (r, res) = ui.allocate_exact_size(
+        vec2(size.x.min(ui.available_width()), size.y),
+        Sense::hover(),
+    );
     badge_at(ui, r, label, tone);
     res
 }
@@ -161,12 +179,10 @@ pub fn badge_button(
     tone: Tone,
 ) -> Response {
     let label = text_str.as_ref();
-    let metrics = text::measure_line(ui.ctx(), label, TextRole::MonoSmall, false);
-    let icon_extra = if trailing.is_some() { 18. } else { 0. };
-    let width = metrics.width_pt.ceil() + 14. + icon_extra;
-    let height = (metrics.height_pt.ceil() + 6.).max(20.);
+    let size = badge_size(ui.ctx(), label);
+    let width = size.x + if trailing.is_some() { 18. } else { 0. };
     let (rect, res) = ui.allocate_exact_size(
-        vec2(width.min(ui.available_width()), height),
+        vec2(width.min(ui.available_width()), size.y),
         Sense::click(),
     );
     let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);

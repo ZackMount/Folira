@@ -1,6 +1,8 @@
 mod bindings;
 mod dispatch;
+mod search;
 mod table;
+pub use search::SearchTool;
 
 pub use bindings::{Binding, DEFAULT_HOTKEY, ShortcutMap, format_global_hotkey};
 pub use dispatch::{Spec, consume_command, pressed, spec_for};
@@ -89,6 +91,7 @@ pub fn defaults() -> Tiles<Panel> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
+    SearchTool(SearchTool),
     ToggleHttpServer,
     ShareFolder,
     EventPause,
@@ -180,7 +183,7 @@ impl Command {
         Self::Trash,
     ];
     pub fn file(self) -> bool {
-        Self::FILE.contains(&self)
+        Self::FILE.contains(&self) || matches!(self,Self::SearchTool(tool) if tool.needs_item())
     }
     pub fn is_pane_nav(self) -> bool {
         matches!(
@@ -264,6 +267,7 @@ impl Command {
     }
     pub fn shortcut_id(self) -> Option<String> {
         let name = match self {
+            Self::SearchTool(tool) => tool.id(),
             Self::FocusSearch => "focus_search",
             Self::ToggleHttpServer => "toggle_http",
             Self::Rescan => "rescan",

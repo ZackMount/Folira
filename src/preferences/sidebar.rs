@@ -10,7 +10,7 @@ use super::{
     spotlight::SettingTarget,
 };
 use crate::i18n::Strings;
-use egui::{Align, Context, CursorIcon, Id, Key, Layout, Modifiers, Rect, Sense, Ui, pos2, vec2};
+use egui::{Context, CursorIcon, Id, Key, Modifiers, Rect, Sense, Ui, pos2, vec2};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use ui_kit::{
     components as c,
@@ -162,24 +162,7 @@ impl SidebarSearch {
         size: egui::Vec2,
     ) -> Option<JumpAction> {
         let s = state.locale.strings();
-        let l = theme::look(ui.ctx());
-        let p = palette(ui.ctx());
-        let (nav_rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        theme::shadow(ui.painter(), nav_rect);
-        ui.painter().rect(
-            nav_rect,
-            l.rounding,
-            p.base,
-            (1., p.surface0),
-            egui::StrokeKind::Inside,
-        );
-        let mut nav_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("prefs-nav-tile")
-                .max_rect(nav_rect.shrink(Space::SM))
-                .layout(Layout::top_down(Align::Min)),
-        );
-        nav_ui.set_clip_rect(nav_rect.shrink(1.));
+        let mut nav_ui = c::sidebar_ui(ui, "prefs-nav-tile", size);
         let inner_w = nav_ui.available_width().max(80.);
 
         // Pinned top search bar inside sidebar.
@@ -221,15 +204,7 @@ impl SidebarSearch {
                     ui,
                     "prefs-nav",
                     page,
-                    &[
-                        (Page::General, c::Icon::Settings, s.general),
-                        (Page::Appearance, c::Icon::Sun, s.appearance),
-                        (Page::Layouts, c::Icon::Stack, s.layouts),
-                        (Page::Motion, c::Icon::Pulse, s.motion),
-                        (Page::Indexing, c::Icon::HardDrive, s.indexing),
-                        (Page::Shortcuts, c::Icon::Grid, s.shortcuts),
-                        (Page::About, c::Icon::Info, s.about),
-                    ],
+                    &Page::ALL.map(|page| (page, page_icon(page), page.title(s))),
                     nav.is_sidebar_focused(),
                 ) {
                     nav.zone = PrefsZone::Sidebar;
@@ -366,7 +341,7 @@ fn jump_from(hit: &SearchHit) -> JumpAction {
     }
 }
 
-fn page_icon(page: Page) -> c::Icon {
+pub(super) fn page_icon(page: Page) -> c::Icon {
     match page {
         Page::General => c::Icon::Settings,
         Page::Appearance => c::Icon::Sun,

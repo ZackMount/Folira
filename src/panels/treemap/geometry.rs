@@ -334,6 +334,8 @@ pub(super) fn mesh_blended(
     let mut mesh = Mesh::default();
     mesh.reserve_vertices(blocks.len() * 4);
     mesh.reserve_triangles(blocks.len() * 2);
+    let gutter = [palette_values.gutter(); 4];
+    let collapsed = palette_values.cushion_muted(palette_values.no_extension, blend.mute_for(None));
     for &block in blocks {
         let container = block.expanded;
         let seam = if container || block.rect.width() < 6. || block.rect.height() < 6. {
@@ -342,7 +344,17 @@ pub(super) fn mesh_blended(
             0.35
         };
         let block_rect = block.rect.translate(origin);
-        let colors = shades_blended(index, block, palette_values, colors, blend);
+        let colors = if container {
+            gutter
+        } else if block.aggregate || index.is_dir(block.id) {
+            collapsed
+        } else {
+            let ext = index.ext(block.id);
+            palette_values.cushion_muted(
+                colors.color_for(index.extension(ext)),
+                blend.mute_for(Some(ext)),
+            )
+        };
         append_block_to_mesh(&mut mesh, block_rect, bounds, corner_r, seam, colors);
     }
     mesh

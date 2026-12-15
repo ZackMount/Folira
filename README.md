@@ -16,7 +16,7 @@ A macOS desktop app for file search, disk space analysis, file activity monitori
 
 <br />
 
-<img src="assets/screenshots/hero.png" width="100%" alt="Folira desktop workspace showing file search alongside the Disk Tree and Metal Treemap" />
+<img src="assets/screenshots/mix-map-en.webp" width="100%" alt="Custom Folira workspace with Search, Treemap, Extensions, and Inspector" />
 
 </div>
 
@@ -26,54 +26,53 @@ A macOS desktop app for file search, disk space analysis, file activity monitori
 
 ### Search
 
-Search files and applications across internal and external volumes with Unicode NFC/NFD equivalence, Pinyin and word-boundary fuzzy matching, optional typo tolerance, and relevance (`Best`) or column sorting. Includes smart filter chips, syntax autocomplete, inline query diagnostics, and live auto-refreshing relative time windows.
+Search across selected volumes or within a folder, with optional subfolders.
+
+Switch file types while keeping your query and search scope.
 
 <p align="center">
-  <img src="assets/demos/search.webp" width="100%" alt="Live file and application search across millions of indexed items" />
+  <img src="assets/screenshots/scoped-search.webp" width="100%" alt="Videos larger than 1 GB in the Aurora folder, with file details and totals in Inspector" />
 </p>
 
-<p align="center">
-  <img src="assets/screenshots/search-intelligence-en.png" width="100%" alt="Inline syntax diagnostics with quick fix and context-aware autocomplete" />
-</p>
+### Search Library
 
----
+| Task | Default shortcut | What it does |
+| :--- | :--- | :--- |
+| Manage filters | **⌘K** | Create, edit, and reorder custom filters. |
+| Bookmark a search | **⌘D** | Save the query, scope, filters, matching options, and sort order. |
+| Open bookmarks | **⌘B** | Restore a saved search. |
+| Open history | **⌘Y** | Reuse recent searches and manage history. |
+
+Search history is saved automatically. The search field suggests recent queries by relevance.
+
+Saving the same search again opens its existing bookmark.
 
 ### Disk Space & Treemap
 
-Disk Tree, Extensions, Metal Treemap, and Inspector stay synchronized. Switch between logical file size and APFS disk allocation, highlight any extension across the treemap, zoom and pan deep into subdirectories with a draggable minimap, and double-click folders to drill down.
+Jump from a search result to its location on disk (**⇧⌘D**) or find a selected disk item in the results (**⇧⌘G**). **⌥⌘G** finds the exact item.
+
+Search within a folder (**⇧⌘K**) or browse its files by size (**⌥⌘B**).
 
 <p align="center">
-  <img src="assets/demos/disk-treemap.webp" width="100%" alt="Synchronized Disk Tree, Extensions, and Metal Treemap navigation" />
+  <img src="assets/demos/search-to-disk.webp" width="100%" alt="Choosing a recent video search, selecting Aurora Trailer.mov, and locating it in Disk Tree and Treemap" />
 </p>
 
-<table>
-  <tr>
-    <td width="50%">
-      <img src="assets/screenshots/disk-treemap-dark.png" width="100%" alt="Disk Tree, Extensions, and Metal Treemap in Dark theme" />
-      <p align="center"><sub>Dark</sub></p>
-    </td>
-    <td width="50%">
-      <img src="assets/screenshots/disk-treemap-catppuccin.png" width="100%" alt="Multi-volume Disk Tree and Metal Treemap in Catppuccin theme" />
-      <p align="center"><sub>Catppuccin</sub></p>
-    </td>
-  </tr>
-</table>
-
----
+- **Treemap** shows the current disk or folder. Switch between **Size** and **Allocated** to change the area of each block. Zoom to inspect smaller files and pan to explore the map.
+- **Extensions** compares file types across a volume, a folder, or search results. Select a type to highlight it on the map or double-click to list its files.
+- **Inspector** shows matching file sizes and the total space covered by a selection, counting nested items once.
+- **Export** (**⌘E**) saves results and selections as CSV or plain-text paths, and folder listings and extension summaries as CSV.
 
 ### Quick Look & Trash
 
-Press Space in Search or Disk Tree to preview files with macOS Quick Look. Moving items to Trash shows an estimated disk allocation and keeps them marked in place with red strikethrough and treemap outlines until restored or deleted permanently.
+Press **Space** on a file in Search or Disk Tree to preview it with Quick Look. Items moved to Trash in Folira keep their original position, with red strikethrough names and red outlines on the treemap. Use **Put Back** to restore an item. Permanent deletion is a separate action.
 
-<p align="center">
-  <img src="assets/demos/trash-quicklook.webp" width="100%" alt="Quick Look preview and in-place Trash staging with restore support" />
-</p>
+Moving files to Trash does not immediately free space. Hard links, APFS clones, and snapshots can affect how much space you recover.
 
 ---
 
 ### File Activity Monitor
 
-Record file creations, modifications, renames, and deletions in real time alongside a 60-second rate chart, path and regex filters, and CSV or JSON export. Administrator mode adds process-level read and write tracking.
+Watch files being created, edited, renamed, and deleted in the **Events** panel. The chart shows the last 60 seconds of activity. Filter by path or regular expression, then export the matching events as CSV or JSON. Optional I/O tracking requires administrator approval and adds process-level reads and writes.
 
 <p align="center">
   <img src="assets/demos/events-live.webp" width="100%" alt="Real-time filesystem activity monitor with rate sparkline and path filtering" />
@@ -83,7 +82,7 @@ Record file creations, modifications, renames, and deletions in real time alongs
 
 ### LAN File Sharing
 
-Share selected folders over your local network through a built-in web interface. Supports QR codes, PIN or Basic authentication, automatic expiration timers, folder ZIP downloads, an upload inbox, and a transfer log.
+Share a folder over HTTP and open it in a browser using a link or QR code. Sharing defaults to a PIN and a 10-minute timer. You can also use a username and password, change the timer, download folders as ZIP archives, and review the transfer log. Uploads are off by default. To accept uploads, enable them both on the server and for the shared folder.
 
 <p align="center">
   <img src="assets/demos/lan-share.webp" width="100%" alt="Built-in LAN file sharing server with QR code, PIN authentication, and transfer log" />
@@ -97,52 +96,45 @@ Share selected folders over your local network through a built-in web interface.
 
 ### Workspaces & Appearance
 
-Arrange panels in binary tiling layouts with pane maximization, keyboard pane navigation, and detachable windows. Includes System, Dark, Light, and Catppuccin color themes, editable interface and treemap color tables, live Preferences search, a menu bar icon with a global shortcut, and multiple interface languages.
+Split the workspace into panels, group them into tabs, or detach them into separate windows. Use **⌘1** through **⌘9** for the first nine layouts. **⌥Space** is the default global shortcut to bring up Folira.
+
+Follow the system appearance or choose Light or Dark. Search Preferences to change shortcuts, customize interface colors, or assign treemap colors to file extensions.
 
 <p align="center">
-  <img src="assets/demos/workspaces-themes.webp" width="100%" alt="Multi-workspace tiling, theme switching, and live Preferences search" />
+  <img src="assets/screenshots/preferences-workbench.png" width="100%" alt="Searching Preferences and editing the interface and treemap palettes" />
 </p>
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="assets/screenshots/search-light.png" width="100%" alt="Folira in Light theme" />
-      <p align="center"><sub>Light theme</sub></p>
-    </td>
-    <td width="50%">
-      <img src="assets/screenshots/preferences-workbench.png" width="100%" alt="Preferences search and custom interface and treemap color tables" />
-      <p align="center"><sub>Preferences & custom palettes</sub></p>
-    </td>
-  </tr>
-</table>
 
 ---
 
 ## Search Syntax
 
-Spaces combine terms with AND. Use `|` for OR, `!` for NOT, parentheses for grouping, and quotes for exact phrases. Terms containing `/` match full paths.
+The location and file type apply to the whole query. Use a space for AND, `|` for OR, `!` to exclude matches, and parentheses to group conditions. For example, `(ext:mp4 | ext:mov) !backup` excludes “backup” from both video types. Use double quotes to keep words together, as in `"field report"`.
+
+Folira supports Unicode normalization, Pinyin, fuzzy matching, and optional typo tolerance. Select **Best** to sort by relevance. The search field suggests filters and values as you type. Syntax errors appear beside the query.
 
 | Filter | Example | Description |
 | :--- | :--- | :--- |
 | Keywords | `invoice 2026` | Match all space-separated terms |
 | Wildcards | `*.gguf`, `report_??.pdf` | Supports `*`, `?`, and `**` |
-| Logic | `ext:mp4 \| ext:mov !backup` | `\|` OR, `!` NOT, parentheses for grouping |
+| Logic | `(ext:mp4 \| ext:mov) !backup` | Group alternatives before adding an exclusion |
 | Extension | `ext:png;jpg;webp` | Separate multiple extensions with `;` or `,` |
-| Size | `size:>100mb`, `size:10mb..1gb` | Logical file or folder size |
-| Disk allocation | `alloc:>500mb`, `disk:<100mb` | Physical APFS allocated bytes on disk |
+| Size | `size:>100mb`, `size:10mb..1gb` | Logical file or folder size. KB, MB, and GB use powers of 1024. |
+| Disk allocation | `alloc:>500mb`, `disk:<100mb` | Indexed allocation. Hard links to the same file on a volume share one allocation. |
 | Modified | `dm:today`, `dm:last5min`, `dm:2026-01..2026-06` | Presets, auto-refreshing relative windows, or calendar dates |
 | Created | `dc:today`, `dc:last7d`, `dc:unknown` | Filesystem creation time (`dc:`, `created:`, `birthtime:`) or unknown birthtime |
-| Path / Parent | `path:DerivedData`, `parent:Downloads` | Match full path or immediate parent folder |
-| Type & state | `file:`, `folder:`, `empty:`, `dataless:`, `hidden:`, `symlink:`, `trashed:` | Files, folders, empty items, iCloud placeholders, hidden files, symlinks, or trashed items |
-| Duplicates | `dup:name`, `dup:size` | Find duplicate filenames or identical sizes |
+| Path / Parent | `path:DerivedData`, `parent:Downloads` | Match the item’s path or its parent directory’s path. A plain term containing `/` also searches paths. |
+| Depth | `depth:1`, `depth:<=3` | Count levels from the search root. Direct children are at depth 1. |
+| Type & state | `file:`, `folder:`, `empty:`, `dataless:`, `hidden:`, `symlink:`, `trashed:` | Files, folders, empty items, cloud placeholders, hidden files, symlinks, or trashed items |
+| Duplicate candidates | `dup:name`, `dup:size` | Find files with the same name or logical size within each volume’s search scope. |
 | Regex / Case / Word | `regex:^DSC\d{5}\.arw$`, `case:Makefile`, `ww:shader` | Regular expression, case-sensitive (NFC), or whole-word match |
-| Typo tolerance | `typo:chorme` | Opt-in 1-edit typo matching (also available globally in Preferences) |
+| Pinyin | `fabufangan ext:pdf` | Match Chinese names by full Pinyin or initials when Pinyin and fuzzy search are enabled. |
+| Typo tolerance | `typo:chorme` | Allow a single edit. You can also enable typo tolerance in Preferences. |
 
 ---
 
 ## How It Works
 
-Folira scans mounted volumes in parallel, keeps a local index cache for fast startup, and listens to macOS filesystem events to keep folder totals current. Search, Disk Tree, Metal Treemap, Activity Monitor, and LAN Sharing all read from the same index.
+Folira scans authorized locations in parallel and caches the index locally. Search, Disk Tree, Treemap, and Extensions use that index. macOS file events update folder totals and feed the activity log. Browser searches use the index within the shared folder.
 
 <p align="center">
   <picture>
@@ -161,29 +153,24 @@ Requires macOS 14 Sonoma or later on Apple Silicon or Intel.
 1. Download the Apple Silicon or Intel `.dmg` from [GitHub Releases](https://github.com/ZackMount/Folira/releases/latest).
 2. Open the disk image and drag **Folira.app** into **Applications**.
 
-To verify a release download against `SHA256SUMS.txt`:
+For an optional integrity check, download `SHA256SUMS.txt` from the same release and run this command in the folder containing both downloads.
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 ```
 
-Release builds use ad-hoc signing. If macOS Gatekeeper blocks the first launch, allow Folira under **System Settings → Privacy & Security → Open Anyway**, or clear the quarantine flag:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Folira.app
-```
-
 ### Permissions & Data
 
-- Granting **Full Disk Access** in System Settings allows Folira to index protected directories such as caches, Mail, Safari, and app containers. Individual folders and external volumes can also be indexed directly.
-- Index caches are stored locally under `~/Library/Caches/Folira/`. Update checks query the GitHub Releases API.
-- LAN Sharing uses plain HTTP for local networks and stops when the timer expires or the app quits.
+- On first launch, grant Full Disk Access or choose specific folders to index. You can limit a search to any folder in the index. If a volume shows a **Denied events** badge under **Volumes & Filters**, click it to review skipped paths.
+- Filters, bookmarks, and search history are stored locally in `~/Library/Application Support/Folira/search.json`. History recording is optional.
+- Index snapshots are stored in `~/Library/Caches/Folira/snapshots/`. Update checks use the GitHub Releases API.
+- LAN sharing uses unencrypted HTTP. Share only on trusted networks. Sharing stops when the timer expires or Folira quits.
 
 ---
 
 ## Build from Source
 
-Requires **macOS 14+**, **Rust 2024 edition**, and **Python 3** for macOS packaging.
+Use **macOS 14+** and a current stable Rust toolchain with **Rust 2024** support. Packaging also requires **Python 3**.
 
 ```bash
 # Run locally

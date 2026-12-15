@@ -10,6 +10,24 @@ impl Cycle {
     const DISK: u8 = 2;
     const PUMP: u8 = 4;
     const MOUNTS: u8 = 8;
+    fn publications(self, panels: u8, search: &Refresh, disk: &Refresh) -> (bool, bool) {
+        let now = Instant::now();
+        let interval = super::REFRESH_COALESCE;
+        let query_due =
+            panels & Self::QUERY != 0 && search.due_after(now, self.has(Self::QUERY), interval);
+        let disk_due =
+            panels & Self::DISK != 0 && disk.due_after(now, self.has(Self::DISK), interval);
+        // Coalesce passive publications on one index revision. Explicit input
+        // still wakes only its own view.
+        if !self.has(Self::QUERY | Self::DISK) && (query_due || disk_due) {
+            (
+                search.dirty && panels & Self::QUERY != 0,
+                disk.dirty && panels & Self::DISK != 0,
+            )
+        } else {
+            (query_due, disk_due)
+        }
+    }
     fn set(&mut self, bit: u8) {
         self.0 |= bit;
     }
@@ -333,9 +351,9 @@ impl Worker {
                 continue;
             }
             let interval = super::REFRESH_COALESCE;
-            let run_search = self.panels & Cycle::QUERY != 0
-                && search_refresh.due_after(Instant::now(), want_query, interval)
-                && self.search(time_expired);
+            let (query_due, disk_due) =
+                cycle.publications(self.panels, &search_refresh, &disk_refresh);
+            let run_search = query_due && self.search(time_expired);
             if run_search
                 || (time_expired
                     && self.generation.check(self.ticket).is_ok()
@@ -343,9 +361,7 @@ impl Worker {
             {
                 search_refresh.published(Instant::now());
             }
-            let project = self.ui_visible.load(Atomic::Acquire)
-                && self.panels & Cycle::DISK != 0
-                && disk_refresh.due_after(Instant::now(), want_disk, interval);
+            let project = disk_due && self.ui_visible.load(Atomic::Acquire);
             if project {
                 self.project();
                 disk_refresh.published(Instant::now());
@@ -359,7 +375,7 @@ impl Worker {
                 self.volumes_refresh.published(Instant::now());
             }
             if active && (run_search || project || volumes) {
-                if want_query || want_disk {
+                if run_search || project {
                     self.ctx.request_repaint();
                 } else {
                     self.ctx

@@ -7,12 +7,12 @@ use crate::{
 };
 use anyhow::Result;
 use egui::{Context, ViewportCommand};
-use fs_macos::permissions;
 use ui_kit::{macos, theme::ThemeMode, tiles::Intent};
 
 impl App {
     pub(super) fn run(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
         match cmd {
+            Command::SearchTool(tool) => self.search_tool(ctx, tool),
             Command::ToggleHttpServer | Command::ShareFolder => self.share_command(cmd)?,
             Command::ExportCsv | Command::ExportJson => {
                 anyhow::ensure!(
@@ -130,7 +130,7 @@ impl App {
             Command::Clear => self.notices.clear(),
             Command::Probe => self.refresh_access(ctx, true)?,
             Command::Privacy => {
-                permissions::open_settings()?;
+                macos::workspace::open_url(super::permission_guide::FULL_DISK_SETTINGS)?;
                 self.probe_on_focus = true;
             }
             Command::PermissionGuide => self.open_fda_guide(),
@@ -170,6 +170,10 @@ impl App {
     }
     fn hide_key_window(&mut self, ctx: &Context) {
         let s = self.state.locale.strings();
+        if self.search.open && macos::is_key_window(&super::search::Window::title(s)) {
+            self.search.open = false;
+            return;
+        }
         let prefs_title = format!("{} — {}", s.prefs, crate::NAME);
         if self.prefs.open && macos::is_key_window(&prefs_title) {
             self.prefs.open = false;
@@ -251,6 +255,7 @@ impl App {
     }
     fn dispatch_browse(&mut self, ctx: &Context, op: crate::browser::Op) -> Option<Command> {
         match op {
+            crate::browser::Op::Search(action) => self.search_action(ctx, *action),
             crate::browser::Op::Share(super::sharing::Action::Pick) => {
                 if self.sharing.server.is_some() {
                     let msg = anyhow::anyhow!(self.state.locale.strings().stop_first);
@@ -329,7 +334,7 @@ impl App {
                     crate::browser::Op::Sort(_)
                         | crate::browser::Op::SortRelevance
                         | crate::browser::Op::Preset(_)
-                        | crate::browser::Op::FindExtension(_)
+                        | crate::browser::Op::JumpFolder(..)
                 );
                 if matches!(op, crate::browser::Op::SelectTree(..)) {
                     self.nav.tree = super::navigation::TreeFocus::List;
@@ -347,7 +352,7 @@ impl App {
         }
         None
     }
-    fn sync_saved_search_sort(&mut self) {
+    pub(super) fn sync_saved_search_sort(&mut self) {
         self.state.general.search.search_sort = self.files.model.filter.state.sort.into();
         let (col, ord) = self.files.last_column_sort();
         self.state.general.search.last_column_sort = (col.into(), ord.into());
@@ -406,6 +411,10 @@ impl App {
     }
     pub(super) fn edit(&mut self, ctx: &Context, edit: Edit, table: &[commands::Spec]) {
         match edit {
+            Edit::RememberSearches(enabled) => {
+                let limit = self.files.searches.data().history_settings().1;
+                self.edit_search(ctx, crate::unified::Edit::History { enabled, limit });
+            }
             Edit::Command(cmd) => self.dispatch(ctx, Action::Run(cmd)),
             Edit::Bind(text) => match self.native.bind(&text, table, self.state.locale.strings()) {
                 Ok(()) => {

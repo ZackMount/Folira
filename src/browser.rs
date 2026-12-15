@@ -97,6 +97,7 @@ pub struct Model {
     pub mounts: MountVisibility,
     pub cards: BTreeMap<VolumeId, Card>,
     pub filter: Filter,
+    pub(crate) insights: crate::app::search::Insights,
     pub ticket: u64,
     pub disk: Option<Request>,
     pub history: DiskHistory,
@@ -118,6 +119,7 @@ impl Model {
     }
 }
 pub enum Op {
+    Search(Box<crate::app::search::Action>),
     ShowRecovery(bool),
     Share(crate::app::sharing::Action),
     Event(crate::app::events::Action),
@@ -151,8 +153,7 @@ pub enum Op {
     DiskUp,
     JumpFolder(VolumeId, Id),
     MapSize(Vec2),
-    Extension(Option<u16>),
-    FindExtension(u16),
+    Extension(Option<Vec<u8>>),
     Hover(Option<Key>),
     TreeScrolled,
     ClearSelection,

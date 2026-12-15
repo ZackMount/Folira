@@ -16,7 +16,8 @@ fn consume_search_input_keys(
 ) -> (bool, bool, bool, bool, bool) {
     ctx.input_mut(|i| {
         let mut enter = false;
-        if !ac_accept_enter {
+        let moving = ac_open && (i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp));
+        if !ac_accept_enter && !moving {
             i.events.retain(|ev| {
                 if !enter
                     && let egui::Event::Key {
@@ -85,6 +86,7 @@ impl App {
         if !down && !enter && !reveal_pressed {
             return;
         }
+        self.commit_search_history(ctx);
         c::set_keyboard_focus_visible(ctx, true);
         let catalog = self.files.engine.catalog.clone();
         let Ok(c) = catalog.try_read() else {
@@ -117,9 +119,6 @@ impl App {
         if let Err(e) = sync_res {
             self.error(ctx, &e);
         }
-        if enter && let Err(e) = crate::unified::record(&mut self.files) {
-            crate::logging::warn("search_history", &format!("{e:?}"));
-        }
         if reveal_pressed {
             clear_egui_focus(ctx);
             self.files.model.input_focus = InputFocus::Blur;
@@ -135,7 +134,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    pub(super) fn focus_search_results(&mut self, ctx: &Context, select_if_empty: bool) {
+    pub(in crate::app) fn focus_search_results(&mut self, ctx: &Context, select_if_empty: bool) {
         clear_egui_focus(ctx);
         self.files.model.input_focus = InputFocus::Blur;
         self.nav.search = SearchFocus::Results;
@@ -170,7 +169,7 @@ impl App {
         if let Some(reverse) = consume_tab(ctx) {
             c::set_keyboard_focus_visible(ctx, true);
             if reverse {
-                self.nav.search = SearchFocus::Filter(4);
+                self.nav.search = SearchFocus::Filter(crate::panels::search::last_filter_slot(ctx));
             } else {
                 self.nav.search = SearchFocus::Input;
                 self.files.model.input_focus = InputFocus::Focus;
@@ -182,6 +181,8 @@ impl App {
     }
 
     fn handle_search_filter_keys(&mut self, ctx: &Context, idx: u8) {
+        let last = crate::panels::search::last_filter_slot(ctx);
+        let idx = idx.min(last);
         let (tab, shift_tab, left, right, up, down, activate, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Tab),
@@ -197,7 +198,7 @@ impl App {
         });
         if tab || right {
             c::set_keyboard_focus_visible(ctx, true);
-            if idx < 4 {
+            if idx < last {
                 self.nav.search = SearchFocus::Filter(idx + 1);
             } else {
                 self.focus_search_results(ctx, true);

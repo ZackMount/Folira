@@ -1,4 +1,5 @@
 use super::View;
+use crate::app::search::{Action, filter_name};
 use crate::{
     app::navigation::{ControlSlots, panel_control_slots_key},
     browser::{Op, bytes, fraction, grouped},
@@ -38,6 +39,7 @@ fn volume_card(
                 .file_name()
                 .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
             let narrow = inner_w < 156.;
+            let can_search=inner_w>202. && enabled && view.catalog.and_then(|c|c.index(id)).is_some();
             let mut controls = |ui: &mut Ui| {
                 let sw = c::tooltip(c::switch(ui, &mut enabled, ""), &tip);
                 let sw_act =
@@ -46,6 +48,14 @@ fn volume_card(
                     out.push(Op::Enable(id, enabled));
                 } else if sw_act {
                     out.push(Op::Enable(id, !enabled));
+                }
+                if can_search && let Some(v)=view.catalog.and_then(|c|c.index(id)){
+                    let root=crate::unified::Root::capture(v);
+                    let active=matches!(&view.model.filter.state.scope,crate::unified::Scope::Volumes(roots) if roots.contains(&root));
+                    let finder=c::icon_button(ui,c::Icon::Search,s.search_inside,active);
+                    if finder.clicked()||view.control_slot(ui,Panel::Volumes,slots,finder.rect,theme::Radius::CONTROL){
+                        out.push(crate::app::search::Action::Scope(crate::unified::Scope::Volumes(vec![root])).op());
+                    }
                 }
                 let rescan = ui
                     .add_enabled_ui(card.progress.is_none(), |ui| {
@@ -86,7 +96,7 @@ fn volume_card(
                     }
                     // Reserve exact space for switch (34) + rescan icon button + two item gaps so
                     // the row never stretches the Inset card past the ScrollArea clip rect.
-                    let controls_w = 34. + theme::BUTTON + ui.spacing().item_spacing.x * 2.;
+                    let controls_w = 34. + theme::BUTTON + ui.spacing().item_spacing.x * 2. + if can_search {theme::BUTTON+ui.spacing().item_spacing.x}else{0.};
                     let width = if narrow {
                         ui.available_width().max(24.)
                     } else {
@@ -248,16 +258,58 @@ fn show_inner(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
 }
 fn presets(view: &View, ui: &mut Ui, slots: &mut ControlSlots, out: &mut Vec<Op>) {
     let s = view.strings;
-    c::strong(ui, s.presets);
+
+    let state = &view.model.filter.state;
+    ui.horizontal(|ui| {
+        c::strong(ui, s.presets);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = c::icon_button(ui, c::Icon::Settings, s.manage_filters, false);
+            if button.clicked()
+                || view.control_slot(
+                    ui,
+                    Panel::Volumes,
+                    slots,
+                    button.rect,
+                    theme::Radius::CONTROL,
+                )
+            {
+                out.push(Op::Run(crate::commands::Command::SearchTool(
+                    crate::commands::SearchTool::Filters,
+                )));
+            }
+        });
+    });
+    if let Some(library) = view.library {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::splat(Space::XS);
+            for f in library.filters() {
+                let active = state
+                    .filter
+                    .as_ref()
+                    .map_or(f.id == crate::unified::FilterId::All, |active| active == f);
+                let label = filter_name(f, s);
+                let chip = c::filter_chip(ui, label, active);
+                let chip = if f.expression.is_empty() {
+                    chip
+                } else {
+                    c::tooltip(chip, &f.expression)
+                };
+                if chip.clicked()
+                    || view.control_slot(
+                        ui,
+                        Panel::Volumes,
+                        slots,
+                        chip.rect,
+                        chip.rect.height() * 0.5,
+                    )
+                {
+                    out.push(Action::Filter(f.id).op());
+                }
+            }
+        });
+    }
     let presets = [
-        (s.all, ""),
-        (s.folders, "folder:"),
-        (s.video, "ext:mov;mp4;mkv;avi;webm;m4v"),
-        (s.audio, "ext:mp3;m4a;wav;flac;ogg;aac"),
-        (s.images, "ext:png;jpg;jpeg;heic;gif;webp;tiff"),
-        (s.archives, "ext:zip;7z;tar;gz;rar;xz;bz2"),
         (s.code, "ext:rs;py;js;ts;swift;cpp;c;h;go;java"),
-        (s.apps, "(folder: .app) | ext:dmg;pkg"),
         (s.large, "file: size:>100mb"),
         (s.huge, "file: size:>1gb"),
         (
@@ -266,8 +318,9 @@ fn presets(view: &View, ui: &mut Ui, slots: &mut ControlSlots, out: &mut Vec<Op>
         ),
         (s.dataless, "dataless:"),
     ];
-    for (title, group) in [(s.type_size, &presets[..8]), (s.cleanup, &presets[8..])] {
-        c::small(ui, title);
+    {
+        let group = &presets;
+        c::small(ui, s.cleanup);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(Space::XS, Space::XS);
             for &(label, query) in group {
@@ -486,6 +539,7 @@ mod tests {
                             access: crate::panels::AccessState::FullDisk,
                             focus: crate::app::navigation::PanelFocus::default(),
                             drag: crate::preferences::DragConfig::default(),
+                            library: None,
                             can_paste_files: false,
                         };
                         let mut out = vec![];
@@ -602,6 +656,7 @@ mod tests {
                             access: crate::panels::AccessState::FullDisk,
                             focus: crate::app::navigation::PanelFocus::default(),
                             drag: crate::preferences::DragConfig::default(),
+                            library: None,
                             can_paste_files: false,
                         };
                         super::show(&view, ui, &mut out);

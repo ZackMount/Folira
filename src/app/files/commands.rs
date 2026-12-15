@@ -2,6 +2,7 @@ use super::{Catalog, Command, Files, Id, Key, Object, Strings, actions, target};
 use anyhow::{Context as _, Result, ensure};
 use egui::Context;
 use std::path::PathBuf;
+use ui_kit::macos::{pasteboard, workspace};
 
 impl Files {
     fn collect_quick_look_paths(&self, c: &Catalog) -> Vec<PathBuf> {
@@ -114,6 +115,37 @@ impl Files {
         Ok(paths)
     }
 
+    fn analyze(&mut self, c: &Catalog, primary: Key, s: &Strings) -> Result<()> {
+        ensure!(self.model.selected.primary_current(c).is_some(), s.changed);
+        let v = c.volumes[&primary.volume].index();
+        let location = crate::unified::Location::at(v, primary.entry);
+        let target = location
+            .disk_target(c, self.model.disk.as_ref())
+            .map_err(|e| anyhow::anyhow!(crate::app::search::error_text(&e, s)))?;
+        let mut next = target.request;
+        let visible = c.disk.matches(v, &next)
+            && c.disk.revision == Some(v.revision())
+            && c.disk
+                .blocks
+                .iter()
+                .any(|b| b.id == primary.entry && !b.aggregate);
+        if !visible && primary.entry != Id::ROOT {
+            next.root = Object::new(v, v.parent(primary.entry));
+            next.expanded.clear();
+        }
+        if let Some(prev) = &self.model.disk
+            && (prev.volume != next.volume || prev.root != next.root)
+        {
+            self.model.history.push((prev.volume, prev.root));
+        }
+        self.model.insights.frame_target = Some((next.instance, Object::new(v, primary.entry)));
+        self.model.disk = Some(next);
+        self.model.insights.reset_pick();
+        self.model.extension = None;
+        self.model.selected.scroll_tree = true;
+        self.engine.disk(self.model.disk.clone())?;
+        Ok(())
+    }
     pub fn command(
         &mut self,
         ctx: &Context,
@@ -137,25 +169,7 @@ impl Files {
             .map_err(|_| anyhow::anyhow!(s.updating))?;
         let primary = self.model.selected.primary.context(s.selection)?;
         if cmd == Command::Analyze {
-            ensure!(self.model.selected.primary_current(&c).is_some(), s.changed);
-            let v = c.volumes[&primary.volume].index();
-            let target_dir = if v.is_dir(primary.entry) {
-                primary.entry
-            } else {
-                v.parent(primary.entry)
-            };
-            if let Some(prev) = &self.model.disk
-                && (prev.volume != primary.volume || prev.root.id != target_dir)
-            {
-                self.model.history.push((prev.volume, prev.root));
-            }
-            let next_v = c.volumes[&primary.volume].index();
-            let mut next = self.model.request_for(next_v);
-            next.root = Object::new(next_v, target_dir);
-            self.model.disk = Some(next);
-            self.model.extension = None;
-            self.model.selected.scroll_tree = true;
-            self.engine.disk(self.model.disk.clone())?;
+            self.analyze(&c, primary, s)?;
             return Ok(None);
         }
         if cmd == Command::QuickLook {
@@ -193,17 +207,17 @@ impl Files {
         match cmd {
             Command::OpenItem => {
                 for p in paths {
-                    actions::open_path(&p)?;
+                    workspace::open_path(&p)?;
                 }
             }
-            Command::Reveal => actions::reveal_in_finder(&paths)?,
+            Command::Reveal => workspace::reveal_in_finder(&paths)?,
             Command::CopyFiles => {
                 let (top, _) = actions::prune_descendant_paths(&paths);
-                actions::copy_files_to_pasteboard(&top)?;
+                pasteboard::write_files(&top, None)?;
             }
             Command::CutFiles => {
                 let (top, _) = actions::prune_descendant_paths(&paths);
-                actions::cut_files_to_pasteboard(&top)?;
+                pasteboard::write_files(&top, Some(crate::app::CUT_MARKER))?;
                 return Ok(Some(crate::notifications::Message::Cut(top.len())));
             }
             Command::CopyPaths => ctx.copy_text(

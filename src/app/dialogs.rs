@@ -9,9 +9,15 @@ use crate::notifications::Message;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use fs_events::Format;
 use std::path::PathBuf;
-use ui_kit::{macos::panel, theme, tiles::LayoutBundle};
+use ui_kit::{
+    macos::{panel, pasteboard},
+    theme,
+    tiles::LayoutBundle,
+};
 
 pub(super) enum DialogResult {
+    SearchFolder(PathBuf),
+    List(super::search::Plan, PathBuf),
     ExclusionFolder(PathBuf),
     ColorExport(PathBuf),
     ColorImport(PathBuf),
@@ -29,13 +35,13 @@ pub(super) enum DialogResult {
         path: PathBuf,
     },
     PasteDone {
-        moved: bool,
+        cut_revision: Option<isize>,
         result: std::io::Result<fs_macos::actions::BatchOutcome<PathBuf>>,
     },
 }
 
 pub(super) struct DialogQueue {
-    tx: Sender<DialogResult>,
+    pub(super) tx: Sender<DialogResult>,
     rx: Receiver<DialogResult>,
 }
 
@@ -129,7 +135,7 @@ impl App {
     pub(super) fn start_paste_files(&self, ctx: &Context) -> anyhow::Result<()> {
         let s = self.state.locale.strings();
         let dest_dir = self.files.paste_destination(s)?;
-        let clip = fs_macos::actions::read_files_from_pasteboard();
+        let clip = pasteboard::read_files(super::CUT_MARKER)?;
         anyhow::ensure!(!clip.paths.is_empty(), "{}", s.clipboard_empty);
         let tx = self.dialogs.tx.clone();
         let repaint = ctx.clone();
@@ -145,14 +151,18 @@ impl App {
                 let result = fs_macos::actions::paste_sources_into_dir(
                     &sources,
                     &dest_dir,
-                    clip.is_cut,
+                    clip.cut_revision.is_some(),
                     &cancel,
                 );
-                let _ = tx.send(DialogResult::PasteDone {
-                    moved: clip.is_cut,
-                    result,
-                });
-                repaint.request_repaint();
+                if tx
+                    .send(DialogResult::PasteDone {
+                        cut_revision: clip.cut_revision,
+                        result,
+                    })
+                    .is_ok()
+                {
+                    repaint.request_repaint();
+                }
             })?;
         Ok(())
     }
@@ -170,6 +180,8 @@ impl App {
 
     fn handle_dialog_result(&mut self, ctx: &Context, result: DialogResult) {
         match result {
+            DialogResult::SearchFolder(path) => self.folder_chosen(ctx, &path),
+            DialogResult::List(plan, path) => self.start_export(ctx, plan, path),
             DialogResult::ExclusionFolder(dir) => {
                 if let Some(raw) = dir.to_str() {
                     self.state.exclusions.append_path(raw, &self.home);
@@ -196,12 +208,18 @@ impl App {
                     self.error_with(ctx, "events", &e);
                 }
             }
-            DialogResult::PasteDone { moved, result } => {
+            DialogResult::PasteDone {
+                cut_revision,
+                result,
+            } => {
+                let moved = cut_revision.is_some();
                 let s = self.state.locale.strings();
                 match result {
                     Ok(outcome) => {
-                        if moved && outcome.is_complete() {
-                            fs_macos::actions::clear_cut_marker();
+                        if let Some(revision) = cut_revision
+                            && outcome.is_complete()
+                        {
+                            pasteboard::clear_if_unchanged(revision);
                         }
                         let done = outcome.succeeded.len();
                         if outcome.is_complete() {

@@ -36,6 +36,7 @@ const TREEMAP_ZOOMED_KEY: &str = "folira-treemap-is-zoomed";
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CameraCommand {
     ZoomStep(f32),
+    Frame(Pos2, f32),
     Reset,
     FollowBlock(EntryId),
     KeyPan { dir: Vec2, dt: f32 },
@@ -541,6 +542,17 @@ fn apply_keyboard_commands(
 ) {
     for &cmd in cmds {
         match cmd {
+            CameraCommand::Frame(center, zoom) => {
+                state.direct_source = None;
+                state.trackpad = TrackpadMomentum::default();
+                state.motion.set_max_zoom(HARD_ZOOM_LIMIT);
+                state.motion.zoom_by_anchored(
+                    zoom / state.motion.target_zoom(),
+                    pos2(0.5, 0.5),
+                    animate,
+                );
+                state.motion.fly_to_center(center, animate);
+            }
             CameraCommand::ZoomStep(sign) => {
                 let factor = if sign > 0. {
                     KEY_ZOOM_STEP

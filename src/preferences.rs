@@ -26,7 +26,7 @@ use crate::{
     updater::UpdateStatus,
 };
 use appearance::AppearanceTab;
-use egui::{Align, Layout, Ui};
+use egui::Ui;
 use std::path::{Path, PathBuf};
 use ui_kit::{
     components as c,
@@ -47,6 +47,18 @@ pub(super) enum Page {
 }
 
 impl Page {
+    fn title(self, s: &Strings) -> &str {
+        match self {
+            Self::General => s.general,
+            Self::Appearance => s.appearance,
+            Self::Layouts => s.layouts,
+            Self::Motion => s.motion,
+            Self::Indexing => s.indexing,
+            Self::Shortcuts => s.shortcuts,
+            Self::About => s.about,
+        }
+    }
+
     pub(super) const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
@@ -101,18 +113,7 @@ impl Preferences {
     }
     #[must_use]
     pub fn desired_window_height(&self, look: Look) -> Option<f32> {
-        if self.page_content_height <= 0. {
-            return None;
-        }
-        let chrome = 2. * look.margin
-            + look.bar_height()
-            + look.gap
-            + look.header_height()
-            + 4.
-            + 2. * theme::Space::MD
-            + 2.;
-        let needed = (chrome + self.page_content_height).ceil();
-        (needed > 542.).then(|| needed.clamp(540., 680.))
+        c::page_window_height(look, self.page_content_height)
     }
 }
 
@@ -146,6 +147,7 @@ pub enum Edit {
     CheckUpdates,
     InstallUpdate,
     CancelUpdate,
+    RememberSearches(bool),
     LaunchAtLogin(bool),
     OpenUrl(String),
     RevealLog,
@@ -199,6 +201,7 @@ pub struct PrefsContext<'a> {
     pub status: &'a str,
     pub update: &'a UpdateStatus,
     pub registered: bool,
+    pub history_enabled: bool,
     pub launch_at_login: bool,
     pub home: &'a Path,
     pub active_exclusions: &'a [PathBuf],
@@ -214,7 +217,14 @@ impl Preferences {
     ) {
         let s = state.locale.strings();
         match self.page {
-            Page::General => general::show(ui, state, info.launch_at_login, &mut self.nav, edits),
+            Page::General => general::show(
+                ui,
+                state,
+                info.launch_at_login,
+                info.history_enabled,
+                &mut self.nav,
+                edits,
+            ),
             Page::Appearance => self.appearance_page(ui, state, edits),
             Page::Layouts => self.layouts.show(ui, state, &mut self.nav, edits),
             Page::Motion => motion::show(ui, state, s, &mut self.nav),
@@ -317,131 +327,29 @@ impl Preferences {
         height: f32,
         edits: &mut Vec<Edit>,
     ) {
-        let s = state.locale.strings();
-        let l = theme::look(ui.ctx());
-        let p = palette(ui.ctx());
-        let (page_icon, page_title) = match self.page {
-            Page::General => (c::Icon::Settings, s.general),
-            Page::Appearance => (c::Icon::Sun, s.appearance),
-            Page::Layouts => (c::Icon::Stack, s.layouts),
-            Page::Motion => (c::Icon::Pulse, s.motion),
-            Page::Indexing => (c::Icon::HardDrive, s.indexing),
-            Page::Shortcuts => (c::Icon::Grid, s.shortcuts),
-            Page::About => (c::Icon::Info, s.about),
-        };
-        let (body_rect, _) =
-            ui.allocate_exact_size(egui::vec2(content_w, height), egui::Sense::hover());
-        theme::shadow(ui.painter(), body_rect);
-        ui.painter().rect(
-            body_rect,
-            l.rounding,
-            p.base,
-            (1., p.surface0),
-            egui::StrokeKind::Inside,
-        );
-        let inner = body_rect.shrink(1.);
-        let (head, scroll_area) = inner.split_top_bottom_at_y(inner.top() + l.header_height() + 4.);
-        let head_inner = head.shrink2(egui::vec2(theme::PAD, 0.));
-        c::animated_page_switch(
-            ui,
-            egui::Id::new("prefs-header-stage"),
-            self.page as usize,
-            c::PageAxis::Vertical,
-            head_inner,
-            |ui| {
-                ui.allocate_ui_with_layout(
-                    head_inner.size(),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        c::glyph(ui, page_icon, p.accent[0]);
-                        c::strong(ui, page_title);
-                    },
-                );
-            },
-        );
-        ui.painter()
-            .line_segment([head.left_bottom(), head.right_bottom()], (1., p.surface0));
         let page = self.page;
-        c::animated_page_switch(
+        c::page_card(
             ui,
-            egui::Id::new("prefs-body-stage"),
+            egui::Id::new("prefs-pages"),
+            egui::vec2(content_w, height),
             page as usize,
-            c::PageAxis::Vertical,
-            scroll_area,
+            sidebar::page_icon(page),
+            page.title(state.locale.strings()),
             |ui| {
-                // `ScrollArea::vertical` only applies `clip_rect_margin` on Y (0 pt on X), so split
-                // `Space::MD` across the outer inset and an inner `FOCUS_RING_BLEED` frame. On the
-                // right edge, hug the panel edge for the floating scrollbar and reserve an 18 pt
-                // inner gutter (8.5 pt bar + 2 pt outer + 3.5 pt gap + 4 pt focus-ring bleed) so
-                // right-aligned switches and buttons never overlap the scrollbar.
-                let bleed = theme::FOCUS_RING_BLEED;
-                let outer_inset = theme::Space::MD - bleed;
-                let right_gutter = 18.0_f32;
-                let scroll_rect = egui::Rect::from_min_max(
-                    egui::pos2(
-                        scroll_area.left() + outer_inset,
-                        scroll_area.top() + outer_inset,
-                    ),
-                    egui::pos2(
-                        scroll_area.right() - 2.0,
-                        scroll_area.bottom() - outer_inset,
-                    ),
-                );
-                let mut content_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(("prefs-content", page as u8))
-                        .max_rect(scroll_rect)
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                content_ui.set_clip_rect(scroll_area);
-                egui::ScrollArea::vertical()
-                    .id_salt(("prefs-scroll", page as u8))
-                    .auto_shrink([false, false])
-                    .show(&mut content_ui, |ui| {
-                        egui::Frame::NONE
-                            .inner_margin(egui::Margin {
-                                left: bleed as i8,
-                                right: right_gutter as i8,
-                                top: bleed as i8,
-                                bottom: bleed as i8,
-                            })
-                            .show(ui, |ui| {
-                                let w = (scroll_rect.width() - bleed - right_gutter).max(160.);
-                                let start_y = ui.cursor().top();
-                                ui.set_width(w);
-                                ui.set_max_width(w);
-                                self.content(ui, state, info, edits);
-                                if page != Page::About {
-                                    self.page_content_height =
-                                        (ui.min_rect().max.y - start_y).max(0.);
-                                }
-                            });
-                    });
+                c::page_scroll(ui, |ui| {
+                    let start = ui.cursor().top();
+                    self.content(ui, state, info, edits);
+                    if page != Page::About {
+                        self.page_content_height = (ui.min_rect().max.y - start).max(0.);
+                    }
+                });
             },
         );
     }
 }
 
 fn sidebar_width(ctx: &egui::Context, s: &Strings, room_width: f32) -> f32 {
-    let max_nav_label = [
-        s.general,
-        s.appearance,
-        s.layouts,
-        s.motion,
-        s.indexing,
-        s.shortcuts,
-        s.about,
-    ]
-    .into_iter()
-    .map(|lbl| {
-        ui_kit::text::measure_line(ctx, lbl, theme::TextRole::Body, true)
-            .width_pt
-            .ceil()
-    })
-    .fold(0_f32, f32::max);
-    (max_nav_label + 64.)
-        .max(204.)
-        .min((room_width * 0.32).max(168.))
+    c::sidebar_width(ctx, Page::ALL.map(|page| page.title(s)), room_width)
 }
 
 #[cfg(test)]
@@ -525,6 +433,19 @@ mod tests {
         assert_eq!(partial.drag_modifier, DragModifier::Control);
     }
     #[test]
+    fn retired_map_shortcut_is_dropped_without_touching_navigation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let mut state = Settings::default();
+        state.shortcuts.insert("highlight_results".into(), None);
+        state.shortcuts.insert("locate_result".into(), None);
+        state.save(&path)?;
+        let restored = Settings::load(&path)?;
+        assert!(!restored.shortcuts.contains_key("highlight_results"));
+        assert_eq!(restored.shortcuts.get("locate_result"), Some(&None));
+        Ok(())
+    }
+    #[test]
     fn invalid_settings_are_reported_and_preserved() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("settings.json");
@@ -599,6 +520,7 @@ mod tests {
                             status: "",
                             update: &crate::updater::UpdateStatus::Idle,
                             registered: true,
+                            history_enabled: true,
                             launch_at_login: false,
                             home: std::path::Path::new("/Users/tester"),
                             active_exclusions: &[],
@@ -676,6 +598,7 @@ mod tests {
                                 status: "",
                                 update: &crate::updater::UpdateStatus::Idle,
                                 registered: true,
+                                history_enabled: true,
                                 launch_at_login: false,
                                 home: std::path::Path::new("/Users/tester"),
                                 active_exclusions: &[],
@@ -780,6 +703,7 @@ mod tests {
                             status: "ok",
                             update: &crate::updater::UpdateStatus::Idle,
                             registered: true,
+                            history_enabled: true,
                             launch_at_login: false,
                             home: std::path::Path::new("/Users/tester"),
                             active_exclusions: &[],
@@ -934,6 +858,7 @@ mod tests {
             status: "ok",
             update: &crate::updater::UpdateStatus::Idle,
             registered: true,
+            history_enabled: true,
             launch_at_login: false,
             home: std::path::Path::new("/Users/tester"),
             active_exclusions: &[],

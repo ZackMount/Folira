@@ -44,6 +44,28 @@ fn menus_palette_and_keys_share_unique_commands_in_both_locales() {
 }
 
 #[test]
+fn only_explicit_result_navigation_keeps_its_g_shortcuts() {
+    use super::SearchTool;
+    use egui::{Key, Modifiers};
+    let specs = table(Locale::EN, &defaults(), &ShortcutMap::new(), true);
+    let action = |mods| {
+        specs
+            .iter()
+            .find(|s| s.matches_event(Key::G, mods))
+            .map(|s| s.command)
+    };
+    assert_eq!(action(Modifiers::COMMAND), None);
+    assert_eq!(
+        action(Modifiers::COMMAND | Modifiers::SHIFT),
+        Some(Command::SearchTool(SearchTool::Locate))
+    );
+    assert_eq!(
+        action(Modifiers::COMMAND | Modifiers::ALT),
+        Some(Command::SearchTool(SearchTool::Exact))
+    );
+}
+
+#[test]
 fn dynamic_workspaces_sync_commands_after_add_rename_and_delete() {
     let mut tiles = defaults();
     tiles.rename_space(0, "Finder");

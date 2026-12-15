@@ -107,6 +107,7 @@ pub struct Ordering {
     used: std::collections::BTreeSet<(u64, u32, bool)>,
     clock: u64,
     cached_ids: usize,
+    singleton: Option<Id>,
 }
 struct Ranked {
     touched: u64,
@@ -116,6 +117,10 @@ struct Ranked {
 }
 impl Ordering {
     pub fn children(&mut self, v: &Index, parent: Id, metric: Metric, minimum: u64) -> &[Id] {
+        if let Some(id) = v.sole_large_child(parent, metric == Metric::Allocated, minimum) {
+            self.singleton = Some(id);
+            return self.singleton.as_slice();
+        }
         let revision = v.directory_revision(parent);
         let order_key = |clock, parent: Id, metric| (clock, parent.0, metric == Metric::Allocated);
         let key = (parent, metric);
@@ -182,9 +187,16 @@ impl Projection {
         }) && index.revision().0 == d.instance
             && d.root.current(index)
     }
+    pub fn identities_current(&self, index: &Index) -> bool {
+        self.revision == Some(index.revision())
+            || self
+                .block_objects
+                .iter()
+                .all(|object| object.current(index))
+    }
     pub fn visible_blocks(&self, index: &Index, size: Vec2) -> Arc<Vec<Block>> {
         let source = self.request.as_ref().expect("published projection").size;
-        if self.blocks.is_empty() || self.revision == Some(index.revision()) && source == size {
+        if self.blocks.is_empty() || source == size && self.identities_current(index) {
             return self.blocks.clone();
         }
         let scale = size / source;

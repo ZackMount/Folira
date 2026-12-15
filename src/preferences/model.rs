@@ -513,6 +513,7 @@ impl Settings {
         state.look.motion.normalize();
         state.shortcuts.remove("hide");
         state.shortcuts.remove("quit");
+        state.shortcuts.remove("highlight_results");
         state.general.event_log_max_mb = state
             .general
             .event_log_max_mb
@@ -535,14 +536,7 @@ impl Settings {
         }
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        use std::io::Write as _;
-        let dir = path.parent().expect("settings path has parent");
-        fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&bytes)?;
-        tmp.as_file().sync_data()?;
-        tmp.persist(path)?;
+        crate::persistence::replace(path, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 }

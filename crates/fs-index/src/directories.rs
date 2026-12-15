@@ -64,3 +64,128 @@ impl Index<&EntryId> for Directories {
         &self.rows[self.slots[id.i()].i()]
     }
 }
+
+// The two metrics can have different winners (sparse files and hard-link aliases).
+// Historical maxima can only overestimate after a delete, move or shrink.
+#[derive(Clone, Copy)]
+pub(super) struct Bounds {
+    pub upper: [u64; 2],
+    others: [u64; 2],
+    winner: [EntryId; 2],
+}
+impl Bounds {
+    pub const EMPTY: Self = Self {
+        upper: [0; 2],
+        others: [0; 2],
+        winner: [EntryId::NONE; 2],
+    };
+    pub fn include(&mut self, id: EntryId, sizes: [u64; 2]) {
+        for (i, size) in sizes.into_iter().enumerate() {
+            if self.winner[i] == id {
+                self.upper[i] = self.upper[i].max(size);
+            } else if size > self.upper[i] {
+                self.others[i] = self.upper[i];
+                self.upper[i] = size;
+                self.winner[i] = id;
+            } else {
+                self.others[i] = self.others[i].max(size);
+            }
+        }
+    }
+}
+impl super::VolumeIndex {
+    /// A candidate is conclusive only when every other child falls below the cutoff.
+    #[must_use]
+    pub fn sole_large_child(
+        &self,
+        parent: EntryId,
+        allocated: bool,
+        minimum: u64,
+    ) -> Option<EntryId> {
+        let bounds = &self.dirs[&parent].bounds;
+        let metric = usize::from(allocated);
+        if bounds.others[metric] >= minimum || bounds.upper[metric] < minimum {
+            return None;
+        }
+        let child = bounds.winner[metric];
+        if !self.live(child) || self.parent(child) != parent {
+            return None;
+        }
+        let size = if allocated {
+            self.allocated(child)
+        } else {
+            self.logical(child)
+        };
+        (size >= minimum).then_some(child)
+    }
+}
+
+#[test]
+fn upper_bounds_never_hide_a_second_match_after_move_reuse_or_restore() {
+    use super::{EntryFlags as F, EntryId as Id, Metadata, Volume, VolumeId, VolumeIndex};
+    let mut index = VolumeIndex::new(
+        Volume {
+            id: VolumeId(0),
+            mount: "/".into(),
+            uuid: "bounds".into(),
+            name: "Test".into(),
+        },
+        Metadata::default(),
+    )
+    .unwrap();
+    let folder = Metadata {
+        flags: F::IS_DIR,
+        ..Metadata::default()
+    };
+    let a = index.insert(Id::ROOT, b"a", folder).unwrap();
+    let b = index.insert(Id::ROOT, b"b", folder).unwrap();
+    let file = |inode, logical, allocated| Metadata {
+        inode,
+        logical,
+        allocated,
+        ..Metadata::default()
+    };
+    let large = index.insert(a, b"large", file(5, 100, 10)).unwrap();
+    let small = index.insert(a, b"small", file(6, 20, 60)).unwrap();
+    let check = |index: &VolumeIndex| {
+        for parent in [a, b, Id::ROOT] {
+            for min in [0, 1, 20, 21, 30, 60, 61, 99, 100, 101, 512] {
+                for allocated in [true, false] {
+                    if let Some(id) = index.sole_large_child(parent, allocated, min) {
+                        let matches: Vec<_> = index
+                            .children(parent)
+                            .filter(|&child| {
+                                let size = if allocated {
+                                    index.allocated(child)
+                                } else {
+                                    index.logical(child)
+                                };
+                                size >= min
+                            })
+                            .collect();
+                        assert_eq!(matches, [id]);
+                    }
+                }
+            }
+        }
+    };
+    assert_eq!(index.sole_large_child(a, false, 30), Some(large));
+    assert_eq!(index.sole_large_child(a, true, 30), Some(small));
+    check(&index);
+    index.edit_batch(|index| index.update(small, file(6, 100, 60)));
+    assert_eq!(index.sole_large_child(a, false, 100), None);
+    check(&index);
+    index.move_entry(large, b, b"moved").unwrap();
+    check(&index);
+    index.remove(small);
+    assert_eq!(index.insert(b, b"other", file(7, 25, 100)).unwrap(), small);
+    check(&index);
+    index.edit_batch(|index| index.update(large, file(5, 10, 512)));
+    check(&index);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bound.idx");
+    index.save(&path).unwrap();
+    let loaded = VolumeIndex::load(index.volume.clone(), &path).unwrap();
+    check(&loaded);
+    assert_eq!(loaded.sole_large_child(b, true, 101), Some(large));
+}

@@ -384,7 +384,12 @@ pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Order
         if blocks.len() > before {
             blocks[top.index].expanded = true;
             for (idx, child) in blocks.iter().enumerate().skip(before) {
-                if !child.aggregate && v.is_dir(child.id) {
+                // An inset can only decrease the area. Reject guaranteed leaves before heap insertion.
+                if !child.aggregate
+                    && v.is_dir(child.id)
+                    && f64::from(child.rect.area()) * metric.upper(v, child.id) as f64
+                        >= f64::from(MIN * MIN) * child.weight as f64
+                {
                     heap.push(Pending {
                         index: idx,
                         area: child.rect.area(),

@@ -17,7 +17,7 @@ env:
 jobs:
   check:
     name: Format, Clippy & Test
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -40,7 +40,7 @@ jobs:
   dmg:
     name: Package DMG (${{ matrix.arch }})
     needs: check
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -66,6 +66,7 @@ jobs:
 
       - name: Verify app signature and DMG integrity
         run: |
+          test "$(lipo -archs dist/Folira.app/Contents/MacOS/folira)" = "${{ matrix.arch }}"
           codesign --verify --deep --strict dist/Folira.app
           hdiutil verify dist/Folira-*-${{ matrix.arch }}.dmg
 

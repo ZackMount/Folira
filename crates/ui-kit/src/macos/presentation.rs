@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSWindowDidChangeOcclusionStateNotification, NSWindowDidDeminiaturizeNotification,
     NSWindowDidMiniaturizeNotification, NSWindowOcclusionState, NSWorkspace,
     NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification,
-    NSWorkspaceDidUnmountNotification,
+    NSWorkspaceDidUnmountNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     NSAppleEventManager, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
@@ -243,7 +243,7 @@ fn install_app_observers(ctx: &egui::Context) {
 }
 
 /// Install process-wide native macOS observers for appearance changes, Dock reopen events,
-/// app hide/unhide transitions, and volume mount/unmount events.
+/// app hide/unhide transitions, system time, wake and volume changes.
 /// # Panics
 /// Install once on the `AppKit` main thread.
 pub fn observe_system(
@@ -251,9 +251,10 @@ pub fn observe_system(
     main_title: &str,
     on_visibility: impl Fn(Presentation) + Send + Sync + 'static,
     on_mounts_changed: impl Fn() + Send + Sync + 'static,
+    on_time_changed: impl Fn() + Send + Sync + 'static,
 ) {
     let ctx = ctx.clone();
-    let _ = ROOT_CTX.set(ctx.clone());
+    assert!(ROOT_CTX.set(ctx.clone()).is_ok());
     assert!(CALLBACK.set(Box::new(on_visibility)).is_ok());
     ensure_reopen_handler(main_title);
     install_app_observers(&ctx);
@@ -274,6 +275,8 @@ pub fn observe_system(
     let mount_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
         on_mounts_changed();
     });
+    let time_block = RcBlock::new(move |_note: NonNull<NSNotification>| on_time_changed());
+    let center = NSNotificationCenter::defaultCenter();
     let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
 
     // SAFETY: Notification names are valid static AppKit constants or retained `NSString`s;
@@ -285,6 +288,24 @@ pub fn observe_system(
             None,
             None,
             &theme_block,
+        ));
+        for name in [
+            "NSSystemClockDidChangeNotification",
+            "NSSystemTimeZoneDidChangeNotification",
+        ] {
+            let name = NSString::from_str(name);
+            std::mem::forget(center.addObserverForName_object_queue_usingBlock(
+                Some(&name),
+                None,
+                None,
+                &time_block,
+            ));
+        }
+        std::mem::forget(ws_center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceDidWakeNotification),
+            None,
+            None,
+            &time_block,
         ));
         for name in [
             NSWorkspaceDidMountNotification,

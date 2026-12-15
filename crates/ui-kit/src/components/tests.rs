@@ -2448,3 +2448,53 @@ fn selection_pill_layers_fill_below_icons_and_stroke_above_icons() {
         assert!((fill.1.width() - stroke.1.width()).abs() < 0.01);
     }
 }
+
+#[test]
+fn inline_choice_switch_keeps_popup_anchor_and_glides_to_its_new_width() {
+    for reduced in [false, true] {
+        let ctx = test_context(false, reduced);
+        let render = |time, label: &str, active: bool, limit| {
+            let mut anchor = None;
+            let output = ctx.run(screen(650., 2., time), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    animated_inline(ui, "filter-state", (label, active), |ui| {
+                        ui.horizontal(|ui| {
+                            let res = option_button(
+                                ui,
+                                if active { Icon::HardDrive } else { Icon::Globe },
+                                label,
+                                active,
+                                limit,
+                            );
+                            anchor = Some((res.id, res.rect.width()));
+                            if active {
+                                icon_button(ui, Icon::Close, "Clear", false);
+                            }
+                        });
+                    });
+                });
+            });
+            let (id, width) = anchor.unwrap();
+            (id, width, output.shapes.len())
+        };
+        let (_, wide, _) = render(1., "Everywhere and more", false, 240.);
+        let (id, _, _) = render(1.4, "Everywhere and more", false, 240.);
+        let (new_id, at_start, ghosts) = render(1.6, "/", true, 240.);
+        let (_, between, _) = render(1.633, "/", true, 240.);
+        let mut settled = (id, 0., 0);
+        for i in 3..70 {
+            settled = render(1.6 + f64::from(i) / 60., "/", true, 240.);
+        }
+        assert_eq!(id, new_id);
+        assert!(settled.1 >= 75.9 && settled.1 < wide);
+        if reduced {
+            assert_eq!(at_start, settled.1);
+            assert_eq!(between, settled.1);
+        } else {
+            assert!(between > settled.1 && between < wide);
+            assert!(ghosts > settled.2);
+        }
+        let (_, resized, _) = render(3.1, "/", true, 57.);
+        assert_eq!(resized, 57.);
+    }
+}

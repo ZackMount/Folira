@@ -64,6 +64,7 @@ fn wait_catalog(engine: &Engine, mut pred: impl FnMut(&Catalog) -> bool) {
 
 #[test]
 fn select_all_search_and_tree_cover_all_rows_and_support_bulk_shift_and_toggle() {
+    let _registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let root = home.join("scope");

@@ -27,6 +27,8 @@ pub enum Message {
     AccessDenied,
     Cancelled,
     Exported(usize),
+    ListExported(usize),
+    ExportCancelled,
     LayoutsExported(usize),
     LayoutsImported(usize),
     ColorsExported,
@@ -63,6 +65,7 @@ pub enum Message {
 impl Message {
     fn text(&self, s: &Strings) -> String {
         match self {
+            Self::ListExported(n) => format!("{} · {}", s.export_done, grouped(*n)),
             Self::Exported(n) => format!("{} · {}", s.exported, grouped(*n)),
             Self::LayoutsExported(n) => format!("{} · {}", s.layouts_exported, grouped(*n)),
             Self::LayoutsImported(n) => format!("{} · {}", s.layouts_imported, grouped(*n)),
@@ -75,6 +78,7 @@ impl Message {
             Self::AccessGranted => s.fda_granted_notice.into(),
             Self::AccessDenied => s.fda_denied_notice.into(),
             Self::Cancelled => s.auth_cancelled.into(),
+            Self::ExportCancelled => s.export_cancelled.into(),
             Self::Saved => s.saved.into(),
             Self::Copied => s.copied.into(),
             Self::Cut(n) => format!("{} · {} {}", s.cut_ready, grouped(*n), s.items),
@@ -109,7 +113,10 @@ impl Message {
     fn tone(&self) -> Tone {
         match self {
             Self::Error { .. } | Self::VolumeFailed { .. } => Tone::Danger,
-            Self::AccessDenied | Self::Cancelled | Self::BatchPartial { .. } => Tone::Warning,
+            Self::AccessDenied
+            | Self::Cancelled
+            | Self::ExportCancelled
+            | Self::BatchPartial { .. } => Tone::Warning,
             Self::UpdateAvailable { .. } | Self::ShareExpired => Tone::Info,
             _ => Tone::Success,
         }
@@ -119,7 +126,9 @@ impl Message {
             Self::VolumeFailed { .. } | Self::Error { .. } | Self::BatchPartial { .. } => {
                 c::Icon::AlertTriangle
             }
-            Self::AccessDenied | Self::Cancelled | Self::ShareExpired => c::Icon::Info,
+            Self::AccessDenied | Self::Cancelled | Self::ExportCancelled | Self::ShareExpired => {
+                c::Icon::Info
+            }
             Self::AccessGranted => c::Icon::Shield,
             Self::UpdateAvailable { .. } => c::Icon::Refresh,
             _ => c::Icon::Check,

@@ -277,7 +277,7 @@ fn sync_search_exit(
                 })
                 .collect()
         },
-        |k| !catalog.live(k),
+        Some(&|k| !catalog.live(k)),
     )
 }
 

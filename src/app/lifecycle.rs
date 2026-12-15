@@ -31,6 +31,8 @@ impl App {
 
     fn handle_occluded_update(&mut self, ctx: &Context, close_requested: bool) -> bool {
         if macos::presentation() != macos::Presentation::Occluded
+            || self.search.open
+            || ui_kit::viewport::is_auxiliary_closing(ctx, "search-library")
             || self.prefs.open
             || ui_kit::viewport::is_auxiliary_closing(ctx, "preferences")
             || self.overlays.permission_guide.open
@@ -140,10 +142,14 @@ impl eframe::App for App {
         self.sync_cursor_blink(ctx);
         let scan = self.scan_activity();
         self.workspace(ctx, frame, &table);
+        if self.files.history_ready(ctx) {
+            self.commit_search_history(ctx);
+        }
         self.show_overlays(ctx, scan.as_ref());
         self.show_preferences_window(ctx, &table);
         self.show_permission_guide_window(ctx);
         self.show_denials_window(ctx);
+        self.show_search_window(ctx);
         ui_kit::layers::show_tooltip(ctx);
         ui_kit::layers::tick_blur_idle(ctx);
         self.sync_native(ctx, &before, active, selected, was_recording);
@@ -153,6 +159,11 @@ impl eframe::App for App {
         self.persist(ctx, before != self.state);
     }
     fn on_exit(&mut self) {
+        if !self.ime.is_composing()
+            && let Err(e) = self.files.finish_history()
+        {
+            crate::logging::warn("search_history", &format!("{e:?}"));
+        }
         macos::quicklook::close_sync();
         if let Err(e) = self.sharing.stop() {
             crate::logging::record_error("shutdown", &e);

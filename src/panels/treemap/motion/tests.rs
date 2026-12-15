@@ -77,6 +77,7 @@ impl Rig {
                                 index,
                                 disk,
                                 layout_size,
+                                layout_revision: index.revision(),
                                 blocks,
                                 lod: None,
                                 static_mesh: &static_mesh,

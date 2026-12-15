@@ -151,15 +151,18 @@ impl Zoom {
     }
 }
 
-fn build_live_bodies(input: &SceneInput<'_>, pal: Palette, now: f32) -> Vec<Body> {
+pub(super) fn build_live_bodies(input: &SceneInput<'_>, pal: Palette, now: f32) -> Vec<Body> {
     let mut live = Vec::with_capacity(input.blocks.len());
+    let neutral = pal.cushion_muted(pal.no_extension, input.ext_blend.mute_for(None));
     for &b in input.blocks.iter() {
         let key = super::block_key(input.index, b);
         let container = input.index.is_dir(b.id) && !b.aggregate && b.expanded;
         let mut body = Body::spawn_solid(key, b.rect, container);
         body.aim(b.rect, now);
         body.snap();
-        if !container {
+        if !container && (b.aggregate || input.index.is_dir(b.id)) {
+            body.colors = neutral;
+        } else if !container {
             body.colors = super::super::geometry::shades_blended(
                 input.index,
                 b,

@@ -121,6 +121,7 @@ pub(super) struct SceneInput<'a> {
     pub disk: &'a Request,
     /// Packing canvas size used to compute `blocks` (differs from `bounds.size()` while stretched).
     pub layout_size: Vec2,
+    pub layout_revision: (u64, u64),
     pub blocks: &'a Arc<Vec<Block>>,
     /// Zoom-refined LOD frame used for zoomed painting, crossfade transitions, and deep anchors.
     pub lod: Option<&'a LodFrame>,
@@ -178,6 +179,7 @@ struct TreemapScene {
     size: Option<Vec2>,
     /// Packing size (`Request::size`) of the currently loaded layout; detects pure resize re-squarifies.
     layout_size: Option<Vec2>,
+    layout_revision: Option<(u64, u64)>,
     metric: Option<crate::disk::Metric>,
     blocks: Arc<Vec<Block>>,
     /// Latest zoom-refined LOD block slice, used to anchor drill-in directly on deep folders.
@@ -306,6 +308,14 @@ impl TreemapScene {
         let root_changed = self.root.is_some_and(|prev| prev != root);
         let size = input.bounds.size();
         let resized = self.size.is_some_and(|s| (s - size).length_sq() > 0.25);
+        // Both the identity-filtered interim layout and the coalesced disk publication
+        // are passive updates. Only navigation, resize and metric changes need a transition.
+        let refresh = self.root == Some(root)
+            && self.metric == Some(input.disk.metric)
+            && self.layout_size == Some(input.layout_size)
+            && (self.layout_revision != Some(input.layout_revision)
+                || input.layout_revision != input.index.revision());
+        self.layout_revision = Some(input.layout_revision);
         if !root_changed && !resized {
             if Arc::ptr_eq(&self.blocks, input.blocks) {
                 if let Some(lod) = input.lod {
@@ -335,7 +345,7 @@ impl TreemapScene {
                 }
             }
         }
-        let plan = if animate && !resized {
+        let plan = if animate && !resized && !refresh {
             Some(self.plan(input, root, local))
         } else {
             None
@@ -348,6 +358,8 @@ impl TreemapScene {
                 self.retarget_zoom(input, pal, direction, camera, local);
             }
             Some(Plan::Refit) => self.retarget_refit(input, pal, local),
+            // Immediate resize and reduced motion need no key diff or outgoing bodies.
+            None => self.live = zoom::build_live_bodies(input, pal, self.time),
             _ => self.retarget(input, pal, plan, local, stagger),
         }
         self.root = Some(root);
@@ -360,7 +372,7 @@ impl TreemapScene {
             self.last_display = lod.blocks.clone();
         }
         if plan.is_none() {
-            self.snap();
+            self.clear_departures();
         } else {
             self.active = true;
         }
@@ -577,6 +589,9 @@ impl TreemapScene {
             body.aim(b.rect, self.time);
             body.snap();
         }
+        self.clear_departures();
+    }
+    fn clear_departures(&mut self) {
         self.departing.clear();
         self.beds.clear();
         self.zoom = None;

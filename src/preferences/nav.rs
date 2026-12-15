@@ -222,42 +222,22 @@ impl PrefsNav {
     }
 
     fn handle_sidebar_keys(&mut self, ctx: &Context, page: &mut Page) -> bool {
-        let (up, down, right, tab, shift_tab, enter, esc) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::NONE, Key::ArrowRight),
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
-                i.consume_key(Modifiers::NONE, Key::Enter)
-                    || i.consume_key(Modifiers::NONE, Key::Space),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-            )
-        });
-        if esc {
-            return true;
-        }
-        if up || down {
-            let idx = Page::ALL.iter().position(|&p| p == *page).unwrap_or(0);
-            let len = Page::ALL.len();
-            let next = if up {
-                (idx + len - 1) % len
-            } else {
-                (idx + 1) % len
-            };
-            *page = Page::ALL[next];
-            self.on_page_changed(*page);
-            c::set_keyboard_focus_visible(ctx, true);
-            ctx.request_repaint();
-            return false;
-        }
-        if right || tab || shift_tab || enter {
-            let count = self.prev_slots.len();
-            let target = if shift_tab && count > 0 { count - 1 } else { 0 };
-            self.zone = PrefsZone::Content(target);
-            self.scroll_to_focused = true;
-            c::set_keyboard_focus_visible(ctx, true);
-            ctx.request_repaint();
+        match c::sidebar_keys(ctx, &Page::ALL, *page) {
+            Some(c::SidebarAction::Close) => return true,
+            Some(c::SidebarAction::Select(next)) => {
+                *page = next;
+                self.on_page_changed(next);
+            }
+            Some(c::SidebarAction::Content { last }) => {
+                let target = if last {
+                    self.prev_slots.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                self.zone = PrefsZone::Content(target);
+                self.scroll_to_focused = true;
+            }
+            None => {}
         }
         false
     }

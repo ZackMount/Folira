@@ -59,6 +59,12 @@ pub(super) fn resolve_highlight_rects(
     model: &crate::browser::Model,
     hovered: Option<Block>,
 ) -> Highlights {
+    if model.selected.is_empty() && model.hover.is_none() && hovered.is_none() {
+        return Highlights {
+            selected: None,
+            hover: None,
+        };
+    }
     let mut selected_primary = None;
     let mut selected_fallback = None;
     let mut cross_hovered = None;

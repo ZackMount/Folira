@@ -5,10 +5,10 @@ use super::super::{
     row_selection_overlay,
     tooltip::{EntryTooltip, entry_tooltip},
 };
-use super::layout;
+use super::{layout, values};
 use crate::{
     app::navigation::TreeFocus,
-    browser::{Op, bytes, compact_count, created_date, date, fraction, name, path},
+    browser::{Op, bytes, compact_count, created_date, date, name, path},
     commands::{Command, Panel},
     disk::{Object, Request},
     engine::Catalog,
@@ -44,13 +44,6 @@ fn tree_context_hash(disk: &Request) -> u64 {
     h.finish()
 }
 
-fn tree_data_rev(index: &fs_index::VolumeIndex, total_rows: usize) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    index.revision().hash(&mut h);
-    total_rows.hash(&mut h);
-    h.finish()
-}
-
 #[derive(Clone, Copy)]
 struct NameShift {
     base_depth: f32,
@@ -62,22 +55,23 @@ fn sync_tree_exit(
     ctx: &egui::Context,
     catalog: &Catalog,
     disk: &Request,
-    scroll_id: egui::Id,
+    pass: &VisibleTreePass,
     visible: &std::ops::Range<usize>,
-    name_col_w: f32,
     shift: NameShift,
 ) -> list_exit::ListExitFrame {
     let index = catalog.volumes[&disk.volume].index();
-    let total_rows = catalog.disk.tree.len();
+    let name_col_w = pass.widths[0];
     list_exit::sync(
         ctx,
         ListExitSync {
-            id: scroll_id,
-            context_hash: tree_context_hash(disk),
-            data_rev: tree_data_rev(index, total_rows),
+            id: pass.scroll_id,
+            context_hash: tree_context_hash(
+                catalog.disk.request.as_ref().expect("published request"),
+            ),
+            data_rev: catalog.disk.revision.expect("published revision").1,
             scroll_row: visible.start,
             visible_len: visible.len(),
-            total_rows,
+            total_rows: pass.total_rows,
         },
         || {
             visible
@@ -111,11 +105,8 @@ fn sync_tree_exit(
                 })
                 .collect()
         },
-        |k| {
-            !catalog.live(k)
-                || k.volume != disk.volume
-                || !catalog.disk.tree.iter().any(|x| x.0.id == k.entry)
-        },
+        // Only a user expanding or collapsing a folder should displace existing rows.
+        None,
     )
 }
 
@@ -173,15 +164,7 @@ pub(super) fn render_visible_tree_rows(
     let index = catalog.volumes[&disk.volume].index();
     let shift = update_name_shift(ui.ctx(), index, &catalog.disk.tree, &visible, pass);
     let base_depth = shift.base_depth;
-    let exit = sync_tree_exit(
-        ui.ctx(),
-        catalog,
-        disk,
-        pass.scroll_id,
-        &visible,
-        name_col_w,
-        shift,
-    );
+    let exit = sync_tree_exit(ui.ctx(), catalog, disk, pass, &visible, shift);
     let mut presence = SelectionPresence::begin(
         ui.ctx(),
         pass.scroll_id,
@@ -205,6 +188,7 @@ pub(super) fn render_visible_tree_rows(
     let backdrop_stroke =
         c::list_backdrop_with_offset(ui, pass.scroll_id, &backdrop, primary_y_offset);
     let pct_val_w = percentage_val_width(ui.ctx());
+    let values = values::visible(ui.ctx(), pass.scroll_id, &catalog.disk, index, &visible);
     let mut batched = Vec::with_capacity(visible.len());
     for i in range {
         if i >= pass.total_rows {
@@ -213,9 +197,12 @@ pub(super) fn render_visible_tree_rows(
         }
         exit.paint_before_row(ui, i, pass.width, pass.row_h, name_col_w);
         let (object, _) = catalog.disk.tree[i];
-        if !object.current(index) && exit.is_active() {
+        let Some(values) = values[i - visible.start].filter(|_| object.current(index)) else {
+            if !exit.is_active() {
+                ui.allocate_space(vec2(pass.width, pass.row_h));
+            }
             continue;
-        }
+        };
         let key = Key {
             volume: disk.volume,
             entry: object.id,
@@ -229,6 +216,7 @@ pub(super) fn render_visible_tree_rows(
         let (enter_alpha, enter_dy) = exit.enter_sample(key);
         let row_spec = TreeRowSpec {
             index: i,
+            values,
             widths: pass.widths,
             width: pass.width,
             is_single_primary,
@@ -239,9 +227,7 @@ pub(super) fn render_visible_tree_rows(
             shift,
             pct_val_w,
         };
-        if let Some(prepared) = prepare_tree_row(view, ui, out, row_spec) {
-            batched.push(prepared);
-        }
+        batched.push(prepare_tree_row(view, ui, out, row_spec));
     }
     exit.paint_trailing(ui, real_end, pass.width, pass.row_h, name_col_w);
     exit.finish(ui.ctx());
@@ -268,6 +254,7 @@ pub(super) fn render_visible_tree_rows(
 #[derive(Clone, Copy)]
 struct TreeRowSpec {
     index: usize,
+    values: values::Values,
     widths: [f32; 9],
     width: f32,
     is_single_primary: bool,
@@ -290,7 +277,7 @@ struct VisibleTreeRow {
     label_rect: Rect,
     cols: [Rect; 9],
     pct_value: Rect,
-    ratio: f32,
+    values: values::Values,
     selection_stroke: Option<c::SelectionStroke>,
 }
 
@@ -365,13 +352,13 @@ fn paint_batched_tree_rows(
     // Pass 3b: batch all pinned metric CoreText cells into one texture run.
     for row in batched {
         ui.set_opacity(base_opacity * row.enter_alpha);
-        percentage_label(ui, row.pct_value, row.ratio);
+        percentage_label(ui, row.pct_value, row.values.ratio);
         numbers(
             ui,
             &row.cols[2..],
-            index.totals(row.id),
+            row.values.totals,
             index.created_raw(row.id),
-            index.modified(row.id),
+            row.values.modified,
             strings,
         );
     }
@@ -417,7 +404,7 @@ fn prepare_tree_row(
     ui: &mut Ui,
     out: &mut Vec<Op>,
     spec: TreeRowSpec,
-) -> Option<VisibleTreeRow> {
+) -> VisibleTreeRow {
     let model = view.model;
     let catalog = view.catalog.expect("ready");
     let disk = model.disk.as_ref().expect("ready");
@@ -430,9 +417,6 @@ fn prepare_tree_row(
     };
     let row_h = theme::row_height(ui.ctx());
     let (rect, _response) = ui.allocate_exact_size(vec2(spec.width, row_h), Sense::hover());
-    if !object.current(index) {
-        return None;
-    }
     let shift_y = vec2(0., spec.enter_dy);
     let cols = layout::column_rects(&spec.widths, rect.translate(shift_y));
     let root = id == disk.root.id;
@@ -468,11 +452,7 @@ fn prepare_tree_row(
             out.push(Op::Expand(id));
         }
     }
-    let parent = if root { id } else { index.parent(id) };
-    let ratio = fraction(
-        disk.metric.bytes(index, id),
-        disk.metric.bytes(index, parent),
-    );
+    let ratio = spec.values.ratio;
     let (pct_track, pct_value) = percentage_split(cols[1], spec.pct_val_w);
     percentage_bar(ui, ui.id().with(("tree-pct", id)), pct_track, ratio);
     if !spec.marquee_active {
@@ -492,7 +472,7 @@ fn prepare_tree_row(
         );
         out.push(Op::Hover(Some(key)));
     }
-    Some(VisibleTreeRow {
+    VisibleTreeRow {
         id,
         dir,
         in_trash: crate::browser::is_in_trash(index, id),
@@ -503,9 +483,9 @@ fn prepare_tree_row(
         label_rect: geo.label_rect,
         cols,
         pct_value,
-        ratio,
+        values: spec.values,
         selection_stroke,
-    })
+    }
 }
 
 fn handle_row_interactions(

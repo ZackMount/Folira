@@ -59,6 +59,7 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     let marquee_active = marquee::is_treemap_marquee_active(ui.ctx(), res.id);
     let mini_peek = minimap::peek_state(ui, rect);
     let cam_blocks = lod::latest_for_base(ui, &base_blocks);
+    frame_target(view, ui, index, disk, &cam_blocks, out);
     let cam_input = CameraInput {
         index,
         bounds: rect,
@@ -90,6 +91,7 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
         || overlay_blocking
         || cam_step.navigating;
     let target = DrawTarget {
+        layout_revision: catalog.disk.revision.expect("published projection"),
         base_blocks: &base_blocks,
         lod: &lod_frame,
         layout_size: catalog.disk.request.as_ref().map_or(disk.size, |r| r.size),
@@ -127,6 +129,59 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
         cam_step,
     };
     finish_canvas_pointer(view, ui, index, disk, &res, outcome, out);
+}
+
+fn frame_target(
+    view: &View<'_>,
+    ui: &Ui,
+    index: &Index,
+    disk: &crate::disk::Request,
+    blocks: &[map::LodBlock],
+    out: &mut Vec<Op>,
+) {
+    let model = view.model;
+    let Some((instance, target)) = model.insights.frame_target else {
+        return;
+    };
+    if instance != disk.instance
+        || !target.current(index)
+        || model
+            .selected
+            .primary
+            .is_none_or(|k| k.entry != target.id || k.volume != disk.volume)
+    {
+        out.push(crate::app::search::Action::Framed.op());
+        return;
+    }
+    if view
+        .catalog
+        .is_none_or(|c| c.disk.revision != Some(index.revision()))
+    {
+        return;
+    }
+    let direct = blocks
+        .iter()
+        .rev()
+        .find(|tile| !tile.block.aggregate && tile.block.id == target.id);
+    let tile = direct.or_else(|| {
+        blocks
+            .iter()
+            .rev()
+            .find(|tile| tile.block.aggregate && tile.block.id == index.parent(target.id))
+    });
+    if let Some(tile) = tile {
+        let bounds = ui.min_rect();
+        let r = tile.rect64.to_rect();
+        if bounds.is_positive() && r.is_positive() {
+            let center = egui::pos2(
+                r.center().x / bounds.width(),
+                r.center().y / bounds.height(),
+            );
+            let zoom = ((bounds.area() / r.area()).sqrt() * 0.34).clamp(1., 4096.);
+            viewport::push_camera_command(ui.ctx(), viewport::CameraCommand::Frame(center, zoom));
+        }
+    }
+    out.push(crate::app::search::Action::Framed.op());
 }
 
 fn resolve_lod_frame(
@@ -335,10 +390,17 @@ fn visible(ui: &Ui, disk: &crate::disk::Projection, index: &Index, size: Vec2) -
     let revision = index.revision();
     if let Some(hit) = ui.ctx().data(|d| d.get_temp::<Visible>(key))
         && Arc::ptr_eq(&hit.source, &disk.blocks)
-        && hit.revision == revision
         && hit.size == size
     {
-        return hit.blocks;
+        if hit.revision == revision {
+            return hit.blocks;
+        }
+        if hit.blocks.len() == disk.blocks.len() && disk.identities_current(index) {
+            let blocks = hit.blocks.clone();
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(key, Visible { revision, ..hit }));
+            return blocks;
+        }
     }
     let blocks = disk.visible_blocks(index, size);
     ui.ctx().data_mut(|d| {
@@ -360,6 +422,7 @@ pub(crate) struct DrawTarget<'a> {
     pub(crate) base_blocks: &'a Arc<Vec<Block>>,
     pub(crate) lod: &'a lod::LodFrame,
     pub(crate) layout_size: Vec2,
+    pub(crate) layout_revision: (u64, u64),
     pub(crate) bounds: Rect,
     pub(crate) camera: CameraView,
     pub(crate) prev_camera: Option<CameraView>,
@@ -422,13 +485,12 @@ pub(crate) fn draw_blocks(
     let DrawTarget {
         base_blocks,
         lod,
-        layout_size,
         bounds,
         camera,
-        prev_camera,
         hovered,
         panel_focused,
         animate,
+        ..
     } = target;
     let blocks = &lod.flat_blocks;
     let origin = bounds.min.to_vec2();
@@ -438,7 +500,8 @@ pub(crate) fn draw_blocks(
         &motion::SceneInput {
             index,
             disk,
-            layout_size,
+            layout_size: target.layout_size,
+            layout_revision: target.layout_revision,
             blocks: base_blocks,
             lod: Some(lod),
             static_mesh: &static_mesh,
@@ -448,7 +511,7 @@ pub(crate) fn draw_blocks(
             bottom_radius,
             animate,
             camera,
-            prev_camera,
+            prev_camera: target.prev_camera,
         },
     );
     if scene.root_changed {

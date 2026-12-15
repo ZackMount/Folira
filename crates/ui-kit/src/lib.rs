@@ -1,4 +1,6 @@
 #![deny(unsafe_code)]
+#[path = "../../../shared/file_types.rs"]
+mod file_types;
 pub mod fonts;
 #[allow(unsafe_code)]
 pub mod macos;

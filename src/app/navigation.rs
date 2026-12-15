@@ -31,7 +31,7 @@ impl ImeState {
 pub enum SearchFocus {
     #[default]
     Input,
-    /// Focused search option pill: `0 = Aa`, `1 = .*`, `2 = Files`, `3 = Folders`.
+    /// The five input controls precede scope, type and saved-search actions.
     Filter(u8),
     Results,
 }
@@ -56,7 +56,7 @@ pub enum EventsFocus {
 pub enum ExtensionsFocus {
     #[default]
     List,
-    /// Focused top action button (`0 = Find in Search`, `1 = Clear`).
+    /// Source, export, find, clear.
     Control(u8),
 }
 
@@ -322,7 +322,13 @@ impl App {
         }
 
         let focused_text = ctx.memory(egui::Memory::focused);
-        if self.ime.is_composing() {
+        if self.ime.is_composing()
+            || ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, Event::Ime(egui::ImeEvent::Commit(_))))
+            })
+        {
             // Starting a CJK IME composition anywhere inside the Search panel (results or
             // filter pills) must immediately hand focus to the search box on the first keystroke.
             if focused_text.is_none() && self.state.tiles.focused() == Some(Panel::Search) {

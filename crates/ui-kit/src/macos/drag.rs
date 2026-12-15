@@ -5,6 +5,7 @@
 //! Finder, QQ, `WeChat`, Electron, Qt, and browser drop targets always receive real files rather
 //! than opaque `file:///.file/id=...` file-reference URLs.
 
+use super::pasteboard::{append_legacy_filenames, file_pasteboard_item};
 use block2::RcBlock;
 use objc2::{
     AnyThread, MainThreadMarker, MainThreadOnly, define_class,
@@ -13,12 +14,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardWriting,
-    NSWorkspace,
+    NSDraggingSource, NSPasteboardWriting, NSWorkspace,
 };
-use objc2_foundation::{
-    NSArray, NSBundle, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL,
-};
+use objc2_foundation::{NSArray, NSBundle, NSOperationQueue, NSPoint, NSRect, NSSize, NSString};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
@@ -94,44 +92,6 @@ impl DragSource {
     }
 }
 
-fn standardized_file_url_string(path: &Path) -> Option<Retained<NSString>> {
-    let ns_path = NSString::from_str(&path.to_string_lossy());
-    let url = NSURL::fileURLWithPath_isDirectory(&ns_path, path.is_dir());
-    let std_url = url.standardizedURL().unwrap_or(url);
-    std_url.absoluteString()
-}
-
-fn file_pasteboard_item(path: &Path) -> Option<Retained<NSPasteboardItem>> {
-    let url_str = standardized_file_url_string(path)?;
-    let item = NSPasteboardItem::new();
-    // SAFETY: `NSPasteboardTypeFileURL` is an immutable process-lifetime AppKit constant.
-    let file_url_type = unsafe { NSPasteboardTypeFileURL };
-    if item.setString_forType(&url_str, file_url_type) {
-        Some(item)
-    } else {
-        None
-    }
-}
-
-fn append_legacy_filenames(board: &NSPasteboard, paths: &[PathBuf]) {
-    if paths.is_empty() {
-        return;
-    }
-    let ns_paths: Vec<Retained<NSString>> = paths
-        .iter()
-        .map(|p| NSString::from_str(&p.to_string_lossy()))
-        .collect();
-    let arr = NSArray::from_retained_slice(&ns_paths);
-    let filenames_type = NSString::from_str("NSFilenamesPboardType");
-    let types = NSArray::from_retained_slice(std::slice::from_ref(&filenames_type));
-    // SAFETY: `addTypes:owner:` and `setPropertyList:forType:` are standard `NSPasteboard`
-    // methods; `NSArray<NSString>` is a valid property list for `NSFilenamesPboardType`.
-    unsafe {
-        let _ = board.addTypes_owner(&types, None);
-        let _ = board.setPropertyList_forType(&arr, &filenames_type);
-    }
-}
-
 /// Return the enclosing `.app` bundle path when running inside a packaged macOS app,
 /// falling back to the current executable path during `cargo run`.
 #[must_use]
@@ -144,14 +104,6 @@ pub fn current_app_bundle() -> Option<PathBuf> {
     } else {
         std::env::current_exe().ok()
     }
-}
-
-/// Select `path` inside Finder.
-pub fn reveal_in_finder(path: &Path) {
-    let ns_path = NSString::from_str(&path.to_string_lossy());
-    let url = NSURL::fileURLWithPath(&ns_path);
-    let urls = NSArray::from_retained_slice(&[url]);
-    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
 }
 
 /// Start a genuine macOS `AppKit` `NSDraggingSession` carrying `path` as a file URL,
@@ -242,7 +194,11 @@ fn begin_files_drag_with_mask(
         let source_proto: &ProtocolObject<dyn NSDraggingSource> =
             ProtocolObject::from_ref(&*source);
         let session = view.beginDraggingSessionWithItems_event_source(&items, &event, source_proto);
-        append_legacy_filenames(&session.draggingPasteboard(), &valid_paths);
+        if let Err(error) =
+            append_legacy_filenames(&session.draggingPasteboard(), &valid_paths, None)
+        {
+            eprintln!("legacy drag filenames: {error}");
+        }
     });
     // SAFETY: Enqueueing a main-thread `RcBlock` on `NSOperationQueue::mainQueue()` retains
     // captured AppKit objects until execution completes on the main thread.
@@ -254,10 +210,8 @@ fn begin_files_drag_with_mask(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DragTransferMode, append_legacy_filenames, file_pasteboard_item,
-        standardized_file_url_string,
-    };
+    use super::{DragTransferMode, append_legacy_filenames, file_pasteboard_item};
+    use crate::macos::pasteboard::standardized_file_url_string;
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
         NSDragOperation, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
@@ -320,7 +274,7 @@ mod tests {
             })
             .collect();
         assert!(board.writeObjects(&NSArray::from_retained_slice(&writers)));
-        append_legacy_filenames(&board, &paths);
+        append_legacy_filenames(&board, &paths, None)?;
 
         // 1. Both standardized `public.file-url` items survive alongside legacy filenames.
         let items = board.pasteboardItems().expect("pasteboard items");

@@ -82,7 +82,7 @@ fn successor(next: &[EntryId], first: EntryId, previous: EntryId) -> EntryId {
 const LOOKUP_THRESHOLD: u32 = 128;
 struct Dir {
     revision: u64,
-    upper: [u64; 2],
+    bounds: directories::Bounds,
     direct: u32,
     first: EntryId,
     files: u32,
@@ -340,7 +340,7 @@ impl VolumeIndex {
     /// Monotone bounds may stay high after deletion, which only reduces pruning.
     #[must_use]
     pub fn child_bounds(&self, id: EntryId) -> [u64; 2] {
-        self.dirs[&id].upper
+        self.dirs[&id].bounds.upper
     }
     #[must_use]
     pub fn directory_revision(&self, id: EntryId) -> u64 {

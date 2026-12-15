@@ -89,6 +89,7 @@ impl Frame {
                             base_blocks: blocks,
                             lod: &lod,
                             layout_size: bounds.size(),
+                            layout_revision: index.revision(),
                             bounds,
                             camera: crate::panels::treemap::viewport::CameraView::identity(bounds),
                             prev_camera: None,

@@ -5,12 +5,15 @@ mod browser;
 mod commands;
 mod disk;
 mod engine;
+#[path = "../shared/file_types.rs"]
+mod file_types;
 mod i18n;
 mod logging;
 mod map;
 mod native;
 mod notifications;
 mod panels;
+mod persistence;
 mod preferences;
 mod shell;
 mod timeline;

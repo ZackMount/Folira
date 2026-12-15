@@ -7,7 +7,7 @@ mod inspector;
 mod list_exit;
 mod marquee;
 pub(crate) mod search;
-mod search_lint;
+pub(crate) mod search_lint;
 mod tooltip;
 pub(crate) mod treemap;
 mod volumes;
@@ -61,6 +61,7 @@ pub struct View<'a> {
     pub focus: crate::app::navigation::PanelFocus,
     pub drag: crate::preferences::DragConfig,
     pub can_paste_files: bool,
+    pub library: Option<&'a crate::unified::Library>,
 }
 
 pub(super) fn control_slot_with(
@@ -345,6 +346,40 @@ impl ScrollMetrics {
     pub(crate) fn store(self, ctx: &Context, key: Id) {
         ctx.data_mut(|d| d.insert_temp(key, self));
     }
+}
+
+pub(crate) fn prepare_list_scroll(
+    ui: &Ui,
+    scroll_id: egui::Id,
+    row_h: f32,
+    total_rows: usize,
+    target: Option<usize>,
+    selected_idx: Option<usize>,
+) -> (egui::ScrollArea, Option<f64>) {
+    let spring_id = scroll_id.with("scroll-spring");
+    let metrics = ScrollMetrics::load(
+        ui.ctx(),
+        scroll_id.with("metrics"),
+        ui.available_height().max(row_h),
+    );
+    cancel_scroll_on_manual_input(ui.ctx(), spring_id, metrics.rect, target.is_some());
+    if let Some(target_row) = target {
+        chase_row_scroll(ui.ctx(), scroll_id, spring_id, metrics, target_row, row_h);
+    }
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .auto_shrink([false, false]);
+    let max_scroll = (total_rows as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
+    let explicit = step_row_scroll(
+        ui.ctx(),
+        scroll_id,
+        spring_id,
+        target.or(selected_idx),
+        row_h,
+        metrics.viewport,
+        max_scroll,
+    );
+    (scroll, explicit)
 }
 
 /// Cancel an active vertical scroll spring immediately when the user takes over manually

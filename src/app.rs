@@ -8,6 +8,7 @@ mod lifecycle;
 pub(crate) mod navigation;
 mod overlays;
 mod permission_guide;
+pub(crate) mod search;
 pub(crate) mod sharing;
 use crate::{
     commands::{self, Command, Panel},
@@ -28,6 +29,8 @@ use ui_kit::{
     fonts, macos,
     theme::{self, Palette, ThemeMode},
 };
+const CUT_MARKER: &str = "com.folira.clipboard.cut";
+
 // A busy writer leaves the last visible paint snapshot on screen until the next frame.
 pub(crate) fn frame_read<'a, T>(
     ctx: &Context,
@@ -71,6 +74,7 @@ pub struct App {
     sharing: sharing::Sharing,
     monitor: events::Monitor,
     files: files::Files,
+    search: search::Window,
     last_probe: Instant,
     probe_on_focus: bool,
     save_at: Option<Instant>,
@@ -189,6 +193,7 @@ impl App {
             sharing: sharing::Sharing::new(),
             monitor: events::Monitor::default(),
             files,
+            search: search::Window::default(),
             last_probe: Instant::now(),
             probe_on_focus: false,
             save_at,
@@ -203,6 +208,14 @@ impl App {
         })
     }
     pub(super) fn focus_panel(&mut self, panel: Panel) {
+        if self.state.tiles.is_detached(panel) {
+            let title = ui_kit::viewport::detached_title(
+                panel.describe(self.state.locale.strings()).0,
+                crate::NAME,
+            );
+            macos::focus_named(&title);
+            return;
+        }
         if !self.state.tiles.is_open(panel)
             && let Some(idx) = self.state.tiles.space_containing(panel)
         {
@@ -472,8 +485,8 @@ fn init_files_and_access(
         crate::NAME,
         files.engine.presentation_notifier(),
         files.engine.mount_notifier(),
+        files.engine.time_change_notifier(),
     );
-    fs_macos::clock::observe_time_changes(files.engine.time_change_notifier());
     let mut overlays = overlays::Overlays::default();
     if cli_roots.is_empty() {
         overlays.permission_guide =

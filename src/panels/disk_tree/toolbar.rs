@@ -89,6 +89,7 @@ pub(super) fn toolbar(
                 out.push(Op::Metric(toggled));
             }
 
+            search_actions(ui, view, index, disk, out);
             let path = index.volume.mount.display().to_string();
             let volume_name = index
                 .volume
@@ -174,4 +175,31 @@ fn toolbar_volume_picker(
         });
         ui_kit::layers::animate_popup(ui.ctx(), popup_id, shown.as_ref());
     });
+}
+
+fn search_actions(
+    ui: &mut Ui,
+    view: &View<'_>,
+    index: &fs_index::VolumeIndex,
+    disk: &Request,
+    out: &mut Vec<Op>,
+) {
+    let strings = view.strings;
+    if ui.available_width() > 188. {
+        if c::icon_button(ui, c::Icon::Search, strings.search_inside, false).clicked() {
+            let dir = crate::unified::Location::at(index, disk.root.id);
+            out.push(
+                crate::app::search::Action::Scope(crate::unified::Scope::Folder(
+                    dir,
+                    crate::unified::Depth::Recursive,
+                ))
+                .op(),
+            );
+        }
+        if c::icon_button(ui, c::Icon::Export, strings.export_list, false).clicked() {
+            out.push(
+                crate::app::search::Action::Export(crate::app::search::ExportKind::Folder).op(),
+            );
+        }
+    }
 }

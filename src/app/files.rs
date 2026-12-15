@@ -1,4 +1,5 @@
 mod commands;
+mod history;
 mod index_actions;
 mod trash;
 use crate::{
@@ -27,6 +28,7 @@ pub use trash::{Confirmation, DeleteMode};
 pub struct Files {
     pub model: Model,
     pub searches: crate::unified::Store,
+    history: history::Pending,
     pub engine: Engine,
     pub confirmation: Option<Confirmation>,
     pub(super) pending_notices: Vec<crate::notifications::Message>,
@@ -88,6 +90,7 @@ impl Files {
         Ok(Self {
             model,
             searches: crate::unified::Store::open(home),
+            history: history::Pending::default(),
             engine,
             confirmation: None,
             pending_notices: Vec::new(),
@@ -152,6 +155,7 @@ impl Files {
             self.model.cards.clear();
             self.model.filter.enabled.clear();
             self.model.disk = None;
+            self.model.insights.reset_pick();
             self.model.extension = None;
             self.model.selected.clear();
             self.engine.disk(None)?;
@@ -168,6 +172,7 @@ impl Files {
             }
             self.model.selected.clear();
             self.model.disk = None;
+            self.model.insights.reset_pick();
             self.model.extension = None;
             self.engine.disk(None)?;
             let mut ids: Vec<VolumeId> = self
@@ -288,6 +293,11 @@ impl Files {
         Ok(())
     }
     pub fn query(&mut self) -> Result<()> {
+        if self.model.filter.state.extension.is_none() {
+            self.model.insights.previous_extension = None;
+        }
+        self.model.insights.outside = None;
+        self.model.insights.target = None;
         self.model.ticket = self.engine.query(self.model.filter.clone())?;
         self.model.reset_scroll = true;
         self.model.selected.anchor = None;
@@ -381,6 +391,7 @@ impl Files {
                     .and_then(|d| c.index(d.volume))
                     .or_else(|| c.volumes.values().next().map(crate::engine::Loaded::index));
                 self.model.disk = preferred.map(|v| self.model.request_for(v));
+                self.model.insights.reset_pick();
                 self.model.extension = None;
                 self.engine.disk(self.model.disk.clone())?;
             }
@@ -389,6 +400,7 @@ impl Files {
                 && let Some(v) = c.index(d.volume)
                 && v.extension_stats()[id as usize].files == 0
             {
+                self.model.insights.reset_pick();
                 self.model.extension = None;
             }
         }
@@ -424,6 +436,7 @@ impl Files {
         }
         let v = c.index(id).context("volume removed")?;
         self.model.disk = Some(self.model.request_for(v));
+        self.model.insights.reset_pick();
         self.model.extension = None;
         Ok(())
     }
@@ -484,11 +497,11 @@ impl Files {
             Op::Run(cmd) => return Ok(Some(cmd)),
             Op::Text(text) => {
                 self.model.filter.state.text = text;
-                self.query()?;
+                self.query_edited(ctx)?;
             }
             Op::Options(options) => {
                 self.model.filter.state.options = options;
-                self.query()?;
+                self.query_edited(ctx)?;
             }
             Op::Preset(text) => {
                 self.model.filter.state = crate::unified::SearchState::default();
@@ -506,7 +519,7 @@ impl Files {
                 self.last_column_sort = (Col::AllocSize, Order::Desc);
                 self.model.filter.state.sort =
                     fs_query::SearchSort::Column(Col::AllocSize, Order::Desc);
-                self.query()?;
+                self.query_edited(ctx)?;
                 return Ok(Some(Command::FocusSearch));
             }
             Op::Sort(col) => {
@@ -524,7 +537,7 @@ impl Files {
                 };
                 self.last_column_sort = (col, next_order);
                 f.sort = fs_query::SearchSort::Column(col, next_order);
-                self.query()?;
+                self.query_edited(ctx)?;
             }
             Op::SortRelevance => {
                 let f = &mut self.model.filter.state;
@@ -538,7 +551,7 @@ impl Files {
                         fs_query::SearchSort::Relevance
                     }
                 };
-                self.query()?;
+                self.query_edited(ctx)?;
             }
 
             Op::ShowRecovery(on) => {

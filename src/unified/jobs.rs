@@ -5,7 +5,7 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, bounded};
 use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
-use fs_macos::coordinator::State;
+use fs_macos::{coordinator::State, fsevents::WakeCallback};
 use fs_query::executor::Generation;
 use std::{
     io,
@@ -91,6 +91,7 @@ pub struct Snapshot {
     pub selection: Option<u64>,
     pub incomplete: bool,
     policy: u64,
+    pub(super) pinned: bool,
 }
 
 struct Control {
@@ -126,7 +127,7 @@ pub struct Jobs {
     count: Arc<AtomicUsize>,
     policy: Arc<AtomicU64>,
     suspension: Arc<AtomicU64>,
-    ctx: egui::Context,
+    notify: WakeCallback,
     pub(super) cache: super::stats::Cache,
 }
 impl Jobs {
@@ -134,7 +135,7 @@ impl Jobs {
         catalog: Arc<RwLock<Catalog>>,
         visible: Arc<AtomicBool>,
         generation: Arc<Generation>,
-        ctx: egui::Context,
+        notify: WakeCallback,
     ) -> Self {
         Self {
             catalog,
@@ -143,7 +144,7 @@ impl Jobs {
             count: Arc::default(),
             policy: Arc::default(),
             suspension: Arc::default(),
-            ctx,
+            notify,
             cache: Arc::default(),
         }
     }
@@ -162,12 +163,13 @@ impl Jobs {
             std::sync::TryLockError::WouldBlock => Error::Busy,
         })
     }
-    fn check(&self, c: &Catalog, s: &Snapshot) -> Outcome<()> {
+    pub(crate) fn check(&self, c: &Catalog, s: &Snapshot) -> Outcome<()> {
         if s.policy != c.policy
             || s.policy != self.policy.load(Acquire)
-            || s.result.is_some_and(|r| {
-                c.result_id() != Some(r) || self.generation.check(r.ticket).is_err()
-            })
+            || !s.pinned
+                && s.result.is_some_and(|r| {
+                    c.result_id() != Some(r) || self.generation.check(r.ticket).is_err()
+                })
             || s.revisions.iter().any(|r| {
                 c.volumes
                     .get(&r.volume)
@@ -177,6 +179,25 @@ impl Jobs {
             return Err(Error::Stale);
         }
         Ok(())
+    }
+    // Only presentation and query text can bridge revisions of the same view.
+    // File actions and new computations require an exact snapshot through validate.
+    pub(crate) fn same_view(&self, s: &Snapshot) -> Outcome<bool> {
+        let c = self.catalog()?;
+        Ok(s.policy == c.policy
+            && s.policy == self.policy.load(Acquire)
+            && s.result.is_none_or(|r| {
+                r.ticket == c.ticket
+                    && self.generation.check(r.ticket).is_ok()
+                    && !c.rows_pending
+                    && c.query_error.is_none()
+                    && c.resolution.unavailable.is_none()
+            })
+            && s.revisions.iter().all(|r| {
+                c.volumes.get(&r.volume).is_some_and(|l| {
+                    l.index().revision().0 == r.index.0 && l.coordinator.state != State::NeedsRescan
+                })
+            }))
     }
     /// # Errors
     /// Returns Busy during a write, or Stale for an obsolete result, policy, index or selection.
@@ -215,6 +236,7 @@ impl Jobs {
             selection: None,
             incomplete,
             policy: self.policy.load(Acquire),
+            pinned: false,
         };
         self.check(c, &stamp)?;
         Ok(stamp)
@@ -249,7 +271,7 @@ impl Jobs {
                 let result = task(&work);
                 drop(permit);
                 if tx.send(result).is_ok() && work.jobs.visible.load(Acquire) {
-                    work.jobs.ctx.request_repaint();
+                    (work.jobs.notify)();
                 }
             })?;
         Ok(Job {
@@ -296,6 +318,7 @@ impl Work {
 pub(super) const CHUNK: usize = 2048;
 pub(super) enum Rows {
     Results,
+    Pinned(fs_query::volumes::MergedRows),
     Folder(Key, Depth),
     Selected(Box<Selection>),
 }
@@ -329,6 +352,7 @@ impl Rows {
     pub fn len(&self, c: &Catalog) -> usize {
         match self {
             Self::Results => c.rows.len(),
+            Self::Pinned(rows) => rows.len(),
             Self::Selected(s) => s.len(),
             Self::Folder(key, depth) => {
                 let v = c.volumes[&key.volume].index();
@@ -376,11 +400,17 @@ impl Rows {
             Ok::<(), Error>(())
         };
         match self {
-            Self::Results => {
-                let n = work.read()?.rows.len();
+            Self::Results | Self::Pinned(_) => {
+                let n = self.len(&*work.read()?);
                 for start in (0..n).step_by(CHUNK) {
                     let c = work.read()?;
-                    keys.extend(c.page(start..start + CHUNK));
+                    if let Self::Pinned(rows) = self {
+                        keys.extend(
+                            rows.page(start..start + CHUNK, |volume| c.volumes[&volume].index()),
+                        );
+                    } else {
+                        keys.extend(c.page(start..start + CHUNK));
+                    }
                     emit(c, &mut keys)?;
                 }
             }
@@ -426,6 +456,13 @@ impl Rows {
                 }
             }
             Self::Selected(selection) => {
+                if let Some(items) = selection.explicit_keys() {
+                    for chunk in items.chunks(CHUNK) {
+                        keys.extend_from_slice(chunk);
+                        emit(work.read()?, &mut keys)?;
+                    }
+                    return Ok(());
+                }
                 for r in &work.snapshot.revisions {
                     let volume = r.volume;
                     let n = work.read()?.volumes[&volume].index().slots();

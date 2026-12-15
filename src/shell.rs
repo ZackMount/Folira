@@ -45,7 +45,13 @@ impl View<'_> {
     fn status(&self, ui: &mut Ui, tiles: &Tiles<Panel>, out: &mut Vec<Action>) {
         let s = self.s;
         ui.add_space(theme::PAD);
-        self.status_left(ui, tiles, out);
+        if let Some(job) = &self.panels.model.insights.export {
+            if crate::app::search::progress(ui, job, s) {
+                out.push(Action::Browse(crate::app::search::Action::StopExport.op()));
+            }
+        } else {
+            self.status_left(ui, tiles, out);
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(theme::PAD);
             match self.panels.access {
@@ -101,6 +107,9 @@ impl View<'_> {
     fn status_left(&self, ui: &mut Ui, tiles: &Tiles<Panel>, out: &mut Vec<Action>) {
         let s = self.s;
         let model = self.panels.model;
+        if model.selected.is_empty() && tiles.is_open(Panel::Search) {
+            return;
+        }
         let Some(catalog) = self.panels.catalog else {
             c::caption(ui, s.updating, false);
             return;
@@ -127,13 +136,7 @@ impl View<'_> {
             c::tooltip(cap, s.allocated_estimate_tip);
             return;
         }
-        if tiles.is_open(Panel::Search) {
-            c::caption(
-                ui,
-                format!("{} {}", grouped(catalog.rows.len()), s.results),
-                true,
-            );
-        } else if let Some(disk) = &model.disk
+        if let Some(disk) = &model.disk
             && disk.root.id != fs_index::EntryId::ROOT
             && let Some(index) = catalog.index(disk.volume)
             && disk.root.current(index)
@@ -427,6 +430,7 @@ mod perf_tests {
                     access: panels::AccessState::FullDisk,
                     focus: PanelFocus::default(),
                     drag: DragConfig::default(),
+                    library: None,
                     can_paste_files: false,
                 },
                 unread: false,
@@ -471,6 +475,76 @@ mod perf_tests {
         engine.disk(Some(disk_req.clone())).expect("disk");
         wait_catalog(&engine, |c| !c.disk.tree.is_empty());
         (tmp, engine, filter, disk_req)
+    }
+
+    #[test]
+    fn search_status_leaves_totals_to_inspector_and_keeps_selection_details() -> anyhow::Result<()>
+    {
+        let _registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
+        let ctx = Context::default();
+        let look = theme::Look::default();
+        theme::apply(&ctx, look, theme::Palette::new(false, look.accent));
+        let (_tmp, mut engine, filter, disk) = build_bench_fixture(&ctx);
+        let mut model = Model {
+            ticket: engine.catalog.read().expect("catalog").ticket,
+            filter,
+            disk: Some(disk),
+            ..Model::default()
+        };
+        model.insights.origin = crate::unified::Origin::Results;
+        let mut settings = Settings::default();
+        let strings = &crate::i18n::EN;
+        let sharing = Sharing::new();
+        let monitor = Monitor::default();
+        let table = crate::commands::table(
+            crate::i18n::Locale::EN,
+            &settings.tiles,
+            &settings.shortcuts,
+            false,
+        );
+        let mut time = 0.;
+        let mut render = |model: &Model, width| {
+            let c = engine.catalog.read().expect("catalog");
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 740.));
+            let env = BenchEnv {
+                strings,
+                table: &table,
+                sharing: &sharing,
+                monitor: &monitor,
+                model,
+                catalog: &c,
+            };
+            time += 0.5;
+            ui_kit::text::begin_capture(&ctx);
+            drop(run_frame(&ctx, screen, time, &env, &mut settings));
+            let words = ui_kit::text::take_captured(&ctx);
+            let count = format!("{} {}", grouped(c.rows.len()), strings.results);
+            assert!(!words.iter().any(|w| w.starts_with(&count)), "{count}");
+            words
+        };
+        render(&model, 720.);
+        let tick = crossbeam_channel::tick(Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while model.insights.results().is_none() {
+            tick.recv_deadline(deadline)?;
+            crate::app::search::poll_disk_insights(&ctx, &engine, &mut model);
+        }
+        render(&model, 1680.);
+        let ready = render(&model, 1680.);
+        assert!(ready.iter().any(|w| w == strings.matched_files));
+        {
+            let c = engine.catalog.read().expect("catalog");
+            model
+                .selected
+                .select(&c, c.at(0), Some(0), egui::Modifiers::NONE);
+            model
+                .selected
+                .select(&c, c.at(1), Some(1), egui::Modifiers::COMMAND);
+        }
+        let words = render(&model, 1680.);
+        let selection = format!("2 {} · ", strings.selected);
+        assert!(words.iter().any(|s| s.starts_with(&selection)));
+        engine.shutdown()
     }
 
     #[test]

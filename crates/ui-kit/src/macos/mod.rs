@@ -4,9 +4,11 @@
 pub mod drag;
 pub mod menu;
 pub mod panel;
+pub mod pasteboard;
 pub mod quicklook;
 pub mod symbols;
 pub mod text;
+pub mod workspace;
 
 use block2::RcBlock;
 use objc2::{MainThreadMarker, msg_send, rc::Retained};

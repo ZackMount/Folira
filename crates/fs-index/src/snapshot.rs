@@ -163,7 +163,7 @@ impl VolumeIndex {
                             id,
                             Dir {
                                 revision: self.generation,
-                                upper: [0; 2],
+                                bounds: super::directories::Bounds::EMPTY,
                                 first: Id::NONE,
                                 direct: 0,
                                 files: 0,

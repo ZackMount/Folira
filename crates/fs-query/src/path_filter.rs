@@ -48,7 +48,7 @@ pub(crate) struct PathDirPlan {
 
 enum PathFileMatcher {
     /// Needle contains no `/`: non-matching directories only test filename substring.
-    NameSubstr(Finder<'static>),
+    NameSubstr(Box<Finder<'static>>),
     /// Needle has last `/` at `L + "/" + R`: `STATE_PREFIX` directories only test `name.starts_with(R)`.
     NamePrefix(Vec<u8>),
 }
@@ -95,7 +95,7 @@ impl PathDirPlan {
 
         let matcher = match slash {
             Some(pos) => PathFileMatcher::NamePrefix(needle[pos + 1..].to_vec()),
-            None => PathFileMatcher::NameSubstr(Finder::new(needle).into_owned()),
+            None => PathFileMatcher::NameSubstr(Box::new(finder.into_owned())),
         };
         Ok(Self {
             states: DirStates { bits },

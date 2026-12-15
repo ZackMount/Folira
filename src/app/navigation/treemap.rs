@@ -118,7 +118,7 @@ impl App {
             return;
         }
         if esc {
-            if self.files.model.extension.is_some() {
+            if self.files.model.insights.picked.is_some() {
                 self.dispatch(ctx, Action::Browse(Op::Extension(None)));
             } else if viewport::is_zoomed(ctx) {
                 viewport::push_camera_command(ctx, CameraCommand::Reset);
@@ -248,19 +248,22 @@ impl App {
         ctx: &Context,
         table: &[crate::commands::Spec],
     ) {
-        if self.files.model.extension.is_none() {
+        let controls = if self.files.model.insights.picked.is_some() {
+            4
+        } else {
+            2
+        };
+        if let ExtensionsFocus::Control(idx) = self.nav.extensions {
+            if idx < controls {
+                self.handle_extensions_control_keys(ctx, idx, controls);
+                return;
+            }
             self.nav.extensions = ExtensionsFocus::List;
         }
-        if let ExtensionsFocus::Control(idx) = self.nav.extensions {
-            self.handle_extensions_control_keys(ctx, idx);
-            return;
-        }
         if let Some(reverse) = consume_tab(ctx) {
-            if self.files.model.extension.is_some() {
-                c::set_keyboard_focus_visible(ctx, true);
-                self.nav.extensions = ExtensionsFocus::Control(u8::from(reverse));
-                ctx.request_repaint();
-            }
+            c::set_keyboard_focus_visible(ctx, true);
+            self.nav.extensions = ExtensionsFocus::Control(if reverse { controls - 1 } else { 0 });
+            ctx.request_repaint();
             return;
         }
         let page = ctx
@@ -279,8 +282,11 @@ impl App {
             return;
         }
         if enter {
-            if let Some(ext) = self.files.model.extension {
-                self.dispatch(ctx, Action::Browse(Op::FindExtension(ext)));
+            if let Some(ext) = self.files.model.insights.picked.clone() {
+                self.dispatch(
+                    ctx,
+                    Action::Browse(crate::app::search::Action::FindExtension(ext).op()),
+                );
             }
             return;
         }
@@ -288,19 +294,20 @@ impl App {
             return;
         };
         c::set_keyboard_focus_visible(ctx, true);
-        let catalog = self.files.engine.catalog.clone();
-        let Ok(c) = catalog.try_read() else {
+        let Some(report) = self.files.model.insights.extensions() else {
             return;
         };
-        let exts = &c.disk.extensions;
+        let exts = &report.rows;
         if exts.is_empty() {
             return;
         }
         let current = self
             .files
             .model
-            .extension
-            .and_then(|id| exts.iter().position(|&e| e == id));
+            .insights
+            .picked
+            .as_ref()
+            .and_then(|value| exts.iter().position(|e| e.value == *value));
         let len = exts.len();
         let target = match action {
             ListNav::Up(mv) => current.map_or(0, |r| r.saturating_sub(mv.step(page, len))),
@@ -311,14 +318,13 @@ impl App {
             ListNav::End(_) => len - 1,
             ListNav::Escape | ListNav::Horiz(_) => return,
         };
-        let picked = exts[target];
-        drop(c);
-        self.files.model.extension = Some(picked);
+        let picked = exts[target].value.clone();
+        self.files.model.insights.pick(Some(picked));
         self.files.model.selected.scroll_ext = Some(target);
         ctx.request_repaint();
     }
 
-    fn handle_extensions_control_keys(&mut self, ctx: &Context, idx: u8) {
+    fn handle_extensions_control_keys(&mut self, ctx: &Context, idx: u8, controls: u8) {
         let (tab, shift_tab, left, right, down, activate, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Tab),
@@ -333,16 +339,16 @@ impl App {
         });
         if tab || right {
             c::set_keyboard_focus_visible(ctx, true);
-            self.nav.extensions = if idx == 0 {
-                ExtensionsFocus::Control(1)
+            self.nav.extensions = if idx + 1 < controls {
+                ExtensionsFocus::Control(idx + 1)
             } else {
                 ExtensionsFocus::List
             };
             ctx.request_repaint();
         } else if shift_tab || left {
             c::set_keyboard_focus_visible(ctx, true);
-            self.nav.extensions = if idx == 1 {
-                ExtensionsFocus::Control(0)
+            self.nav.extensions = if idx > 0 {
+                ExtensionsFocus::Control(idx - 1)
             } else {
                 ExtensionsFocus::List
             };

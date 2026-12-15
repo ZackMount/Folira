@@ -24,6 +24,7 @@ pub(super) enum SettingTarget {
     GeneralDragModifier,
     GeneralDragTransfer,
     GeneralAutoSelectFirst,
+    GeneralRecordHistory,
     GeneralHideFoldersInSearch,
     GeneralPinyinFuzzy,
     GeneralTypoTolerance,

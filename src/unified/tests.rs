@@ -52,11 +52,14 @@ fn history_filter_and_bookmark_round_trip() {
             }
         ]
     );
-    for _ in 0..2 {
+    for (name, query) in [("same", "a | b"), ("another", "another")] {
         store
             .apply(Edit::CreateBookmark {
-                name: "same".into(),
-                state: state.clone(),
+                name: name.into(),
+                state: SearchState {
+                    text: query.into(),
+                    ..state.clone()
+                },
             })
             .unwrap();
     }

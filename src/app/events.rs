@@ -2,10 +2,7 @@ use crate::{commands::Command, timeline::Timeline};
 use anyhow::Result;
 use egui::Context;
 use fs_events::{Filter, Source};
-use fs_macos::{
-    actions,
-    deep_io::{Session, Stats},
-};
+use fs_macos::deep_io::{Session, Stats};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -181,7 +178,7 @@ impl Monitor {
             Action::StopFollow => self.follow = Follow::Off,
             Action::FilterFocused => self.focus_filter = FilterFocus::Idle,
             Action::Copy(path) => ctx.copy_text(path.to_string_lossy().into_owned()),
-            Action::Reveal(path) => actions::reveal_in_finder(&[path])?,
+            Action::Reveal(path) => ui_kit::macos::workspace::reveal_in_finder(&[path])?,
             Action::Search(path) => return Ok(Some(path)),
             Action::Cancel => self.confirm = false,
             Action::Authorize => {
