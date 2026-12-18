@@ -419,6 +419,12 @@ fn schedule_reopen_confirm(epoch: u64, title: String) {
 
 /// Bring the main window to the front on the active Space with a GPU fade + scale entrance.
 pub fn summon_open(title: &str) {
+    summon_with_focus(title, title);
+}
+
+/// eframe orders the root front after its first paint, even if an auxiliary
+/// window was opened during that paint. Confirm focus on the intended window.
+pub fn summon_with_focus(title: &str, focus: &str) {
     set_main_window_title(title);
     let was_hidden = is_hidden();
     let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -443,7 +449,7 @@ pub fn summon_open(title: &str) {
     restore_dock_if_enabled(&app, dock::PolicyTiming::Debounced);
     publish_presentation();
     presentation::request_root_repaint();
-    schedule_reopen_confirm(epoch, title.to_owned());
+    schedule_reopen_confirm(epoch, focus.to_owned());
 }
 
 /// Toggle the main window smoothly: fades/scales out if visible and active, otherwise teleports

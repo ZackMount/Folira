@@ -5,6 +5,16 @@ use std::time::{Duration, Instant};
 
 const CARET_BLINK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+impl LaunchMode {
+    fn initial_focus(self, guide_open: bool, s: &super::Strings) -> Option<String> {
+        match self {
+            Self::Background => None,
+            Self::Foreground if guide_open => Some(super::permission_guide::window_title(s)),
+            Self::Foreground => Some(crate::NAME.to_owned()),
+        }
+    }
+}
+
 impl App {
     fn sync_cursor_blink(&mut self, ctx: &Context) {
         if ctx.input(|i| {
@@ -70,8 +80,11 @@ impl eframe::App for App {
         INIT_WINDOW.call_once(|| {
             macos::ensure_reopen_handler(crate::NAME);
             super::apply_dock_policy(self.state.general.dock);
-            if self.launch_mode == LaunchMode::Foreground {
-                macos::summon_open(crate::NAME);
+            if let Some(focus) = self.launch_mode.initial_focus(
+                self.overlays.permission_guide.open,
+                self.state.locale.strings(),
+            ) {
+                macos::summon_with_focus(crate::NAME, &focus);
             } else if macos::is_hidden() {
                 macos::keep_background_hidden(ctx);
             }
@@ -182,6 +195,26 @@ impl eframe::App for App {
             && let Err(e) = self.state.save(&self.path)
         {
             crate::logging::record_error("shutdown", &e);
+        }
+    }
+}
+
+#[test]
+fn only_foreground_launches_focus_the_window_opened_at_startup() {
+    for &locale in crate::i18n::Locale::ALL {
+        let s = locale.strings();
+        let guide = super::permission_guide::window_title(s);
+        assert_ne!(guide, crate::NAME);
+        assert_eq!(
+            LaunchMode::Foreground.initial_focus(true, s).as_deref(),
+            Some(guide.as_str())
+        );
+        assert_eq!(
+            LaunchMode::Foreground.initial_focus(false, s).as_deref(),
+            Some(crate::NAME)
+        );
+        for open in [true, false] {
+            assert!(LaunchMode::Background.initial_focus(open, s).is_none());
         }
     }
 }

@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.0 - Unreleased
+## v0.2.0 - 2026-12-19
 
 ### New
 
@@ -11,9 +11,18 @@
 
 ### Improved
 
+- Large indexes load faster and use less memory at startup.
 - On macOS 27.3 and later, follow the Full Disk Access guide alongside System Settings. Folira rechecks access after reopening.
 - Closing System Settings brings back the choice between Full Disk Access and selected folders.
-- Disk access and restart dialogs adapt to longer translations and larger text.
+- Disk access and restart dialogs resize more smoothly and fit longer translations and larger text.
+
+### Fixed
+
+- The disk access guide opens in front of the main window with keyboard focus.
+- Search Library opens at the right height, even with a long list of filters.
+- Switching pages quickly no longer flashes an intermediate page.
+- If a cut file is replaced before you paste, Folira leaves the new file untouched.
+- Cross-volume moves keep both files intact if another file takes the destination name during the move.
 
 ## v0.1.9 - 2026-12-15
 

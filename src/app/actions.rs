@@ -184,8 +184,9 @@ impl App {
             self.apply_exclusions(ctx);
             return;
         }
-        let fda_title = format!("{} — {}", s.fda_guide_title, crate::NAME);
-        if self.overlays.permission_guide.open && macos::is_key_window(&fda_title) {
+        if self.overlays.permission_guide.open
+            && macos::is_key_window(&super::permission_guide::window_title(s))
+        {
             self.overlays.permission_guide.open = false;
             return;
         }

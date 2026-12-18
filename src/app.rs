@@ -252,11 +252,7 @@ impl App {
     }
     fn open_fda_guide(&mut self) {
         if self.overlays.permission_guide.open {
-            let title = format!(
-                "{} — {}",
-                self.state.locale.strings().fda_guide_title,
-                crate::NAME
-            );
+            let title = permission_guide::window_title(self.state.locale.strings());
             macos::focus_named(&title);
         } else {
             let reason = self.overlays.permission_guide.reason;

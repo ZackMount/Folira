@@ -34,6 +34,10 @@ const GUIDE_WIDTH: f32 = 600.;
 const GUIDE_MIN_HEIGHT: f32 = 360.;
 pub(super) const GUIDE_MAX_HEIGHT: f32 = 760.;
 
+pub(super) fn window_title(s: &Strings) -> String {
+    format!("{} — {}", s.fda_guide_title, crate::NAME)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PermissionTab {
     #[default]
@@ -262,7 +266,7 @@ impl App {
         self.overlays.permission_guide.disk.restart_busy =
             self.overlays.permission_guide.disk.stage == Stage::Restart && self.restart_busy();
 
-        let window_title = format!("{} — {}", s.fda_guide_title, crate::NAME);
+        let window_title = window_title(s);
         self.overlays
             .permission_guide
             .disk

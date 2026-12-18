@@ -182,6 +182,8 @@ fn render_search_frame(
     t: f64,
 ) {
     let catalog = engine.catalog.read().expect("catalog");
+    assert_eq!(catalog.published, model.filter);
+    assert!(!catalog.rows_pending);
     let view = crate::panels::View {
         sharing,
         events: crate::panels::events::View {
@@ -226,11 +228,12 @@ fn render_search_frame(
 
 #[test]
 fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<()> {
+    const FILES: usize = 256;
     let tmp = tempfile::tempdir()?;
     let home = tmp.path().canonicalize()?;
     let root = home.join("e2e");
     fs::create_dir(&root)?;
-    for i in 0..256usize {
+    for i in 0..FILES {
         let name = if i % 10 == 0 {
             format!("Café_report_{i}.pdf")
         } else if i % 7 == 0 {
@@ -245,18 +248,23 @@ fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<
     let ctx = egui::Context::default();
     let look = ui_kit::theme::Look::default();
     ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(true, look.accent));
-    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
-    let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
-    engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
-    until(&engine, |c| c.index(id).is_some())?;
-    drop(registration);
-
-    let sharing = crate::app::sharing::Sharing::new();
-    let monitor = crate::app::events::Monitor::default();
     let mut model = crate::browser::Model::default();
     model.filter.enabled.insert(id);
     model.filter.state.options.fuzzy = true;
     model.filter.state.sort = fs_query::SearchSort::Relevance;
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
+    let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
+    engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
+    // Index registration can precede the first result page. Warm the populated
+    // table, including the root, before timing the first keystroke.
+    let initial = engine.query(model.filter.clone())?;
+    until(&engine, |c| {
+        c.ticket == initial && !c.rows_pending && c.rows.len() == FILES + 1
+    })?;
+    drop(registration);
+
+    let sharing = crate::app::sharing::Sharing::new();
+    let monitor = crate::app::events::Monitor::default();
     render_search_frame(&ctx, &engine, &sharing, &monitor, &model, 0.1);
 
     let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
@@ -303,7 +311,7 @@ fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<
         e2e_us.push(total_elapsed.as_micros());
     }
     println!(
-        "e2e_keystroke_to_rows (1024 files, 7-col+Created+Relevance): engine_us={engine_us:?} worker_wake_us={wake_us:?} render_us={render_us:?} total_e2e_us={e2e_us:?}"
+        "e2e_keystroke_to_rows ({FILES} files, 7-col+Created+Relevance): engine_us={engine_us:?} worker_wake_us={wake_us:?} render_us={render_us:?} total_e2e_us={e2e_us:?}"
     );
     assert!(e2e_us.iter().all(|&us| us < 500_000));
     engine.shutdown()
