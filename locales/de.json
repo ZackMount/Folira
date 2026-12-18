@@ -25,6 +25,7 @@
   "mcp_basic": "Nur Metadaten",
   "mcp_metadata": "Enthält Namen, Pfade, Größen und Zeitangaben.",
   "mcp_extra": "Zugriffsrechte",
+  "mcp_one_grant": "+1 Recht",
   "mcp_grants_tpl": "+{count} Rechte",
   "mcp_global_only": "Die Suchbibliothek erfordert alle aktivierten Orte.",
   "mcp_create": "Erstellen und kopieren",

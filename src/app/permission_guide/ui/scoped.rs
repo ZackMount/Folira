@@ -37,6 +37,7 @@ pub(in crate::app::permission_guide) fn scoped_tab_body(
 
     let bleed = ui_kit::theme::FOCUS_RING_BLEED;
     let inner_w = (ui.available_width() - 2. * bleed).max(200.);
+    guide.nav.end_section();
     egui::ScrollArea::vertical()
         .id_salt("perm-scoped-scroll")
         .max_height(max_body_h)
@@ -61,6 +62,7 @@ pub(in crate::app::permission_guide) fn scoped_tab_body(
                 });
         });
 
+    guide.nav.end_section();
     let active_count = perms.active_scoped_roots().len();
     let busy = guide.is_busy();
     let can_apply = active_count > 0 && !busy;

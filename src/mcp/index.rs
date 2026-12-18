@@ -296,9 +296,7 @@ pub(crate) fn authorize_folder(
 
 pub(super) fn entry(v: &VolumeIndex, id: Id) -> Value {
     let flags = v.flags(id);
-    let path = browser::path(v, id);
     let mut result = json!({
-        "path":path.to_string_lossy(),
         "type":if v.is_dir(id) { "folder" } else if flags.contains(Flags::IS_SYMLINK) {"symlink"} else {"file"},
         "logical_bytes":v.logical(id), "allocated_bytes":v.allocated(id),
         "modified_unix":v.modified(id), "created_unix":v.created(id)
@@ -321,8 +319,57 @@ pub(super) fn entry(v: &VolumeIndex, id: Id) -> Value {
             result[name] = true.into();
         }
     }
-    if path.to_str().is_none() {
-        result["lossy_path"] = true.into();
-    }
+    // Move the path buffer into the response. Most paths fit the initial
+    // reservation, and only invalid UTF-8 needs a replacement string.
+    let mut bytes = Vec::with_capacity(128);
+    v.write_path(id, false, &mut bytes);
+    let path = match String::from_utf8(bytes) {
+        Ok(path) => path,
+        Err(error) => {
+            result["lossy_path"] = true.into();
+            String::from_utf8_lossy(error.as_bytes()).into_owned()
+        }
+    };
+    result["path"] = Value::String(path);
     result
+}
+
+#[test]
+fn response_paths_preserve_long_unicode_and_mark_only_invalid_bytes() -> anyhow::Result<()> {
+    use fs_index::{Metadata, Volume};
+    let mut v = VolumeIndex::new(
+        Volume {
+            id: VolumeId(0),
+            name: "Test".into(),
+            mount: "/".into(),
+            uuid: "test".into(),
+        },
+        Metadata::default(),
+    )?;
+    let mut parent = Id::ROOT;
+    let mut path = String::new();
+    for i in 0..20 {
+        let name = format!("归档目录-{i}");
+        parent = v.insert(
+            parent,
+            name.as_bytes(),
+            Metadata {
+                inode: i + 2,
+                flags: Flags::IS_DIR,
+                ..Metadata::default()
+            },
+        )?;
+        path.push('/');
+        path.push_str(&name);
+    }
+    let good = v.insert(parent, "Résumé.rs".as_bytes(), Metadata::default())?;
+    let bad = v.insert(parent, b"non-\xff.txt", Metadata::default())?;
+    let item = entry(&v, good);
+    assert_eq!(item["path"], format!("{path}/Résumé.rs"));
+    assert!(item.get("lossy_path").is_none());
+    let other = entry(&v, bad);
+    assert_eq!(other["path"], format!("{path}/non-�.txt"));
+    assert_eq!(other["lossy_path"], true);
+    assert_eq!(entry(&v, Id::ROOT)["path"], "/");
+    Ok(())
 }

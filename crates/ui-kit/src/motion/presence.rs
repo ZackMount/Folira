@@ -249,6 +249,13 @@ impl Presence {
         slide_px: f32,
     ) -> PresenceFrame {
         let u = ScalarTrack::sample_from(ctx, id, 0., 1., duration, Easing::Linear);
+        if u >= 1. {
+            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
+        }
+        Self::enter_at(u, slide_px)
+    }
+
+    pub(super) fn enter_at(u: f32, slide_px: f32) -> PresenceFrame {
         let slide_t = Easing::EaseOutQuint.at(u);
         let rem = (1. - u).max(0.);
         let opacity = (1. - rem * rem).clamp(0., 1.);
@@ -272,14 +279,24 @@ impl Presence {
         scale_from: f32,
         slide_px: f32,
     ) -> PresenceFrame {
-        let l = look(ctx);
         let u = ScalarTrack::sample_from(ctx, id, 0., 1., duration, Easing::Linear);
+        let frame = Self::depart_at(ctx, u, scale_from, slide_px);
+        if !frame.alive {
+            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
+        }
+        frame
+    }
+
+    pub(super) fn depart_at(
+        ctx: &Context,
+        u: f32,
+        scale_from: f32,
+        slide_px: f32,
+    ) -> PresenceFrame {
+        let l = look(ctx);
         let rem = (1. - u).max(0.);
         let opacity = (rem * rem).clamp(0., 1.);
         let alive = u < 0.999 && opacity > 0.001;
-        if !alive {
-            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
-        }
         let slide_t = Easing::EaseOutCubic.at(u);
         PresenceFrame {
             progress: 1. - u,

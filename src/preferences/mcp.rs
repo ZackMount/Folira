@@ -555,9 +555,9 @@ fn permissions(s: &Strings, access: &Permissions) -> Vec<&'static str> {
 }
 
 fn summary(s: &Strings, count: usize) -> String {
-    if count == 0 {
-        s.mcp_basic.into()
-    } else {
-        s.mcp_grants_tpl.replace("{count}", &count.to_string())
+    match count {
+        0 => s.mcp_basic.into(),
+        1 => s.mcp_one_grant.into(),
+        _ => s.mcp_grants_tpl.replace("{count}", &count.to_string()),
     }
 }

@@ -81,23 +81,12 @@ pub(crate) fn size(s: &str) -> Option<u64> {
         int_str.parse().ok()?
     };
     let int_bytes = int_val.checked_mul(mult)?;
-    let frac_bytes = if frac_str.is_empty() {
-        0
-    } else {
-        let trimmed = frac_str.trim_end_matches('0');
-        if trimmed.is_empty() {
-            0
-        } else {
-            let take = trimmed.len().min(18);
-            let frac_val: u128 = trimmed[..take].parse().ok()?;
-            let scale = 10u128.pow(take as u32);
-            let numer = frac_val.checked_mul(mult)?;
-            let quot = numer / scale;
-            let rem = numer % scale;
-            let round_up = rem.checked_mul(2)? >= scale;
-            quot + u128::from(round_up)
-        }
-    };
+    // Work in half-bytes from the least significant digit. Each division
+    // discards only a remainder that cannot carry into the next digit.
+    let half_bytes = frac_str.bytes().rev().fold(0, |carry, digit| {
+        (u128::from(digit - b'0') * (2 * mult) + carry) / 10
+    });
+    let frac_bytes = half_bytes.div_ceil(2);
     u64::try_from(int_bytes.checked_add(frac_bytes)?).ok()
 }
 

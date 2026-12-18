@@ -2,7 +2,8 @@
 //! and chunked `zstd` block codecs used by `AEFS0004` snapshots without unsafe code.
 
 use super::{Corrupted, Id, Result, Span, VolumeIndex};
-use crate::{F, FxHashMap, Packed, fold_into};
+use crate::{F, FxHashMap, Packed, fold_into, names::Originals};
+use memmap2::MmapMut;
 use rayon::prelude::*;
 use std::io;
 
@@ -384,32 +385,36 @@ pub(super) fn decode_job(
 }
 
 struct NameBlock {
-    lower: Vec<u8>,
-    originals: Vec<u8>,
-    spans: Vec<Span>,
+    data: MmapMut,
+    lower: std::ops::Range<usize>,
+    originals: usize,
     exceptions: Vec<(Id, Span)>,
 }
 
 fn rebuild_name_block(
     start: usize,
-    end: usize,
+    spans: &mut [Span],
     raw_names: &[u8],
     name_lens: &[u16],
     flags: &[u16],
     ext_ids: &FxHashMap<Vec<u8>, u16>,
 ) -> Result<NameBlock> {
     let mut pos = 0usize;
-    let mut lower = Vec::with_capacity(raw_names.len());
-    let mut originals = Vec::new();
-    let mut spans = Vec::with_capacity(end - start);
+    // Originals fit in the first part. Folded bytes grow independently in
+    // the unused virtual range. Unmapping a finished block returns its pages
+    // even when the allocator would retain large freed buffers.
+    let base = raw_names.len();
+    let mut data = MmapMut::map_anon(base * 3)?;
+    let mut lower = base..base;
+    let mut originals = 0usize;
     let mut exceptions = Vec::new();
     let mut scratch = Vec::with_capacity(256);
     let mut last_ext: (&[u8], u16) = (b"", 0);
 
-    for i in start..end {
+    for (offset, span) in spans.iter_mut().enumerate() {
+        let i = start + offset;
         let len = usize::from(name_lens[i]);
         if len == 0 {
-            spans.push(Span::default());
             continue;
         }
         let orig = &raw_names[pos..pos + len];
@@ -431,17 +436,23 @@ fn rebuild_name_block(
         }
         let is_dir = flags[i] & F::IS_DIR.bits() != 0;
         let lower_start = u32::try_from(lower.len()).map_err(|_| Corrupted)?;
-        let (lower_len, differs, dot_pos) = if needs_fold {
+        let (folded, dot_pos) = if needs_fold {
             fold_into(orig, &mut scratch);
-            let flen = u16::try_from(scratch.len()).map_err(|_| Corrupted)?;
-            lower.extend_from_slice(&scratch);
             let dot = scratch.iter().rposition(|&c| c == b'.').filter(|&p| p > 0);
-            (flen, orig != scratch.as_slice(), dot)
+            (scratch.as_slice(), dot)
         } else {
-            lower.extend_from_slice(orig);
-            (len as u16, false, (last_dot > 0).then_some(last_dot))
+            (orig, (last_dot > 0).then_some(last_dot))
         };
-        let folded = &lower[lower_start as usize..lower_start as usize + usize::from(lower_len)];
+        let lower_len = u16::try_from(folded.len()).map_err(|_| Corrupted)?;
+        let end = lower.end + folded.len();
+        if end > data.len() {
+            let mut grown = MmapMut::map_anon(end * 2)?;
+            grown[..lower.end].copy_from_slice(&data[..lower.end]);
+            data = grown;
+        }
+        data[lower.end..end].copy_from_slice(folded);
+        lower.end = end;
+        let differs = needs_fold && folded != orig;
         let ext = if is_dir {
             0
         } else if let Some(dot) = dot_pos {
@@ -459,8 +470,9 @@ fn rebuild_name_block(
             0
         };
         if differs {
-            let orig_start = u32::try_from(originals.len()).map_err(|_| Corrupted)?;
-            originals.extend_from_slice(orig);
+            let orig_start = u32::try_from(originals).map_err(|_| Corrupted)?;
+            data[originals..originals + len].copy_from_slice(orig);
+            originals += len;
             exceptions.push((
                 Id(i as u32),
                 Span {
@@ -470,26 +482,26 @@ fn rebuild_name_block(
                 },
             ));
         }
-        spans.push(Span {
+        *span = Span {
             offset: lower_start,
             len: lower_len,
             ext,
-        });
+        };
     }
     Ok(NameBlock {
+        data,
         lower,
         originals,
-        spans,
         exceptions,
     })
 }
 
 pub(super) fn rebuild_names(
     index: &mut VolumeIndex,
-    raw_names: &[u8],
+    raw_names: Vec<u8>,
     name_lens: &[u16],
-    flags: &[u16],
 ) -> Result<()> {
+    let flags = &index.c.flags;
     let n = flags.len();
     let num_blocks = n.div_ceil(NAME_REBUILD_BLOCK);
     let mut block_offsets = Vec::with_capacity(num_blocks + 1);
@@ -513,85 +525,60 @@ pub(super) fn rebuild_names(
     block_offsets.push(byte_pos);
 
     let ext_ids = &index.names.ids;
-    let blocks: Vec<NameBlock> = (0..num_blocks)
-        .into_par_iter()
-        .map(|b| {
+    let mut spans = vec![Span::default(); n];
+    let blocks: Vec<NameBlock> = spans
+        .par_chunks_mut(NAME_REBUILD_BLOCK)
+        .enumerate()
+        .map(|(b, dst)| {
             let start = b * NAME_REBUILD_BLOCK;
-            let end = n.min(start + NAME_REBUILD_BLOCK);
             let slice = &raw_names[block_offsets[b]..block_offsets[b + 1]];
-            rebuild_name_block(start, end, slice, name_lens, flags, ext_ids)
+            rebuild_name_block(start, dst, slice, name_lens, flags, ext_ids)
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut lower_bases = Vec::with_capacity(blocks.len());
-    let mut orig_bases = Vec::with_capacity(blocks.len());
-    let mut total_lower = 0usize;
-    let mut total_orig = 0usize;
-    for b in &blocks {
-        lower_bases.push(total_lower);
-        orig_bases.push(total_orig);
-        total_lower += b.lower.len();
-        total_orig += b.originals.len();
-    }
+    // Each worker has consumed its input. Reuse those pages for the folded
+    // arena, keeping variable-length Unicode folds independent across blocks.
+    let total_lower: usize = blocks.iter().map(|b| b.lower.len()).sum();
+    let total_orig: usize = blocks.iter().map(|b| b.originals).sum();
     if u32::try_from(total_lower).is_err() || u32::try_from(total_orig).is_err() {
         return Err(Corrupted);
     }
-
-    let mut lower = vec![0u8; total_lower];
-    let mut lower_slices: Vec<&mut [u8]> = Vec::with_capacity(blocks.len());
-    let mut rem_lower = lower.as_mut_slice();
-    for b in &blocks {
-        let (head, tail) = rem_lower.split_at_mut(b.lower.len());
-        lower_slices.push(head);
-        rem_lower = tail;
+    let mut lower = raw_names;
+    lower.reserve_exact(total_lower.saturating_sub(lower.len()));
+    lower.resize(total_lower, 0);
+    let mut originals = vec![0; total_orig];
+    let mut pieces = Vec::with_capacity(blocks.len());
+    let mut names = lower.as_mut_slice();
+    let mut raw = originals.as_mut_slice();
+    for block in blocks {
+        let name_base = (total_lower - names.len()) as u32;
+        let orig_base = (total_orig - raw.len()) as u32;
+        let (dst, next) = names.split_at_mut(block.lower.len());
+        let (original, tail) = raw.split_at_mut(block.originals);
+        pieces.push((block, dst, original, name_base, orig_base));
+        names = next;
+        raw = tail;
     }
-
-    let mut spans = vec![Span::default(); n];
-    let mut span_slices: Vec<&mut [Span]> = Vec::with_capacity(blocks.len());
-    let mut rem_spans = spans.as_mut_slice();
-    for b in &blocks {
-        let (head, tail) = rem_spans.split_at_mut(b.spans.len());
-        span_slices.push(head);
-        rem_spans = tail;
-    }
-
-    blocks
-        .par_iter()
-        .zip(lower_slices.into_par_iter())
-        .zip(span_slices.into_par_iter())
-        .zip(lower_bases.par_iter())
-        .for_each(|(((block, dst_lower), dst_spans), &lower_base)| {
-            dst_lower.copy_from_slice(&block.lower);
-            let base = lower_base as u32;
-            for (dst, &s) in dst_spans.iter_mut().zip(&block.spans) {
-                *dst = if s.len == 0 {
-                    s
-                } else {
-                    Span {
-                        offset: s.offset + base,
-                        ..s
+    let exceptions: Vec<_> = pieces
+        .into_par_iter()
+        .zip(spans.par_chunks_mut(NAME_REBUILD_BLOCK))
+        .map(
+            |((mut block, dst, original, name_base, orig_base), spans)| {
+                dst.copy_from_slice(&block.data[block.lower]);
+                original.copy_from_slice(&block.data[..block.originals]);
+                for s in spans {
+                    if s.len != 0 {
+                        s.offset += name_base;
                     }
-                };
-            }
-        });
-
-    let mut originals = Vec::with_capacity(total_orig);
-    for block in &blocks {
-        originals.extend_from_slice(&block.originals);
-    }
-    index.names.exceptions.build_sorted(
-        n,
-        blocks
-            .into_iter()
-            .zip(orig_bases)
-            .flat_map(|(block, orig_base)| {
-                let base = orig_base as u32;
-                block.exceptions.into_iter().map(move |(id, mut s)| {
-                    s.offset += base;
-                    (id, s)
-                })
-            }),
-    );
+                }
+                for (_, s) in &mut block.exceptions {
+                    s.offset += orig_base;
+                }
+                block.exceptions
+            },
+        )
+        .collect();
+    index.names.exceptions = Originals::packed(n, exceptions.iter().flatten().copied());
     index.names.lower = lower;
     index.names.originals = originals;
     index.c.span = spans;

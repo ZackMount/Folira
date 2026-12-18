@@ -284,7 +284,7 @@ impl Window {
         } else if self.focus != Focus::Content {
             self.move_focus(ctx, Focus::Content);
         } else {
-            let page = ((ui.available_height() - 96.) / super::list::row_height(ui))
+            let page = ((ui.available_height() - 96.) / super::list::row_height(ui.ctx()))
                 .floor()
                 .max(1.) as usize;
             let step = match key {

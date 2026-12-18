@@ -460,6 +460,17 @@ fn f018_06_size_units_boundaries_decimals_and_overflow_semantics() -> Result<()>
     // Deterministic half-away-from-zero decimal rounding (`0.4b -> 0`, `0.5b -> 1`).
     assert_eq!(run_query(&v, &parse("file: size:0.4b")?)?, vec![f0]);
     assert_eq!(run_query(&v, &parse("file: size:0.5b")?)?, vec![f1]);
+    // Half a byte in TiB needs 41 decimal places to express exactly.
+    for (fraction, expected) in [
+        ("00000000000045474735088646411895751953124", f0),
+        ("00000000000045474735088646411895751953125", f1),
+        ("000000000000454747350887", f1),
+    ] {
+        assert_eq!(
+            run_query(&v, &parse(&format!("file: size:0.{fraction}tib"))?)?,
+            vec![expected]
+        );
+    }
 
     // Closed inclusive range `..` vs strict `<` / `>` boundaries.
     assert_eq!(

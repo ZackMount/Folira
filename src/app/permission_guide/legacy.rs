@@ -179,11 +179,10 @@ fn fda_tab_body(
 ) -> f32 {
     let s = gctx.s;
     let p = palette(ui.ctx());
-    let icon_tex = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 48.)
-        .or_else(|| {
-            gctx.bundle
-                .and_then(|path| c::file_icon_texture(ui.ctx(), path, 48.))
-        });
+    let icon_tex = crate::brand_texture(ui.ctx(), 48.).or_else(|| {
+        gctx.bundle
+            .and_then(|path| c::file_icon_texture(ui.ctx(), path, 48.))
+    });
 
     let footer_h = 34.;
     let max_body_h = (ui.available_height() - footer_h - Space::SM).max(160.);

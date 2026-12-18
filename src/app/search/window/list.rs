@@ -7,8 +7,8 @@ use crate::{panels, unified::Definition};
 use egui::{Align, Layout, Sense, vec2};
 use ui_kit::theme::TextRole;
 
-pub(super) fn row_height(ui: &Ui) -> f32 {
-    let line = ui_kit::text::line_height(ui.ctx(), TextRole::Body, true).ceil();
+pub(super) fn row_height(ctx: &egui::Context) -> f32 {
+    let line = ui_kit::text::line_height(ctx, TextRole::Body, true).ceil();
     (line * 2. + Space::MD).max(46.)
 }
 
@@ -157,7 +157,7 @@ impl Window {
         }
         let target = self.target_row();
         let enter = self.chosen(Focus::Content) && self.confirm.is_none();
-        let height = row_height(ui);
+        let height = row_height(ui.ctx());
         let (scroll, offset) =
             panels::prepare_list_scroll(ui, id, height, total, target, Some(self.cursor));
         ui.spacing_mut().item_spacing.y = 0.;

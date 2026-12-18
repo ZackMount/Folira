@@ -29,6 +29,7 @@ pub(super) struct GuideNav {
     active_reg_id: Option<usize>,
     prev_order: Vec<Slot>,
     cur_slots: Vec<Slot>,
+    section_start: usize,
     activate: bool,
     adjust: i8,
     scroll_to_focused: bool,
@@ -42,6 +43,7 @@ impl GuideNav {
         self.active_reg_id = None;
         self.prev_order.clear();
         self.cur_slots.clear();
+        self.section_start = 0;
         self.activate = false;
         self.adjust = 0;
         self.scroll_to_focused = false;
@@ -57,6 +59,7 @@ impl GuideNav {
         busy: bool,
     ) -> Option<GuideNavCommand> {
         self.cur_slots.clear();
+        self.section_start = 0;
         self.activate = false;
         self.adjust = 0;
         let clicked_any = ctx.input(|i| {
@@ -127,16 +130,25 @@ impl GuideNav {
         None
     }
 
+    pub(super) fn end_section(&mut self) {
+        // Scroll content can pass behind a fixed header or footer. Its screen
+        // position must never reorder those controls in the Tab sequence.
+        let mut slots = &mut self.cur_slots[self.section_start..];
+        slots.sort_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y));
+        // Pairwise proximity isn't transitive. Anchor each row before sorting X.
+        while let Some(first) = slots.first() {
+            let bottom = first.rect.center().y + 14.;
+            let len = 1 + slots[1..].partition_point(|slot| slot.rect.center().y <= bottom);
+            let (row, rest) = slots.split_at_mut(len);
+            row.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
+            slots = rest;
+        }
+        self.section_start = self.cur_slots.len();
+    }
+
     pub(super) fn end_frame(&mut self) {
-        let mut slots = std::mem::take(&mut self.cur_slots);
-        slots.sort_by(|a, b| {
-            if (a.rect.center().y - b.rect.center().y).abs() <= 14. {
-                a.rect.left().total_cmp(&b.rect.left())
-            } else {
-                a.rect.top().total_cmp(&b.rect.top())
-            }
-        });
-        self.prev_order = slots;
+        self.end_section();
+        std::mem::swap(&mut self.prev_order, &mut self.cur_slots);
         if self.prev_order.is_empty() {
             self.focus_idx = 0;
         } else {

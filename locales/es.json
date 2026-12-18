@@ -25,6 +25,7 @@
   "mcp_basic": "Solo metadatos",
   "mcp_metadata": "Incluye nombres, rutas, tamaños y fechas.",
   "mcp_extra": "Permisos de acceso",
+  "mcp_one_grant": "+1 permiso",
   "mcp_grants_tpl": "+{count} permisos",
   "mcp_global_only": "La biblioteca de búsquedas requiere todas las ubicaciones activadas.",
   "mcp_create": "Crear y copiar configuración",

@@ -184,6 +184,16 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("i18n_generated.rs"), generated).expect("write i18n_generated.rs");
 
+    // In-window artwork only needs a small source. Avoid decoding the
+    // full-resolution Dock image on the first frame of each setup page.
+    let icon = manifest.join("assets/icon/Folira.png");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    image::open(icon)
+        .expect("read Folira icon")
+        .resize(256, 256, image::imageops::FilterType::Lanczos3)
+        .save(out_dir.join("folira-ui.png"))
+        .expect("write Folira UI icon");
+
     let build_date = std::process::Command::new("/bin/date")
         .arg("+%Y-%m-%d")
         .output()

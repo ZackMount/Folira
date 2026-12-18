@@ -127,6 +127,7 @@ impl Window {
     }
     fn switch(&mut self, page: Page) {
         self.reset_keys();
+        self.content_height = 0.;
         self.page = page;
         self.cursor = 0;
         self.selected = None;
@@ -255,6 +256,31 @@ impl Window {
         })
         .inner
     }
+    fn list_height(ctx: &Context, toolbar: f32, total: usize) -> f32 {
+        toolbar + total as f32 * list::row_height(ctx) + 2. * theme::FOCUS_RING_BLEED
+    }
+
+    fn target_height(&self, ctx: &Context, library: &Library) -> Option<f32> {
+        // On opening, AppKit needs the destination before the first frame.
+        // Wrapped controls and editors report their exact height during layout.
+        let height =
+            if self.content_height == 0. && self.draft.is_none() && self.page != Page::Export {
+                let button = c::ButtonSpec {
+                    size: c::Size::Sm,
+                    variant: c::Variant::Primary,
+                    ..Default::default()
+                };
+                Self::list_height(
+                    ctx,
+                    button.height(ctx) + Space::SM,
+                    self.rows_count(library),
+                )
+            } else {
+                self.content_height
+            };
+        c::page_window_height(theme::look(ctx), height)
+    }
+
     fn page_body(
         &mut self,
         ui: &mut Ui,
@@ -272,9 +298,7 @@ impl Window {
                     c::animated_inline(ui, "library-toolbar", empty_history, |ui| {
                         self.actions(ui, library, model, s)
                     });
-                self.content_height = ui.cursor().top() - top
-                    + total as f32 * list::row_height(ui)
-                    + 2. * theme::FOCUS_RING_BLEED;
+                self.content_height = Self::list_height(ui.ctx(), ui.cursor().top() - top, total);
                 let stage = ui.available_rect_before_wrap();
                 c::animated_content_fade(
                     ui,
@@ -319,7 +343,7 @@ impl App {
             self.search.folder = crate::app::frame_read(ctx, &self.files.engine.catalog)
                 .and_then(|c| super::disk_location(&self.files.model, &c));
         }
-        let target_height = c::page_window_height(self.state.look, self.search.content_height);
+        let target_height = self.search.target_height(ctx, self.files.searches.data());
         let mut open = self.search.open;
         let mut action = None;
         auxiliary_window(
@@ -343,9 +367,7 @@ impl App {
                         .body(ui, self.files.searches.data(), &self.files.model, s, keep);
             },
         );
-        if open
-            && c::page_window_height(self.state.look, self.search.content_height) != target_height
-        {
+        if open && self.search.target_height(ctx, self.files.searches.data()) != target_height {
             ctx.request_repaint();
         }
         self.search.open = open;

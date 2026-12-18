@@ -203,6 +203,21 @@ pub fn mark_hidden(hidden: bool) {
     set_hidden_state(hidden);
 }
 
+/// Let an existing foreground application keep focus on a background launch.
+pub fn background_launch(options: &mut eframe::NativeOptions) {
+    use winit::platform::macos::EventLoopBuilderExtMacOS;
+    options.event_loop_builder = Some(Box::new(|builder| {
+        builder.with_activate_ignoring_other_apps(false);
+    }));
+}
+
+pub fn keep_background_hidden(ctx: &egui::Context) {
+    // eframe 0.33 unconditionally orders the root front after painting its
+    // first frame, then applies viewport commands in that same run-loop turn.
+    suppress_auto_reopen_for_turn();
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+}
+
 pub(super) fn is_auto_reopen_suppressed() -> bool {
     SUPPRESS_AUTO_REOPEN_DEPTH.load(Ordering::Acquire) > 0
 }

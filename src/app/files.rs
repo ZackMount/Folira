@@ -1,4 +1,5 @@
 mod commands;
+pub(super) mod cut;
 mod history;
 mod index_actions;
 mod trash;

@@ -237,71 +237,63 @@ impl<T> BatchOutcome<T> {
     }
 }
 
-/// Normalize a path by canonicalizing its parent directory while preserving the final component
-/// verbatim (so symlinks are never dereferenced). Falls back to `path` if parent cannot be resolved.
-pub(crate) fn canonical_parent_join(path: &Path) -> PathBuf {
-    let Some(parent) = path.parent() else {
-        return path.to_path_buf();
-    };
-    let Some(name) = path.file_name() else {
-        return path.to_path_buf();
-    };
-    parent
-        .canonicalize()
-        .map_or_else(|_| path.to_path_buf(), |canon| canon.join(name))
-}
+/// Preserve the original objects and selection order, including their verified
+/// identities. Only parent paths are resolved, never the final symlink.
+fn top_level<T>(items: &[T], path: impl Fn(&T) -> &Path) -> (Vec<&T>, Vec<PathBuf>) {
+    let mut parents = std::collections::HashMap::new();
+    let mut keys = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let p = path(item);
+        let key = if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            // Unresolvable parents keep their spelling for the per-item
+            // error report when the transfer validates each source.
+            parents
+                .entry(parent)
+                .or_insert_with(|| parent.canonicalize().unwrap_or_else(|_| parent.to_owned()))
+                .join(name)
+        } else {
+            p.to_owned()
+        };
+        keys.push((key, i));
+    }
 
-/// Deduplicate identical paths and remove entries that are descendants of another selected
-/// directory so batch copy/move/trash/delete never double-processes nested selections.
-///
-/// Returns `(top_level, pruned)`.
-#[must_use]
-pub fn prune_descendant_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut keys: Vec<(usize, PathBuf, bool)> = paths
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| {
-            let norm = canonical_parent_join(p);
-            let is_real_dir = fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-            (idx, norm, is_real_dir)
-        })
-        .collect();
-    // Sort parents before descendants while keeping deterministic order for siblings.
-    keys.sort_by(|a, b| {
-        a.1.components()
-            .count()
-            .cmp(&b.1.components().count())
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut kept_dirs: Vec<PathBuf> = Vec::new();
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut keep_flags = vec![false; paths.len()];
-    for (idx, norm, is_real_dir) in keys {
-        let duplicate = seen.iter().any(|s| s == &norm);
-        let under_kept = kept_dirs
-            .iter()
-            .any(|dir| norm != *dir && norm.starts_with(dir));
-        if duplicate || under_kept {
+    // Path ordering groups each subtree directly after its parent. The
+    // original index breaks ties so the first selected identity wins.
+    keys.sort_unstable();
+    let mut keep = vec![false; items.len()];
+    let mut covered: Option<&Path> = None;
+    let mut previous = None;
+    for (pos, (key, i)) in keys.iter().enumerate() {
+        if previous == Some(key) || covered.is_some_and(|p| key.starts_with(p)) {
             continue;
         }
-        keep_flags[idx] = true;
-        if is_real_dir {
-            kept_dirs.push(norm.clone());
-        }
-        seen.push(norm);
+        previous = Some(key);
+        keep[*i] = true;
+        let has_children = keys
+            .get(pos + 1)
+            .is_some_and(|(next, _)| next.starts_with(key));
+        covered = (has_children
+            && fs::symlink_metadata(path(&items[*i])).is_ok_and(|m| m.is_dir()))
+        .then_some(key);
     }
 
-    let mut top_level = Vec::new();
-    let mut pruned = Vec::new();
-    for (idx, path) in paths.iter().enumerate() {
-        if keep_flags[idx] {
-            top_level.push(path.clone());
+    let mut selected = Vec::new();
+    let mut skipped = Vec::new();
+    for (item, keep) in items.iter().zip(keep) {
+        if keep {
+            selected.push(item);
         } else {
-            pruned.push(path.clone());
+            skipped.push(path(item).to_owned());
         }
     }
-    (top_level, pruned)
+    (selected, skipped)
+}
+
+/// Returns the top-level selection and the skipped duplicates and descendants.
+#[must_use]
+pub fn prune_descendant_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (kept, skipped) = top_level(paths, PathBuf::as_path);
+    (kept.into_iter().cloned().collect(), skipped)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,6 +302,12 @@ pub struct Target {
     pub inode: u64,
     pub created: i64,
     pub device: u64,
+}
+
+/// Keep the indexed identity paired with its path when pruning nested selections.
+#[must_use]
+pub fn top_level_targets(targets: &[Target]) -> (Vec<&Target>, Vec<PathBuf>) {
+    top_level(targets, |target| &target.path)
 }
 
 impl Target {
@@ -403,6 +401,42 @@ fn test_target(path: &Path) -> io::Result<Target> {
 mod tests {
     use super::{existing_or_ancestor, protected, test_target};
     use std::{fs, io, os::unix::fs::symlink, path::Path};
+
+    #[test]
+    fn overlapping_selections_keep_original_identity_and_component_boundaries() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let outer = root.join("a");
+        fs::create_dir_all(outer.join("inside"))?;
+        let child = outer.join("inside/leaf");
+        fs::write(&child, b"test")?;
+        let link = root.join("alias");
+        symlink(&outer, &link)?;
+        let sibling = root.join("a.old");
+        fs::write(&sibling, b"other")?;
+        let inputs = [
+            child.clone(),
+            sibling.clone(),
+            link.clone(),
+            outer.clone(),
+            link.join("inside/leaf"),
+            outer.clone(),
+            outer.join("inside"),
+        ];
+        let (kept, skipped) = super::top_level(&inputs, std::path::PathBuf::as_path);
+        assert_eq!(kept, [&sibling, &link, &outer]);
+        assert!(std::ptr::eq(kept[2], &raw const inputs[3]));
+        assert_eq!(
+            skipped,
+            [
+                child,
+                link.join("inside/leaf"),
+                outer.clone(),
+                outer.join("inside")
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn reveal_resolves_only_a_missing_suffix_and_preserves_symlinks() -> io::Result<()> {

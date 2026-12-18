@@ -230,6 +230,30 @@ fn keyboard_recheck_and_restart_still_follow_the_two_folder_choices() {
 }
 
 #[test]
+fn keyboard_order_keeps_the_fixed_footer_after_scrolling_content() {
+    let mut rig = GuideTestRig::new();
+    rig.guide
+        .open_for(GuideReason::FdaRevoked, PermissionMode::FullDisk, false);
+    let locale = Locale::by_code("de").unwrap();
+    let look = Look {
+        text_size: 18.,
+        ..Look::default()
+    };
+    theme::apply(&rig.ctx, look, Palette::new(false, look.accent));
+    for height in [360., 524., 760.] {
+        measure_page(&mut rig, locale, false, height);
+        let hits = rig.guide.nav.slot_rects().collect::<Vec<_>>();
+        assert_eq!(hits.len(), 5);
+        assert!(
+            hits[0].width() > 400. && hits[1].width() > 400.,
+            "{height}: {hits:?}"
+        );
+        assert!(hits[2].width() > 200. && hits[2].right() < hits[3].left());
+        assert!(hits[4].width() < 40.);
+    }
+}
+
+#[test]
 fn focused_recovery_actions_stay_clear_of_the_footer_when_the_sheet_shrinks() {
     for code in ["en", "de"] {
         let locale = Locale::by_code(code).expect("locale");

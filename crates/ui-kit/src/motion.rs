@@ -92,6 +92,47 @@ impl DurationPreset {
     }
 }
 
+/// Both sides of a transition share a clock. Replacing the transition
+/// also drops its timing state, including midway through an interruption.
+#[derive(Clone, Copy)]
+pub(crate) struct Crossfade {
+    start: f64,
+    duration: f32,
+}
+
+impl Crossfade {
+    pub(crate) fn new(ctx: &Context, duration: DurationPreset) -> Self {
+        Self {
+            start: now(ctx),
+            duration: duration.seconds(crate::tokens::look(ctx)),
+        }
+    }
+
+    fn progress(self, ctx: &Context) -> f32 {
+        let l = crate::tokens::look(ctx);
+        if self.duration == 0.
+            || l.reduce_motion
+            || !l.motion.pages.page_transitions
+            || !can_repaint()
+        {
+            return 1.;
+        }
+        let progress = ((now(ctx) - self.start) as f32 / self.duration).clamp(0., 1.);
+        if progress < 1. {
+            request_repaint_if_visible(ctx);
+        }
+        progress
+    }
+
+    pub(crate) fn enter(self, ctx: &Context, travel: f32) -> PresenceFrame {
+        Presence::enter_at(self.progress(ctx), travel)
+    }
+
+    pub(crate) fn depart(self, ctx: &Context, scale: f32, travel: f32) -> PresenceFrame {
+        Presence::depart_at(ctx, self.progress(ctx), scale, travel)
+    }
+}
+
 /// Sync egui's built-in style timing (used by floating `ScrollArea` scrollbar fade-in/fade-out
 /// and hover expansion) with our single motion timing source in `motion.rs`.
 pub fn apply_style_timing(ctx: &Context, l: Look) {

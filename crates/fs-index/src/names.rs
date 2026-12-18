@@ -44,7 +44,6 @@ impl Slab {
 pub(super) struct Originals {
     pages: Vec<OriginalPage>,
     slabs: [Slab; 7],
-    count: usize,
 }
 impl Originals {
     fn get(&self, id: EntryId) -> Option<&Span> {
@@ -88,85 +87,39 @@ impl Originals {
         spans.copy_within(start + rank..start + count, start + rank + 1);
         spans[start + rank] = span;
         page.used |= bit;
-        self.count += 1;
         None
     }
-    /// Bulk-build `Originals` from `(EntryId, Span)` pairs arriving in strictly ascending
-    /// `EntryId` order. Allocates the exact final slab size class once per 64-slot page with
-    /// zero intermediate slab promotions or free-list fragmentation.
-    pub fn build_sorted<I>(&mut self, total_slots: usize, items: I)
-    where
-        I: IntoIterator<Item = (EntryId, Span)>,
-    {
-        self.pages.clear();
-        for slab in &mut self.slabs {
-            slab.spans.clear();
-            slab.free.clear();
+    /// Gather page bitmaps before allocating the slabs. A packed page needs
+    /// exactly one slot and no promotion, even when all names differ in case.
+    pub fn packed(
+        total_slots: usize,
+        items: impl Iterator<Item = (EntryId, Span)> + Clone,
+    ) -> Self {
+        let mut pages = vec![OriginalPage::default(); total_slots.div_ceil(PAGE)];
+        for (id, _) in items.clone() {
+            pages[id.i() / PAGE].used |= 1 << (id.i() % PAGE);
         }
-        self.count = 0;
-        let num_pages = total_slots.div_ceil(PAGE);
-        self.pages.resize(num_pages, OriginalPage::default());
-
-        let mut cur_page = usize::MAX;
-        let mut used = 0u64;
-        let mut buf = [Span::default(); PAGE];
-        let mut len = 0usize;
-
-        let flush = |pages: &mut [OriginalPage],
-                     slabs: &mut [Slab; 7],
-                     total_count: &mut usize,
-                     page_idx: usize,
-                     used_bits: u64,
-                     spans_buf: &[Span; PAGE],
-                     n: usize| {
-            if n == 0 {
-                return;
+        let mut sizes = [0; 7];
+        for page in &mut pages {
+            let used = page.used.count_ones() as usize;
+            if used == 0 {
+                continue;
             }
-            let class = n.next_power_of_two().trailing_zeros() as usize;
-            let slot = slabs[class].take(class);
-            let start = (slot as usize) << class;
-            slabs[class].spans[start..start + n].copy_from_slice(&spans_buf[..n]);
-            pages[page_idx] = OriginalPage {
-                used: used_bits,
-                slot,
-                class: class as u8,
-            };
-            *total_count += n;
-        };
-
+            let class = used.next_power_of_two().trailing_zeros() as usize;
+            page.class = class as u8;
+            page.slot = (sizes[class] >> class) as u32;
+            sizes[class] += 1usize << class;
+        }
+        let mut slabs = sizes.map(|len| Slab {
+            spans: vec![Span::default(); len],
+            free: Vec::new(),
+        });
         for (id, span) in items {
-            let p = id.i() / PAGE;
-            if p != cur_page {
-                if cur_page != usize::MAX {
-                    flush(
-                        &mut self.pages,
-                        &mut self.slabs,
-                        &mut self.count,
-                        cur_page,
-                        used,
-                        &buf,
-                        len,
-                    );
-                }
-                cur_page = p;
-                used = 0;
-                len = 0;
-            }
-            used |= 1u64 << (id.i() % PAGE);
-            buf[len] = span;
-            len += 1;
+            let page = pages[id.i() / PAGE];
+            let offset = page.start() + page.rank(1 << (id.i() % PAGE));
+            slabs[page.class as usize].spans[offset] = span;
         }
-        if cur_page != usize::MAX {
-            flush(
-                &mut self.pages,
-                &mut self.slabs,
-                &mut self.count,
-                cur_page,
-                used,
-                &buf,
-                len,
-            );
-        }
+        Self { pages, slabs }
     }
     fn remove(&mut self, id: EntryId) -> Option<Span> {
         let page = self.pages.get_mut(id.i() / PAGE)?;
@@ -182,14 +135,13 @@ impl Originals {
         slab.spans
             .copy_within(start + rank + 1..start + count, start + rank);
         page.used &= !bit;
-        self.count -= 1;
         if page.used == 0 {
             slab.free.push(page.slot);
             *page = OriginalPage::default();
         }
         Some(old)
     }
-    pub fn iter(&self) -> impl Iterator<Item = (EntryId, &Span)> {
+    pub fn iter(&self) -> impl Iterator<Item = (EntryId, &Span)> + Clone {
         self.pages
             .iter()
             .enumerate()
@@ -207,15 +159,10 @@ impl Originals {
             })
     }
     fn shrink_to_fit(&mut self) {
-        let mut packed = Self::default();
-        for (id, span) in self.iter() {
-            packed.insert(id, *span);
-        }
-        for slab in &mut packed.slabs {
-            slab.spans.shrink_to_fit();
-            slab.free.shrink_to_fit();
-        }
-        packed.pages.shrink_to_fit();
+        let packed = Self::packed(
+            self.pages.len() * PAGE,
+            self.iter().map(|(id, &span)| (id, span)),
+        );
         *self = packed;
     }
 }
@@ -371,33 +318,6 @@ impl VolumeIndex {
     pub fn name_bytes(&self) -> (usize, usize) {
         (self.names.lower.len(), self.names.originals.len())
     }
-    pub(super) fn recount_names(&mut self) -> io::Result<()> {
-        let lower: usize = self
-            .ids()
-            .map(|id| usize::from(self.c.span[id.i()].len))
-            .sum();
-        let original: usize = self
-            .names
-            .exceptions
-            .iter()
-            .map(|(_, s)| usize::from(s.len))
-            .sum();
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid arena lengths");
-        self.names.dead_lower = self
-            .names
-            .lower
-            .len()
-            .checked_sub(lower)
-            .ok_or_else(invalid)?;
-        self.names.dead_originals = self
-            .names
-            .originals
-            .len()
-            .checked_sub(original)
-            .ok_or_else(invalid)?;
-        self.compact_if_needed();
-        Ok(())
-    }
     pub(super) fn ensure_name_space(&mut self, len: usize) -> io::Result<()> {
         let room = |names: &Names| {
             u32::try_from(names.lower.len() + len.saturating_mul(3)).is_ok()
@@ -518,4 +438,42 @@ pub struct NameCompaction {
     revision: (u64, u64),
     lower: Option<(Vec<u8>, Vec<Span>)>,
     original: Option<(Vec<u8>, Originals)>,
+}
+
+#[test]
+fn packed_originals_preserve_every_page_density_across_mutations() {
+    let mut entries = Vec::new();
+    let slots = PAGE * (PAGE + 1);
+    for used in 0..=PAGE {
+        for offset in 0..used {
+            let id = EntryId((used * PAGE + (offset * 19) % PAGE) as u32);
+            entries.push((
+                id,
+                Span {
+                    offset: id.0,
+                    len: 3,
+                    ext: 7,
+                },
+            ));
+        }
+    }
+    let mut packed = Originals::packed(slots, entries.iter().copied());
+    let size: usize = (1..=PAGE).map(usize::next_power_of_two).sum();
+    assert_eq!(
+        packed.slabs.iter().map(|s| s.spans.len()).sum::<usize>(),
+        size
+    );
+    for (id, original) in &entries {
+        assert_eq!(packed.get(*id).unwrap().offset, original.offset);
+        assert_eq!(packed.remove(*id).unwrap().offset, original.offset);
+    }
+    assert_eq!(packed.iter().count(), 0);
+    for (id, span) in entries.iter().rev() {
+        assert!(packed.insert(*id, *span).is_none());
+    }
+    packed.shrink_to_fit();
+    assert_eq!(packed.iter().count(), entries.len());
+    for (id, span) in entries {
+        assert_eq!(packed.get(id).unwrap().offset, span.offset);
+    }
 }

@@ -220,6 +220,7 @@ pub(super) fn home(
                     natural = TOP + above + notice_h + (ui.min_rect().bottom() - below) + BOTTOM;
                 });
         });
+    guide.nav.end_section();
     let mut footer = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
@@ -257,7 +258,7 @@ fn cards(
 ) {
     let s = g.s;
     let assisting = guide.disk.stage == Stage::Settings;
-    let icon = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 42.);
+    let icon = crate::brand_texture(ui.ctx(), 42.);
     let full = OptionRow {
         texture: icon.as_ref(),
         ..page.full
@@ -374,7 +375,7 @@ pub(super) fn restart(
         .show(ui, |ui| {
             ui.set_width(COLUMN);
             ui.spacing_mut().item_spacing.y = RESTART_GAP;
-            let icon = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 64.);
+            let icon = crate::brand_texture(ui.ctx(), 64.);
             setup::hero(
                 ui,
                 icon.as_ref(),

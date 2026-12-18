@@ -88,6 +88,39 @@ impl Harness {
 }
 
 #[test]
+fn tall_library_starts_at_its_measured_height_and_forgets_previous_pages() {
+    for &locale in Locale::ALL {
+        for (text_size, system_font) in [(13., true), (18., true), (18., false)] {
+            let mut h = Harness::new();
+            h.width = 748.;
+            let look = Look {
+                text_size,
+                system_font,
+                ..Look::default()
+            };
+            theme::apply(&h.ctx, look, Palette::new(false, look.accent));
+            for tool in [Tool::Filters, Tool::Bookmarks, Tool::History, Tool::Filters] {
+                h.win
+                    .show_page(tool, &h.model, &h.library, locale.strings());
+                let proposed = h.win.target_height(&h.ctx, &h.library);
+                assert!(h.frame(locale.strings(), Vec::new()).is_none());
+                let laid_out = h.win.target_height(&h.ctx, &h.library);
+                assert_eq!(
+                    proposed,
+                    laid_out,
+                    "{} {text_size} {:?}",
+                    locale.code(),
+                    h.win.page
+                );
+                if h.win.page == Page::Filters && text_size > 17. {
+                    assert!(laid_out.is_some());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn library_pages_fit_all_locales_at_minimum_and_large_window_sizes() {
     let mut h = Harness::new();
     for locale in Locale::ALL {

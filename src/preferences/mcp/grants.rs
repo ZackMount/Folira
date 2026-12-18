@@ -215,7 +215,7 @@ impl Row {
                                     ui,
                                     glyph,
                                     &grant.name,
-                                    &subtitle,
+                                    c::DisclosureCaption::Truncate(&subtitle),
                                     Some((&label, tone)),
                                     self.panel == Panel::Details,
                                 )

@@ -7,6 +7,7 @@ use crate::mcp::index::Index;
 use anyhow::Result;
 use fs_index::VolumeId;
 use fs_query::executor::Generation;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -71,6 +72,7 @@ fn inspect(
     owner: Option<Id>,
     stack: &mut Vec<(Id, Option<Id>)>,
     cancel: &Generation,
+    dates: bool,
 ) -> Result<Layout> {
     let mut project = false;
     let mut input = None;
@@ -106,13 +108,13 @@ fn inspect(
         } else {
             let marker = evidence::manifest(name);
             project |= marker;
-            if marker || evidence::input(v, id) {
+            if dates && (marker || evidence::input(v.extension(v.ext(id)), name)) {
                 input = input.max(time(v, id));
             }
             bytecode |= name.ends_with(b".pyc");
         }
         if signature.is_none() {
-            signature = evidence::identify(v, dir, id);
+            signature = evidence::identify(v, dir, id, name);
         }
     }
     let signature = if project {
@@ -144,6 +146,59 @@ fn matches(scan: &Scan<'_>, v: &Volume, dir: Id, signature: Evidence) -> bool {
             .is_none_or(|value| value.as_bytes() == v.name(dir))
 }
 
+type Directory = (Id, Option<Id>);
+type Candidate = (Id, Evidence, Option<Id>, Option<i64>);
+
+#[derive(Default)]
+struct Batch {
+    children: Vec<Directory>,
+    inputs: Vec<(Id, i64)>,
+    candidates: Vec<Candidate>,
+    scratch: Vec<Id>,
+}
+
+impl Batch {
+    fn examine(
+        &mut self,
+        scan: &Scan<'_>,
+        v: &Volume,
+        dirs: &[Directory],
+        dates: bool,
+    ) -> Result<()> {
+        for &(dir, parent) in dirs {
+            scan.cancel.check(0)?;
+            let tail = self.children.len();
+            let layout = inspect(v, dir, parent, &mut self.children, scan.cancel, dates)?;
+            if let Some(signature) = layout.signature {
+                // Never enqueue descendants of a recognized output, even if
+                // the output itself was excluded by a query filter.
+                self.children.truncate(tail);
+                if matches(scan, v, dir, signature) {
+                    let newest = if dates {
+                        latest(v, dir, &mut self.scratch, scan.cancel)?
+                    } else {
+                        None
+                    };
+                    self.candidates.push((dir, signature, parent, newest));
+                }
+                continue;
+            }
+            let owner = if layout.project {
+                for (_, owner) in &mut self.children[tail..] {
+                    *owner = Some(dir);
+                }
+                Some(dir)
+            } else {
+                parent
+            };
+            if let (Some(id), Some(time)) = (owner, layout.input) {
+                self.inputs.push((id, time));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn collect(
     scan: &Scan<'_>,
     index: &Index<'_>,
@@ -151,38 +206,43 @@ pub(super) fn collect(
     cutoff: Option<i64>,
     rows: &mut Vec<Row>,
 ) -> Result<()> {
+    const CHUNK: usize = 64;
+    const MAX_BATCHES: usize = 64;
     let v = scope.volume;
     let mut projects = HashMap::<Id, Project>::new();
-    let mut candidates = Vec::new();
+    // Grouped totals need no timestamp walk unless the query filters by age.
+    let dates =
+        cutoff.is_some() || !matches!(scan.args.text("group_by"), Some("category" | "project"));
     let mut stack = vec![(scope.root, None)];
-    let mut scratch = Vec::new();
-    while let Some((dir, parent)) = stack.pop() {
-        scan.cancel.check(0)?;
-        let tail = stack.len();
-        let layout = inspect(v, dir, parent, &mut stack, scan.cancel)?;
-        if let Some(signature) = layout.signature {
-            // An installed dependency may itself have a complete project and build tree.
-            // Once the outer storage is recognized, never charge its descendants again.
-            stack.truncate(tail);
-            if matches(scan, v, dir, signature) {
-                let latest = latest(v, dir, &mut scratch, scan.cancel)?;
-                candidates.push((dir, signature, parent, latest));
-            }
-            continue;
+    let mut workers = Vec::new();
+    // A directory's owner and exclusion boundary must be known before
+    // dispatching its children. Small trees stay on the calling thread.
+    while !stack.is_empty() {
+        let start = stack.len().saturating_sub(MAX_BATCHES * CHUNK);
+        let batch = &stack[start..];
+        let count = batch.len().div_ceil(CHUNK);
+        if workers.len() < count {
+            workers.resize_with(count, Batch::default);
         }
-        let owner = if layout.project {
-            for (_, owner) in &mut stack[tail..] {
-                *owner = Some(dir);
-            }
-            Some(dir)
+        let active = &mut workers[..count];
+        if count == 1 {
+            active[0].examine(scan, v, batch, dates)?;
         } else {
-            parent
-        };
-        if let Some(id) = owner {
-            let project = projects.entry(id).or_default();
-            project.input = project.input.max(layout.input);
+            active
+                .par_iter_mut()
+                .zip(batch.par_chunks(CHUNK))
+                .try_for_each(|(worker, dirs)| worker.examine(scan, v, dirs, dates))?;
+        }
+        stack.truncate(start);
+        for worker in active {
+            stack.append(&mut worker.children);
+            for (id, time) in worker.inputs.drain(..) {
+                let project = projects.entry(id).or_default();
+                project.input = project.input.max(Some(time));
+            }
         }
     }
+    let candidates = workers.into_iter().flat_map(|worker| worker.candidates);
     let coordinator = &index.loaded(v.volume.id)?.coordinator;
     for (dir, signature, owner, latest) in candidates {
         scan.cancel.check(0)?;

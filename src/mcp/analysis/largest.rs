@@ -2,6 +2,20 @@ use super::{Amount, Detail, Id, Row, Scan, Scope, Volume};
 use anyhow::Result;
 use fs_index::EntryFlags;
 
+const PROJECT_MARKERS: &[&[u8]] = &[
+    b".git",
+    b"Cargo.toml",
+    b"package.json",
+    b"pyproject.toml",
+    b"Package.swift",
+    b"go.mod",
+    b"pom.xml",
+    b"CMakeLists.txt",
+    b"build.gradle",
+    b"build.gradle.kts",
+    b"composer.json",
+];
+
 fn boundary(v: &Volume, id: Id) -> Option<&'static str> {
     if v.flags(id).contains(EntryFlags::IS_PACKAGE)
         || [
@@ -17,25 +31,8 @@ fn boundary(v: &Volume, id: Id) -> Option<&'static str> {
     {
         return Some("package");
     }
-    if [
-        b".git".as_slice(),
-        b"Cargo.toml",
-        b"package.json",
-        b"pyproject.toml",
-        b"Package.swift",
-        b"go.mod",
-        b"pom.xml",
-        b"CMakeLists.txt",
-        b"build.gradle",
-        b"build.gradle.kts",
-        b"composer.json",
-    ]
-    .iter()
-    .any(|name| {
-        v.child(id, name).is_some_and(|n| {
-            !v.flags(n)
-                .intersects(EntryFlags::IS_SYMLINK | EntryFlags::TRASHED)
-        })
+    if v.has_named_child(id, PROJECT_MARKERS, |child| {
+        super::evidence::visible(v, child)
     }) {
         return Some("project");
     }
@@ -95,6 +92,52 @@ pub(super) fn collect(scan: &Scan<'_>, scope: Scope<'_>, rows: &mut Vec<Row>) ->
             amount: Amount::at(v, id),
             detail: Detail::Folder { depth, reason },
         });
+    }
+    Ok(())
+}
+
+#[test]
+fn project_markers_obey_visibility_before_and_after_wide_directory_promotion() -> std::io::Result<()>
+{
+    use fs_index::{Metadata, Volume as Mount, VolumeId};
+    let mut v = Volume::new(
+        Mount {
+            id: VolumeId(0),
+            name: "Test".into(),
+            mount: "/".into(),
+            uuid: "test".into(),
+        },
+        Metadata::default(),
+    )?;
+    let folder = v.insert(
+        Id::ROOT,
+        b"outer",
+        Metadata {
+            flags: EntryFlags::IS_DIR,
+            ..Metadata::default()
+        },
+    )?;
+    v.insert(
+        folder,
+        b"package.json",
+        Metadata {
+            flags: EntryFlags::IS_SYMLINK,
+            ..Metadata::default()
+        },
+    )?;
+    let id = v.insert(folder, b"Cargo.toml", Metadata::default())?;
+    for n in [0, 180] {
+        for i in 0..n {
+            v.insert(
+                folder,
+                format!("sample-{i}").as_bytes(),
+                Metadata::default(),
+            )?;
+        }
+        assert_eq!(boundary(&v, folder), Some("project"));
+        v.set_trashed_subtree(id, true);
+        assert_eq!(boundary(&v, folder), None);
+        v.set_trashed_subtree(id, false);
     }
     Ok(())
 }

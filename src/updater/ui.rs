@@ -192,7 +192,7 @@ pub fn dialog_body(ui: &mut Ui, s: &Strings, status: &UpdateStatus) -> Option<Up
     ui.spacing_mut().item_spacing.y = Space::MD;
     ui.add_space(Space::XS);
 
-    let icon_tex = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 44.);
+    let icon_tex = crate::brand_texture(ui.ctx(), 44.);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = Space::MD;
         if let Some(tex) = icon_tex.as_ref() {

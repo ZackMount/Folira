@@ -72,6 +72,8 @@ impl eframe::App for App {
             super::apply_dock_policy(self.state.general.dock);
             if self.launch_mode == LaunchMode::Foreground {
                 macos::summon_open(crate::NAME);
+            } else if macos::is_hidden() {
+                macos::keep_background_hidden(ctx);
             }
         });
         let close_requested = ctx.input(|i| i.viewport().close_requested());

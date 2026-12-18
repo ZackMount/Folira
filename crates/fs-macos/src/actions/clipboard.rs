@@ -1,6 +1,5 @@
 use super::{
-    BatchOutcome, ItemFailure, Target, canonical_parent_join, protected_for_move,
-    prune_descendant_paths,
+    BatchOutcome, ItemFailure, Target, protected_for_move, top_level,
     transfer::{cross_volume_move_with, ns_copy_item, ns_move_item, ns_remove_item},
     unique_dest_path,
 };
@@ -36,6 +35,12 @@ fn validate_paste_item(
     move_items: bool,
 ) -> io::Result<Option<(fs::Metadata, OsString)>> {
     let meta = match &src.identity {
+        Some(target) if target.path != src.path => {
+            return Err(io::Error::other(format!(
+                "File changed: {}",
+                src.path.display()
+            )));
+        }
         Some(target) => target.verify()?,
         None => fs::symlink_metadata(&src.path)?,
     };
@@ -85,9 +90,9 @@ fn execute_paste_item(
     src: &Path,
     meta: &fs::Metadata,
     file_name: &OsStr,
-    dest_canon: &Path,
-    dest_dev: u64,
+    (dest_canon, dest_dev): (&Path, u64),
     move_items: bool,
+    cancel: &AtomicBool,
 ) -> io::Result<PathBuf> {
     let is_dir = meta.is_dir();
     let cross_volume = move_items && meta.dev() != dest_dev;
@@ -98,6 +103,7 @@ fn execute_paste_item(
                 src,
                 meta,
                 &dst,
+                cancel,
                 |s, d| ns_copy_item(manager, s, d),
                 |s| ns_remove_item(manager, s),
             )
@@ -108,10 +114,12 @@ fn execute_paste_item(
         };
         match res {
             Ok(()) => return Ok(dst),
-            Err(err) if attempt + 1 < 16 && fs::symlink_metadata(&dst).is_ok() && !cross_volume => {
-                // Retry if a concurrent creator claimed `dst` between check and paste.
-                let _ = err;
-            }
+            // A concurrent creator claimed the name. Other failures may have left
+            // a partial copy and must not trigger another attempt.
+            Err(err)
+                if attempt + 1 < 16
+                    && err.kind() == io::ErrorKind::AlreadyExists
+                    && !cross_volume => {}
             Err(err) => return Err(err),
         }
     }
@@ -153,31 +161,11 @@ pub fn paste_sources_into_dir(
     }
     let dest_dev = dest_meta.dev();
 
-    let raw_paths: Vec<PathBuf> = sources.iter().map(|s| s.path.clone()).collect();
-    let (kept_paths, pruned) = prune_descendant_paths(&raw_paths);
-    let kept_norms: Vec<PathBuf> = kept_paths
-        .iter()
-        .map(|p| canonical_parent_join(p))
-        .collect();
-
+    let (active_sources, skipped) = top_level(sources, |source| &source.path);
     let mut outcome = BatchOutcome {
-        skipped: pruned,
+        skipped,
         ..BatchOutcome::default()
     };
-    let mut active_sources = Vec::with_capacity(kept_paths.len());
-    let mut consumed = vec![false; kept_norms.len()];
-    for src in sources {
-        let norm = canonical_parent_join(&src.path);
-        if let Some(pos) = kept_norms
-            .iter()
-            .enumerate()
-            .position(|(i, k)| !consumed[i] && *k == norm)
-        {
-            consumed[pos] = true;
-            active_sources.push(src);
-        }
-    }
-
     let manager = NSFileManager::defaultManager();
     for (idx, src) in active_sources.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -194,11 +182,17 @@ pub fn paste_sources_into_dir(
                     &src.path,
                     &meta,
                     &file_name,
-                    &dest_canon,
-                    dest_dev,
+                    (&dest_canon, dest_dev),
                     move_items,
+                    cancel,
                 ) {
                     Ok(dst) => outcome.succeeded.push(dst),
+                    Err(err)
+                        if err.kind() == io::ErrorKind::Interrupted
+                            && cancel.load(Ordering::Relaxed) =>
+                    {
+                        outcome.cancelled.push(src.path.clone());
+                    }
                     Err(err) => outcome
                         .failed
                         .push(ItemFailure::from_io(src.path.clone(), &err)),
@@ -236,6 +230,7 @@ pub fn paste_files_into_dir(
 mod tests {
     use super::super::transfer::cross_volume_move_with;
     use super::paste_files_into_dir;
+    use std::sync::atomic::AtomicBool;
     use std::{fs, io};
 
     #[test]
@@ -313,6 +308,7 @@ mod tests {
             &src,
             &meta,
             &dst,
+            &AtomicBool::new(false),
             |_s, d| {
                 fs::write(d, b"partial")?;
                 Err(io::Error::from_raw_os_error(libc::ENOSPC))
@@ -331,6 +327,7 @@ mod tests {
             &src,
             &meta,
             &dst,
+            &AtomicBool::new(false),
             |_s, d| fs::write(d, b"short"),
             |_s| panic!("source must never be deleted when verification fails"),
         )
@@ -344,6 +341,7 @@ mod tests {
             &src,
             &meta,
             &dst,
+            &AtomicBool::new(false),
             |s, d| fs::copy(s, d).map(|_| ()),
             |_s| Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro parent")),
         )
@@ -359,6 +357,7 @@ mod tests {
             &src,
             &meta,
             &dst,
+            &AtomicBool::new(false),
             |s, d| fs::copy(s, d).map(|_| ()),
             |s| fs::remove_file(s),
         )?;

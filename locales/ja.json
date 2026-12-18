@@ -25,6 +25,7 @@
   "mcp_basic": "メタデータのみ",
   "mcp_metadata": "名前、パス、サイズ、日時を取得できます。",
   "mcp_extra": "アクセス権",
+  "mcp_one_grant": "権限 +1",
   "mcp_grants_tpl": "権限 +{count}",
   "mcp_global_only": "検索ライブラリには有効な場所すべての選択が必要です。",
   "mcp_create": "作成して設定をコピー",

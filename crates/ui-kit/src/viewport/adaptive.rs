@@ -214,6 +214,17 @@ pub(super) fn prepare_aux_geometry(geo: &mut AuxGeometry, spec: AuxiliarySpec<'_
         geo.user_height = geo.builder_size[1];
         geo.last_applied_height = None;
         geo.auto_height_active = false;
+        // Preserve the user's preferred size when a known tall page is
+        // already selected on open. Shorter pages can still restore it.
+        if spec.resizable
+            && let Some(target) = spec.target_height
+            && target > geo.user_height + 2.
+        {
+            geo.builder_size[1] = target;
+            geo.last_size[1] = target;
+            geo.last_applied_height = Some(target);
+            geo.auto_height_active = true;
+        }
         geo.was_open = true;
         geo.presented_window = None;
     } else if !spec.resizable

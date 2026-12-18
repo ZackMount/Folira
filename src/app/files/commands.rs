@@ -196,13 +196,28 @@ impl Files {
         let mut selected = Vec::with_capacity(keys.len());
         for k in keys {
             let loaded = c.volumes.get(&k.volume).context(s.changed)?;
-            selected.push((k, target(loaded, k.entry)));
+            selected.push(target(loaded, k.entry));
         }
         drop(c);
-        let mut paths = vec![];
-        for (_, t) in &selected {
-            t.verify()?;
-            paths.push(t.path.clone());
+        if matches!(cmd, Command::CopyFiles | Command::CutFiles) {
+            let (items, _) = actions::top_level_targets(&selected);
+            let mut paths = Vec::with_capacity(items.len());
+            for item in &items {
+                item.verify()?;
+                paths.push(item.path.clone());
+            }
+            if cmd == Command::CutFiles {
+                let marker = super::cut::encode(&items)?;
+                pasteboard::write_files(&paths, Some((crate::app::CUT_MARKER, &marker)))?;
+                return Ok(Some(crate::notifications::Message::Cut(paths.len())));
+            }
+            pasteboard::write_files(&paths, None)?;
+            return Ok(None);
+        }
+        let mut paths = Vec::with_capacity(selected.len());
+        for item in selected {
+            item.verify()?;
+            paths.push(item.path);
         }
         match cmd {
             Command::OpenItem => {
@@ -211,15 +226,6 @@ impl Files {
                 }
             }
             Command::Reveal => workspace::reveal_in_finder(&paths)?,
-            Command::CopyFiles => {
-                let (top, _) = actions::prune_descendant_paths(&paths);
-                pasteboard::write_files(&top, None)?;
-            }
-            Command::CutFiles => {
-                let (top, _) = actions::prune_descendant_paths(&paths);
-                pasteboard::write_files(&top, Some(crate::app::CUT_MARKER))?;
-                return Ok(Some(crate::notifications::Message::Cut(top.len())));
-            }
             Command::CopyPaths => ctx.copy_text(
                 paths
                     .iter()

@@ -25,6 +25,7 @@
   "mcp_basic": "仅文件信息",
   "mcp_metadata": "默认可查询文件名、路径、大小和时间。",
   "mcp_extra": "访问权限",
+  "mcp_one_grant": "1 项额外权限",
   "mcp_grants_tpl": "{count} 项额外权限",
   "mcp_global_only": "搜索库权限需要选择全部已启用位置。",
   "mcp_create": "创建并复制配置",

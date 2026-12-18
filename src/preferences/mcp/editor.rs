@@ -62,7 +62,7 @@ impl Form {
                 ui,
                 c::Icon::Access,
                 s.mcp_extra,
-                s.mcp_metadata,
+                c::DisclosureCaption::Wrap(s.mcp_metadata),
                 Some((
                     &label,
                     if count > 0 {

@@ -10,6 +10,12 @@ pub(super) struct Directories {
     free: Vec<EntryId>,
 }
 impl Directories {
+    pub fn begin_rollup(&mut self) {
+        for row in &mut self.rows {
+            row.dirs = 0;
+            row.bounds = Bounds::EMPTY;
+        }
+    }
     pub fn slot_count(&self) -> usize {
         self.rows.len()
     }
@@ -94,6 +100,24 @@ impl Bounds {
     }
 }
 impl super::VolumeIndex {
+    /// Small directories store siblings as a linked list. Scan it once per
+    /// set of exact names, and use indexed lookups for wide directories.
+    #[must_use]
+    pub fn has_named_child(
+        &self,
+        parent: EntryId,
+        names: &[&[u8]],
+        accept: impl Fn(EntryId) -> bool,
+    ) -> bool {
+        if self.wide_dirs.contains_key(&parent) {
+            return names
+                .iter()
+                .any(|name| self.child(parent, name).is_some_and(&accept));
+        }
+        self.children(parent)
+            .any(|id| names.contains(&self.name(id)) && accept(id))
+    }
+
     /// A candidate is conclusive only when every other child falls below the cutoff.
     #[must_use]
     pub fn sole_large_child(

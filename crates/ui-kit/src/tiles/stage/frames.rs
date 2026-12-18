@@ -1,7 +1,7 @@
 use super::{Placed, TileId};
 use crate::{
     layers::{BlurSpec, blur_cached_shapes, blur_layer_range, resolve_captured_shapes, transform},
-    motion::{DurationPreset as D, Presence, RectTrack, Spring},
+    motion::{Crossfade, DurationPreset as D, Presence, RectTrack, Spring},
     tiles::WorkspaceTransition,
     tokens::look,
 };
@@ -21,16 +21,14 @@ struct Picture {
 #[derive(Clone)]
 struct Ghost {
     picture: Picture,
-    id: Id,
+    clock: Crossfade,
     travel: f32,
     behind: bool,
 }
 impl Ghost {
     fn replay(&self, ui: &Ui, stage: Rect) -> bool {
-        let frame = Presence::crossfade_depart(
+        let frame = self.clock.depart(
             ui.ctx(),
-            self.id,
-            if self.behind { D::Smooth } else { D::Normal },
             if self.travel == 0. { 0.94 } else { 1. },
             self.travel,
         );
@@ -56,10 +54,9 @@ pub(super) struct Frames {
     continuous: bool,
     moving: bool,
     unfinished: bool,
-    epoch: u64,
     pictures: Vec<Picture>,
     ghosts: Vec<Ghost>,
-    arrival: Option<(Id, f32)>,
+    arrival: Option<(Crossfade, f32)>,
     offset: f32,
     opacity: f32,
 }
@@ -92,13 +89,16 @@ impl Frames {
             state.arrival = None;
             state.ghosts.clear();
         }
-        state.epoch += 1;
-        let epoch = key.with(state.epoch);
+
         let travel = transition.map_or(0., |t| {
             bounds.width() * 0.18 * t.direction * l.motion.pages.page_travel
         });
-        if !continuous && transition.is_some() {
-            state.arrival = Some((epoch.with("enter"), travel));
+        // While the old workspace still dominates, a quick follow-up should
+        // change the incoming page without restarting the fade from full ink.
+        let redirect =
+            state.arrival.is_some() && state.opacity < 0.5 && state.ghosts.iter().any(|g| g.behind);
+        if !continuous && transition.is_some() && !redirect {
+            state.arrival = Some((Crossfade::new(ctx, D::Smooth), travel));
             // Replace any superseded background workspace ghosts so rapid Cmd+1/2/3/4 switching
             // transitions cleanly between the two latest workspaces without piling up 10+ full-
             // screen offscreen blur passes on one frame.
@@ -129,7 +129,7 @@ impl Frames {
             }
             if !merged_shapes.is_empty() {
                 state.ghosts.push(Ghost {
-                    id: epoch.with("workspace-ghost"),
+                    clock: state.arrival.expect("workspace arrival").0,
                     picture: Picture {
                         tile: TileId(u64::MAX),
                         rect: bounds,
@@ -149,7 +149,7 @@ impl Frames {
                         );
                     });
                     state.ghosts.push(Ghost {
-                        id: epoch.with(picture.tile),
+                        clock: Crossfade::new(ctx, if maximized { D::Smooth } else { D::Normal }),
                         picture,
                         travel: -travel,
                         behind: maximized,
@@ -160,8 +160,8 @@ impl Frames {
         state.ghosts.retain(|g| !g.behind || g.replay(ui, bounds));
         state.offset = 0.;
         state.opacity = 1.;
-        if let Some((id, distance)) = state.arrival {
-            let frame = Presence::crossfade_enter(ctx, id, D::Smooth, distance);
+        if let Some((clock, distance)) = state.arrival {
+            let frame = clock.enter(ctx, distance);
             state.offset = frame.slide_y;
             state.opacity = frame.opacity;
             if frame.progress >= 1. {
@@ -208,7 +208,7 @@ impl Frames {
         let prev_anim = crate::text::set_layout_animating(&ctx, width_animating);
         draw(&mut card, rect);
         let _ = crate::text::set_layout_animating(&ctx, prev_anim);
-        let capture = !self.continuous;
+        let capture = !self.continuous && self.opacity >= 0.5;
         let (end, raw_shapes): (ShapeIdx, Option<Vec<ClippedShape>>) = ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             let end = list.next_idx();

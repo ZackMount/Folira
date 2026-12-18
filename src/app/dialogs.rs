@@ -49,12 +49,17 @@ pub(super) enum DialogResult {
 pub(super) struct DialogQueue {
     pub(super) tx: Sender<DialogResult>,
     rx: Receiver<DialogResult>,
+    moving: Option<isize>,
 }
 
 impl Default for DialogQueue {
     fn default() -> Self {
         let (tx, rx) = unbounded();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            moving: None,
+        }
     }
 }
 
@@ -138,31 +143,35 @@ impl App {
         });
     }
 
-    pub(super) fn start_paste_files(&self, ctx: &Context) -> anyhow::Result<()> {
+    pub(super) fn start_paste_files(&mut self, ctx: &Context) -> anyhow::Result<()> {
         let s = self.state.locale.strings();
         let dest_dir = self.files.paste_destination(s)?;
         let clip = pasteboard::read_files(super::CUT_MARKER)?;
         anyhow::ensure!(!clip.paths.is_empty(), "{}", s.clipboard_empty);
+        let revision = clip.cut.as_ref().map(|(id, _)| *id);
+        if revision.is_some() && revision == self.dialogs.moving {
+            return Ok(());
+        }
         let tx = self.dialogs.tx.clone();
         let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("folira-paste".into())
             .spawn(move || {
-                let sources: Vec<fs_macos::actions::PasteSource> = clip
-                    .paths
-                    .into_iter()
-                    .map(fs_macos::actions::PasteSource::from)
-                    .collect();
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                let result = fs_macos::actions::paste_sources_into_dir(
-                    &sources,
-                    &dest_dir,
-                    clip.cut_revision.is_some(),
-                    &cancel,
-                );
+                let result = super::files::cut::sources(
+                    clip.paths,
+                    clip.cut.as_ref().map(|(_, text)| text.as_str()),
+                )
+                .and_then(|sources| {
+                    fs_macos::actions::paste_sources_into_dir(
+                        &sources,
+                        &dest_dir,
+                        revision.is_some(),
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                });
                 if tx
                     .send(DialogResult::PasteDone {
-                        cut_revision: clip.cut_revision,
+                        cut_revision: revision,
                         result,
                     })
                     .is_ok()
@@ -170,6 +179,9 @@ impl App {
                     repaint.request_repaint();
                 }
             })?;
+        if revision.is_some() {
+            self.dialogs.moving = revision;
+        }
         Ok(())
     }
 
@@ -224,6 +236,9 @@ impl App {
                 cut_revision,
                 result,
             } => {
+                if self.dialogs.moving == cut_revision {
+                    self.dialogs.moving = None;
+                }
                 let moved = cut_revision.is_some();
                 let s = self.state.locale.strings();
                 match result {

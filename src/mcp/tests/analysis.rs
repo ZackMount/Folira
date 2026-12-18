@@ -146,6 +146,56 @@ fn cargo_profile(path: &Path, len: usize) -> Result<()> {
 }
 
 #[test]
+fn wide_project_tree_keeps_ownership_group_totals_and_page_order() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let root = home.join("projects");
+    let count = 137;
+    for n in 0..count {
+        let project = root.join(format!("app-{n:03}"));
+        file(&project.join("Cargo.toml"), 1)?;
+        file(&project.join("src/lib.rs"), 3)?;
+        cargo_profile(&project.join("custom/debug"), 100)?;
+        cargo_profile(&project.join("custom/release"), 20)?;
+    }
+    let desktop = indexed(&home, &[root], &[])?;
+    let cl = &desktop.client;
+    let first = call(cl, DEVELOPMENT, json!({"metric":"logical","limit":100}))?;
+    assert_eq!(first["total"], 2 * count);
+    let page = call(
+        cl,
+        DEVELOPMENT,
+        json!({"metric":"logical","limit":100,"offset":100,"snapshot":first["snapshot"]}),
+    )?;
+    let prefix = call(cl, DEVELOPMENT, json!({"metric":"logical","limit":200}))?;
+    let all = prefix["items"].as_array().unwrap();
+    assert_eq!(&all[..100], first["items"].as_array().unwrap());
+    assert_eq!(&all[100..], page["items"].as_array().unwrap());
+    for row in all {
+        assert!(row["project_input_modified_unix"].is_i64());
+        assert!(row["latest_modified_unix"].is_i64());
+        let path = Path::new(row["path"].as_str().unwrap());
+        assert_eq!(
+            path.ancestors().nth(2).unwrap(),
+            Path::new(row["project"].as_str().unwrap())
+        );
+    }
+    for (by, expected) in [("project", count), ("category", 1)] {
+        let args = json!({"metric":"logical","group_by":by,"limit":200});
+        let grouped = call(cl, DEVELOPMENT, args)?;
+        assert_eq!(grouped["total"], expected);
+        assert_eq!(grouped["summary"], first["summary"]);
+        let recent = call(
+            cl,
+            DEVELOPMENT,
+            json!({"metric":"logical","group_by":by,"inactive_days":1}),
+        )?;
+        assert_eq!(recent["total"], 0);
+    }
+    desktop.shutdown()
+}
+
+#[test]
 fn project_evidence_survives_renamed_outputs_and_prunes_nested_dependencies() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;

@@ -95,6 +95,59 @@ fn changes_match_independent_ancestor_walk() -> Result<()> {
     Ok(())
 }
 #[test]
+fn interleaved_snapshot_rollups_preserve_newer_parents_unicode_and_link_charges() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("interleaved.idx");
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let mut dirs = Vec::new();
+    for i in 0..109 {
+        dirs.push(v.append_scanned(
+            Id::ROOT,
+            format!("project{i}").as_bytes(),
+            item(i + 2, F::IS_DIR),
+        )?);
+    }
+    for i in 0..66_000 {
+        let name = format!("İ-{i}.RS");
+        v.append_scanned(
+            dirs[i % dirs.len()],
+            name.as_bytes(),
+            item(i as u64 + 200, F::empty()),
+        )?;
+    }
+    v.finish_build();
+    let parent = v.insert(Id::ROOT, b"later", item(70_000, F::IS_DIR))?;
+    v.move_entry(dirs[0], parent, b"earlier")?;
+    let link = Metadata {
+        allocated: 13,
+        logical: 1 << 36,
+        ..item(77_777, F::MULTILINK)
+    };
+    let a = v.insert(dirs[0], b"link", link)?;
+    let b = v.insert(dirs[1], b"alias", link)?;
+    v.remove(dirs[2]);
+    v.insert(parent, b"reused", item(88_888, F::IS_DIR))?;
+    let before = v.totals(Id::ROOT);
+    v.rebuild_rollups();
+    check(&v);
+    assert_eq!(v.totals(Id::ROOT), before);
+    v.save(&path)?;
+    let copy = VolumeIndex::load(volume(), &path)?;
+    check(&copy);
+    assert_eq!(copy.totals(Id::ROOT), before);
+    assert_eq!(copy.allocated(a) + copy.allocated(b), 13);
+    for id in v.ids() {
+        assert_eq!(copy.name(id), v.name(id));
+        assert_eq!(copy.lower(id), v.lower(id));
+        assert_eq!(copy.parent(id), v.parent(id));
+        if v.is_dir(id) {
+            assert_eq!(copy.child_bounds(id), v.child_bounds(id));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_roundtrip_and_rejection() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("v.idx");

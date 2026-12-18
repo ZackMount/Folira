@@ -26,6 +26,7 @@ fs-query = { path = "crates/fs-query" }
 global-hotkey = "0.7"
 muda = { version = "0.17.1", default-features = false }
 rand = "0.8"
+rayon.workspace = true
 security-framework = { version = "3.7", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
@@ -37,6 +38,7 @@ wgpu = { version = "27.0.1", default-features = false, features = ["metal", "wgs
 zeroize = "1"
 
 [build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -25,6 +25,7 @@
   "mcp_basic": "Métadonnées seules",
   "mcp_metadata": "Inclut les noms, chemins, tailles et dates.",
   "mcp_extra": "Droits d’accès",
+  "mcp_one_grant": "+1 droit",
   "mcp_grants_tpl": "+{count} droits",
   "mcp_global_only": "La bibliothèque de recherche nécessite tous les emplacements activés.",
   "mcp_create": "Créer et copier la configuration",

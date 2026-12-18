@@ -25,6 +25,7 @@
   "mcp_basic": "Metadata only",
   "mcp_metadata": "Includes names, paths, sizes and dates.",
   "mcp_extra": "Access permissions",
+  "mcp_one_grant": "+1 permission",
   "mcp_grants_tpl": "+{count} permissions",
   "mcp_global_only": "Search Library access requires all enabled locations.",
   "mcp_create": "Create & copy config",

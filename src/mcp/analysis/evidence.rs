@@ -59,9 +59,9 @@ pub(super) fn manifest(name: &[u8]) -> bool {
     .any(|ext| name.ends_with(ext))
 }
 
-pub(super) fn input(v: &Volume, id: Id) -> bool {
+pub(super) fn input(extension: &[u8], name: &[u8]) -> bool {
     matches!(
-        v.extension(v.ext(id)),
+        extension,
         b"rs"
             | b"ts"
             | b"tsx"
@@ -95,7 +95,7 @@ pub(super) fn input(v: &Volume, id: Id) -> bool {
             | b"cmake"
             | b"metal"
     ) || matches!(
-        v.name(id),
+        name,
         b"Cargo.lock"
             | b"package-lock.json"
             | b"pnpm-lock.yaml"
@@ -151,10 +151,10 @@ pub(super) fn node_store(v: &Volume, id: Id) -> bool {
         || directory(v, id, b".bin")
 }
 
-pub(super) fn identify(v: &Volume, dir: Id, marker: Id) -> Option<Evidence> {
+pub(super) fn identify(v: &Volume, dir: Id, marker: Id, name: &[u8]) -> Option<Evidence> {
     let folder = |name: &[u8]| directory(v, dir, name);
     let has = |name: &[u8]| file(v, dir, name);
-    let item = match (v.is_dir(marker), v.name(marker)) {
+    let item = match (v.is_dir(marker), name) {
         (false, b".cargo-lock") if folder(b"deps") && folder(b".fingerprint") => {
             evidence("build", "cargo", &[".cargo-lock", "deps/", ".fingerprint/"])
         }
@@ -202,15 +202,15 @@ pub(super) fn identify(v: &Volume, dir: Id, marker: Id) -> Option<Evidence> {
                 &["workspace-state.json", "checkouts/", "SwiftPM storage"],
             )
         }
-        _ => return package_output(v, dir, marker),
+        _ => return package_output(v, dir, marker, name),
     };
     Some(item)
 }
 
-fn package_output(v: &Volume, dir: Id, marker: Id) -> Option<Evidence> {
+fn package_output(v: &Volume, dir: Id, marker: Id, name: &[u8]) -> Option<Evidence> {
     let folder = |name: &[u8]| directory(v, dir, name);
     let has = |name: &[u8]| file(v, dir, name);
-    let item = match (v.is_dir(marker), v.name(marker)) {
+    let item = match (v.is_dir(marker), name) {
         (true, b"maven-status")
             if folder(b"classes")
                 && (folder(b"generated-sources") || folder(b"maven-archiver")) =>
@@ -300,8 +300,8 @@ pub(super) fn contextual(
                 &["project marker", "__pycache__/", "*.pyc"],
             ));
         }
-        if file(v, project, b"go.mod")
-            && v.name(id) == b"vendor"
+        if v.name(id) == b"vendor"
+            && file(v, project, b"go.mod")
             && file(v, id, b"modules.txt")
             && v.child_count(id) > 1
         {
@@ -311,7 +311,7 @@ pub(super) fn contextual(
                 &["go.mod", "vendor/modules.txt", "vendored entries"],
             ));
         }
-        if file(v, project, b"package.json") && v.name(id) == b"node_modules" && packages >= 2 {
+        if packages >= 2 && v.name(id) == b"node_modules" && file(v, project, b"package.json") {
             return Some(evidence(
                 "dependencies",
                 "node",

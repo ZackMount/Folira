@@ -23,6 +23,11 @@ mod updater;
 
 pub(crate) const NAME: &str = "Folira";
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/Folira.png");
+pub(crate) fn brand_texture(ctx: &egui::Context, size: f32) -> Option<egui::TextureHandle> {
+    const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/folira-ui.png"));
+    ui_kit::components::image_bytes_texture(ctx, "folira-brand", ICON, size)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "--mcp") {
@@ -69,6 +74,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dithering: false,
         ..Default::default()
     };
+    if start_hidden {
+        ui_kit::macos::background_launch(&mut options);
+    }
     options.wgpu_options.desired_maximum_frame_latency = Some(2);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::METAL;

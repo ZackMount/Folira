@@ -25,6 +25,7 @@
   "mcp_basic": "僅檔案資訊",
   "mcp_metadata": "預設可查詢檔名、路徑、大小和時間。",
   "mcp_extra": "存取權限",
+  "mcp_one_grant": "1 項額外權限",
   "mcp_grants_tpl": "{count} 項額外權限",
   "mcp_global_only": "搜尋庫權限需選擇所有已啟用的位置。",
   "mcp_create": "建立並拷貝設定",

@@ -196,7 +196,7 @@ pub(super) fn show(
     edits: &mut Vec<Edit>,
 ) -> f32 {
     let version = format!("v{CURRENT_VERSION}");
-    let icon_tex = c::image_bytes_texture(ui.ctx(), "folira-brand", crate::APP_ICON_PNG, 76.);
+    let icon_tex = crate::brand_texture(ui.ctx(), 76.);
     let card_w = ui.available_width().min(440.);
     let start_y = ui.cursor().min.y;
     let mut natural_height = 0_f32;

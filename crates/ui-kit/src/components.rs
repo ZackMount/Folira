@@ -54,7 +54,7 @@ pub use controls::{
     CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, mono_pill, pill, switch,
     workspace_pill, workspace_pill_height,
 };
-pub use disclosure::disclosure_row;
+pub use disclosure::{DisclosureCaption, disclosure_row};
 pub use file_icons::{paint_entry_hero_icon, paint_entry_icon, paint_vector_entry_icon};
 pub use forms::*;
 pub use icons::{

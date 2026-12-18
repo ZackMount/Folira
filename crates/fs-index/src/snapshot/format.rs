@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{F, FxHashMap};
 use bytemuck::cast_slice;
+use memmap2::MmapMut;
 use rayon::prelude::*;
 use std::{
     fs,
@@ -336,7 +337,12 @@ fn parse_meta<'a>(
     Ok((meta, slices))
 }
 
-fn decode_columns(index: &mut VolumeIndex, meta: &Meta, slices: &[&[u8]], n: usize) -> Result<()> {
+fn decode_columns(
+    index: &mut VolumeIndex,
+    meta: &Meta,
+    slices: &[&[u8]],
+    n: usize,
+) -> Result<(Vec<u8>, Vec<u16>)> {
     let chunk = meta.chunk_size;
     let mut raw_names = vec![0u8; meta.raw_names_len];
     let mut name_lens = vec![0u16; n];
@@ -409,8 +415,6 @@ fn decode_columns(index: &mut VolumeIndex, meta: &Meta, slices: &[&[u8]], n: usi
         }
     }
 
-    rebuild_names(index, &raw_names, &name_lens, &flags)?;
-
     let mut wide_cursor = Cursor { data: &wide_buf };
     index.c.parent = parent.into_iter().map(Id).collect();
     index.c.flags = flags;
@@ -419,7 +423,7 @@ fn decode_columns(index: &mut VolumeIndex, meta: &Meta, slices: &[&[u8]], n: usi
     index.c.modified = unpack_wide(modified_c, meta.wide_counts[2], &mut wide_cursor)?;
     index.c.created = unpack_wide(created_diff, meta.wide_counts[3], &mut wide_cursor)?;
     index.c.inode = inode;
-    Ok(())
+    Ok((raw_names, name_lens))
 }
 
 pub(super) fn load(
@@ -429,7 +433,9 @@ pub(super) fn load(
     remaining: u64,
 ) -> Result<(VolumeIndex, Vec<u8>)> {
     let payload_len = usize::try_from(remaining).map_err(|_| Corrupted)?;
-    let mut payload = vec![0u8; payload_len];
+    // Read into private pages so truncation stays a regular I/O error, and
+    // the decode scratch is released to the OS when the workers finish.
+    let mut payload = MmapMut::map_anon(payload_len)?;
     file.read_exact(&mut payload)?;
 
     let mut hasher = blake3::Hasher::new();
@@ -450,13 +456,17 @@ pub(super) fn load(
     let context_len = bytemuck::pod_read_unaligned::<u32>(&header[28..32]) as usize;
     let context = cursor.take(context_len)?;
     let (meta, slices) = parse_meta(&mut cursor, &mut index, n)?;
-    decode_columns(&mut index, &meta, &slices, n)?;
+    let (raw_names, name_lens) = decode_columns(&mut index, &meta, &slices, n)?;
+    let context = context.to_vec();
+    drop(payload);
 
     if !index.live(Id::ROOT) || !index.is_dir(Id::ROOT) || index.parent(Id::ROOT) != Id::NONE {
         return Err(Corrupted);
     }
+    rebuild_names(&mut index, raw_names, &name_lens)?;
+    drop(name_lens);
     index.restore_tree()?;
-    index.recount_names()?;
-    index.trim();
-    Ok((index, context.to_vec()))
+    // Decoding already packs live names and sizes the columns. Trimming a
+    // slightly shorter NFC arena prevents reuse of the raw buffer on reload.
+    Ok((index, context))
 }

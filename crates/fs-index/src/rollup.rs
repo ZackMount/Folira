@@ -300,58 +300,66 @@ impl VolumeIndex {
         self.rollup_count();
     }
     pub(super) fn rollup_count(&mut self) -> usize {
+        // The file columns are contiguous, but siblings may be far apart after
+        // a merge. Keep only the unfinished totals in a dense directory array.
+        let mut sums = vec![Totals::default(); self.dirs.slot_count()];
         self.names.stats.fill(Totals::default());
-        // Accumulate each directory in registers and pack its totals once.
-        // The stack contains only unfinished ancestors, even for a wide root.
-        let mut stack = vec![(
-            Id::ROOT,
-            self.dirs[&Id::ROOT].first,
-            Totals::default(),
-            Bounds::EMPTY,
-        )];
+        self.dirs.begin_rollup();
+        let mut ready = Vec::with_capacity(self.dirs.slot_count());
+        ready.push(Id::ROOT);
         let mut visited = 0;
-        while let Some((parent, next, totals, upper)) = stack.last_mut() {
-            if *next == Id::NONE {
-                let dir = self.dirs.get_mut(*parent).expect("directory frame");
-                dir.files = totals.files;
-                dir.dirs = totals.dirs;
-                dir.bounds = *upper;
-                dir.revision = self.generation + 1;
-                self.c.logical.set(*parent, totals.logical);
-                self.c.allocated.set(*parent, totals.allocated);
-                stack.pop();
-                visited += 1;
-                if let Some((_, next, sum, bounds)) = stack.last_mut() {
-                    let id = *next;
-                    *next = self.c.next[id.i()];
-                    accumulate(sum, bounds, id, self.contribution(id));
-                }
+        for i in 1..self.slots() {
+            let id = Id(i as u32);
+            if !self.live(id) {
                 continue;
             }
-            let child = *next;
-            if self.is_dir(child) {
-                stack.push((
-                    child,
-                    self.dirs[&child].first,
-                    Totals::default(),
-                    Bounds::EMPTY,
-                ));
+            let parent = self.parent(id);
+            // Until this row is finalized, dirs counts unfinished direct subdirs.
+            if self.is_dir(id) {
+                self.dirs.get_mut(parent).expect("parent").dirs += 1;
+                ready.push(id);
                 continue;
             }
-            *next = self.c.next[child.i()];
             let value = Totals {
-                logical: self.logical(child),
-                allocated: self.allocated(child),
+                logical: self.logical(id),
+                allocated: self.allocated(id),
                 files: 1,
                 dirs: 0,
             };
-            accumulate(totals, upper, child, value);
-            let ext = self.ext(child) as usize;
+            let sum = &mut sums[self.dirs.slot(parent)];
+            let dir = self.dirs.get_mut(parent).expect("parent");
+            accumulate(sum, &mut dir.bounds, id, value);
+            let ext = self.ext(id) as usize;
             let stats = &mut self.names.stats[ext];
             stats.logical += value.logical;
             stats.allocated += value.allocated;
             stats.files += 1;
             visited += 1;
+        }
+
+        // Slot reuse and moves invalidate ID ordering. Leaves always finish
+        // before parents, and cycles fail the snapshot's visited-count check.
+        ready.retain(|id| self.dirs[id].dirs == 0);
+        while let Some(id) = ready.pop() {
+            let mut totals = sums[self.dirs.slot(id)];
+            let dir = self.dirs.get_mut(id).expect("ready directory");
+            dir.files = totals.files;
+            dir.dirs = totals.dirs;
+            dir.revision = self.generation + 1;
+            self.c.logical.set(id, totals.logical);
+            self.c.allocated.set(id, totals.allocated);
+            visited += 1;
+            if id != Id::ROOT {
+                let parent = self.parent(id);
+                let sum = &mut sums[self.dirs.slot(parent)];
+                let dir = self.dirs.get_mut(parent).expect("parent");
+                totals.dirs += 1;
+                accumulate(sum, &mut dir.bounds, id, totals);
+                dir.dirs -= 1;
+                if dir.dirs == 0 {
+                    ready.push(parent);
+                }
+            }
         }
         self.mark_all_dirty();
         self.changed();

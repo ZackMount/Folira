@@ -1,3 +1,4 @@
+mod captures;
 mod diff;
 mod text_diff;
 
@@ -7,7 +8,7 @@ use crate::{
         BlurSpec, blur_cached_shapes, blur_layer_range, blur_shapes, pin_shape_textures,
         resolve_captured_shapes,
     },
-    motion::{DurationPreset, Presence, PresenceFrame, Spring, fade_blur_radius},
+    motion::{Crossfade, DurationPreset, Presence, PresenceFrame, Spring, fade_blur_radius},
     text::{TextQuadMeta, begin_text_record},
     tokens::{FOCUS_RING_BLEED, look},
 };
@@ -286,7 +287,7 @@ struct PageGhost {
     shapes: Arc<[ClippedShape]>,
     _textures: Arc<[egui::TextureHandle]>,
     origin_min: egui::Pos2,
-    id: Id,
+    clock: Crossfade,
     travel: Vec2,
 }
 
@@ -297,13 +298,13 @@ struct PageSwitchState {
     last_shapes: Arc<[ClippedShape]>,
     last_textures: Arc<[egui::TextureHandle]>,
     ghost: Option<PageGhost>,
-    arrival: Option<(Id, Vec2)>,
-    epoch: u64,
+    arrival: Option<(Crossfade, Vec2)>,
+    redirect: bool,
 }
 
 #[derive(Clone)]
 struct FadeArrival {
-    id: Id,
+    clock: Crossfade,
     travel: Vec2,
     partition: Option<Arc<FadePartition>>,
 }
@@ -319,11 +320,10 @@ struct FadeSwitchState {
     last_switch_time: f64,
     ghost: Option<PageGhost>,
     arrival: Option<FadeArrival>,
-    epoch: u64,
 }
 
 fn replay_page_ghost(ui: &Ui, stage_origin: egui::Pos2, clip: Rect, ghost: &PageGhost) -> bool {
-    let frame = Presence::crossfade_depart(ui.ctx(), ghost.id, DurationPreset::Normal, 1.0, 1.0);
+    let frame = ghost.clock.depart(ui.ctx(), 1., 1.);
     if !frame.alive {
         return false;
     }
@@ -354,10 +354,8 @@ fn page_clip_rect(outer: Rect, stage: Rect, axis: PageAxis, settled: bool) -> Re
 
 /// A reopened native window has no outgoing page or inline content.
 pub fn clear_transition(ctx: &egui::Context, id: Id) {
-    ctx.data_mut(|data| {
-        data.remove::<PageSwitchState>(id);
-        data.remove::<FadeSwitchState>(id);
-    });
+    captures::clear::<PageSwitchState>(ctx, id);
+    captures::clear::<FadeSwitchState>(ctx, id);
 }
 
 /// Directional, interruptible page transition matching the main workspace stage:
@@ -412,11 +410,6 @@ pub fn animated_inline<R>(
 ) -> R {
     let id = ui.make_persistent_id(salt);
     let key = Id::new(value).value();
-    let l = look(ui.ctx());
-    if l.reduce_motion || !l.motion.pages.page_transitions {
-        ui.ctx().data_mut(|d| d.remove::<FadeSwitchState>(id));
-        return body(ui);
-    }
     let clip = ui.clip_rect();
     let origin = ui.available_rect_before_wrap().min;
     fade_content(ui, id, key, origin, clip, body)
@@ -431,9 +424,13 @@ fn fade_content<R>(
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let ctx = ui.ctx().clone();
+    let l = look(&ctx);
+    if l.reduce_motion || !l.motion.pages.page_transitions {
+        captures::clear::<FadeSwitchState>(&ctx, id);
+        return body(ui);
+    }
     let now = ctx.input(|i| i.time);
-    let mut state =
-        ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<FadeSwitchState>(id)));
+    let mut state = captures::take::<FadeSwitchState>(&ctx, id);
     let layer = ui.layer_id();
     let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
     let text_guard = begin_text_record();
@@ -457,7 +454,7 @@ fn fade_content<R>(
     if let Some(prev) = state.last_page
         && prev != state_key
     {
-        begin_diff_fade(&ctx, id, now, &mut state, &captured, &curr_texts, frame_ctx);
+        begin_diff_fade(&ctx, now, &mut state, &captured, &curr_texts, frame_ctx);
     }
     state.last_page = Some(state_key);
 
@@ -468,7 +465,7 @@ fn fade_content<R>(
     state.last_textures = pin_shape_textures(&ctx, &captured);
     state.last_shapes = captured;
     state.last_texts = curr_texts;
-    ctx.data_mut(|d| d.insert_temp(id, state));
+    captures::save(&ctx, id, state);
     result
 }
 
@@ -483,7 +480,6 @@ struct FadeFrame {
 
 fn begin_diff_fade(
     ctx: &egui::Context,
-    id: Id,
     now: f64,
     state: &mut FadeSwitchState,
     captured: &[ClippedShape],
@@ -519,7 +515,7 @@ fn begin_diff_fade(
         state.arrival = None;
         return;
     }
-    state.epoch += 1;
+    let clock = Crossfade::new(ctx, DurationPreset::Normal);
     let travel = vec2(0., 7. * l.motion.pages.page_travel);
     state.ghost = if diff.departing.is_empty() {
         None
@@ -530,7 +526,7 @@ fn begin_diff_fade(
             shapes,
             _textures: textures,
             origin_min: state.last_origin,
-            id: id.with(("page-ghost", state.epoch)),
+            clock,
             travel: -travel,
         })
     };
@@ -540,7 +536,7 @@ fn begin_diff_fade(
             .has_static()
             .then(|| Arc::new(diff.partition));
         Some(FadeArrival {
-            id: id.with(("page-enter", state.epoch)),
+            clock,
             travel,
             partition,
         })
@@ -566,7 +562,7 @@ fn apply_diffed_fade(
 ) {
     let ctx = ui.ctx();
     let active_arrival = state.arrival.clone().and_then(|arr| {
-        let sample = Presence::crossfade_enter(ctx, arr.id, DurationPreset::Normal, 1.0);
+        let sample = arr.clock.enter(ctx, 1.);
         if sample.progress >= 1.0 {
             state.arrival = None;
             None
@@ -628,6 +624,19 @@ fn apply_diffed_fade(
     }
 }
 
+impl PageSwitchState {
+    fn arrival_frame(&mut self, ctx: &egui::Context) -> (Vec2, f32, f32) {
+        if let Some((clock, travel)) = self.arrival {
+            let frame = clock.enter(ctx, 1.);
+            if frame.progress < 1. {
+                return (travel * frame.slide_y, frame.opacity, frame.blur_radius);
+            }
+            self.arrival = None;
+        }
+        (Vec2::ZERO, 1., 0.)
+    }
+}
+
 fn animated_slide_switch<R>(
     ui: &mut Ui,
     id: Id,
@@ -637,13 +646,13 @@ fn animated_slide_switch<R>(
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let ctx = ui.ctx().clone();
-    let mut state =
-        ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<PageSwitchState>(id)));
+    let mut state = captures::take::<PageSwitchState>(&ctx, id);
     let l = look(&ctx);
     let instant = l.reduce_motion || !l.motion.pages.page_transitions;
 
     if let Some(prev) = state.last_page
         && prev != page_index
+        && !state.redirect
     {
         if instant {
             state.ghost = None;
@@ -662,17 +671,17 @@ fn animated_slide_switch<R>(
                 ),
                 PageAxis::Fade => vec2(0., 7. * scale),
             };
-            state.epoch += 1;
+            let clock = Crossfade::new(&ctx, DurationPreset::Normal);
             if !state.last_shapes.is_empty() {
                 state.ghost = Some(PageGhost {
                     shapes: state.last_shapes.clone(),
                     _textures: state.last_textures.clone(),
                     origin_min: state.last_origin,
-                    id: id.with(("page-ghost", state.epoch)),
+                    clock,
                     travel: -travel,
                 });
             }
-            state.arrival = Some((id.with(("page-enter", state.epoch)), travel));
+            state.arrival = Some((clock, travel));
         }
     }
     state.last_page = Some(page_index);
@@ -686,19 +695,7 @@ fn animated_slide_switch<R>(
         state.ghost = None;
     }
 
-    let (arrive_offset, arrive_opacity, arrive_blur) =
-        if let Some((enter_id, travel)) = state.arrival {
-            let frame = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Normal, 1.0);
-            if frame.progress >= 1.0 {
-                state.arrival = None;
-                (Vec2::ZERO, 1.0, 0.0)
-            } else {
-                (travel * frame.slide_y, frame.opacity, frame.blur_radius)
-            }
-        } else {
-            (Vec2::ZERO, 1.0, 0.0)
-        };
-
+    let (arrive_offset, arrive_opacity, arrive_blur) = state.arrival_frame(&ctx);
     let settled = state.ghost.is_none() && state.arrival.is_none();
     let clip_stage = page_clip_rect(ui.clip_rect(), stage_rect, axis, settled);
 
@@ -714,13 +711,21 @@ fn animated_slide_switch<R>(
     let result = body(&mut child);
     ui.advance_cursor_after_rect(child.min_rect());
 
-    let (end, raw_captured): (ShapeIdx, Vec<ClippedShape>) = ctx.graphics_mut(|g| {
+    // A fast second navigation can arrive before the new page is visible.
+    // Keep the dominant outgoing image and redirect its existing transition
+    // rather than replaying a still-transparent page at full opacity.
+    state.redirect = state.ghost.is_some() && arrive_opacity < 0.5;
+    let (end, raw_captured) = ctx.graphics_mut(|g| {
         let list = g.entry(layer);
         let end = list.next_idx();
-        let captured = list.all_entries().skip(start.0).cloned().collect();
+        let captured = (!instant && !state.redirect).then(|| {
+            list.all_entries()
+                .skip(start.0)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         (end, captured)
     });
-    let captured = resolve_captured_shapes(&ctx, raw_captured);
     if arrive_offset != Vec2::ZERO || arrive_opacity < 0.999 {
         blur_layer_range(
             &ctx,
@@ -732,10 +737,15 @@ fn animated_slide_switch<R>(
         );
     }
 
-    state.last_origin = stage_rect.min;
-    state.last_textures = pin_shape_textures(&ctx, &captured);
-    state.last_shapes = captured;
-    ctx.data_mut(|d| d.insert_temp(id, state));
+    if !instant {
+        if let Some(shapes) = raw_captured {
+            let captured = resolve_captured_shapes(&ctx, shapes);
+            state.last_origin = stage_rect.min;
+            state.last_textures = pin_shape_textures(&ctx, &captured);
+            state.last_shapes = captured;
+        }
+        captures::save(&ctx, id, state);
+    }
     result
 }
 
@@ -743,6 +753,92 @@ fn animated_slide_switch<R>(
 mod tests {
     use super::{PageAxis, animated_page_switch};
     use egui::{Pos2, RawInput, Rect, vec2};
+
+    #[test]
+    fn interrupted_slide_cannot_flash_a_page_that_never_became_visible() {
+        use egui::{Color32, Shape};
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
+        let frame = |time, page, color| {
+            ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(area),
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        animated_page_switch(
+                            ui,
+                            egui::Id::new("rapid"),
+                            page,
+                            PageAxis::Vertical,
+                            area,
+                            |ui| {
+                                ui.painter().rect_filled(area.shrink(30.), 0., color);
+                            },
+                        );
+                    });
+                },
+            )
+            .shapes
+        };
+        drop(frame(1., 0, Color32::RED));
+        drop(frame(1.3, 1, Color32::GREEN));
+        let third = frame(1.308, 2, Color32::BLUE);
+        assert!(
+            third
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill.r() > 180 && r.fill.g() < 10))
+        );
+        assert!(
+            !third
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill.g() > 180 && r.fill.r() < 10))
+        );
+    }
+
+    #[test]
+    fn interrupted_page_changes_do_not_accumulate_animation_tracks() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(320., 240.));
+        let draw = |i: usize, time: f64| {
+            let output = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(area),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        animated_page_switch(
+                            ui,
+                            egui::Id::new("repeated"),
+                            i % 2,
+                            PageAxis::Horizontal,
+                            area,
+                            |ui| {
+                                ui.painter().rect_filled(area, 2., egui::Color32::WHITE);
+                            },
+                        );
+                    });
+                },
+            );
+            assert_ne!(output.shapes.len(), 0);
+        };
+        draw(0, 1.);
+        let before = ctx.data(egui::util::IdTypeMap::count::<super::ScalarTrack>);
+        for i in 1..=256 {
+            draw(i, 1. + i as f64 / 30.);
+        }
+        draw(256, 15.);
+        let after = ctx.data(egui::util::IdTypeMap::count::<super::ScalarTrack>);
+        assert_eq!(after, before);
+    }
 
     #[test]
     fn page_switch_animates_vertically_and_horizontally_and_handles_interruption() {

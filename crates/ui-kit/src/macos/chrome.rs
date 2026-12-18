@@ -1,6 +1,9 @@
 use super::{configure_window_spaces, sync_after_auxiliary_close, titled, transition};
 use block2::RcBlock;
-use objc2::{MainThreadMarker, Message, msg_send, rc::Retained, runtime::AnyObject};
+use dispatch2::{DispatchQueue, MainThreadBound};
+use objc2::{
+    MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
+};
 use objc2_app_kit::{
     NSApplication, NSColor, NSFloatingWindowLevel, NSScreen, NSView, NSViewLayerContentsPlacement,
     NSWindow, NSWindowButton, NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification,
@@ -13,8 +16,9 @@ use objc2_foundation::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rustc_hash::FxHashMap;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr::NonNull,
+    rc::{Rc, Weak},
     sync::{
         Mutex, Once, OnceLock,
         atomic::{AtomicU32, Ordering},
@@ -36,14 +40,13 @@ struct TrackedWindow {
     bg_rgba: u32,
 }
 
-#[derive(Clone, Copy)]
 struct PendingResize {
-    generation: u64,
+    frame: Cell<NSRect>,
     base_height: f32,
 }
 
 thread_local! {
-    static PENDING_RESIZES: RefCell<FxHashMap<isize, PendingResize>> =
+    static PENDING_RESIZES: RefCell<FxHashMap<isize, Rc<PendingResize>>> =
         RefCell::new(FxHashMap::default());
 }
 
@@ -418,47 +421,55 @@ pub enum WindowHeightUpdate {
     NotFound,
 }
 
-fn queue_deferred_frame(window: &NSWindow, new_frame: NSRect, base_height: f32) {
-    let win_num = window.windowNumber();
-    let generation = PENDING_RESIZES.with(|m| {
-        let mut map = m.borrow_mut();
-        let (next_gen, preserved_base) = match map.get(&win_num) {
-            Some(prev) => (prev.generation.wrapping_add(1), prev.base_height),
-            None => (1, base_height),
-        };
-        map.insert(
-            win_num,
-            PendingResize {
-                generation: next_gen,
-                base_height: preserved_base,
-            },
-        );
-        next_gen
-    });
-    let win = window.retain();
-    let apply = RcBlock::new(move || {
-        let still_latest = PENDING_RESIZES.with(|m| {
-            let mut map = m.borrow_mut();
-            if map
-                .get(&win_num)
-                .is_some_and(|p| p.generation == generation)
-            {
-                map.remove(&win_num);
-                true
-            } else {
-                false
-            }
+// Multiple layout passes may request different heights before the main
+// queue runs. Keep only the latest frame. A weak ticket cannot consume a
+// later request after a reversal, live resize, or window number reuse.
+fn stage_frame(
+    number: isize,
+    live: NSRect,
+    next: NSRect,
+    base_height: f32,
+) -> Option<Weak<PendingResize>> {
+    PENDING_RESIZES.with_borrow_mut(|pending| {
+        if (live.size.height - next.size.height).abs() < 0.5
+            && (live.origin.y - next.origin.y).abs() < 0.5
+        {
+            pending.remove(&number);
+            return None;
+        }
+        if let Some(request) = pending.get(&number) {
+            request.frame.set(next);
+            return None;
+        }
+        let request = Rc::new(PendingResize {
+            frame: Cell::new(next),
+            base_height,
         });
-        if still_latest && win.isVisible() && !win.inLiveResize() {
-            // Apply outside `egui_ctx.run` with `display: false` so AppKit never triggers a
-            // synchronous mid-frame display pass or swapchain/frame size mismatch before paint.
-            win.setFrame_display(new_frame, false);
+        let ticket = Rc::downgrade(&request);
+        pending.insert(number, request);
+        Some(ticket)
+    })
+}
+
+fn queue_deferred_frame(window: &NSWindow, live: NSRect, new_frame: NSRect, base_height: f32) {
+    let win_num = window.windowNumber();
+    let Some(ticket) = stage_frame(win_num, live, new_frame, base_height) else {
+        return;
+    };
+    let request = MainThreadBound::new((window.retain(), ticket), window.mtm());
+    DispatchQueue::main().exec_async(move || {
+        let (win, ticket) = request.into_inner(MainThreadMarker::new().expect("main queue"));
+        let Some(resize) = ticket.upgrade() else {
+            return;
+        };
+        PENDING_RESIZES.with_borrow_mut(|pending| {
+            pending.remove(&win_num);
+        });
+        if win.isVisible() && !win.inLiveResize() {
+            // Apply between frames so AppKit cannot draw with a stale swapchain size.
+            win.setFrame_display(resize.frame.get(), false);
         }
     });
-    // SAFETY: Enqueues the non-displaying frame update onto the AppKit main queue between frames.
-    unsafe {
-        NSOperationQueue::mainQueue().addOperationWithBlock(&apply);
-    }
 }
 
 fn frame_height_limit(visible: NSRect) -> f64 {
@@ -527,10 +538,23 @@ pub fn set_window_height_named(
         NSPoint::new(frame.origin.x, new_y),
         NSSize::new(frame.size.width, target_frame_h),
     );
-    if (frame.size.height - new_frame.size.height).abs() >= 0.5
-        || (frame.origin.y - new_frame.origin.y).abs() >= 0.5
-    {
-        queue_deferred_frame(&w, new_frame, live_h);
-    }
+    queue_deferred_frame(&w, frame, new_frame, live_h);
     WindowHeightUpdate::Applied((target_frame_h - chrome_h) as f32)
+}
+
+#[test]
+fn queued_heights_coalesce_and_cannot_replay_after_reversal_or_close() {
+    let rect = |h| NSRect::new(NSPoint::new(18., 800. - h), NSSize::new(600., h));
+    let live = rect(600.);
+    let old = stage_frame(9, live, rect(510.), 600.).unwrap();
+    assert!(stage_frame(9, live, rect(470.), 600.).is_none());
+    assert_eq!(old.upgrade().unwrap().frame.get(), rect(470.));
+    assert!(stage_frame(9, live, live, 600.).is_none());
+    let new = stage_frame(9, live, rect(640.), 600.).unwrap();
+    assert!(old.upgrade().is_none());
+    assert_eq!(new.upgrade().unwrap().frame.get(), rect(640.));
+    PENDING_RESIZES.with_borrow_mut(|frames| {
+        frames.remove(&9);
+    });
+    assert!(new.upgrade().is_none());
 }

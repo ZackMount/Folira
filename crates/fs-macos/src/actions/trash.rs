@@ -1,6 +1,6 @@
 use super::{
-    BatchOutcome, FailureReason, ItemFailure, Target, canonical_parent_join, ns_error_to_io,
-    protected, prune_descendant_paths, transfer::cross_volume_move_with, unique_dest_path, url,
+    BatchOutcome, FailureReason, ItemFailure, Target, ns_error_to_io, protected, top_level_targets,
+    transfer::cross_volume_move_with, unique_dest_path, url,
 };
 use objc2::rc::Retained;
 use objc2_foundation::{NSFileManager, NSURL};
@@ -108,26 +108,6 @@ pub struct TrashedItem {
     pub created: i64,
 }
 
-fn dedup_targets(items: &[Target]) -> (Vec<&Target>, Vec<PathBuf>) {
-    let raw_paths: Vec<PathBuf> = items.iter().map(|t| t.path.clone()).collect();
-    let (kept, pruned) = prune_descendant_paths(&raw_paths);
-    let kept_norms: Vec<PathBuf> = kept.iter().map(|p| canonical_parent_join(p)).collect();
-    let mut used = vec![false; kept_norms.len()];
-    let mut selected = Vec::with_capacity(kept.len());
-    for item in items {
-        let norm = canonical_parent_join(&item.path);
-        if let Some(pos) = kept_norms
-            .iter()
-            .enumerate()
-            .position(|(i, k)| !used[i] && *k == norm)
-        {
-            used[pos] = true;
-            selected.push(item);
-        }
-    }
-    (selected, pruned)
-}
-
 fn validate_trash_target(item: &Target, require_in_trash: bool) -> io::Result<PathBuf> {
     let path = &item.path;
     let parent = path.parent().ok_or(io::ErrorKind::PermissionDenied)?;
@@ -158,7 +138,7 @@ fn validate_trash_target(item: &Target, require_in_trash: bool) -> io::Result<Pa
 /// per-item outcome reporting (never discarding previously trashed items when a later item fails).
 #[must_use]
 pub fn trash_items_batch(items: &[Target], cancel: &AtomicBool) -> BatchOutcome<TrashedItem> {
-    let (selected, pruned) = dedup_targets(items);
+    let (selected, pruned) = top_level_targets(items);
     let mut outcome = BatchOutcome {
         skipped: pruned,
         ..BatchOutcome::default()
@@ -311,6 +291,7 @@ pub fn restore_from_trash_verified(
             &trash_canon,
             &meta,
             &dst,
+            &AtomicBool::new(false),
             |s, d| {
                 manager
                     .copyItemAtURL_toURL_error(&*url(s)?, &*url(d)?)
@@ -340,7 +321,7 @@ pub fn restore_from_trash(trash_path: &Path, original_path: &Path) -> io::Result
 /// lost if a later item fails.
 #[must_use]
 pub fn delete_permanently_batch(items: &[Target], cancel: &AtomicBool) -> BatchOutcome<Target> {
-    let (selected, pruned) = dedup_targets(items);
+    let (selected, pruned) = top_level_targets(items);
     let mut outcome = BatchOutcome {
         skipped: pruned,
         ..BatchOutcome::default()

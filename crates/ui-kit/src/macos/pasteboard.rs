@@ -43,7 +43,7 @@ fn sensitive_text_to(board: &NSPasteboard, text: &str) -> io::Result<()> {
 
 pub struct ClipboardFiles {
     pub paths: Vec<PathBuf>,
-    pub cut_revision: Option<isize>,
+    pub cut: Option<(isize, String)>,
 }
 
 pub(super) fn standardized_file_url_string(path: &Path) -> Option<Retained<NSString>> {
@@ -68,7 +68,7 @@ pub(super) fn file_pasteboard_item(path: &Path) -> Option<Retained<NSPasteboardI
 pub(super) fn append_legacy_filenames(
     board: &NSPasteboard,
     paths: &[PathBuf],
-    marker: Option<&str>,
+    marker: Option<(&str, &str)>,
 ) -> io::Result<()> {
     let names: Vec<_> = paths
         .iter()
@@ -76,9 +76,9 @@ pub(super) fn append_legacy_filenames(
         .collect();
     let filenames = NSArray::from_retained_slice(&names);
     let filenames_type = NSString::from_str(FILENAMES_PBOARD_TYPE);
-    let marker = marker.map(NSString::from_str);
+    let marker = marker.map(|(kind, payload)| (NSString::from_str(kind), payload));
     let mut types = vec![filenames_type.clone()];
-    types.extend(marker.iter().cloned());
+    types.extend(marker.iter().map(|(kind, _)| kind.clone()));
     let types = NSArray::from_retained_slice(&types);
     // SAFETY: No owner is passed and the NSArray of retained NSStrings is a
     // valid property list. All the objects live through both synchronous calls.
@@ -89,8 +89,8 @@ pub(super) fn append_legacy_filenames(
     if !written {
         return Err(io::Error::other("pasteboard filenames write failed"));
     }
-    if let Some(marker) = marker
-        && !board.setString_forType(&NSString::from_str("1"), &marker)
+    if let Some((kind, payload)) = marker
+        && !board.setString_forType(&NSString::from_str(payload), &kind)
     {
         return Err(io::Error::other("pasteboard marker write failed"));
     }
@@ -100,7 +100,7 @@ pub(super) fn append_legacy_filenames(
 fn write_files_to_board(
     board: &NSPasteboard,
     paths: &[PathBuf],
-    marker: Option<&str>,
+    marker: Option<(&str, &str)>,
 ) -> io::Result<()> {
     if paths.is_empty() {
         return Err(io::Error::new(
@@ -148,13 +148,13 @@ fn board_has_files(board: &NSPasteboard) -> bool {
 
 fn read_files_from_board(board: &NSPasteboard, marker: &str) -> io::Result<ClipboardFiles> {
     let revision = board.changeCount();
-    let cut_revision = board
+    let cut = board
         .stringForType(&NSString::from_str(marker))
-        .is_some()
-        .then_some(revision);
+        .map(|payload| (revision, payload.to_string()));
     let mut paths = Vec::new();
-    let push_unique = |paths: &mut Vec<PathBuf>, path: PathBuf| {
-        if !path.as_os_str().is_empty() && !paths.contains(&path) {
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |paths: &mut Vec<PathBuf>, path: PathBuf| {
+        if !path.as_os_str().is_empty() && seen.insert(path.clone()) {
             paths.push(path);
         }
     };
@@ -186,15 +186,12 @@ fn read_files_from_board(board: &NSPasteboard, marker: &str) -> io::Result<Clipb
     if board.changeCount() != revision {
         return Err(io::Error::other("pasteboard changed while reading files"));
     }
-    Ok(ClipboardFiles {
-        paths,
-        cut_revision,
-    })
+    Ok(ClipboardFiles { paths, cut })
 }
 
 /// # Errors
 /// Reports an invalid file or rejected pasteboard representation.
-pub fn write_files(paths: &[PathBuf], marker: Option<&str>) -> io::Result<()> {
+pub fn write_files(paths: &[PathBuf], marker: Option<(&str, &str)>) -> io::Result<()> {
     write_files_to_board(&NSPasteboard::generalPasteboard(), paths, marker)
 }
 
@@ -283,18 +280,27 @@ mod tests {
                 .is_some()
         );
         let copied = read_files_from_board(&board, MARKER)?;
-        assert!(copied.cut_revision.is_none());
+        assert!(copied.cut.is_none());
         assert_eq!(copied.paths, vec![a.clone(), b.clone()]);
 
-        write_files_to_board(&board, std::slice::from_ref(&a), Some(MARKER))?;
+        write_files_to_board(
+            &board,
+            std::slice::from_ref(&a),
+            Some((MARKER, "identity-data")),
+        )?;
         let cut = read_files_from_board(&board, MARKER)?;
-        let revision = cut.cut_revision.expect("cut revision");
+        let (revision, payload) = cut.cut.expect("cut revision");
+        assert_eq!(payload, "identity-data");
         assert_eq!(cut.paths, vec![a]);
-        write_files_to_board(&board, std::slice::from_ref(&b), Some(MARKER))?;
+        write_files_to_board(
+            &board,
+            std::slice::from_ref(&b),
+            Some((MARKER, "identity-data")),
+        )?;
         clear_revision(&board, revision);
         let newer = read_files_from_board(&board, MARKER)?;
         assert_eq!(newer.paths, vec![b]);
-        clear_revision(&board, newer.cut_revision.expect("new cut"));
+        clear_revision(&board, newer.cut.expect("new cut").0);
         assert!(!board_has_files(&board));
         Ok(())
     }

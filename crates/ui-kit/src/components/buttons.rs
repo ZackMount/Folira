@@ -50,6 +50,24 @@ impl Default for ButtonSpec<'_> {
 }
 
 impl ButtonSpec<'_> {
+    fn label_role(self) -> TextRole {
+        if self.monospace {
+            TextRole::Mono
+        } else {
+            TextRole::Body
+        }
+    }
+
+    #[must_use]
+    pub fn height(self, ctx: &egui::Context) -> f32 {
+        let line =
+            text::line_height(ctx, self.label_role(), self.variant == Variant::Primary).ceil();
+        match self.size {
+            Size::Sm => (line + 6.).max(24.),
+            Size::Md => (line + 10.).max(28.),
+        }
+    }
+
     #[must_use]
     pub fn variant(variant: Variant) -> Self {
         Self {
@@ -72,17 +90,9 @@ fn button_palette(p: tokens::Palette, variant: Variant) -> (Color32, Color32, Co
 pub fn button(ui: &mut Ui, label: impl AsRef<str>, spec: ButtonSpec<'_>) -> Response {
     let p = palette(ui.ctx());
     let (bg, hot, fg) = button_palette(p, spec.variant);
-    let role = if spec.monospace {
-        TextRole::Mono
-    } else {
-        TextRole::Body
-    };
+    let role = spec.label_role();
     let strong = spec.variant == Variant::Primary;
-    let text_h = text::line_height(ui.ctx(), role, strong).ceil();
-    let height = match spec.size {
-        Size::Sm => (text_h + 6.).max(24.),
-        Size::Md => (text_h + 10.).max(28.),
-    };
+    let height = spec.height(ui.ctx());
     let label_str = label.as_ref();
     let text_w = text::measure_line(ui.ctx(), label_str, role, strong).width_pt;
     let hint_w = spec.shortcut.map_or(0., |v| {

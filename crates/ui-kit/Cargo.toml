@@ -12,6 +12,7 @@ workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 eframe.workspace = true
+winit = { version = "0.30", default-features = false }
 rustc-hash.workspace = true
 serde.workspace = true
 raw-window-handle = "0.6"
