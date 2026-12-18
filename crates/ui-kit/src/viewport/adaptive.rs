@@ -96,7 +96,7 @@ pub(super) fn step_adaptive_height(ctx: &Context, spec: AuxiliarySpec<'_>, geo: 
         }
         let (anim_h, settled) =
             ScalarTrack::spring_tracked(ctx, spring_id, current_h, target_h, Spring::Layout);
-        match macos::set_window_height_named(spec.window_title, anim_h, None) {
+        match macos::set_fixed_height_named(spec.window_title, anim_h, target_h) {
             macos::WindowHeightUpdate::Applied(actual) => {
                 geo.last_size[1] = actual;
                 geo.last_applied_height = Some(actual);

@@ -1,3 +1,6 @@
+mod surface;
+pub(crate) use surface::backing_pixels;
+
 use super::{configure_window_spaces, sync_after_auxiliary_close, titled, transition};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
@@ -6,8 +9,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSColor, NSFloatingWindowLevel, NSScreen, NSView, NSViewLayerContentsPlacement,
-    NSWindow, NSWindowButton, NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification,
-    NSWindowStyleMask, NSWindowWillCloseNotification,
+    NSWindow, NSWindowButton, NSWindowDidChangeBackingPropertiesNotification,
+    NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
+    NSWindowWillCloseNotification, NSWindowWillStartLiveResizeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSOperationQueue, NSPoint, NSRect, NSSize,
@@ -42,6 +46,7 @@ struct TrackedWindow {
 
 struct PendingResize {
     frame: Cell<NSRect>,
+    backing_height: Cell<Option<f64>>,
     base_height: f32,
 }
 
@@ -181,6 +186,7 @@ fn ensure_resize_observer() {
                 .get(&num)
                 .copied();
             if let Some(t) = metrics {
+                surface::check_geometry(window);
                 place_buttons(window, t.bar_center, t.inset);
                 anchor_metal_layers(window);
             }
@@ -195,6 +201,7 @@ fn ensure_resize_observer() {
                 return;
             };
             let win_num = window.windowNumber();
+            surface::forget(win_num);
             transition::cancel_window(win_num);
             PENDING_RESIZES.with(|m| {
                 m.borrow_mut().remove(&win_num);
@@ -211,19 +218,30 @@ fn ensure_resize_observer() {
                 }
             }
         });
+        let reset_block = RcBlock::new(|note: NonNull<NSNotification>| {
+            // SAFETY: Both window notifications synchronously supply a live
+            // NSNotification on the AppKit main thread.
+            if let Some(object) = unsafe { note.as_ref().object() }
+                && let Some(window) = object.downcast_ref::<NSWindow>()
+            {
+                surface::release(window);
+            }
+        });
         // SAFETY: All notification constants have process lifetime; `queue: None` delivers
         // synchronously on the posting (main) thread, and leaking the observer tokens keeps
         // them active for the lifetime of the application.
         unsafe {
-            for name in [
-                NSWindowDidResizeNotification,
-                NSWindowDidEndLiveResizeNotification,
+            for (name, block) in [
+                (NSWindowDidResizeNotification, &resize_block),
+                (NSWindowDidEndLiveResizeNotification, &resize_block),
+                (NSWindowDidChangeBackingPropertiesNotification, &reset_block),
+                (NSWindowWillStartLiveResizeNotification, &reset_block),
             ] {
                 let token = center.addObserverForName_object_queue_usingBlock(
                     Some(name),
                     None,
                     None,
-                    &resize_block,
+                    block,
                 );
                 std::mem::forget(token);
             }
@@ -429,6 +447,7 @@ fn stage_frame(
     live: NSRect,
     next: NSRect,
     base_height: f32,
+    backing_height: Option<f64>,
 ) -> Option<Weak<PendingResize>> {
     PENDING_RESIZES.with_borrow_mut(|pending| {
         if (live.size.height - next.size.height).abs() < 0.5
@@ -439,10 +458,12 @@ fn stage_frame(
         }
         if let Some(request) = pending.get(&number) {
             request.frame.set(next);
+            request.backing_height.set(backing_height);
             return None;
         }
         let request = Rc::new(PendingResize {
             frame: Cell::new(next),
+            backing_height: Cell::new(backing_height),
             base_height,
         });
         let ticket = Rc::downgrade(&request);
@@ -451,9 +472,15 @@ fn stage_frame(
     })
 }
 
-fn queue_deferred_frame(window: &NSWindow, live: NSRect, new_frame: NSRect, base_height: f32) {
+fn queue_deferred_frame(
+    window: &NSWindow,
+    live: NSRect,
+    new_frame: NSRect,
+    base_height: f32,
+    backing_height: Option<f64>,
+) {
     let win_num = window.windowNumber();
-    let Some(ticket) = stage_frame(win_num, live, new_frame, base_height) else {
+    let Some(ticket) = stage_frame(win_num, live, new_frame, base_height, backing_height) else {
         return;
     };
     let request = MainThreadBound::new((window.retain(), ticket), window.mtm());
@@ -466,6 +493,9 @@ fn queue_deferred_frame(window: &NSWindow, live: NSRect, new_frame: NSRect, base
             pending.remove(&win_num);
         });
         if win.isVisible() && !win.inLiveResize() {
+            if let Some(height) = resize.backing_height.get() {
+                surface::prepare(&win, height);
+            }
             // Apply between frames so AppKit cannot draw with a stale swapchain size.
             win.setFrame_display(resize.frame.get(), false);
         }
@@ -493,6 +523,19 @@ pub fn set_window_height_named(
     inner_height: f32,
     expected_prev_height: Option<f32>,
 ) -> WindowHeightUpdate {
+    apply_height(title, inner_height, expected_prev_height, None)
+}
+
+pub(crate) fn set_fixed_height_named(title: &str, height: f32, target: f32) -> WindowHeightUpdate {
+    apply_height(title, height, None, Some(target))
+}
+
+fn apply_height(
+    title: &str,
+    inner_height: f32,
+    expected_prev_height: Option<f32>,
+    fixed_target: Option<f32>,
+) -> WindowHeightUpdate {
     let Some(w) = titled(title) else {
         return WindowHeightUpdate::NotFound;
     };
@@ -517,11 +560,13 @@ pub fn set_window_height_named(
     }
     let chrome_h = (frame.size.height - content.size.height).max(0.0);
     let mut target_frame_h = (f64::from(inner_height) + chrome_h).round();
+    let mut backing_height = fixed_target.map(|h| (f64::from(h) + chrome_h).round());
     let top = frame.origin.y + frame.size.height;
     let mut new_y = top - target_frame_h;
     if let Some(screen) = w.screen() {
         let visible = screen.visibleFrame();
         let max_h = frame_height_limit(visible);
+        backing_height = backing_height.map(|h| h.min(max_h));
         if target_frame_h > max_h {
             target_frame_h = max_h;
             new_y = top - target_frame_h;
@@ -538,7 +583,13 @@ pub fn set_window_height_named(
         NSPoint::new(frame.origin.x, new_y),
         NSSize::new(frame.size.width, target_frame_h),
     );
-    queue_deferred_frame(&w, frame, new_frame, live_h);
+    queue_deferred_frame(
+        &w,
+        frame,
+        new_frame,
+        live_h,
+        backing_height.map(|h| h.max(target_frame_h) - chrome_h),
+    );
     WindowHeightUpdate::Applied((target_frame_h - chrome_h) as f32)
 }
 
@@ -546,11 +597,12 @@ pub fn set_window_height_named(
 fn queued_heights_coalesce_and_cannot_replay_after_reversal_or_close() {
     let rect = |h| NSRect::new(NSPoint::new(18., 800. - h), NSSize::new(600., h));
     let live = rect(600.);
-    let old = stage_frame(9, live, rect(510.), 600.).unwrap();
-    assert!(stage_frame(9, live, rect(470.), 600.).is_none());
+    let old = stage_frame(9, live, rect(510.), 600., Some(460.)).unwrap();
+    assert!(stage_frame(9, live, rect(470.), 600., Some(420.)).is_none());
+    assert_eq!(old.upgrade().unwrap().backing_height.get(), Some(420.));
     assert_eq!(old.upgrade().unwrap().frame.get(), rect(470.));
-    assert!(stage_frame(9, live, live, 600.).is_none());
-    let new = stage_frame(9, live, rect(640.), 600.).unwrap();
+    assert!(stage_frame(9, live, live, 600., None).is_none());
+    let new = stage_frame(9, live, rect(640.), 600., None).unwrap();
     assert!(old.upgrade().is_none());
     assert_eq!(new.upgrade().unwrap().frame.get(), rect(640.));
     PENDING_RESIZES.with_borrow_mut(|frames| {

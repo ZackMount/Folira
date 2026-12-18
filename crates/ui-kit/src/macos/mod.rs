@@ -42,7 +42,9 @@ static MAIN_WINDOW_TITLE: OnceLock<String> = OnceLock::new();
 
 mod chrome;
 mod display;
-pub(crate) use chrome::{setup_height_limit, setup_titlebar};
+pub(crate) use chrome::{
+    backing_pixels, set_fixed_height_named, setup_height_limit, setup_titlebar,
+};
 pub mod companion;
 mod dock;
 mod presentation;

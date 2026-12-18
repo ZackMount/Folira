@@ -58,14 +58,25 @@ pub fn is_auxiliary_closing(ctx: &Context, id_salt: &str) -> bool {
     })
 }
 
-fn setup_drag_region(ui: &mut Ui) {
+fn paint_sheet_background(ui: &Ui, setup: bool, backing_pixels: Option<f32>) {
     let p = palette(ui.ctx());
-    let bg = if p.dark {
+    let bg = if setup && p.dark {
         theme::mix(p.mantle, p.surface0, 0.6)
     } else {
         p.backdrop_bottom
     };
-    ui.painter().rect_filled(ui.max_rect(), 0., bg);
+    // AppKit can show a taller crop before the next drawable is presented.
+    // Only extend the opaque backing, never layout, clipping or hit regions.
+    let mut canvas = ui.max_rect();
+    if let Some(height) = backing_pixels {
+        canvas.set_height(canvas.height().max(height / ui.ctx().pixels_per_point()));
+    }
+    let mut painter = ui.painter().clone();
+    painter.set_clip_rect(canvas);
+    painter.rect_filled(canvas, 0., bg);
+}
+
+fn setup_drag_region(ui: &mut Ui) {
     let top = ui
         .max_rect()
         .split_top_bottom_at_y(ui.max_rect().top() + 32.)
@@ -126,6 +137,10 @@ fn render_aux_viewport(
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
+            let backing = geo.presented_window.and_then(macos::backing_pixels);
+            if setup || backing.is_some() {
+                paint_sheet_background(ui, setup, backing);
+            }
             if setup {
                 setup_drag_region(ui);
                 let mut keep_open = true;
@@ -418,6 +433,54 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                 ctx.data_mut(|d| d.remove::<DetachedSeed>(seed_key));
             } else {
                 ctx.data_mut(|d| d.insert_temp(seed_key, seed));
+            }
+        }
+    }
+}
+
+#[test]
+fn sheet_background_covers_the_drawable_without_expanding_layout_or_input() {
+    use egui::{Pos2, Rect, vec2};
+
+    let live = Rect::from_min_size(Pos2::ZERO, vec2(600., 368.));
+    for scale in [1., 2.] {
+        for dark in [false, true] {
+            let ctx = Context::default();
+            let look = theme::Look::default();
+            let palette = theme::Palette::new(dark, look.accent);
+            theme::apply(&ctx, look, palette);
+            for height in [None, Some(360.), Some(625.), Some(757.)] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(live),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let clip = ui.clip_rect();
+                            paint_sheet_background(ui, true, height.map(|h| h * scale));
+                            setup_drag_region(ui);
+                            assert_eq!(ui.max_rect(), live);
+                            assert_eq!(ui.clip_rect(), clip);
+                        });
+                });
+                let expected =
+                    Rect::from_min_size(Pos2::ZERO, vec2(600., height.unwrap_or(368.).max(368.)));
+                let color = if dark {
+                    theme::mix(palette.mantle, palette.surface0, 0.6)
+                } else {
+                    palette.backdrop_bottom
+                };
+                assert!(output.shapes.iter().any(|paint| {
+                    matches!(&paint.shape, egui::Shape::Rect(rect) if rect.rect==expected && rect.fill==color)
+                        && paint.clip_rect == expected
+                }));
             }
         }
     }
