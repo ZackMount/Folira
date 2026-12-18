@@ -147,7 +147,7 @@ impl eframe::App for App {
         }
         self.show_overlays(ctx, scan.as_ref());
         self.show_preferences_window(ctx, &table);
-        self.show_permission_guide_window(ctx);
+        self.show_permission_guide_window(ctx, frame);
         self.show_denials_window(ctx);
         self.show_search_window(ctx);
         ui_kit::layers::show_tooltip(ctx);
@@ -159,6 +159,8 @@ impl eframe::App for App {
         self.persist(ctx, before != self.state);
     }
     fn on_exit(&mut self) {
+        self.owner = None;
+        self.mcp = None;
         if !self.ime.is_composing()
             && let Err(e) = self.files.finish_history()
         {

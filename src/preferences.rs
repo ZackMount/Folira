@@ -4,6 +4,7 @@ mod colors;
 pub mod exclusions;
 mod general;
 mod layouts;
+mod mcp;
 mod model;
 mod motion;
 mod nav;
@@ -13,6 +14,7 @@ mod shortcuts;
 mod sidebar;
 mod spotlight;
 
+pub(crate) use mcp::{Feedback as McpFeedback, McpEdit};
 pub use model::{
     DockSettings, DragBehavior, DragConfig, DragModifier, DragTransferMode, MiddleClickFileAction,
     SearchEnterMode, SearchSettings, Settings, TreeNameWidth,
@@ -43,6 +45,7 @@ pub(super) enum Page {
     Motion,
     Indexing,
     Shortcuts,
+    Mcp,
     About,
 }
 
@@ -56,26 +59,29 @@ impl Page {
             Self::Indexing => s.indexing,
             Self::Shortcuts => s.shortcuts,
             Self::About => s.about,
+            Self::Mcp => s.mcp,
         }
     }
 
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Layouts,
         Self::Motion,
         Self::Indexing,
         Self::Shortcuts,
+        Self::Mcp,
         Self::About,
     ];
-    pub(super) const SHORTCUTS: [(egui::Key, Self); 7] = [
+    pub(super) const SHORTCUTS: [(egui::Key, Self); 8] = [
         (egui::Key::Num1, Self::General),
         (egui::Key::Num2, Self::Appearance),
         (egui::Key::Num3, Self::Layouts),
         (egui::Key::Num4, Self::Motion),
         (egui::Key::Num5, Self::Indexing),
         (egui::Key::Num6, Self::Shortcuts),
-        (egui::Key::Num7, Self::About),
+        (egui::Key::Num7, Self::Mcp),
+        (egui::Key::Num8, Self::About),
     ];
 }
 
@@ -88,6 +94,7 @@ pub(super) enum RecordTarget {
 #[derive(Default)]
 pub struct Preferences {
     pub open: bool,
+    pub(crate) mcp: mcp::Draft,
     page: Page,
     appearance_tab: AppearanceTab,
     recording: Option<RecordTarget>,
@@ -101,6 +108,7 @@ pub struct Preferences {
 
 impl Preferences {
     pub fn open_about(&mut self) {
+        self.mcp.leave();
         self.page = Page::About;
         self.open = true;
     }
@@ -135,6 +143,7 @@ pub enum ColorAction {
 }
 
 pub enum Edit {
+    Mcp(McpEdit),
     Command(Command),
     Bind(String),
     Shortcut(Command, Option<commands::Binding>),
@@ -247,6 +256,7 @@ impl Preferences {
             Page::Shortcuts => {
                 self.shortcuts_page(ui, state, info.table, info.registered, edits);
             }
+            Page::Mcp => self.mcp.show(ui, state, &mut self.nav, edits),
             Page::About => {
                 self.page_content_height = about::show(ui, s, info.update, &mut self.nav, edits);
             }
@@ -255,6 +265,9 @@ impl Preferences {
 
     fn apply_jump(&mut self, ctx: &egui::Context, jump: sidebar::JumpAction) {
         self.page = jump.page;
+        if jump.page == Page::Mcp {
+            self.mcp.jump(jump.target);
+        }
         if let Some(tab) = jump.appearance_tab {
             self.appearance_tab = tab;
         }
@@ -272,6 +285,7 @@ impl Preferences {
         info: &PrefsContext<'_>,
     ) -> Vec<Edit> {
         let mut edits = vec![];
+        let previous_page = self.page;
         let s = state.locale.strings();
         let l = theme::look(ui.ctx());
         if self.page != Page::Shortcuts {
@@ -285,13 +299,15 @@ impl Preferences {
         let has_subpanel = (self.page == Page::Appearance
             && self.appearance_tab == AppearanceTab::Colors
             && self.colors.has_open_picker())
-            || (self.page == Page::Layouts && self.layouts.is_renaming());
+            || (self.page == Page::Layouts && self.layouts.is_renaming())
+            || (self.page == Page::Mcp && self.mcp.has_subpanel());
         let close_win = !search_consumed_esc
             && self
                 .nav
                 .begin_frame(ui.ctx(), &mut self.page, is_recording, has_subpanel, || {
                     self.colors.close_picker();
                     self.layouts.cancel_rename();
+                    self.mcp.dismiss();
                 });
         if close_win {
             self.open = false;
@@ -315,6 +331,9 @@ impl Preferences {
             self.show_body(ui, state, info, content_w, height, &mut edits);
         });
         self.nav.end_frame();
+        if previous_page == Page::Mcp && self.page != Page::Mcp {
+            self.mcp.leave();
+        }
         edits
     }
 
@@ -647,6 +666,7 @@ mod tests {
         run_case(Page::Appearance, AppearanceTab::Colors, 1, "colors-export");
         // Right-edge switch on Motion page (flush right of ScrollArea).
         run_case(Page::Motion, AppearanceTab::General, 0, "motion-switch");
+        run_case(Page::Mcp, AppearanceTab::General, 0, "mcp-switch");
         // Left-edge button on Layouts page (flush top + left of ScrollArea).
         run_case(Page::Layouts, AppearanceTab::General, 0, "layouts-new");
     }

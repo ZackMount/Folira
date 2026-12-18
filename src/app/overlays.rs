@@ -106,6 +106,7 @@ impl App {
         }
         self.prefs.open = open;
         if was_open && !open {
+            self.prefs.mcp.leave();
             self.prefs.stop_recording();
             self.apply_exclusions(ctx);
         }
@@ -310,13 +311,11 @@ impl App {
     fn handle_denials_action(&mut self, ctx: &Context, da: denials::DenialsAction) -> bool {
         match da {
             denials::DenialsAction::Close => return true,
-            denials::DenialsAction::OpenFullDiskSettings
-            | denials::DenialsAction::OpenFilesAndFoldersSettings => {
-                let url = if matches!(da, denials::DenialsAction::OpenFullDiskSettings) {
-                    super::permission_guide::FULL_DISK_SETTINGS
-                } else {
-                    super::permission_guide::FILES_SETTINGS
-                };
+            denials::DenialsAction::OpenFullDiskSettings => {
+                self.dispatch(ctx, Action::Run(crate::commands::Command::Privacy));
+            }
+            denials::DenialsAction::OpenFilesAndFoldersSettings => {
+                let url = super::permission_guide::FILES_SETTINGS;
                 if let Err(e) = workspace::open_url(url) {
                     self.error_with(ctx, "permission", &e.into());
                 } else {

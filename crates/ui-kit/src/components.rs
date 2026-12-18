@@ -12,6 +12,7 @@ mod callout;
 mod chrome;
 mod color_picker;
 mod controls;
+mod disclosure;
 mod file_icons;
 mod forms;
 mod icons;
@@ -27,6 +28,7 @@ pub use pages::{
 };
 mod reveal;
 mod segmented;
+pub mod setup;
 mod suggestion;
 pub use suggestion::suggestion_row;
 mod table;
@@ -52,6 +54,7 @@ pub use controls::{
     CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, mono_pill, pill, switch,
     workspace_pill, workspace_pill_height,
 };
+pub use disclosure::disclosure_row;
 pub use file_icons::{paint_entry_hero_icon, paint_entry_icon, paint_vector_entry_icon};
 pub use forms::*;
 pub use icons::{
@@ -68,9 +71,9 @@ pub use layout::*;
 pub use markdown::{MarkdownBlock, MarkdownSpan, markdown_blocks, parse_markdown};
 pub use notice::{NoticeCardSpec, NoticeOutcome, drag_app_card, notice_card};
 pub use reveal::{
-    PageAxis, animated_content_fade, animated_flow_height, animated_height,
+    PageAxis, animated_content_fade, animated_editor, animated_flow_height, animated_height,
     animated_height_measured, animated_inline, animated_page_switch, animated_reveal,
-    clear_flow_height,
+    animated_section, clear_flow_height, clear_transition,
 };
 pub use segmented::{segmented, segmented_or_menu};
 pub use table::*;

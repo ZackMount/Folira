@@ -1,7 +1,7 @@
 //! Launch Services and Finder handoff for the `AppKit` host.
 use objc2::rc::Retained;
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSBundle, NSString, NSURL};
 use std::{io, path::Path};
 
 fn file_url(path: &Path) -> io::Result<Retained<NSURL>> {
@@ -13,7 +13,11 @@ fn file_url(path: &Path) -> io::Result<Retained<NSURL>> {
 pub fn open_url(value: &str) -> io::Result<()> {
     let url = NSURL::URLWithString(&NSString::from_str(value))
         .ok_or_else(|| io::Error::other("invalid URL"))?;
-    open(&url)
+    if NSWorkspace::sharedWorkspace().openURL(&url) {
+        Ok(())
+    } else {
+        Err(io::Error::other("Launch Services rejected URL"))
+    }
 }
 
 fn open(url: &NSURL) -> io::Result<()> {
@@ -45,4 +49,21 @@ pub fn reveal_in_finder(paths: &[impl AsRef<Path>]) -> io::Result<()> {
     NSWorkspace::sharedWorkspace()
         .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
     Ok(())
+}
+
+/// System Settings may use a different language from the host application.
+#[must_use]
+pub fn privacy_label(key: &str, fallback: &str) -> String {
+    let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(
+        "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex",
+    )) else {
+        return fallback.to_owned();
+    };
+    bundle
+        .localizedStringForKey_value_table(
+            &NSString::from_str(key),
+            Some(&NSString::from_str(fallback)),
+            Some(&NSString::from_str("Localizable")),
+        )
+        .to_string()
 }

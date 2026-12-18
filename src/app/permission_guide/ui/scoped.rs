@@ -17,7 +17,7 @@ use ui_kit::{
     theme::{Radius, Space, Tone, palette},
 };
 
-pub(super) fn scoped_tab_body(
+pub(in crate::app::permission_guide) fn scoped_tab_body(
     ui: &mut Ui,
     s: &Strings,
     home: &Path,
@@ -300,7 +300,7 @@ fn protected_folder_trailing(
     }
     match decision {
         FolderDecision::Granted => {
-            c::badge(ui, s.granted, Tone::Success);
+            c::badge(ui, s.perm_folder_allowed, Tone::Success);
         }
         FolderDecision::Denied => {
             let recheck = c::icon_button(ui, c::Icon::Refresh, s.recheck_access, false);
@@ -321,7 +321,7 @@ fn protected_folder_trailing(
             if nav.click_res(ui, &settings, Radius::CONTROL) {
                 actions.push(GuideAction::OpenFilesSettings);
             }
-            c::badge(ui, s.denied, Tone::Danger);
+            c::badge(ui, s.perm_folder_denied, Tone::Danger);
         }
         FolderDecision::Unasked | FolderDecision::Skipped => {
             let auth = c::button(
@@ -395,7 +395,7 @@ fn external_volumes_section(
                             perms.remove_scoped_folder(&path);
                             actions.push(GuideAction::SyncScope);
                         }
-                        c::badge(ui, s.granted, Tone::Success);
+                        c::badge(ui, s.perm_folder_allowed, Tone::Success);
                     } else {
                         let auth = c::button(
                             ui,
@@ -407,9 +407,9 @@ fn external_volumes_section(
                             },
                         );
                         if !busy && guide.nav.click_res(ui, &auth, Radius::CONTROL) {
-                            actions.push(GuideAction::QueueProbes(vec![
-                                AuthTarget::ExternalVolume(path.clone()),
-                            ]));
+                            actions.push(GuideAction::QueueProbes(vec![AuthTarget::Selected(
+                                path.clone(),
+                            )]));
                         }
                     }
                 });
@@ -435,7 +435,7 @@ fn custom_folders_section(
         .scoped_folders
         .iter()
         .filter(|e| {
-            !standard_paths.contains(&e.path) && !permissions::is_removable_volume_path(&e.path)
+            !standard_paths.contains(&e.path) && e.path.parent() != Some(Path::new("/Volumes"))
         })
         .map(|e| (e.path.clone(), e.enabled))
         .collect();

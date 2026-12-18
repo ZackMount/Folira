@@ -58,6 +58,24 @@ pub fn is_auxiliary_closing(ctx: &Context, id_salt: &str) -> bool {
     })
 }
 
+fn setup_drag_region(ui: &mut Ui) {
+    let p = palette(ui.ctx());
+    let bg = if p.dark {
+        theme::mix(p.mantle, p.surface0, 0.6)
+    } else {
+        p.backdrop_bottom
+    };
+    ui.painter().rect_filled(ui.max_rect(), 0., bg);
+    let top = ui
+        .max_rect()
+        .split_top_bottom_at_y(ui.max_rect().top() + 32.)
+        .0;
+    let drag = ui.interact(top, ui.make_persistent_id("setup-titlebar"), Sense::drag());
+    if drag.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+
 struct AuxFrameOutcome {
     close_requested: bool,
 }
@@ -66,6 +84,7 @@ fn render_aux_viewport(
     ctx: &Context,
     spec: AuxiliarySpec<'_>,
     geo: &mut AuxGeometry,
+    setup: bool,
     body: &mut impl FnMut(&mut Ui, &mut bool),
 ) -> AuxFrameOutcome {
     let mut close_requested = ctx.input(|i| i.viewport().close_requested())
@@ -79,12 +98,17 @@ fn render_aux_viewport(
     track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
     let l = look(ctx);
     let bar_h = l.bar_height();
-    let inset = macos::align_named(
-        spec.window_title,
-        l.margin + bar_h / 2.,
-        l.margin + theme::PAD,
-    )
-    .unwrap_or(76.);
+    let inset = if setup {
+        macos::setup_titlebar(spec.window_title);
+        0.
+    } else {
+        macos::align_named(
+            spec.window_title,
+            l.margin + bar_h / 2.,
+            l.margin + theme::PAD,
+        )
+        .unwrap_or(76.)
+    };
     if spec.floating {
         macos::set_floating_named(spec.window_title);
     }
@@ -102,6 +126,16 @@ fn render_aux_viewport(
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
+            if setup {
+                setup_drag_region(ui);
+                let mut keep_open = true;
+                if close_requested {
+                    ui.disable();
+                }
+                body(ui, &mut keep_open);
+                close_requested |= !keep_open;
+                return;
+            }
             layers::backdrop(ui);
             let bounds = ui.max_rect().shrink(l.margin);
             if !bounds.is_positive() {
@@ -155,6 +189,31 @@ pub fn auxiliary_window(
     ctx: &Context,
     spec: AuxiliarySpec<'_>,
     open: &mut bool,
+    body: impl FnMut(&mut Ui, &mut bool),
+) {
+    auxiliary(ctx, spec, open, false, body);
+}
+
+/// A setup sheet has a single close control and no workspace title strip.
+pub fn setup_window(
+    ctx: &Context,
+    mut spec: AuxiliarySpec<'_>,
+    open: &mut bool,
+    body: impl FnMut(&mut Ui, &mut bool),
+) {
+    if *open && let Some(limit) = macos::setup_height_limit(spec.window_title) {
+        let available = (limit / ctx.zoom_factor()).floor().max(spec.min_size[1]);
+        spec.default_size[1] = spec.default_size[1].min(available);
+        spec.target_height = spec.target_height.map(|h| h.min(available));
+    }
+    auxiliary(ctx, spec, open, true, body);
+}
+
+fn auxiliary(
+    ctx: &Context,
+    spec: AuxiliarySpec<'_>,
+    open: &mut bool,
+    setup: bool,
     mut body: impl FnMut(&mut Ui, &mut bool),
 ) {
     let geo_key = Id::new(("aux-window-geo", spec.id_salt));
@@ -178,7 +237,7 @@ pub fn auxiliary_window(
         ViewportId::from_hash_of(("aux-window", spec.id_salt)),
         builder,
         |ctx, _| {
-            outcome = render_aux_viewport(ctx, spec, &mut geo, &mut body);
+            outcome = render_aux_viewport(ctx, spec, &mut geo, setup, &mut body);
         },
     );
     if outcome.close_requested {

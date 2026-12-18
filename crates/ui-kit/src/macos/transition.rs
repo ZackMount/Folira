@@ -1,11 +1,10 @@
 //! Reliable, non-blocking macOS window fade + scale transitions.
 //!
-//! Opacity is stepped on a monotonic-clock 120 Hz `NSTimer` registered in `NSRunLoopCommonModes`
-//! (zero egui/Metal redraws, immune to `AppKit` `_NSWindowAnimator` mode stalls and guaranteed to
-//! reach `1.0` / `0.0`), while subtle scale uses [`scale`]'s Core Animation helpers without
-//! mutating private `NSThemeFrame.wantsLayer`.
+//! Window opacity follows the display containing that window. A single
+//! deadline on the common run loop finishes transitions even off screen.
 mod scale;
 
+use super::display::Clock;
 use super::{
     OPEN_EPOCH, activate_immediately, configure_window_spaces, is_hidden, presentation, titled,
 };
@@ -24,23 +23,23 @@ use objc2_foundation::{
     NSActivityOptions, NSOperationQueue, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString,
     NSTimer,
 };
+use objc2_quartz_core::CACurrentMediaTime;
 use rustc_hash::FxHashMap;
 use scale::{clear_scale_animation, start_scale_in};
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
+    rc::Rc,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Instant,
 };
 
 /// Opening windows start slightly above `0.0` (`< 3/255` alpha, visually invisible) so macOS
 /// `WindowServer` never treats a newly-created `CAMetalLayer` window as occluded and never
 /// stalls `nextDrawable()` when `allowsNextDrawableTimeout == false`.
 const OPEN_MIN_ALPHA: f64 = 0.01;
-const TIMER_INTERVAL_SECS: f64 = 1.0 / 120.0;
 
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
 static WINDOW_TRANSITIONS: AtomicBool = AtomicBool::new(true);
@@ -48,7 +47,7 @@ static MOTION_SPEED_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static ENTER_SCALE_BITS: AtomicU32 = AtomicU32::new(0.95_f32.to_bits());
 
 /// Scoped macOS App Nap suppression held strictly during active window open/close transitions so
-/// backgrounded summons never suffer `NSTimer` throttling, while idle power stays untouched.
+/// App Nap does not defer the final wake-up of a backgrounded window.
 struct LatencyGuard(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 
 impl LatencyGuard {
@@ -71,15 +70,22 @@ impl Drop for LatencyGuard {
     }
 }
 
-struct ActiveTimer {
-    timer: Retained<NSTimer>,
+struct ActiveFade {
+    _clock: Clock,
+    end: Retained<NSTimer>,
     _latency: LatencyGuard,
     epoch: u64,
     opening: bool,
 }
 
+impl Drop for ActiveFade {
+    fn drop(&mut self) {
+        self.end.invalidate();
+    }
+}
+
 thread_local! {
-    static ACTIVE_TIMERS: RefCell<FxHashMap<isize, ActiveTimer>> =
+    static ACTIVE_FADES: RefCell<FxHashMap<isize, ActiveFade>> =
         RefCell::new(FxHashMap::default());
     static PENDING_PRESENTS: RefCell<FxHashMap<isize, u64>> =
         RefCell::new(FxHashMap::default());
@@ -125,21 +131,19 @@ fn current_transition(opening: bool) -> Option<WindowTransition> {
     window_transition(look, opening)
 }
 
-/// Cancel and invalidate any in-flight open/close transition timer for `window_num`.
+/// Cancel an in-flight open or close for `window_num`.
 pub(super) fn cancel_window(window_num: isize) {
     PENDING_PRESENTS.with(|m| {
         m.borrow_mut().remove(&window_num);
     });
     // Drop the `RefCell` borrow before `NSTimer::invalidate` so AppKit callbacks cannot re-enter.
-    let existing = ACTIVE_TIMERS.with(|m| m.borrow_mut().remove(&window_num));
-    if let Some(active) = existing {
-        active.timer.invalidate();
-    }
+    let existing = ACTIVE_FADES.with(|m| m.borrow_mut().remove(&window_num));
+    drop(existing);
 }
 
 fn is_window_presenting(window_num: isize) -> bool {
     PENDING_PRESENTS.with(|m| m.borrow().contains_key(&window_num))
-        || ACTIVE_TIMERS.with(|m| m.borrow().get(&window_num).is_some_and(|a| a.opening))
+        || ACTIVE_FADES.with(|m| m.borrow().get(&window_num).is_some_and(|a| a.opening))
 }
 
 /// Returns `true` while a named auxiliary window is still playing its open transition so adaptive
@@ -155,18 +159,7 @@ pub(super) fn reset_window_visuals(window: &NSWindow) {
     window.setAnimationBehavior(NSWindowAnimationBehavior::Default);
 }
 
-fn schedule_common_timer(block: &RcBlock<dyn Fn(NonNull<NSTimer>)>) -> Retained<NSTimer> {
-    // SAFETY: Runs on the AppKit main run loop in `NSRunLoopCommonModes` with zero coalescing
-    // tolerance so window transitions never pause, stutter, or stall behind App Nap.
-    unsafe {
-        let timer = NSTimer::timerWithTimeInterval_repeats_block(TIMER_INTERVAL_SECS, true, block);
-        timer.setTolerance(0.0);
-        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
-        timer
-    }
-}
-
-struct AlphaTimerSpec<E, C> {
+struct AlphaSpec<E, C> {
     window: Retained<NSWindow>,
     epoch: u64,
     from_alpha: f64,
@@ -178,7 +171,7 @@ struct AlphaTimerSpec<E, C> {
     on_complete: C,
 }
 
-fn start_window_alpha_timer<E, C>(spec: AlphaTimerSpec<E, C>)
+fn start_window_alpha<E, C>(spec: AlphaSpec<E, C>)
 where
     E: Fn() -> bool + 'static,
     C: FnOnce(Retained<NSWindow>) + 'static,
@@ -186,20 +179,26 @@ where
     let win_num = spec.window.windowNumber();
     cancel_window(win_num);
     let latency = LatencyGuard::begin();
-    let start = Instant::now();
-    let window = spec.window;
-    let epoch = spec.epoch;
-    let from_alpha = spec.from_alpha;
-    let to_alpha = spec.to_alpha;
-    let transition = spec.transition;
-    let opening = spec.opening;
-    let abort_if_hidden = spec.abort_if_hidden;
-    let is_current = spec.is_current;
-    let on_complete = Cell::new(Some(spec.on_complete));
-
-    let block = RcBlock::new(move |timer_ptr: NonNull<NSTimer>| {
-        let remove_if_current = || {
-            ACTIVE_TIMERS.with(|m| {
+    let start = CACurrentMediaTime();
+    let AlphaSpec {
+        window,
+        epoch,
+        from_alpha,
+        to_alpha,
+        transition,
+        opening,
+        abort_if_hidden,
+        is_current,
+        on_complete,
+    } = spec;
+    let finished = Cell::new(Some(on_complete));
+    let target = window.clone();
+    let draw = Rc::new(move |elapsed: f64| {
+        if !ACTIVE_FADES.with(|m| m.borrow().get(&win_num).is_some_and(|a| a.epoch == epoch)) {
+            return;
+        }
+        let finish = || {
+            ACTIVE_FADES.with(|m| {
                 let mut map = m.borrow_mut();
                 if map.get(&win_num).is_some_and(|a| a.epoch == epoch) {
                     map.remove(&win_num)
@@ -209,42 +208,49 @@ where
             })
         };
         if !is_current() {
-            let _keep = remove_if_current();
-            // SAFETY: `timer_ptr` is the live `NSTimer` invoking this block on the main thread.
-            unsafe { timer_ptr.as_ref().invalidate() };
+            drop(finish());
             return;
         }
-        if opening && !window.isVisible() {
+        if opening && !target.isVisible() {
             if abort_if_hidden {
-                let _keep = remove_if_current();
-                // SAFETY: `timer_ptr` is the live `NSTimer` invoking this block on the main thread.
-                unsafe { timer_ptr.as_ref().invalidate() };
-                reset_window_visuals(&window);
+                drop(finish());
+                reset_window_visuals(&target);
                 return;
             }
-            window.orderFrontRegardless();
+            target.orderFrontRegardless();
         }
-        let (alpha, done) =
-            transition.sample_alpha(from_alpha, to_alpha, start.elapsed().as_secs_f64());
-        window.setAlphaValue(alpha);
-        if done {
-            let _keep = remove_if_current();
-            // SAFETY: `timer_ptr` is the live `NSTimer` invoking this block on the main thread.
-            unsafe { timer_ptr.as_ref().invalidate() };
+        let (alpha, done) = transition.sample_alpha(from_alpha, to_alpha, elapsed);
+        target.setAlphaValue(alpha);
+        if done && let Some(_keep) = finish() {
             if opening {
-                reset_window_visuals(&window);
+                reset_window_visuals(&target);
             }
-            if let Some(done_cb) = on_complete.take() {
-                done_cb(window.clone());
+            if let Some(cb) = finished.take() {
+                cb(target.clone());
             }
         }
     });
-    let timer = schedule_common_timer(&block);
-    ACTIVE_TIMERS.with(|m| {
+    let refresh = draw.clone();
+    let clock = Clock::new(&window, move |next| {
+        refresh(next - start);
+        true
+    });
+    let timeout = RcBlock::new(move |_: NonNull<NSTimer>| draw(transition.duration_secs));
+    // SAFETY: The one-shot timer and both of its callbacks are confined
+    // to the main run loop. ActiveFade owns cancellation for both sources.
+    let end = unsafe {
+        let timer =
+            NSTimer::timerWithTimeInterval_repeats_block(transition.duration_secs, false, &timeout);
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        timer
+    };
+    clock.set_paused(false);
+    ACTIVE_FADES.with(|m| {
         m.borrow_mut().insert(
             win_num,
-            ActiveTimer {
-                timer,
+            ActiveFade {
+                _clock: clock,
+                end,
                 _latency: latency,
                 epoch,
                 opening,
@@ -298,7 +304,7 @@ pub(super) fn present_animated(app: &NSApplication, window: &NSWindow, was_hidde
     window.makeKeyAndOrderFront(None);
     activate_immediately(app);
 
-    start_window_alpha_timer(AlphaTimerSpec {
+    start_window_alpha(AlphaSpec {
         window: window.retain(),
         epoch,
         from_alpha,
@@ -342,7 +348,7 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
     if reversing {
         let from_alpha = window.alphaValue().clamp(OPEN_MIN_ALPHA, 1.0);
         start_scale_in(&window, t, true);
-        start_window_alpha_timer(AlphaTimerSpec {
+        start_window_alpha(AlphaSpec {
             window: window.retain(),
             epoch,
             from_alpha,
@@ -379,7 +385,7 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
             return;
         }
         start_scale_in(&win, t, false);
-        start_window_alpha_timer(AlphaTimerSpec {
+        start_window_alpha(AlphaSpec {
             window: win.clone(),
             epoch,
             from_alpha: OPEN_MIN_ALPHA,

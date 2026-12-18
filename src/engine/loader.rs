@@ -65,6 +65,10 @@ pub(super) fn load(id: VolumeId, mount: &Mount, options: LoadOptions<'_>) -> Res
     } = options;
     let start = Instant::now();
     let volume = apfs::volume(id, &mount.path)?;
+    anyhow::ensure!(
+        volume.mount == mount.path,
+        "Index root changed before scanning"
+    );
     let cache = snapshot_cache_path(home, &volume.uuid, &volume.mount, scoped, excluded, scope);
     let data_device = if volume.mount == Path::new("/") {
         std::fs::metadata("/System/Volumes/Data")?.dev()

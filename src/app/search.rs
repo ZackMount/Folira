@@ -304,17 +304,25 @@ impl App {
         ctx.request_repaint();
     }
     fn apply_search(&mut self, ctx: &Context, state: SearchState) {
-        self.files.model.insights.previous_extension = None;
-        if let Err(e) = unified::apply(&mut self.files, state) {
+        if let Err(e) = self.present_search(ctx, state) {
             self.error(ctx, &e);
-            return;
+        } else {
+            self.files.history_edited(ctx);
         }
-        self.files.history_edited(ctx);
+    }
+    pub(super) fn present_search(
+        &mut self,
+        ctx: &Context,
+        state: SearchState,
+    ) -> anyhow::Result<()> {
+        self.files.model.insights.previous_extension = None;
+        unified::apply(&mut self.files, state)?;
         self.sync_saved_search_sort();
         self.focus_panel(Panel::Search);
         self.files.model.input_focus = InputFocus::FocusEnd;
         self.nav.search = super::navigation::SearchFocus::Input;
         ctx.request_repaint();
+        Ok(())
     }
     pub(super) fn search_action(&mut self, ctx: &Context, action: Action) {
         let s = self.state.locale.strings();

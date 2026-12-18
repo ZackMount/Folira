@@ -65,32 +65,28 @@ pub struct Server {
     pub log: TransferLog,
     worker: Option<(oneshot::Sender<()>, thread::JoinHandle<io::Result<()>>)>,
 }
-impl Server {
+impl Config {
+    /// Check the proposed share without opening a listener.
+    ///
     /// # Errors
-    /// Reports invalid configuration, unavailable listeners and runtime failures.
-    pub fn start(
-        config: Config,
-        lookup: impl Fn(&SharedRoot, &SearchRequest) -> Result<Vec<Item>> + Send + Sync + 'static,
-    ) -> io::Result<Self> {
+    /// Reports invalid addresses, credentials, or unavailable or overlapping folders.
+    pub fn validate(&self) -> io::Result<()> {
         let invalid = |s| io::Error::new(io::ErrorKind::InvalidInput, s);
-        if config.roots.is_empty() {
+        if self.roots.is_empty() {
             return Err(invalid("Add a shared folder first"));
         }
-        if !config.bind.is_ipv4()
-            || config.bind.ip().is_unspecified()
-            || config.max_upload_bytes == 0
-        {
+        if !self.bind.is_ipv4() || self.bind.ip().is_unspecified() || self.max_upload_bytes == 0 {
             return Err(invalid(
                 "Select one IPv4 interface and a positive upload limit",
             ));
         }
-        for (i, r) in config.roots.iter().enumerate() {
+        for (i, r) in self.roots.iter().enumerate() {
             if !crate::access::component(&r.alias) {
                 return Err(invalid("Invalid share name"));
             }
             r.check()
                 .map_err(|e| io::Error::other(format!("Shared folder unavailable ({})", e.0)))?;
-            if config.roots[..i].iter().any(|v| {
+            if self.roots[..i].iter().any(|v| {
                 v.id == r.id
                     || v.alias == r.alias
                     || v.path().starts_with(r.path())
@@ -99,7 +95,19 @@ impl Server {
                 return Err(invalid("Duplicate or overlapping shares"));
             }
         }
-        let auth = Auth::new(config.auth)?;
+        self.auth.validate()
+    }
+}
+impl Server {
+    /// # Errors
+    /// Reports invalid configuration, unavailable listeners and runtime failures.
+    pub fn start(
+        config: Config,
+        lookup: impl Fn(&SharedRoot, &SearchRequest) -> Result<Vec<Item>> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        // A directory can be replaced while the owner is confirming the share.
+        config.validate()?;
+        let auth = Auth::new(config.auth);
         let socket = TcpListener::bind(config.bind)?;
         socket.set_nonblocking(true)?;
         let address = socket.local_addr()?;

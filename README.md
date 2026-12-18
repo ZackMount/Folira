@@ -8,7 +8,7 @@
 
 A macOS desktop app for file search, disk space analysis, file activity monitoring, and LAN file sharing.
 
-**English** · [简体中文](README.zh-CN.md) · [Releases](https://github.com/ZackMount/Folira/releases/latest)
+**English** · [简体中文](README.zh-CN.md) · [MCP setup](MCP.md) · [Releases](https://github.com/ZackMount/Folira/releases/latest)
 
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-18181B?logo=apple&logoColor=white)](https://github.com/ZackMount/Folira/releases/latest)
 [![Release](https://img.shields.io/github/v/release/ZackMount/Folira?label=Release&color=2563EB)](https://github.com/ZackMount/Folira/releases/latest)
@@ -82,7 +82,9 @@ Watch files being created, edited, renamed, and deleted in the **Events** panel.
 
 ### LAN File Sharing
 
-Share a folder over HTTP and open it in a browser using a link or QR code. Sharing defaults to a PIN and a 10-minute timer. You can also use a username and password, change the timer, download folders as ZIP archives, and review the transfer log. Uploads are off by default. To accept uploads, enable them both on the server and for the shared folder.
+Choose a folder and confirm **Start sharing** with Touch ID, Apple Watch, or your Mac login password. Guests open the HTTP link or scan the QR code. By default, they enter a PIN and sharing stops after 10 minutes.
+
+You can also use a username and password, change the timer, download folders as ZIP archives, and review the transfer log. Uploads are off by default. To accept uploads, enable them both on the server and for the shared folder.
 
 <p align="center">
   <img src="assets/demos/lan-share.webp" width="100%" alt="Built-in LAN file sharing server with QR code, PIN authentication, and transfer log" />
@@ -91,6 +93,16 @@ Share a folder over HTTP and open it in a browser using a link or QR code. Shari
 <p align="center">
   <img src="assets/screenshots/lan-share-workbench.png" width="100%" alt="LAN File Sharing panel with QR code, PIN, countdown timer, transfer log, and browser client" />
 </p>
+
+---
+
+### AI Clients (MCP)
+
+Ask Codex or another MCP client to find recently modified files, list the largest folders, or compare build and dependency sizes across projects. If Folira is closed, an authorized connection starts it in the background.
+
+In **Preferences → MCP**, choose **Enable & add**, select a folder or **All enabled locations**, and copy the JSON or Codex TOML configuration into your client. You can edit or revoke each connection here.
+
+macOS verifies your identity when you create a connection, copy its configuration, replace its key, expand access, or turn MCP back on with saved connections. Authorized clients reconnect automatically.
 
 ---
 
@@ -134,7 +146,7 @@ Folira supports Unicode normalization, Pinyin, fuzzy matching, and optional typo
 
 ## How It Works
 
-Folira scans authorized locations in parallel and caches the index locally. Search, Disk Tree, Treemap, and Extensions use that index. macOS file events update folder totals and feed the activity log. Browser searches use the index within the shared folder.
+Folira scans authorized locations in parallel and caches the index locally. Search, Disk Tree, Treemap, Extensions, and authorized MCP clients share that index. macOS file events update folder totals and feed the activity log. Browser searches stay within the shared folder.
 
 <p align="center">
   <picture>
@@ -161,7 +173,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 
 ### Permissions & Data
 
-- On first launch, grant Full Disk Access or choose specific folders to index. You can limit a search to any folder in the index. If a volume shows a **Denied events** badge under **Volumes & Filters**, click it to review skipped paths.
+- Choose specific folders to index or grant Full Disk Access to include protected locations. On macOS 27.3 and later, Folira guides you through System Settings and rechecks access when it reopens.
+- Click **Denied events** under **Volumes & Filters** to review skipped paths.
+- MCP clients can query file metadata by default. You can grant access to file contents per connection. Clients may send results to their model provider.
 - Filters, bookmarks, and search history are stored locally in `~/Library/Application Support/Folira/search.json`. History recording is optional.
 - Index snapshots are stored in `~/Library/Caches/Folira/snapshots/`. Update checks use the GitHub Releases API.
 - LAN sharing uses unencrypted HTTP. Share only on trusted networks. Sharing stops when the timer expires or Folira quits.

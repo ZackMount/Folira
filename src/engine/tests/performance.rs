@@ -12,6 +12,7 @@ fn repair_allows_readers_and_checkpoints_after_merge() -> Result<()> {
         fs::write(root.join(i.to_string()), [])?;
     }
     let id = VolumeId(1);
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&egui::Context::default(), &home, vec![root.clone()])?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
     until(&engine, |c| {
@@ -19,6 +20,7 @@ fn repair_allows_readers_and_checkpoints_after_merge() -> Result<()> {
             .get(&id)
             .is_some_and(|v| v.coordinator.state == fs_macos::coordinator::State::Live)
     })?;
+    drop(registration);
     let metrics = &engine.metrics;
     let before = metrics.checkpoints.load(Relaxed);
     // Dispatch and traversal can start even with an outstanding catalog reader.
@@ -145,6 +147,7 @@ fn panel_demand_wakes_only_the_requested_view() -> Result<()> {
     let root = base.join("scope");
     fs::create_dir(&root)?;
     let id = VolumeId(1);
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&egui::Context::default(), &base, vec![root.clone()])?;
     engine.panels(false, false, false)?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
@@ -152,6 +155,7 @@ fn panel_demand_wakes_only_the_requested_view() -> Result<()> {
     filter.enabled.insert(id);
     let ticket = engine.query(filter)?;
     until(&engine, |c| c.volumes.contains_key(&id))?;
+    drop(registration);
     assert_eq!(engine.metrics.searches.load(Relaxed), 0);
     assert_eq!(engine.metrics.projects.load(Relaxed), 0);
     engine.panels(true, false, false)?;

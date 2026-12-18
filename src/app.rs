@@ -5,9 +5,12 @@ pub(crate) mod events;
 pub(crate) mod files;
 mod frame;
 mod lifecycle;
+mod mcp;
 pub(crate) mod navigation;
 mod overlays;
+mod owner;
 mod permission_guide;
+pub(crate) mod reopen;
 pub(crate) mod search;
 pub(crate) mod sharing;
 use crate::{
@@ -69,9 +72,11 @@ pub struct App {
     notices: Notices,
     overlays: overlays::Overlays,
     dialogs: dialogs::DialogQueue,
+    owner: Option<owner::Pending>,
     updater: crate::updater::Updater,
     access: Access,
     sharing: sharing::Sharing,
+    mcp: Option<crate::mcp::Host>,
     monitor: events::Monitor,
     files: files::Files,
     search: search::Window,
@@ -81,6 +86,7 @@ pub struct App {
     launch_at_login: bool,
     launch_mode: LaunchMode,
     lifecycle: Lifecycle,
+    reopen: reopen::Reopen,
     alignment_error: bool,
     ime: navigation::ImeState,
     nav: navigation::PanelFocus,
@@ -94,7 +100,7 @@ fn resolve(mode: ThemeMode) -> Result<bool> {
         ThemeMode::Light => false,
     })
 }
-fn resolve_data_home() -> Result<PathBuf> {
+pub(crate) fn resolve_data_home() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("FOLIRA_DATA_HOME") {
         let path = PathBuf::from(path).canonicalize()?;
         anyhow::ensure!(path.is_dir(), "FOLIRA_DATA_HOME must be a directory");
@@ -113,7 +119,11 @@ pub(super) fn apply_dock_policy(dock: crate::preferences::DockSettings) {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Result<Self> {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_hidden: bool,
+        reopen: reopen::Reopen,
+    ) -> Result<Self> {
         let ctx = &cc.egui_ctx;
         let home = resolve_data_home()?;
         let path = home.join("Library/Application Support/Folira/preferences.json");
@@ -178,6 +188,7 @@ impl App {
             updater.check(ctx);
         }
         let launch_at_login = crate::autostart::is_enabled(&home);
+        let mcp = Self::start_mcp(ctx, &home, &files, &mut state, &mut notices);
         Ok(Self {
             state,
             path,
@@ -188,9 +199,11 @@ impl App {
             notices,
             overlays,
             dialogs: dialogs::DialogQueue::default(),
+            owner: None,
             updater,
             access,
             sharing: sharing::Sharing::new(),
+            mcp,
             monitor: events::Monitor::default(),
             files,
             search: search::Window::default(),
@@ -200,6 +213,7 @@ impl App {
             launch_at_login,
             launch_mode,
             lifecycle: Lifecycle::Running,
+            reopen,
             alignment_error: false,
             ime: navigation::ImeState::Idle,
             nav: navigation::PanelFocus::default(),
@@ -302,12 +316,13 @@ impl App {
     }
     fn refresh_access(&mut self, ctx: &Context, interactive: bool) -> Result<()> {
         let was_granted = self.access == Access::LikelyGranted;
-        self.access = permissions::probe(&self.home)?;
+        self.last_probe = Instant::now();
+        self.access = permissions::probe(&self.home).inspect_err(|_| self.access_check_failed())?;
+        self.access_checked(interactive);
         if self.access == Access::LikelyGranted {
             self.state.permissions.mode = crate::preferences::permissions::PermissionMode::FullDisk;
             self.state.permissions.pending_update_reauth = false;
-            self.overlays.permission_guide.reason = permission_guide::GuideReason::Normal;
-            if !was_granted || interactive {
+            if (!was_granted || interactive) && !self.overlays.permission_guide.open {
                 self.notices.push(ctx, Message::AccessGranted);
             }
             self.sync_index_target()?;
@@ -328,7 +343,7 @@ impl App {
                 );
                 self.sync_index_target()?;
             }
-            if interactive {
+            if interactive && !self.overlays.permission_guide.open {
                 self.notices.push(ctx, Message::AccessDenied);
                 self.open_fda_guide();
             }
@@ -379,6 +394,9 @@ impl App {
         }
     }
     fn persist(&mut self, ctx: &Context, changed: bool) {
+        if let Some(host) = &self.mcp {
+            host.publish(&self.files, &self.state.mcp);
+        }
         let delay = Duration::from_millis(300);
         if changed {
             self.save_at = Some(Instant::now() + delay);
@@ -491,6 +509,25 @@ fn init_files_and_access(
     if cli_roots.is_empty() {
         overlays.permission_guide =
             permission_guide::PermissionGuideState::from_startup(startup_reason);
+        let resume = state
+            .permissions
+            .take_setup_resume(chrono::Utc::now().timestamp());
+        if resume
+            || std::env::args_os()
+                .nth(1)
+                .is_some_and(|v| v == reopen::AFTER_ACCESS)
+        {
+            let granted = access == Access::LikelyGranted;
+            overlays.permission_guide.open_for(
+                if granted {
+                    permission_guide::GuideReason::Normal
+                } else {
+                    permission_guide::GuideReason::AfterRestart
+                },
+                state.permissions.mode,
+                granted,
+            );
+        }
         if start_hidden {
             overlays.permission_guide.open = false;
         }

@@ -13,7 +13,7 @@ impl App {
     pub(super) fn run(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
         match cmd {
             Command::SearchTool(tool) => self.search_tool(ctx, tool),
-            Command::ToggleHttpServer | Command::ShareFolder => self.share_command(cmd)?,
+            Command::ToggleHttpServer | Command::ShareFolder => self.share_command(ctx, cmd)?,
             Command::ExportCsv | Command::ExportJson => {
                 anyhow::ensure!(
                     self.monitor.invalid.is_none(),
@@ -103,16 +103,21 @@ impl App {
         ctx.request_repaint();
         Ok(())
     }
+    pub(super) fn quit(&mut self, ctx: &Context, reopen: bool) -> Result<()> {
+        self.state.save(&self.path)?;
+        if reopen {
+            self.reopen.request(&self.cli_roots)?;
+        }
+        self.save_at = None;
+        self.lifecycle = Lifecycle::Quitting;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        Ok(())
+    }
     fn run_app_command(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
         match cmd {
             Command::Summon => self.toggle_summon(),
             Command::Hide => self.hide_key_window(ctx),
-            Command::Quit => {
-                self.state.save(&self.path)?;
-                self.save_at = None;
-                self.lifecycle = Lifecycle::Quitting;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
+            Command::Quit => self.quit(ctx, false)?,
             Command::About => self.open_preferences(true),
             Command::CheckUpdates => {
                 self.open_preferences(true);
@@ -129,10 +134,7 @@ impl App {
             Command::Notifications => self.open_overlay(ctx, overlays::Kind::Drawer),
             Command::Clear => self.notices.clear(),
             Command::Probe => self.refresh_access(ctx, true)?,
-            Command::Privacy => {
-                macos::workspace::open_url(super::permission_guide::FULL_DISK_SETTINGS)?;
-                self.probe_on_focus = true;
-            }
+            Command::Privacy => self.start_disk_guide(ctx)?,
             Command::PermissionGuide => self.open_fda_guide(),
             _ => unreachable!("app command"),
         }
@@ -177,6 +179,7 @@ impl App {
         let prefs_title = format!("{} — {}", s.prefs, crate::NAME);
         if self.prefs.open && macos::is_key_window(&prefs_title) {
             self.prefs.open = false;
+            self.prefs.mcp.leave();
             self.prefs.stop_recording();
             self.apply_exclusions(ctx);
             return;
@@ -411,6 +414,7 @@ impl App {
     }
     pub(super) fn edit(&mut self, ctx: &Context, edit: Edit, table: &[commands::Spec]) {
         match edit {
+            Edit::Mcp(action) => self.edit_mcp(ctx, action),
             Edit::RememberSearches(enabled) => {
                 let limit = self.files.searches.data().history_settings().1;
                 self.edit_search(ctx, crate::unified::Edit::History { enabled, limit });

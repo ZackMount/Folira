@@ -450,6 +450,67 @@ fn random_edits_match_cold_order_for_every_column() -> Result<()> {
 }
 
 #[test]
+fn snapshot_context_is_checksummed_and_plain_snapshots_still_load() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("snapshot.idx");
+    let index = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    index.save(&path)?;
+    let (_, old) = VolumeIndex::load_with_context(volume(), &path)?;
+    assert_eq!(old, b"");
+    let writer = fs_index::snapshot::SnapshotFile::create(&path)?;
+    index.encode_snapshot_with_context(&writer, b"scan record")?;
+    writer.commit()?;
+    let (restored, record) = VolumeIndex::load_with_context(volume(), &path)?;
+    assert_eq!(record, b"scan record");
+    assert_eq!(restored.count(), index.count());
+    let mut data = fs::read(&path)?;
+    data[64] ^= 1;
+    fs::write(&path, data)?;
+    assert!(matches!(
+        VolumeIndex::load(volume(), &path),
+        Err(SnapshotError::Corrupted)
+    ));
+    Ok(())
+}
+
+#[test]
+fn snapshot_name_blocks_skip_dead_slots_and_preserve_split_utf8() -> Result<()> {
+    const BLOCK: usize = 1024 * 1024;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("boundary.idx");
+    for split in [None, Some(0), Some(1), Some(2)] {
+        let mut index = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+        let padding = BLOCK - index.name(Id::ROOT).len() - split.unwrap_or(0);
+        for n in 0..padding / 250 {
+            let name = format!("{n:0250}");
+            index.append_scanned(Id::ROOT, name.as_bytes(), item(n as u64 + 2, F::empty()))?;
+        }
+        let tail = vec![b'x'; padding % 250];
+        index.append_scanned(Id::ROOT, &tail, item(8000, F::empty()))?;
+        let dead = index.append_scanned(Id::ROOT, b"removed", item(8001, F::empty()))?;
+        if split.is_some() {
+            index.append_scanned(Id::ROOT, "测量İ.Foo".as_bytes(), item(8002, F::empty()))?;
+            index.append_scanned(Id::ROOT, b"last.bin", item(8003, F::empty()))?;
+        }
+        index.finish_build();
+        index.remove(dead);
+        index.save(&file)?;
+        let bytes = fs::read(&file)?;
+        index.save(&file)?;
+        assert_eq!(bytes, fs::read(&file)?);
+        let loaded = VolumeIndex::load(volume(), &file)?;
+        assert_eq!(loaded.slots(), index.slots());
+        assert!(!loaded.live(dead));
+        assert_eq!(loaded.totals(Id::ROOT), index.totals(Id::ROOT));
+        for id in index.ids() {
+            assert_eq!(loaded.name(id), index.name(id));
+            assert_eq!(loaded.lower(id), index.lower(id));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn multi_block_v2_snapshot_roundtrip() -> Result<()> {
     let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
     let dir = v.insert(Id::ROOT, b"MixedRoot", item(2, F::IS_DIR))?;

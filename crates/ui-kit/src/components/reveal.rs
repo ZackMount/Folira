@@ -7,7 +7,7 @@ use crate::{
         BlurSpec, blur_cached_shapes, blur_layer_range, blur_shapes, pin_shape_textures,
         resolve_captured_shapes,
     },
-    motion::{DurationPreset, Presence, Spring, fade_blur_radius},
+    motion::{DurationPreset, Presence, PresenceFrame, Spring, fade_blur_radius},
     text::{TextQuadMeta, begin_text_record},
     tokens::{FOCUS_RING_BLEED, look},
 };
@@ -162,12 +162,61 @@ pub fn animated_reveal(
     visible: bool,
     body: impl FnOnce(&mut Ui),
 ) -> f32 {
-    let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(id_salt);
-    let frame = Presence::reveal(&ctx, id.with("presence"), visible, Spring::Layout, 6.);
+    let frame = Presence::reveal(ui.ctx(), id.with("presence"), visible, Spring::Layout, 6.);
+    reveal_body(ui, id, frame, visible, visible, body)
+}
+
+/// A keyed section keeps its layout position and contents until its exit finishes.
+/// Partially clipped controls must not intercept input intended for adjacent rows.
+pub fn animated_section(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    visible: bool,
+    animate: bool,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    let id = ui.make_persistent_id(salt);
+    let frame = Presence::section(ui.ctx(), id.with("presence"), visible, animate);
+    reveal_body(
+        ui,
+        id,
+        frame,
+        visible,
+        visible && frame.progress >= 0.999,
+        body,
+    );
+    frame.alive
+}
+
+/// Keep the leading field available to the keyboard as soon as the user opens
+/// the form. The callback receives whether the remaining controls are exposed.
+pub fn animated_editor(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    visible: bool,
+    animate: bool,
+    body: impl FnOnce(&mut Ui, bool),
+) {
+    let id = ui.make_persistent_id(salt);
+    let frame = Presence::section(ui.ctx(), id.with("presence"), visible, animate);
+    reveal_body(ui, id, frame, visible, visible, |ui| {
+        body(ui, visible && frame.progress >= 0.999);
+    });
+}
+
+fn reveal_body(
+    ui: &mut Ui,
+    id: Id,
+    frame: PresenceFrame,
+    visible: bool,
+    interactive: bool,
+    body: impl FnOnce(&mut Ui),
+) -> f32 {
     if !frame.alive {
         return 0.;
     }
+    let ctx = ui.ctx().clone();
     let origin = ui.cursor().min;
     // Containers like `CentralPanel` pre-expand `min_rect` to fill the viewport; clamp to
     // `origin.y` so `top_y` never jumps below the live cursor.
@@ -186,7 +235,7 @@ pub fn animated_reveal(
             .max_rect(Rect::from_min_size(child_origin, vec2(width, 10_000.)))
             .layout(*ui.layout()),
     );
-    if !visible {
+    if !interactive {
         // Keep exiting shapes at full visual fidelity before the reveal fade multiplier below.
         let opacity = child.opacity();
         child.disable();
@@ -301,6 +350,14 @@ fn page_clip_rect(outer: Rect, stage: Rect, axis: PageAxis, settled: bool) -> Re
         }
     };
     outer.intersect(expanded)
+}
+
+/// A reopened native window has no outgoing page or inline content.
+pub fn clear_transition(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|data| {
+        data.remove::<PageSwitchState>(id);
+        data.remove::<FadeSwitchState>(id);
+    });
 }
 
 /// Directional, interruptible page transition matching the main workspace stage:

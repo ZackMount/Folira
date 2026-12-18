@@ -6,6 +6,8 @@ use crate::{
 };
 use egui::{Align, Color32, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
+const TEXT_INSET: f32 = 10.;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Variant {
     Primary,
@@ -93,7 +95,7 @@ pub fn button(ui: &mut Ui, label: impl AsRef<str>, spec: ButtonSpec<'_>) -> Resp
     } else {
         0.
     };
-    let width = (20. + lead + text_w.ceil() + hint_w.ceil()).min(ui.max_rect().width());
+    let width = (2. * TEXT_INSET + lead + text_w.ceil() + hint_w.ceil()).min(ui.max_rect().width());
     let (r, res) = ui.allocate_exact_size(
         vec2(width, height),
         if spec.enabled {
@@ -122,7 +124,7 @@ pub fn button(ui: &mut Ui, label: impl AsRef<str>, spec: ButtonSpec<'_>) -> Resp
         mix(mix(bg, hot, hover), p.surface2, press * 0.25),
     );
     paint_button_lead(&paint, r, spec, p, fg);
-    let mut content = r.shrink2(vec2(10., 0.));
+    let mut content = r.shrink2(vec2(TEXT_INSET, 0.));
     content.min.x += lead;
     if let Some(hint) = spec.shortcut {
         let hw = text::measure_line(ui.ctx(), hint, TextRole::MonoSmall, false).width_pt;

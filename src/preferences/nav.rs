@@ -159,6 +159,15 @@ impl PrefsNav {
         }
 
         self.on_page_changed(*page);
+        if *page == Page::Mcp
+            && has_open_subpanel
+            && self.is_sidebar_focused()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            close_subpanel();
+            ctx.request_repaint();
+            return false;
+        }
         match self.zone {
             PrefsZone::Sidebar => self.handle_sidebar_keys(ctx, page),
             PrefsZone::Content(idx) => {
@@ -310,8 +319,17 @@ impl PrefsNav {
     }
 
     fn register(&mut self, ui: &Ui, rect: Rect, kind: SlotKind, radius: f32) -> bool {
+        if !ui.is_enabled() {
+            return false;
+        }
         let idx = self.cur_slots.len();
         self.cur_slots.push(Slot { rect, kind });
+        if self.last_page == Some(Page::Mcp)
+            && ui.rect_contains_pointer(rect)
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            self.zone = PrefsZone::Content(idx);
+        }
         let focused = self.zone == PrefsZone::Content(idx);
         if focused {
             let text_active =
@@ -332,7 +350,21 @@ impl PrefsNav {
     }
 
     pub(super) fn click_res(&mut self, ui: &Ui, res: &Response, radius: f32) -> bool {
-        res.clicked() || self.click(ui, res.rect, radius)
+        if !ui.is_enabled() || !res.enabled() {
+            return false;
+        }
+        self.click(ui, res.rect, radius) || res.clicked()
+    }
+
+    pub(super) fn clear_activation(&mut self) {
+        self.activate = false;
+        self.adjust = 0;
+    }
+
+    pub(super) fn focus_next(&mut self) {
+        self.zone = PrefsZone::Content(self.cur_slots.len());
+        self.clear_activation();
+        self.scroll_to_focused = true;
     }
 
     pub(super) fn switch_slot(&mut self, ui: &mut Ui, on: &mut bool, tip: &str) -> bool {
@@ -360,6 +392,27 @@ impl PrefsNav {
         options: &[(T, &str)],
     ) -> bool {
         let scope = ui.scope(|ui| c::segmented(ui, current, options));
+        self.segmented_keys(ui, &scope, current, options)
+    }
+
+    pub(super) fn responsive_segments<T: Copy + PartialEq>(
+        &mut self,
+        ui: &mut Ui,
+        current: &mut T,
+        options: &[(T, &str)],
+    ) -> bool {
+        let width = ui.available_width();
+        let scope = ui.scope(|ui| c::segmented_or_menu(ui, "options", current, options, width));
+        self.segmented_keys(ui, &scope, current, options)
+    }
+
+    fn segmented_keys<T: Copy + PartialEq>(
+        &mut self,
+        ui: &Ui,
+        scope: &egui::InnerResponse<bool>,
+        current: &mut T,
+        options: &[(T, &str)],
+    ) -> bool {
         let mut changed = scope.inner;
         let focused = self.register(ui, scope.response.rect, SlotKind::Segmented, 10.);
         if focused && !options.is_empty() {

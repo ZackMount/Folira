@@ -1,3 +1,4 @@
+mod coverage;
 mod journal;
 mod merge;
 mod trash;
@@ -8,6 +9,7 @@ use crate::{
     fsevents::{WakeCallback, Watch, current_id},
     scanner::{ScanProgress, scan_with},
 };
+use coverage::Coverage;
 use fs_events::{EventKind, LiveEvent, Origin, RawFsEvent};
 use fs_index::{EntryFlags as F, EntryId as Id, Volume, VolumeIndex, snapshot::SnapshotError};
 pub use journal::{Observation, Probe};
@@ -37,6 +39,7 @@ pub struct IndexCoordinator {
     deferred: std::collections::VecDeque<LiveEvent>,
     pub state: State,
     pub discarded: Option<String>,
+    pub coverage_known: bool,
     pub scan_errors: Vec<(PathBuf, io::Error)>,
     pub denials: DenialLedger,
     pub denied_events: u64,
@@ -172,41 +175,34 @@ impl IndexCoordinator {
         let policy = Arc::new(Policy::with_scope(&volume.mount, excluded, scope)?);
         let root_inode = fs::metadata(&volume.mount)?.ino();
         let cursor = current_id();
-        let loaded = match path.map(|path| VolumeIndex::load(volume.clone(), path)) {
+        let loaded = match path.map(|path| Coverage::load(volume.clone(), path)) {
             None => Err(None),
             Some(result) => match result {
-                Ok(v) if v.metadata(Id::ROOT).inode != root_inode => {
+                Ok((v, _)) if v.metadata(Id::ROOT).inode != root_inode => {
                     Err(Some("indexed root was replaced".into()))
                 }
-                Ok(v) if v.last_fsevent_id != 0 && v.last_fsevent_id <= cursor => Ok(v),
+                Ok((v, record)) if v.last_fsevent_id != 0 && v.last_fsevent_id <= cursor => {
+                    Ok((v, record))
+                }
                 Ok(_) => Err(Some("missing or expired event cursor".into())),
                 Err(SnapshotError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Err(None),
                 Err(SnapshotError::Io(e)) => return Err(e),
                 Err(e) => Err(Some(e.to_string())),
             },
         };
-        let (index, discarded, scan_errors, vanished) = match loaded {
-            Ok(mut v) => {
+        let (index, discarded, coverage, vanished) = match loaded {
+            Ok((mut v, record)) => {
                 reconcile_firmlinks(&mut v, &policy);
-                (v, None, vec![], 0)
+                (v, None, record, 0)
             }
             Err(reason) => {
                 let mut scan = scan_with(volume, progress, &policy)?;
                 scan.index.last_fsevent_id = cursor;
-                (scan.index, reason, scan.errors, scan.vanished)
+                let record = Coverage::scanned(scan.errors, policy.full_disk_access());
+                (scan.index, reason, record, scan.vanished)
             }
         };
-        let mut denials = DenialLedger::default();
-        for (err_path, err) in &scan_errors {
-            if err.kind() == io::ErrorKind::PermissionDenied {
-                denials.record(
-                    err_path.clone(),
-                    err,
-                    DenialSource::Scan,
-                    policy.full_disk_access(),
-                );
-            }
-        }
+        let denials = coverage.denials;
         let denied_events = denials.total_events();
         let last_denial = denials.last_path().map(Path::to_path_buf);
         let watch = Watch::start_with_wake(&index.volume.mount, index.last_fsevent_id, wake)?;
@@ -214,7 +210,8 @@ impl IndexCoordinator {
         Ok(Self {
             index,
             discarded,
-            scan_errors,
+            coverage_known: coverage.known,
+            scan_errors: coverage.errors,
             denials,
             denied_events,
             local_errors: 0,
@@ -232,7 +229,25 @@ impl IndexCoordinator {
     }
     #[must_use]
     pub fn complete(&self) -> bool {
-        self.scan_errors.is_empty() && self.denied_events == 0 && self.state != State::NeedsRescan
+        self.coverage_known
+            && self.scan_errors.is_empty()
+            && self.denied_events == 0
+            && self.state != State::NeedsRescan
+    }
+    /// Known gaps elsewhere on a volume need not disqualify a fully indexed project.
+    #[must_use]
+    pub fn complete_under(&self, root: &Path) -> bool {
+        let intersects = |path: &Path| path.starts_with(root) || root.starts_with(path);
+        self.coverage_known
+            && self.state == State::Live
+            && self.covers(root)
+            && !self.scan_errors.iter().any(|(p, _)| intersects(p))
+            && !self
+                .denials
+                .entries()
+                .iter()
+                .any(|entry| intersects(&entry.path))
+            && !self.policy.excluded_paths().iter().any(|p| intersects(p))
     }
     /// Update exclusion policy in-place without rescanning the volume:
     /// - newly excluded files/directories are pruned directly in memory in `O(subtree + depth)`
@@ -349,7 +364,9 @@ impl IndexCoordinator {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        self.index.save(path).map_err(io::Error::other)
+        let snapshot = fs_index::snapshot::SnapshotFile::create(path).map_err(io::Error::other)?;
+        self.encode_snapshot(&snapshot)?;
+        snapshot.commit().map_err(io::Error::other)
     }
     /// Own the index on one worker until the stop sender sends or disconnects.
     /// The observer runs after each committed batch.

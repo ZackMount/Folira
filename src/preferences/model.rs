@@ -411,6 +411,8 @@ where
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
+    pub mcp: crate::mcp::Settings,
+    #[serde(default)]
     pub exclusions: exclusions::ExclusionSettings,
     #[serde(default)]
     pub locale: Language,
@@ -450,6 +452,7 @@ const fn default_created_width() -> f32 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            mcp: crate::mcp::Settings::default(),
             exclusions: exclusions::ExclusionSettings::default(),
             locale: Language::System,
             look: Look::default(),

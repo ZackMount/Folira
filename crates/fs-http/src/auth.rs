@@ -42,9 +42,9 @@ fn same(a: &str, b: &str) -> bool {
 fn value<'a>(h: &'a HeaderMap, k: &str) -> Result<Option<&'a str>> {
     h.get(k).map(|v| v.to_str().map_err(|_| BAD)).transpose()
 }
-impl Auth {
-    pub fn new(mode: AuthMode) -> std::io::Result<Self> {
-        let valid = match &mode {
+impl AuthMode {
+    pub(crate) fn validate(&self) -> std::io::Result<()> {
+        let valid = match self {
             AuthMode::None => true,
             AuthMode::Pin(p) => p.len() == 6 && p.bytes().all(|b| b.is_ascii_digit()),
             AuthMode::Basic { username, password } => {
@@ -57,11 +57,16 @@ impl Auth {
                 "Invalid HTTP credentials",
             ));
         }
-        Ok(Self {
+        Ok(())
+    }
+}
+impl Auth {
+    pub fn new(mode: AuthMode) -> Self {
+        Self {
             mode,
             cookie: format!("folira={}", random()),
             failures: Mutex::default(),
-        })
+        }
     }
     fn verify(&self, h: &HeaderMap, ip: IpAddr) -> Result<bool> {
         let (pass, issue) = match &self.mode {

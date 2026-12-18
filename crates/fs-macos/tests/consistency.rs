@@ -493,6 +493,102 @@ fn regression_dir_rename_and_child_subtree_move_with_zero_spurious_normal_repair
 }
 
 #[test]
+fn staged_directory_publish_reconciles_writes_reported_under_the_old_name() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let staging = root.join("working");
+    let published = root.join("published");
+    fs::create_dir_all(staging.join("nested"))?;
+    fs::write(staging.join("keep"), b"stable")?;
+    fs::write(staging.join("obsolete"), b"obsolete")?;
+    fs::write(staging.join("nested/output"), b"old")?;
+    let volume = apfs::volume(VolumeId(32), &root)?;
+    let mut coord = IndexCoordinator::rescan_volume(volume.clone(), &ScanProgress::default())?;
+    let dir = coord.index.child(Id::ROOT, b"working").unwrap();
+    let kept = coord.index.child(dir, b"keep").unwrap();
+    fs::remove_file(staging.join("obsolete"))?;
+    fs::write(staging.join("nested/output"), b"new payload")?;
+    for n in 0..64 {
+        fs::write(staging.join(format!("part-{n}")), [b'x'; 64])?;
+    }
+    fs::hard_link(staging.join("part-0"), staging.join("nested/link"))?;
+    fs::rename(&staging, &published)?;
+
+    // By the time FSEvents reports the old child path, probing it returns ENOENT.
+    let id = coord.index.last_fsevent_id + 1;
+    let batch = [
+        RawFsEvent {
+            id,
+            flags: 0x1_0100,
+            path: staging.join("part-0"),
+        },
+        RawFsEvent {
+            id: id + 1,
+            flags: 0x2_0800,
+            path: staging,
+        },
+        RawFsEvent {
+            id: id + 2,
+            flags: 0x2_0800,
+            path: published.clone(),
+        },
+    ];
+    let observations = coord
+        .plan(&batch)
+        .into_iter()
+        .map(fs_macos::coordinator::Probe::inspect)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let repairs = coord.commit(observations)?;
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].path, published);
+    finish_repairs(&mut coord, repairs)?;
+    while coord.finish_events() {}
+    assert_eq!(coord.index.child(Id::ROOT, b"published"), Some(dir));
+    assert_eq!(coord.index.child(dir, b"keep"), Some(kept));
+    assert_eq!(coord.index.child(Id::ROOT, b"working"), None);
+    let fresh = scan(volume, &ScanProgress::default())?;
+    assert_matches_fresh(&coord.index, &fresh.index, "directory_publish");
+    let event = coord.events().back().unwrap();
+    assert_eq!(event.path, published);
+    assert_eq!(
+        event.size_delta(),
+        Some(i128::from(coord.index.logical(dir)))
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_publish_preserves_the_next_build_at_the_reused_staging_path() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let staging = root.join("staging");
+    let published = root.join("published");
+    fs::create_dir(&staging)?;
+    fs::write(staging.join("first"), b"A")?;
+    let volume = apfs::volume(VolumeId(33), &root)?;
+    let mut coord = IndexCoordinator::rescan_volume(volume.clone(), &ScanProgress::default())?;
+    fs::rename(&staging, &published)?;
+    fs::create_dir(&staging)?;
+    fs::write(staging.join("second"), b"BB")?;
+    let id = coord.index.last_fsevent_id + 1;
+    coord.apply(&[
+        RawFsEvent {
+            id,
+            flags: 0x2_0900,
+            path: staging,
+        },
+        RawFsEvent {
+            id: id + 1,
+            flags: 0x2_0800,
+            path: published,
+        },
+    ])?;
+    let fresh = scan(volume, &ScanProgress::default())?;
+    assert_matches_fresh(&coord.index, &fresh.index, "reused_staging");
+    Ok(())
+}
+
+#[test]
 fn regression_simultaneous_hardlink_unlink_and_ownership_transfer_without_spurious_events()
 -> Result<()> {
     let tmp = tempfile::tempdir()?;

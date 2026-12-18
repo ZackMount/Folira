@@ -61,9 +61,19 @@ pub struct PermissionSettings {
     pub last_launched_version: Option<String>,
     /// Explicit marker written right before an in-app update relaunches Folira.
     pub pending_update_reauth: bool,
+    /// A system-initiated Quit & Reopen carries no arguments. Only resume a
+    /// recent in-progress setup, never after an ordinary launch days later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_started_at: Option<i64>,
 }
 
 impl PermissionSettings {
+    pub fn take_setup_resume(&mut self, now: i64) -> bool {
+        self.setup_started_at.take().is_some_and(|start| {
+            now.checked_sub(start)
+                .is_some_and(|age| (0..900).contains(&age))
+        })
+    }
     #[must_use]
     pub fn decision(&self, folder: ProtectedFolder) -> FolderDecision {
         self.protected_decisions

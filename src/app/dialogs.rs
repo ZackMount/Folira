@@ -16,6 +16,12 @@ use ui_kit::{
 };
 
 pub(super) enum DialogResult {
+    McpFolder(u64, Option<PathBuf>),
+    McpKey {
+        ticket: u64,
+        original: Option<String>,
+        result: anyhow::Result<Option<super::mcp::KeyResult>>,
+    },
     SearchFolder(PathBuf),
     List(super::search::Plan, PathBuf),
     ExclusionFolder(PathBuf),
@@ -180,6 +186,12 @@ impl App {
 
     fn handle_dialog_result(&mut self, ctx: &Context, result: DialogResult) {
         match result {
+            DialogResult::McpFolder(ticket, path) => self.mcp_folder(ticket, path.as_deref()),
+            DialogResult::McpKey {
+                ticket,
+                original,
+                result,
+            } => self.finish_mcp(ctx, ticket, original.as_deref(), result),
             DialogResult::SearchFolder(path) => self.folder_chosen(ctx, &path),
             DialogResult::List(plan, path) => self.start_export(ctx, plan, path),
             DialogResult::ExclusionFolder(dir) => {

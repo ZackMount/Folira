@@ -40,7 +40,9 @@ impl Worker {
         if self.send.send(n).is_err() {
             eprintln!("desktop receiver closed");
         }
-        if self.presentation == Presentation::Active && self.ui_visible.load(Atomic::Acquire) {
+        if self.background_notices.load(Atomic::Acquire)
+            || (self.presentation == Presentation::Active && self.ui_visible.load(Atomic::Acquire))
+        {
             self.ctx
                 .request_repaint_after(crate::engine::BACKGROUND_REPAINT);
         }

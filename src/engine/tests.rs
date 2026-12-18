@@ -48,6 +48,7 @@ fn scan_search_selection_live_updates_and_restore() -> Result<()> {
     fs::write(folder.join("other.txt"), b"ok")?;
     let id = VolumeId(1);
     let ctx = egui::Context::default();
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
     let mount = fs_macos::volumes::inspect(&root)?;
     engine.load(id, mount.clone(), false)?;
@@ -55,6 +56,7 @@ fn scan_search_selection_live_updates_and_restore() -> Result<()> {
     filter.enabled.insert(id);
     let ticket = engine.query(filter.clone())?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 4)?;
+    drop(registration);
     let (request, stamp) = {
         let c = engine.catalog.read().expect("catalog");
         let v = c.index(id).unwrap();
@@ -87,10 +89,12 @@ fn scan_search_selection_live_updates_and_restore() -> Result<()> {
     engine.shutdown()?;
     drop(engine);
     fs::write(&file, b"restored")?;
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut restored = Engine::new(&ctx, &home, vec![root])?;
     restored.load(id, mount, false)?;
     let ticket = restored.query(filter)?;
     until(&restored, |c| c.ticket == ticket && c.rows.len() == 1)?;
+    drop(registration);
     assert!(
         restored.catalog.read().expect("catalog").volumes[&id]
             .coordinator
@@ -110,9 +114,11 @@ fn deep_feed_never_mutates_index_and_pause_keeps_syncing() -> Result<()> {
     let root = home.join("events");
     fs::create_dir(&root)?;
     let id = VolumeId(0);
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&egui::Context::default(), &home, vec![root.clone()])?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
     until_step(&engine, "initial scan", |c| c.index(id).is_some())?;
+    drop(registration);
     // Emit one real write inside `root` so FSEvents flushes `HistoryDone` (`State::Live`)
     // deterministically even on a quiet CI runner.
     fs::write(root.join("seed"), b"x")?;
@@ -190,9 +196,11 @@ fn release_journal_to_visible_store() -> Result<()> {
     let root = home.join("events");
     fs::create_dir(&root)?;
     let id = VolumeId(0);
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&egui::Context::default(), &home, vec![root.clone()])?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
     until(&engine, |c| c.index(id).is_some())?;
+    drop(registration);
     let mut samples = vec![];
     for i in 0..30 {
         let path = root.join(format!("sample-{i}"));
@@ -339,12 +347,14 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
     };
     tokens::apply(&ctx, look, Palette::new(true, look.accent));
     let id = VolumeId(0);
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
     engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
     let mut filter = Filter::default();
     filter.enabled.insert(id);
     let ticket = engine.query(filter.clone())?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 3)?;
+    drop(registration);
     let mut request = Request::new(engine.catalog.read().unwrap().index(id).unwrap());
     request.size = egui::vec2(799., 520.);
     engine.disk(Some(request.clone()))?;
@@ -569,6 +579,7 @@ fn hidden_worker_keeps_index_live_and_flushes_projection_on_unhide() -> Result<(
     fs::write(root.join("initial.txt"), b"seed")?;
     let id = VolumeId(0);
     let ctx = egui::Context::default();
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
     let set_visible = engine.visibility_notifier();
     engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
@@ -576,6 +587,7 @@ fn hidden_worker_keeps_index_live_and_flushes_projection_on_unhide() -> Result<(
     filter.enabled.insert(id);
     let ticket = engine.query(filter)?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 2)?;
+    drop(registration);
     let mut request = Request::new(engine.catalog.read().unwrap().index(id).unwrap());
     request.size = egui::vec2(640., 400.);
     engine.disk(Some(request))?;
@@ -646,6 +658,7 @@ fn relative_time_query_auto_refreshes_on_clock_advance_and_pauses_while_hidden()
     let clock = Arc::new(AtomicClock::new(mtime + 298, 0));
     let id = VolumeId(0);
     let ctx = egui::Context::default();
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::with_target_and_clock(
         &ctx,
         &home,
@@ -666,6 +679,7 @@ fn relative_time_query_auto_refreshes_on_clock_advance_and_pauses_while_hidden()
     });
     let ticket = engine.query(filter)?;
     until(&engine, |c| c.ticket == ticket && c.rows.len() == 1)?;
+    drop(registration);
 
     // Hide the app, advance clock past the 5-minute window, and notify a clock change:
     // hidden worker must NOT run background searches while occluded.
@@ -842,12 +856,14 @@ impl TreemapMenuFixture {
         let look = Look::default();
         tokens::apply(&ctx, look, Palette::new(true, look.accent));
         let id = VolumeId(0);
+        let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
         let mut engine = Engine::new(&ctx, &home, vec![root.clone()])?;
         engine.load(id, fs_macos::volumes::inspect(&root)?, true)?;
         let mut filter = Filter::default();
         filter.enabled.insert(id);
         let ticket = engine.query(filter.clone())?;
         until(&engine, |c| c.ticket == ticket && c.rows.len() == 3)?;
+        drop(registration);
 
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 520.));
         let mut request = Request::new(engine.catalog.read().unwrap().index(id).unwrap());
@@ -1078,6 +1094,7 @@ fn multi_volume_concurrent_search_converges_under_live_mutations() -> Result<()>
     fs::write(vol_b.join("Café_beta.pdf"), b"b1")?;
 
     let ctx = egui::Context::default();
+    let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
     let mut engine = Engine::new(&ctx, &home, vec![vol_a.clone(), vol_b.clone()])?;
     let id_a = VolumeId(1);
     let id_b = VolumeId(2);
@@ -1086,6 +1103,7 @@ fn multi_volume_concurrent_search_converges_under_live_mutations() -> Result<()>
     until(&engine, |c| {
         c.index(id_a).is_some() && c.index(id_b).is_some()
     })?;
+    drop(registration);
 
     // Concurrently mutate both volumes on disk while issuing rapid search & sort updates.
     for i in 0..8usize {

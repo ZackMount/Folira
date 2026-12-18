@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
 chrono = "0.4"
 crossbeam-channel = "0.5"
 eframe.workspace = true
@@ -23,12 +25,16 @@ fs-macos = { path = "crates/fs-macos" }
 fs-query = { path = "crates/fs-query" }
 global-hotkey = "0.7"
 muda = { version = "0.17.1", default-features = false }
+rand = "0.8"
+security-framework = { version = "3.7", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tray-icon = { version = "0.21", default-features = false }
 ui-kit = { path = "crates/ui-kit" }
 wgpu = { version = "27.0.1", default-features = false, features = ["metal", "wgsl"] }
+zeroize = "1"
 
 [build-dependencies]
 serde_json.workspace = true
@@ -49,7 +55,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.1.9"
+version = "0.2.0"
 license = "GPL-3.0-only"
 authors = ["ZackMount"]
 repository = "https://github.com/ZackMount/Folira"

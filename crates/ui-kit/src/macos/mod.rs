@@ -1,6 +1,7 @@
 //! The close, minimize and zoom buttons macOS draws over the Editor's own bar. Their size, spacing and resting place
 //! differ between macOS versions, so nothing here assumes them: the buttons are measured in the running system and
 //! moved onto the middle line of the bar they sit on.
+pub mod authentication;
 pub mod drag;
 pub mod menu;
 pub mod panel;
@@ -40,6 +41,9 @@ static OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_TITLE: OnceLock<String> = OnceLock::new();
 
 mod chrome;
+mod display;
+pub(crate) use chrome::{setup_height_limit, setup_titlebar};
+pub mod companion;
 mod dock;
 mod presentation;
 mod transition;
@@ -158,10 +162,21 @@ pub fn preferred_languages() -> Vec<String> {
         .collect()
 }
 
+#[must_use]
+pub fn system_version() -> (isize, isize) {
+    let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    (v.majorVersion, v.minorVersion)
+}
+
 pub(super) fn set_main_window_title(title: &str) {
     if !title.is_empty() {
         let _ = MAIN_WINDOW_TITLE.set(title.to_owned());
     }
+}
+
+pub fn activate_named(title: &str) {
+    activate_immediately(&app());
+    focus_named(title);
 }
 
 pub(super) fn main_window_title() -> &'static str {

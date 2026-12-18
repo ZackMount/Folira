@@ -8,7 +8,7 @@
 
 原生 macOS 桌面应用，提供文件搜索、磁盘空间分析、文件活动监控与局域网文件共享。
 
-[English](README.md) · **简体中文** · [下载版本](https://github.com/ZackMount/Folira/releases/latest)
+[English](README.md) · **简体中文** · [MCP 接入指南](MCP.zh-CN.md) · [下载版本](https://github.com/ZackMount/Folira/releases/latest)
 
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-18181B?logo=apple&logoColor=white)](https://github.com/ZackMount/Folira/releases/latest)
 [![Release](https://img.shields.io/github/v/release/ZackMount/Folira?label=Release&color=2563EB)](https://github.com/ZackMount/Folira/releases/latest)
@@ -82,7 +82,9 @@
 
 ### 局域网文件共享
 
-通过 HTTP 共享指定文件夹，其他设备可使用链接或扫描二维码在浏览器中访问。默认使用 PIN 验证，10 分钟后自动停止。也可设置用户名和密码、调整共享时长、将文件夹打包为 ZIP 下载，并查看传输日志。上传默认关闭，接收文件时需同时开启服务器和对应共享文件夹的上传权限。
+选择文件夹，点「开始共享」，通过触控 ID、Apple Watch 或 Mac 登录密码验证身份。其他设备可打开 HTTP 链接或扫描二维码访问。默认使用 PIN 验证访客，10 分钟后自动停止共享。
+
+也可设置用户名和密码、调整共享时长、将文件夹打包为 ZIP 下载，并查看传输日志。上传默认关闭，接收文件时需同时开启服务器和对应共享文件夹的上传权限。
 
 <p align="center">
   <img src="assets/demos/lan-share.webp" width="100%" alt="内置局域网文件共享服务、二维码、PIN 验证与传输日志" />
@@ -91,6 +93,16 @@
 <p align="center">
   <img src="assets/screenshots/lan-share-workbench.png" width="100%" alt="局域网共享面板、二维码、倒计时、传输日志与浏览器访问界面" />
 </p>
+
+---
+
+### AI 客户端（MCP）
+
+让 Codex 等支持 MCP 的客户端查找最近修改的文件、列出占用空间最大的文件夹，或按项目统计构建产物和依赖的占用空间。若 Folira 未运行，已授权的客户端连接时会在后台启动它。
+
+在 **偏好设置 → MCP** 中选择「启用并新建连接」，指定一个文件夹或选择「全部已启用位置」，再将通用 JSON 或 Codex 的 TOML 配置复制到客户端。每条连接都可以单独编辑或撤销。
+
+新建连接、复制配置、更换密钥、扩大权限或手动恢复已有连接时，macOS 会验证你的身份。已授权的客户端可自动重连。
 
 ---
 
@@ -134,7 +146,7 @@
 
 ## 工作原理
 
-Folira 并行扫描已获授权的位置，在本地缓存索引。搜索、磁盘目录树、空间矩形图和扩展名统计共用该索引。macOS 文件系统事件用于更新目录统计和记录文件活动。共享网页也可在共享文件夹范围内使用索引搜索。
+Folira 并行扫描已获授权的位置，在本地缓存索引。搜索、磁盘目录树、空间矩形图、扩展名统计和已授权的 MCP 客户端共用这份索引。macOS 文件系统事件用于更新目录统计和记录文件活动。共享网页的搜索范围限于共享文件夹。
 
 <p align="center">
   <picture>
@@ -161,7 +173,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 
 ### 权限与数据
 
-- 首次启动时，可授予「完全磁盘访问权限」，也可仅授权指定文件夹。搜索范围只能在已索引的位置中选择。如果「卷与筛选」面板显示「无权限的事件」，点击该标记可查看跳过的路径。
+- 可仅索引指定文件夹，或开启「完全磁盘访问权限」以覆盖受保护的位置。在 macOS 27.3 及以上版本中，Folira 会在系统设置旁显示引导，重新打开后自动检查权限。
+- 在「卷与筛选」中点「无权限的事件」，可查看跳过的路径。
+- MCP 客户端默认可查询文件名、路径、大小和时间。读取文件内容需单独授权。客户端可能会将结果发送给模型服务商。
 - 过滤器、书签和搜索历史保存在本机 `~/Library/Application Support/Folira/search.json`，可在偏好设置中关闭历史记录。
 - 索引快照保存在 `~/Library/Caches/Folira/snapshots/`。检查更新时会访问 GitHub Releases API。
 - 局域网共享使用明文 HTTP，适用于可信网络。计时结束或退出 Folira 后，共享会自动停止。

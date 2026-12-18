@@ -168,6 +168,12 @@ fn unshuffle_u64(src: &[u8], dst: &mut [u64]) {
 }
 
 pub(super) enum EncodeJob<'a> {
+    Names {
+        index: &'a VolumeIndex,
+        first: usize,
+        skip: usize,
+        size: usize,
+    },
     Raw(&'a [u8]),
     ShuffledU16(&'a [u16]),
     DeltaU32(&'a [u32], &'a [u16]),
@@ -186,14 +192,44 @@ pub(super) enum DecodeJob<'a> {
     DeltaU64(&'a [u8], &'a mut [u64]),
 }
 
+fn copy_names(
+    index: &VolumeIndex,
+    mut slot: usize,
+    mut offset: usize,
+    size: usize,
+    block: &mut Vec<u8>,
+) {
+    block.clear();
+    while block.len() < size {
+        let id = Id(slot as u32);
+        if index.live(id) {
+            let name = &index.name(id)[offset..];
+            let take = name.len().min(size - block.len());
+            block.extend_from_slice(&name[..take]);
+            offset = 0;
+        }
+        slot += 1;
+    }
+}
+
 pub(super) fn encode_job(
     job: &EncodeJob<'_>,
     compressor: &mut zstd::bulk::Compressor<'_>,
     scratch: &mut Vec<u8>,
-) -> io::Result<Vec<u8>> {
+    encoded: &mut Vec<u8>,
+) -> io::Result<Box<[u8]>> {
     const TOMB: u16 = F::TOMBSTONE.bits();
     const DIR_OR_TOMB: u16 = F::IS_DIR.bits() | F::TOMBSTONE.bits();
     let input: &[u8] = match job {
+        EncodeJob::Names {
+            index,
+            first,
+            skip,
+            size,
+        } => {
+            copy_names(index, *first, *skip, *size, scratch);
+            scratch
+        }
         EncodeJob::Raw(bytes) => bytes,
         EncodeJob::ShuffledU16(vals) => {
             shuffle_u16(vals, scratch);
@@ -273,7 +309,11 @@ pub(super) fn encode_job(
             scratch
         }
     };
-    compressor.compress(input)
+    // Keep one compression bound buffer per worker and retain only the actual
+    // bytes of each block until the snapshot's length table has been written.
+    encoded.clear();
+    compressor.compress_to_buffer(input, encoded)?;
+    Ok(encoded.as_slice().into())
 }
 
 pub(super) fn decompress_exact(
@@ -341,28 +381,6 @@ pub(super) fn decode_job(
             Ok(())
         }
     }
-}
-
-pub(super) fn collect_live_names(index: &VolumeIndex) -> io::Result<(Vec<u8>, Vec<u16>)> {
-    let n = index.slots();
-    let approx = index
-        .names
-        .lower
-        .len()
-        .saturating_sub(index.names.dead_lower);
-    let mut raw_names = Vec::with_capacity(approx);
-    let mut name_lens = Vec::with_capacity(n);
-    for i in 0..n {
-        if index.c.flags[i] & F::TOMBSTONE.bits() != 0 {
-            name_lens.push(0);
-            continue;
-        }
-        let name = index.name(Id(i as u32));
-        let len = u16::try_from(name.len()).map_err(io::Error::other)?;
-        name_lens.push(len);
-        raw_names.extend_from_slice(name);
-    }
-    Ok((raw_names, name_lens))
 }
 
 struct NameBlock {

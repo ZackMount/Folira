@@ -5,6 +5,7 @@ pub mod coordinator;
 pub mod deep_io;
 pub mod denials;
 pub mod fsevents;
+pub mod local;
 pub mod permissions;
 pub mod scanner;
 pub mod volumes;

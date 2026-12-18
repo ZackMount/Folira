@@ -2,8 +2,8 @@ use super::{configure_window_spaces, sync_after_auxiliary_close, titled, transit
 use block2::RcBlock;
 use objc2::{MainThreadMarker, Message, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSApplication, NSColor, NSFloatingWindowLevel, NSView, NSViewLayerContentsPlacement, NSWindow,
-    NSWindowButton, NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification,
+    NSApplication, NSColor, NSFloatingWindowLevel, NSScreen, NSView, NSViewLayerContentsPlacement,
+    NSWindow, NSWindowButton, NSWindowDidEndLiveResizeNotification, NSWindowDidResizeNotification,
     NSWindowStyleMask, NSWindowWillCloseNotification,
 };
 use objc2_foundation::{
@@ -84,7 +84,10 @@ pub fn set_window_background(color: egui::Color32) {
     };
     let app = NSApplication::sharedApplication(main_thread);
     for window in app.windows() {
-        apply_window_background(&window, packed);
+        // Transparent panels use their alpha channel for rounded material.
+        if window.isOpaque() {
+            apply_window_background(&window, packed);
+        }
     }
 }
 
@@ -369,6 +372,22 @@ pub fn align_named(title: &str, center: f32, inset: f32) -> Option<f32> {
     titled(title).map(|w| configure_window(&w, center.into(), inset.into()) as f32)
 }
 
+pub(crate) fn setup_titlebar(title: &str) {
+    if let Some(window) = titled(title) {
+        configure_window(&window, 16., 15.);
+        for kind in [
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = window.standardWindowButton(kind)
+                && !button.isHidden()
+            {
+                button.setHidden(true);
+            }
+        }
+    }
+}
+
 pub fn set_floating_named(title: &str) {
     if let Some(w) = titled(title) {
         if !w.hasShadow() {
@@ -442,6 +461,19 @@ fn queue_deferred_frame(window: &NSWindow, new_frame: NSRect, base_height: f32) 
     }
 }
 
+fn frame_height_limit(visible: NSRect) -> f64 {
+    (visible.size.height - 24.).max(200.).floor()
+}
+
+/// Use the same work area at creation and on later height changes.
+pub(crate) fn setup_height_limit(title: &str) -> Option<f32> {
+    let mtm = MainThreadMarker::new()?;
+    let screen = titled(title)
+        .and_then(|w| w.screen())
+        .or_else(|| NSScreen::mainScreen(mtm))?;
+    Some(frame_height_limit(screen.visibleFrame()) as f32)
+}
+
 /// Resize a named auxiliary window's inner height while keeping its visual top edge anchored
 /// and clamped within the current screen's visible frame (above the Dock).
 #[must_use]
@@ -478,9 +510,9 @@ pub fn set_window_height_named(
     let mut new_y = top - target_frame_h;
     if let Some(screen) = w.screen() {
         let visible = screen.visibleFrame();
-        let max_h = (visible.size.height - 24.0).max(200.0);
+        let max_h = frame_height_limit(visible);
         if target_frame_h > max_h {
-            target_frame_h = max_h.floor();
+            target_frame_h = max_h;
             new_y = top - target_frame_h;
         }
         if new_y < visible.origin.y {

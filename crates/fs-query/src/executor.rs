@@ -120,6 +120,35 @@ fn try_cached(
 }
 
 impl Search {
+    /// Select one domain for an aggregate without allocating a sort permutation
+    /// or computing relevance scores that the caller will discard.
+    /// # Errors
+    /// Returns cancellation for an obsolete domain or an interrupted search.
+    pub fn matching_ids(
+        index: &Index,
+        domain: Domain,
+        query: &Query,
+        generation: &Generation,
+        ticket: u64,
+    ) -> Result<Vec<Id>, Cancelled> {
+        generation.check(ticket)?;
+        let mut search = Self::default();
+        search.bind(index, domain, generation, ticket)?;
+        if matches!(&query.expr, Expr::All(items) if items.is_empty())
+            && let Some(candidates) = search.candidates.take()
+        {
+            return Ok(candidates.ids);
+        }
+        search.collect_candidates(
+            index,
+            query,
+            None,
+            &FxHashSet::default(),
+            generation,
+            ticket,
+        )
+    }
+
     /// # Errors
     /// Returns cancellation when another keystroke supersedes this generation.
     pub fn run(

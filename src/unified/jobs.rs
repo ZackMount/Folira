@@ -153,6 +153,9 @@ impl Jobs {
         self.clear();
         revision
     }
+    pub(crate) fn policy_revision(&self) -> Arc<AtomicU64> {
+        self.policy.clone()
+    }
     pub(crate) fn clear(&self) {
         self.suspension.fetch_add(1, AcqRel);
         self.cache.lock().expect("stats cache").take();

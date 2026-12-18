@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn peer(socket: &UnixStream) -> io::Result<(u32, u32)> {
+pub(crate) fn peer(socket: &UnixStream) -> io::Result<(u32, u32)> {
     let fd = socket.as_raw_fd();
     let mut uid = 0;
     let mut gid = 0;

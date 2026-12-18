@@ -70,6 +70,7 @@ impl ScalarTrack {
         curve: Easing,
     ) -> f32 {
         let time = now(ctx);
+        let duration = if super::can_repaint() { duration } else { 0. };
         let value = ctx.data_mut(|d| {
             let t = d.get_temp_mut_or(
                 id,
@@ -175,42 +176,9 @@ impl ScalarTrack {
         spring: Spring,
         animate: bool,
     ) -> (f32, bool) {
-        if !animate {
-            let time = now(ctx);
-            ctx.data_mut(|d| {
-                d.insert_temp(
-                    id,
-                    SpringState {
-                        value: f64::from(target),
-                        velocity: 0.,
-                        target: f64::from(target),
-                        last_time: time,
-                    },
-                );
-            });
-            return (target, true);
-        }
-        Self::spring_tracked(ctx, id, initial, target, spring)
-    }
-
-    /// Clear a cached spring so its next appearance initializes freshly at its target height.
-    pub fn clear_spring(ctx: &Context, id: Id) {
-        ctx.data_mut(|d| d.remove::<SpringState>(id));
-    }
-
-    /// Velocity-preserving spring initialized at `initial` on its first frame,
-    /// returning `(value, settled)`.
-    #[must_use]
-    pub fn spring_tracked(
-        ctx: &Context,
-        id: Id,
-        initial: f32,
-        target: f32,
-        spring: Spring,
-    ) -> (f32, bool) {
+        let (time, dt) = ctx.input(|i| (i.time, i.unstable_dt));
         let l = look(ctx);
-        let time = now(ctx);
-        if l.reduce_motion {
+        if !animate || l.reduce_motion || !super::can_repaint() {
             ctx.data_mut(|d| {
                 d.insert_temp(
                     id,
@@ -238,7 +206,13 @@ impl ScalarTrack {
                     value: initial64,
                     velocity: 0.,
                     target: initial64,
-                    last_time: time,
+                    // A new list item and the row it replaces must advance by
+                    // the same first step, including the idle cap below.
+                    last_time: if spring == Spring::ListSelection {
+                        time - f64::from(dt)
+                    } else {
+                        time
+                    },
                 },
             );
             // When a previously settled spring receives a brand-new target after sitting idle,
@@ -256,6 +230,24 @@ impl ScalarTrack {
             request_repaint_if_visible(ctx);
         }
         (value, settled)
+    }
+
+    /// Clear a cached spring so its next appearance initializes freshly at its target height.
+    pub fn clear_spring(ctx: &Context, id: Id) {
+        ctx.data_mut(|d| d.remove::<SpringState>(id));
+    }
+
+    /// Velocity-preserving spring initialized at `initial` on its first frame,
+    /// returning `(value, settled)`.
+    #[must_use]
+    pub fn spring_tracked(
+        ctx: &Context,
+        id: Id,
+        initial: f32,
+        target: f32,
+        spring: Spring,
+    ) -> (f32, bool) {
+        Self::spring_tracked_if(ctx, id, initial, target, spring, true)
     }
 
     pub fn forget(ctx: &Context, id: Id) {

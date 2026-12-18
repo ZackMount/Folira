@@ -13,6 +13,7 @@ pub use motion::{
     OverlayMotionSettings, PAGE_TRAVEL, PageMotionSettings, SLIDE_DISTANCE, SPRING_BOUNCE,
     SPRING_STIFFNESS, TOOLTIP_DELAY, TREEMAP_STAGGER, TreemapMotionSettings,
 };
+pub(crate) use paint::outline;
 pub use paint::{backdrop, gradient_border, rounded_gradient, shadow};
 pub use schemes::{Palette, Tone, ToneStyle, contrast_danger_ink, contrast_ink, mix};
 

@@ -43,7 +43,9 @@ pub struct Files {
 }
 impl Files {
     pub fn parse_cli_roots() -> Result<Vec<PathBuf>> {
-        Self::parse_cli_roots_from(std::env::args_os().skip(1))
+        let mut args = std::env::args_os().skip(1).peekable();
+        args.next_if(|arg| arg == super::reopen::AFTER_ACCESS);
+        Self::parse_cli_roots_from(args)
     }
 
     fn parse_cli_roots_from(

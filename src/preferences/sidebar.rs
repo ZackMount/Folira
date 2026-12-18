@@ -350,5 +350,6 @@ pub(super) fn page_icon(page: Page) -> c::Icon {
         Page::Indexing => c::Icon::HardDrive,
         Page::Shortcuts => c::Icon::Grid,
         Page::About => c::Icon::Info,
+        Page::Mcp => c::Icon::Plug,
     }
 }

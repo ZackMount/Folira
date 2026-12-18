@@ -13,8 +13,8 @@
 use super::{
     Corrupted, Id, Result, SnapshotError, Volume, VolumeIndex,
     codec::{
-        Cursor, DecodeJob, EncodeJob, collect_live_names, decode_job, encode_job,
-        predict_allocated, rebuild_names, unpack_wide,
+        Cursor, DecodeJob, EncodeJob, decode_job, encode_job, predict_allocated, rebuild_names,
+        unpack_wide,
     },
 };
 use crate::{F, FxHashMap};
@@ -93,10 +93,38 @@ fn pack_wides(out: &mut Vec<u8>, wide: &FxHashMap<Id, u64>, flags: &[u16], skip_
     count
 }
 
+struct NameLayout {
+    lengths: Vec<u16>,
+    starts: Vec<(usize, usize)>,
+    bytes: usize,
+}
+
+fn name_layout(index: &VolumeIndex) -> io::Result<NameLayout> {
+    let mut lengths = vec![0; index.slots()];
+    let mut starts = Vec::new();
+    let mut bytes = 0;
+    // AEFS0004 cuts the concatenated original names at byte boundaries, even
+    // inside a multibyte character. Store a slot and offset per block instead
+    // of materializing a second volume-sized arena at every checkpoint.
+    for id in index.ids() {
+        let len = index.name(id).len();
+        lengths[id.i()] = u16::try_from(len).map_err(io::Error::other)?;
+        let boundary = starts.len() * CHUNK_SIZE;
+        if bytes + len > boundary {
+            starts.push((id.i(), boundary - bytes));
+        }
+        bytes += len;
+    }
+    Ok(NameLayout {
+        lengths,
+        starts,
+        bytes,
+    })
+}
+
 fn collect_encode_jobs<'a>(
     index: &'a VolumeIndex,
-    raw_names: &'a [u8],
-    name_lens: &'a [u16],
+    names: &'a NameLayout,
     wide_buf: &'a [u8],
 ) -> Vec<EncodeJob<'a>> {
     let c = &index.c;
@@ -104,8 +132,20 @@ fn collect_encode_jobs<'a>(
     let u32_step = CHUNK_SIZE / 4;
     let u64_step = CHUNK_SIZE / 8;
     let mut jobs = Vec::new();
-    jobs.extend(raw_names.chunks(CHUNK_SIZE).map(EncodeJob::Raw));
-    jobs.extend(name_lens.chunks(CHUNK_SIZE / 2).map(EncodeJob::ShuffledU16));
+    for (chunk, &(first, skip)) in names.starts.iter().enumerate() {
+        jobs.push(EncodeJob::Names {
+            index,
+            first,
+            skip,
+            size: (names.bytes - chunk * CHUNK_SIZE).min(CHUNK_SIZE),
+        });
+    }
+    jobs.extend(
+        names
+            .lengths
+            .chunks(CHUNK_SIZE / 2)
+            .map(EncodeJob::ShuffledU16),
+    );
     jobs.extend(
         cast_slice::<Id, u32>(&c.parent)
             .chunks(u32_step)
@@ -153,8 +193,9 @@ fn collect_encode_jobs<'a>(
     jobs
 }
 
-pub(super) fn encode(index: &VolumeIndex, file: &fs::File) -> io::Result<()> {
-    let (raw_names, name_lens) = collect_live_names(index)?;
+pub(super) fn encode(index: &VolumeIndex, file: &fs::File, context: &[u8]) -> io::Result<()> {
+    let context_len = u32::try_from(context.len()).map_err(io::Error::other)?;
+    let names = name_layout(index)?;
     let flags = &index.c.flags;
     let dir_or_tomb = F::IS_DIR.bits() | F::TOMBSTONE.bits();
     let tomb = F::TOMBSTONE.bits();
@@ -166,21 +207,23 @@ pub(super) fn encode(index: &VolumeIndex, file: &fs::File) -> io::Result<()> {
         pack_wides(&mut wide_buf, &index.c.created.wide, flags, tomb),
     ];
 
-    let jobs = collect_encode_jobs(index, &raw_names, &name_lens, &wide_buf);
-    let compressed: Vec<Vec<u8>> = jobs
+    let jobs = collect_encode_jobs(index, &names, &wide_buf);
+    let compressed: Vec<Box<[u8]>> = jobs
         .par_iter()
+        .with_min_len(4)
         .map_init(
             || {
                 (
                     zstd::bulk::Compressor::new(ZSTD_LEVEL),
                     Vec::with_capacity(CHUNK_SIZE),
+                    Vec::with_capacity(zstd::zstd_safe::compress_bound(CHUNK_SIZE)),
                 )
             },
-            |(comp, scratch), job| {
+            |(comp, scratch, encoded), job| {
                 let comp = comp
                     .as_mut()
                     .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
-                encode_job(job, comp, scratch)
+                encode_job(job, comp, scratch, encoded)
             },
         )
         .collect::<io::Result<Vec<_>>>()?;
@@ -192,7 +235,7 @@ pub(super) fn encode(index: &VolumeIndex, file: &fs::File) -> io::Result<()> {
     for ext in &index.names.extensions {
         push_bytes(&mut meta, ext)?;
     }
-    meta.extend_from_slice(&(raw_names.len() as u64).to_le_bytes());
+    meta.extend_from_slice(&(names.bytes as u64).to_le_bytes());
     for count in wide_counts {
         meta.extend_from_slice(&count.to_le_bytes());
     }
@@ -208,9 +251,13 @@ pub(super) fn encode(index: &VolumeIndex, file: &fs::File) -> io::Result<()> {
     header[8..12].copy_from_slice(&VERSION.to_le_bytes());
     header[16..24].copy_from_slice(&index.last_fsevent_id.to_le_bytes());
     header[24..28].copy_from_slice(&(index.slots() as u32).to_le_bytes());
+    // This reserved word was zero in plain AEFS0004. Older readers reject
+    // nonzero values instead of silently accepting a partial scan as complete.
+    header[28..32].copy_from_slice(&context_len.to_le_bytes());
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(&header[..32]);
+    hasher.update(context);
     hasher.update_rayon(&meta);
     for block in &compressed {
         hasher.update_rayon(block);
@@ -219,6 +266,7 @@ pub(super) fn encode(index: &VolumeIndex, file: &fs::File) -> io::Result<()> {
 
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
     writer.write_all(&header)?;
+    writer.write_all(context)?;
     writer.write_all(&meta)?;
     for block in &compressed {
         writer.write_all(block)?;
@@ -379,7 +427,7 @@ pub(super) fn load(
     mut file: fs::File,
     header: &[u8; 64],
     remaining: u64,
-) -> Result<VolumeIndex> {
+) -> Result<(VolumeIndex, Vec<u8>)> {
     let payload_len = usize::try_from(remaining).map_err(|_| Corrupted)?;
     let mut payload = vec![0u8; payload_len];
     file.read_exact(&mut payload)?;
@@ -399,6 +447,8 @@ pub(super) fn load(
     }
 
     let mut cursor = Cursor { data: &payload };
+    let context_len = bytemuck::pod_read_unaligned::<u32>(&header[28..32]) as usize;
+    let context = cursor.take(context_len)?;
     let (meta, slices) = parse_meta(&mut cursor, &mut index, n)?;
     decode_columns(&mut index, &meta, &slices, n)?;
 
@@ -408,5 +458,5 @@ pub(super) fn load(
     index.restore_tree()?;
     index.recount_names()?;
     index.trim();
-    Ok(index)
+    Ok((index, context.to_vec()))
 }

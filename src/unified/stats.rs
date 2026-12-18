@@ -54,12 +54,12 @@ impl Amount {
             Metric::Allocated => self.allocated,
         }
     }
-    fn add(&mut self, amount: Self) {
+    pub(crate) fn add(&mut self, amount: Self) {
         self.files += amount.files;
         self.logical += amount.logical;
         self.allocated += amount.allocated;
     }
-    fn at(v: &Index, id: Id) -> Self {
+    pub(crate) fn at(v: &Index, id: Id) -> Self {
         Self {
             files: if v.is_dir(id) {
                 u64::from(v.totals(id).files)
@@ -181,14 +181,7 @@ impl Jobs {
             } else {
                 let c = w.read()?;
                 let v = c.volumes[&w.snapshot.revisions[0].volume].index();
-                let mut local = Local::new(v);
-                for (a, t) in local.groups.iter_mut().zip(v.extension_stats()) {
-                    *a = Amount {
-                        files: t.files.into(),
-                        logical: t.logical,
-                        allocated: t.allocated,
-                    };
-                }
+                let local = VolumeTotals::whole(v);
                 let direct = Amount::at(v, Id::ROOT);
                 w.advance(total);
                 (
@@ -240,19 +233,69 @@ fn disk_search(scope: Scope, metric: Metric) -> SearchState {
     }
 }
 
-struct Local {
+pub(crate) struct VolumeTotals {
     groups: Vec<Amount>,
     dirs: Vec<u64>,
 }
-impl Local {
-    fn new(v: &Index) -> Self {
+impl VolumeTotals {
+    pub(crate) fn whole(v: &Index) -> Self {
+        let groups = v
+            .extension_stats()
+            .iter()
+            .map(|t| Amount {
+                files: t.files.into(),
+                logical: t.logical,
+                allocated: t.allocated,
+            })
+            .collect();
+        Self {
+            groups,
+            dirs: Vec::new(),
+        }
+    }
+    pub(crate) fn new(v: &Index) -> Self {
         Self {
             groups: vec![Amount::default(); v.extension_stats().len()],
             dirs: Vec::new(),
         }
     }
+
+    pub(crate) fn observe(
+        &mut self,
+        v: &Index,
+        id: Id,
+        summary: &mut Summary,
+        track_folders: bool,
+    ) {
+        if v.is_dir(id) {
+            summary.directories += 1;
+            if track_folders {
+                if self.dirs.is_empty() {
+                    self.dirs.resize(v.slots().div_ceil(64), 0);
+                }
+                self.dirs[id.0 as usize / 64] |= 1 << (id.0 % 64);
+            }
+        } else {
+            let amount = Amount::at(v, id);
+            summary.direct.add(amount);
+            self.groups[v.ext(id) as usize].add(amount);
+        }
+    }
+    pub(crate) fn cover(&self, v: &Index, id: Id, summary: &mut Summary) {
+        let dirs = &self.dirs;
+        let mut parent = v.parent(id);
+        while !dirs.is_empty()
+            && parent != Id::NONE
+            && dirs[parent.0 as usize / 64] & (1 << (parent.0 % 64)) == 0
+        {
+            parent = v.parent(parent);
+        }
+        if dirs.is_empty() || parent == Id::NONE {
+            summary.covered.add(Amount::at(v, id));
+        }
+    }
 }
-fn aggregate(w: &Work, rows: &Rows) -> Outcome<(Summary, BTreeMap<VolumeId, Local>)> {
+fn aggregate(w: &Work, rows: &Rows) -> Outcome<(Summary, BTreeMap<VolumeId, VolumeTotals>)> {
     let mut summary = Summary::default();
     let mut local = BTreeMap::new();
     let folder = matches!(rows, Rows::Folder(..));
@@ -263,20 +306,10 @@ fn aggregate(w: &Work, rows: &Rows) -> Outcome<(Summary, BTreeMap<VolumeId, Loca
             for &key in keys {
                 let v = c.volumes[&key.volume].index();
                 let id = key.entry;
-                let bins = local.entry(key.volume).or_insert_with(|| Local::new(v));
-                if v.is_dir(id) {
-                    summary.directories += 1;
-                    if !folder && !all_paths(key.volume) {
-                        if bins.dirs.is_empty() {
-                            bins.dirs.resize(v.slots().div_ceil(64), 0);
-                        }
-                        bins.dirs[id.0 as usize / 64] |= 1 << (id.0 % 64);
-                    }
-                } else {
-                    let amount = Amount::at(v, id);
-                    summary.direct.add(amount);
-                    bins.groups[v.ext(id) as usize].add(amount);
-                }
+                let bins = local
+                    .entry(key.volume)
+                    .or_insert_with(|| VolumeTotals::new(v));
+                bins.observe(v, id, &mut summary, !folder && !all_paths(key.volume));
             }
             Ok(())
         },
@@ -295,17 +328,7 @@ fn aggregate(w: &Work, rows: &Rows) -> Outcome<(Summary, BTreeMap<VolumeId, Loca
                 if all_paths(key.volume) && v.is_dir(key.entry) {
                     continue;
                 }
-                let dirs = &local[&key.volume].dirs;
-                let mut parent = v.parent(key.entry);
-                while !dirs.is_empty()
-                    && parent != Id::NONE
-                    && dirs[parent.0 as usize / 64] & (1 << (parent.0 % 64)) == 0
-                {
-                    parent = v.parent(parent);
-                }
-                if dirs.is_empty() || parent == Id::NONE {
-                    summary.covered.add(Amount::at(v, key.entry));
-                }
+                local[&key.volume].cover(v, key.entry, &mut summary);
             }
             Ok(())
         })?;
@@ -315,27 +338,42 @@ fn aggregate(w: &Work, rows: &Rows) -> Outcome<(Summary, BTreeMap<VolumeId, Loca
 
 fn merge_extensions(
     w: &Work,
-    extensions: BTreeMap<VolumeId, Local>,
+    extensions: BTreeMap<VolumeId, VolumeTotals>,
     order: Order,
 ) -> Outcome<Vec<ExtensionRow>> {
     let mut merged = BTreeMap::<Vec<u8>, Amount>::new();
     {
         let c = w.read()?;
-        for (volume, local) in extensions {
-            let v = c.volumes[&volume].index();
-            for (i, amount) in local
-                .groups
-                .into_iter()
-                .enumerate()
-                .filter(|(_, a)| a.files > 0)
-            {
-                merged
-                    .entry(v.extension(i as u16).to_vec())
-                    .or_default()
-                    .add(amount);
-            }
+        merge_volumes(&c, extensions, &mut merged);
+    }
+    Ok(ordered_extensions(merged, order))
+}
+
+pub(crate) fn merge_volumes(
+    c: &crate::engine::Catalog,
+    extensions: BTreeMap<VolumeId, VolumeTotals>,
+    merged: &mut BTreeMap<Vec<u8>, Amount>,
+) {
+    for (volume, local) in extensions {
+        let v = c.volumes[&volume].index();
+        for (i, amount) in local
+            .groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, a)| a.files > 0)
+        {
+            merged
+                .entry(v.extension(i as u16).to_vec())
+                .or_default()
+                .add(amount);
         }
     }
+}
+
+pub(crate) fn ordered_extensions(
+    merged: BTreeMap<Vec<u8>, Amount>,
+    order: Order,
+) -> Vec<ExtensionRow> {
     let mut rows: Vec<_> = merged
         .into_iter()
         .map(|(value, amount)| ExtensionRow { value, amount })
@@ -356,5 +394,5 @@ fn merge_extensions(
         })
         .then_with(|| a.value.cmp(&b.value))
     });
-    Ok(rows)
+    rows
 }

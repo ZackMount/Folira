@@ -86,19 +86,37 @@ impl VolumeIndex {
     /// # Errors
     /// Propagates encoding and write failures. Durability is a separate phase.
     pub fn encode_snapshot(&self, snapshot: &SnapshotFile) -> Result<()> {
-        format::encode(self, &snapshot.file)?;
+        self.encode_snapshot_with_context(snapshot, &[])
+    }
+
+    /// Bind scan context to the same checksum and atomic rename as the index.
+    /// # Errors
+    /// Reports oversized context, encoding and write failures.
+    pub fn encode_snapshot_with_context(
+        &self,
+        snapshot: &SnapshotFile,
+        context: &[u8],
+    ) -> Result<()> {
+        format::encode(self, &snapshot.file, context)?;
         Ok(())
     }
 
     /// # Errors
     /// Rejects unsupported, truncated, corrupt or mismatched snapshots.
     pub fn load(volume: Volume, path: &Path) -> Result<Self> {
+        Self::load_with_context(volume, path).map(|(index, _)| index)
+    }
+
+    /// Older snapshots have empty context.
+    /// # Errors
+    /// Rejects unsupported, truncated, corrupt or mismatched snapshots.
+    pub fn load_with_context(volume: Volume, path: &Path) -> Result<(Self, Vec<u8>)> {
         let mut file = fs::File::open(path)?;
         let remaining = file.metadata()?.len().checked_sub(64).ok_or(Corrupted)?;
         let mut header = [0; 64];
         file.read_exact(&mut header)?;
         let version: u32 = bytemuck::pod_read_unaligned(&header[8..12]);
-        if header[12..16] != [0; 4] || header[28..32] != [0; 4] {
+        if header[12..16] != [0; 4] {
             return Err(Corrupted);
         }
         let magic = &header[..8];

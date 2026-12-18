@@ -116,6 +116,8 @@ fn build_entries(state: &Settings, info: &PrefsContext<'_>) -> Vec<SearchEntry> 
     push_indexing(&mut out, state, info);
     push_shortcuts(&mut out, state, info);
     push_about(&mut out, state);
+    let s = state.locale.strings();
+    super::mcp::search_entries(&mut out, s);
     out
 }
 

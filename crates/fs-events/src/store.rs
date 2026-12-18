@@ -59,7 +59,8 @@ impl Filter {
             },
         })
     }
-    fn matches(&self, event: &LiveEvent) -> bool {
+    #[must_use]
+    pub fn matches(&self, event: &LiveEvent) -> bool {
         if self.mask != 0 && self.mask & event.kind.bit() == 0 {
             return false;
         }
@@ -235,6 +236,19 @@ impl EventStore {
     #[must_use]
     pub fn total(&self) -> usize {
         self.count
+    }
+
+    /// Retained sequence numbers independent of presentation filters and pause.
+    #[must_use]
+    pub fn retained(&self) -> std::ops::Range<u64> {
+        self.first..self.next()
+    }
+
+    #[must_use]
+    pub fn get(&self, sequence: u64) -> Option<LiveEvent> {
+        self.retained()
+            .contains(&sequence)
+            .then(|| self.decode((sequence - self.first) as usize))
     }
     #[must_use]
     pub fn sequence(&self, i: usize) -> u64 {

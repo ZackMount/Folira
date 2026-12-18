@@ -170,6 +170,9 @@ fn paired_directory_move_gap_and_invalid_cursor() -> Result<()> {
 
 #[test]
 fn partial_scan_can_checkpoint_available_and_reopen() -> Result<()> {
+    use fs_macos::denials::DenialSource;
+    use std::os::unix::ffi::OsStrExt;
+
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
     fs::write(root.join("visible.txt"), b"hello")?;
@@ -183,6 +186,13 @@ fn partial_scan_can_checkpoint_available_and_reopen() -> Result<()> {
         root.join("restricted"),
         std::io::Error::from(std::io::ErrorKind::PermissionDenied),
     ));
+    let opaque = root.join(std::ffi::OsStr::from_bytes(b"restricted-\xff"));
+    let error = io::Error::from_raw_os_error(libc::EACCES);
+    c.denials
+        .record(opaque.clone(), &error, DenialSource::Scan, false);
+    c.denials
+        .record(opaque.clone(), &error, DenialSource::Repair, false);
+    c.scan_errors.push((opaque.clone(), error));
     assert!(!c.complete());
     assert!(c.checkpoint(&cache).is_err());
     c.checkpoint_available(&cache)?;
@@ -193,6 +203,69 @@ fn partial_scan_can_checkpoint_available_and_reopen() -> Result<()> {
     )?;
     assert!(reopened.discarded.is_none());
     assert!(reopened.index.child(Id::ROOT, b"visible.txt").is_some());
+    assert!(reopened.coverage_known);
+    assert!(!reopened.complete());
+    assert_eq!(reopened.denials.entries(), c.denials.entries());
+    assert_eq!(reopened.denied_events, 2);
+    assert_eq!(reopened.last_denial, Some(opaque));
+    assert_eq!(reopened.scan_errors.len(), 2);
+    assert_eq!(
+        reopened.scan_errors[0].1.kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(reopened.scan_errors[1].1.raw_os_error(), Some(libc::EACCES));
+    Ok(())
+}
+
+#[test]
+fn legacy_snapshot_stays_searchable_without_claiming_full_coverage() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join("watched");
+    fs::create_dir(&root)?;
+    fs::write(root.join("visible"), b"visible")?;
+    let path = tmp.path().join("legacy.idx");
+    let progress = ScanProgress::default();
+    let volume = apfs::volume(VolumeId(2), &root)?;
+    let cold = IndexCoordinator::rescan_volume(volume.clone(), &progress)?;
+    assert!(cold.coverage_known && cold.complete());
+    cold.index.save(&path)?;
+    drop(cold);
+    let legacy = IndexCoordinator::open(volume.clone(), &path, &progress)?;
+    assert!(legacy.discarded.is_none());
+    assert!(!legacy.coverage_known && !legacy.complete());
+    assert!(legacy.index.child(Id::ROOT, b"visible").is_some());
+    legacy.checkpoint_available(&path)?;
+    drop(legacy);
+    let restored = IndexCoordinator::open(volume.clone(), &path, &progress)?;
+    assert!(!restored.coverage_known && !restored.complete());
+    drop(restored);
+    let fresh = IndexCoordinator::rescan_volume(volume.clone(), &progress)?;
+    fresh.checkpoint(&path)?;
+    drop(fresh);
+    let current = IndexCoordinator::open(volume, &path, &progress)?;
+    assert!(current.coverage_known && current.complete());
+    Ok(())
+}
+
+#[test]
+fn corrupted_coverage_does_not_hide_the_need_for_a_new_scan() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join("watched");
+    fs::create_dir(&root)?;
+    let file = tmp.path().join("bad.idx");
+    let progress = ScanProgress::default();
+    let volume = apfs::volume(VolumeId(3), &root)?;
+    let cold = IndexCoordinator::rescan_volume(volume.clone(), &progress)?;
+    let writer = fs_index::snapshot::SnapshotFile::create(&file)?;
+    cold.index
+        .encode_snapshot_with_context(&writer, b"corrupted coverage")?;
+    writer.commit()?;
+    drop(cold);
+    fs::write(root.join("fresh"), b"data")?;
+    let repaired = IndexCoordinator::open(volume, &file, &progress)?;
+    assert!(repaired.discarded.is_some());
+    assert!(repaired.coverage_known && repaired.complete());
+    assert!(repaired.index.child(Id::ROOT, b"fresh").is_some());
     Ok(())
 }
 

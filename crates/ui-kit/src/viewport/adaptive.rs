@@ -77,8 +77,10 @@ pub(super) fn reset_adaptive_height(ctx: &Context, id_salt: &str, geo: &mut AuxG
         geo.last_size[1] = geo.user_height;
         geo.auto_height_active = false;
         geo.last_applied_height = None;
-        ScalarTrack::forget(ctx, Id::new(("aux-height-spring", id_salt)));
     }
+    // A settled sheet can reopen at a different height. Never resume its
+    // previous spring when a later state first needs a resize.
+    ScalarTrack::clear_spring(ctx, Id::new(("aux-height-spring", id_salt)));
 }
 
 pub(super) fn step_adaptive_height(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeometry) {

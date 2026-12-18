@@ -626,3 +626,188 @@ fn crossfade_and_overlays_blur_only_on_fade_out() {
     assert_eq!(e_done.blur_radius, 0.0);
     assert!(!d_done.alive);
 }
+
+#[test]
+fn replacing_text_never_double_exposes_different_labels() {
+    for n in 0_u16..=100 {
+        let progress = f32::from(n) / 100.;
+        let old = super::replacement_alpha(progress, false);
+        let new = super::replacement_alpha(progress, true);
+        assert!((0.0..=1.).contains(&old) && (0.0..=1.).contains(&new));
+        assert!(old * new < f32::EPSILON);
+    }
+    assert!(super::replacement_alpha(0., false) > 0.999);
+    assert!(super::replacement_alpha(1., true) > 0.999);
+}
+
+#[test]
+fn display_sample_matches_the_existing_frame_marker_and_opacity_curves() {
+    let a = Rect::from_min_size(pos2(640., 338.), egui::vec2(500., 82.));
+    let b = Rect::from_min_size(pos2(256., 224.), egui::vec2(360., 491.));
+    for speed in [0.5, 1., 1.5, 2.] {
+        for duration in [DurationPreset::Normal, DurationPreset::Smooth] {
+            let look = Look {
+                motion_speed: speed,
+                ..Look::default()
+            };
+            let ctx = Context::default();
+            apply(&ctx, look, Palette::new(false, look.accent));
+            time(&ctx, 10.);
+            let key = Id::new("rect");
+            let mut native = DisplayRect::fixed(a);
+            let phase = Phase::start(10., duration, look);
+            native.retarget(10., b, phase);
+            assert_eq!(RectTrack::sample(&ctx, key, a, false, duration), a);
+            assert_eq!(RectTrack::sample(&ctx, key, b, true, duration), a);
+            let fade = |ctx: &Context| {
+                ScalarTrack::sample_from(
+                    ctx,
+                    key.with("alpha"),
+                    0.,
+                    1.,
+                    duration,
+                    Easing::EaseInOut,
+                )
+            };
+            assert!(fade(&ctx).abs() < f32::EPSILON);
+            for frame in 0..=98 {
+                let t = 10. + f64::from(frame) / 120.;
+                time(&ctx, t);
+                let ours = native.sample(t);
+                let expected = RectTrack::sample(&ctx, key, b, true, duration);
+                assert!((ours.min - expected.min).length() < 0.01);
+                assert!((ours.max - expected.max).length() < 0.01);
+                assert!((fade(&ctx) - phase.value(t, Easing::EaseInOut)).abs() < 0.0001);
+            }
+            assert_eq!(native.sample(native.end()), b);
+        }
+    }
+}
+
+#[test]
+fn display_reverses_without_restarting_unchanged_targets_and_snaps_after_sleep() {
+    let a = Rect::from_min_size(pos2(20., 30.), egui::vec2(260., 60.));
+    let b = a.translate(egui::vec2(300., 300.));
+    let mut native = DisplayRect::fixed(a);
+    let phase = |time| Phase::start(time, DurationPreset::Normal, Look::default());
+    native.retarget(1., b, phase(1.));
+    let mid = native.sample(1.06);
+    assert!(mid != a && mid != b);
+    native.retarget(1.06, b, phase(1.06));
+    assert_eq!(native.end().to_bits(), phase(1.).end().to_bits());
+    native.retarget(1.06, a, phase(1.06));
+    assert_eq!(native.sample(1.06), mid);
+    assert_eq!(native.sample(9100.), a);
+    native.retarget(
+        9200.,
+        b,
+        Phase::start(
+            9200.,
+            DurationPreset::Smooth,
+            Look {
+                reduce_motion: true,
+                ..Look::default()
+            },
+        ),
+    );
+    assert_eq!(native.sample(9200.), b);
+}
+
+#[test]
+fn frame_rate_changes_neither_the_easing_nor_completion_time() {
+    let a = Rect::from_min_size(pos2(20., 40.), egui::vec2(360., 357.));
+    let b = Rect::from_min_size(pos2(-256., 185.), egui::vec2(360., 491.));
+    for rate in [60, 120, 144, 160, 240, 300, 360] {
+        let start = 63259.5;
+        let movement = Phase::start(start, DurationPreset::Smooth, Look::default());
+        let fade = Phase::start(start, DurationPreset::Normal, Look::default());
+        let mut r = DisplayRect::fixed(a);
+        r.retarget(start, b, movement);
+        let mut last = a;
+        let mut alpha = 0.;
+        for i in 0..=rate / 2 {
+            let t = start + f64::from(i) / f64::from(rate);
+            let current = r.sample(t);
+            let opacity = fade.value(t, Easing::EaseInOut);
+            assert!(current.left() <= last.left() && current.top() >= last.top());
+            assert!(opacity >= alpha && opacity <= 1.);
+            if t >= movement.end() {
+                assert_eq!(current, b);
+            }
+            if t >= fade.end() {
+                assert!((1. - opacity).abs() < f32::EPSILON);
+            }
+            last = current;
+            alpha = opacity;
+        }
+        assert_eq!(last, b);
+    }
+    let mut track = DisplayRect::fixed(a);
+    let segment = Phase::start(0., DurationPreset::Smooth, Look::default());
+    track.retarget(0., b, segment);
+    let mut t = 0.;
+    for (frames, rate) in [(12, 120.), (16, 160.), (30, 300.)] {
+        for _ in 0..frames {
+            t += 1. / rate;
+            let sampled = track.sample(t);
+            track.retarget(
+                t,
+                b,
+                Phase::start(t, DurationPreset::Smooth, Look::default()),
+            );
+            assert_eq!(track.sample(t), sampled);
+        }
+    }
+    assert!((t - 0.30).abs() < 1e-6);
+    assert_eq!(track.end().to_bits(), segment.end().to_bits());
+    assert_eq!(track.sample(0.35), b);
+}
+
+#[test]
+fn reversing_the_card_preserves_opacity_and_finishes_the_existing_flight() {
+    let look = Look::default();
+    let fade = Phase::start(1., DurationPreset::Normal, look);
+    for step in 0..=100 {
+        let now = 1. + (fade.end() - 1.) * f64::from(step) * 0.01;
+        let reverse = fade.reversed(now);
+        let forward = fade.value(now, Easing::EaseInOut);
+        let backward = reverse.value(now, Easing::EaseInOut);
+        assert!((forward + backward - 1.).abs() < 0.0001);
+        assert!(
+            (replacement_alpha(forward, false) - replacement_alpha(backward, true)).abs() < 0.0001
+        );
+        assert!((reverse.end() - now - (now - 1.)).abs() < 1e-9);
+    }
+    let mut flight = DisplayRect::fixed(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(500., 82.),
+    ));
+    flight.retarget(
+        1.,
+        flight.target.translate(egui::vec2(114., 190.)),
+        Phase::start(1., DurationPreset::Smooth, look),
+    );
+    let mut alpha = 1.;
+    for i in 0..=102 {
+        let next = flight.handoff_opacity(1. + f64::from(i) / 300.);
+        assert!(next <= alpha);
+        alpha = next;
+    }
+    assert!(flight.handoff_opacity(flight.end()) < f32::EPSILON);
+}
+
+#[test]
+fn a_panel_morph_keeps_clear_rows_visible_without_double_painting_text() {
+    let center = Rect::from_center_size(pos2(150., 180.), egui::vec2(280., 28.));
+    let above = center.translate(egui::vec2(0., -110.));
+    let below = center.translate(egui::vec2(0., 110.));
+    for i in 0..=100 {
+        let progress = i as f32 / 100.;
+        let alpha = |row| progress * handoff_row_alpha(progress, 360., 82., row);
+        let card = replacement_alpha(progress, false);
+        assert!(alpha(center) * card < f32::EPSILON);
+        assert!((alpha(above) - progress).abs() < f32::EPSILON);
+        assert!((alpha(below) - progress).abs() < f32::EPSILON);
+        assert!(card + alpha(above) >= 0.5);
+    }
+}

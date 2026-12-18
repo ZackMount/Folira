@@ -99,11 +99,12 @@ pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                             c::banner(ui, Tone::Danger, s.no_auth, None, false);
                         });
                         ui.horizontal(|ui| {
+                            let can_toggle = h.pending.is_none() && !h.starting;
                             let toggle_btn = c::button(
                                 ui,
                                 if running { s.stop_http } else { s.start_http },
                                 c::ButtonSpec {
-                                    enabled: h.pending.is_none(),
+                                    enabled: can_toggle,
                                     ..c::ButtonSpec::variant(if running {
                                         c::Variant::Danger
                                     } else {
@@ -118,7 +119,7 @@ pub(super) fn server(v: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                                 toggle_btn.rect,
                                 theme::Radius::CONTROL,
                             );
-                            if toggle_btn.clicked() || (act && h.pending.is_none()) {
+                            if can_toggle && (toggle_btn.clicked() || act) {
                                 out.push(Op::Run(Command::ToggleHttpServer));
                             }
                             if let Some(rem) = h.remaining() {

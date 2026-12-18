@@ -1,4 +1,4 @@
-use super::{App, Command, Panel};
+use super::{App, Command, Panel, owner};
 use crate::i18n::Strings;
 use anyhow::{Context, Result, ensure};
 use fs_http::{AuthMode, Config, Server, SharedRoot, TransferLog, generate_pin};
@@ -46,6 +46,7 @@ pub enum Action {
 
 pub struct Sharing {
     pub server: Option<Server>,
+    pub starting: bool,
     pub log: TransferLog,
     pub address: String,
     pub port: u16,
@@ -67,6 +68,7 @@ impl Sharing {
     pub fn new() -> Self {
         Self {
             server: None,
+            starting: false,
             log: TransferLog::default(),
             address: fs_http::lan_address().map_or_else(
                 |e| {
@@ -120,6 +122,7 @@ impl Sharing {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        self.starting = false;
         self.expires_at = None;
         if let Some(mut server) = self.server.take() {
             server.stop()?;
@@ -164,6 +167,7 @@ impl Sharing {
     }
 
     pub(super) fn propose(&mut self, path: &std::path::Path) -> Result<()> {
+        self.starting = false;
         let path = path.canonicalize()?;
         let volume = SharedRoot::volume_root(&path)?;
         let alias = path.file_name().map_or_else(
@@ -199,6 +203,8 @@ impl Sharing {
             _ => (),
         }
         ensure!(self.server.is_none(), s.stop_first);
+        // Editing the proposed share withdraws the pending start request.
+        self.starting = false;
         match a {
             Action::Address(v) => self.address = v,
             Action::Detect => self.address = fs_http::lan_address()?.to_string(),
@@ -229,10 +235,32 @@ impl Sharing {
         }
         Ok(())
     }
+
+    fn config(&self, s: &Strings) -> Result<Config> {
+        ensure!(!self.roots.is_empty(), s.need_folder);
+        ensure!(self.pending.is_none(), s.confirm_share);
+        let auth = match self.mode {
+            Mode::Pin => AuthMode::Pin(self.pin.clone()),
+            Mode::Basic => AuthMode::Basic {
+                username: self.user.clone(),
+                password: self.password.clone(),
+            },
+            Mode::None => AuthMode::None,
+        };
+        let config = Config {
+            bind: (self.address.parse::<std::net::Ipv4Addr>()?, self.port).into(),
+            auth,
+            roots: self.roots.clone(),
+            upload_enabled: self.upload,
+            max_upload_bytes: u64::from(self.cap) * 1024 * 1024,
+        };
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 impl App {
-    pub(super) fn share_command(&mut self, cmd: Command) -> Result<()> {
+    pub(super) fn share_command(&mut self, ctx: &egui::Context, cmd: Command) -> Result<()> {
         let s = self.state.locale.strings();
         let share = &mut self.sharing;
         if cmd == Command::ToggleHttpServer && share.server.is_some() {
@@ -240,13 +268,12 @@ impl App {
         }
         self.focus_panel(Panel::Server);
         let share = &mut self.sharing;
-        let catalog = self.files.engine.catalog.clone();
         if cmd == Command::ShareFolder {
             ensure!(share.server.is_none(), s.stop_first);
             let selected = &self.files.model.selected;
             let key = selected.primary.context(s.selection)?;
             let path = {
-                let c = catalog.read().expect("catalog");
+                let c = self.files.engine.catalog.read().expect("catalog");
                 ensure!(selected.primary_current(&c).is_some(), s.changed);
                 let v = c.index(key.volume).context(s.changed)?;
                 crate::browser::path(
@@ -260,23 +287,22 @@ impl App {
             };
             return share.propose(&path);
         }
-        ensure!(!share.roots.is_empty(), s.need_folder);
-        ensure!(share.pending.is_none(), s.confirm_share);
-        let auth = match share.mode {
-            Mode::Pin => AuthMode::Pin(share.pin.clone()),
-            Mode::Basic => AuthMode::Basic {
-                username: share.user.clone(),
-                password: share.password.clone(),
-            },
-            Mode::None => AuthMode::None,
-        };
-        let config = Config {
-            bind: (share.address.parse::<std::net::Ipv4Addr>()?, share.port).into(),
-            auth,
-            roots: share.roots.clone(),
-            upload_enabled: share.upload,
-            max_upload_bytes: u64::from(share.cap) * 1024 * 1024,
-        };
+        if self.owner.is_some() {
+            return Ok(());
+        }
+        let config = share.config(s)?;
+        let minutes = share.effective_minutes();
+        share.starting = true;
+        self.request_owner(
+            ctx,
+            s.auth_share_start,
+            owner::Action::Share { config, minutes },
+        );
+        Ok(())
+    }
+
+    pub(super) fn start_share(&mut self, config: Config, minutes: Option<u32>) -> Result<()> {
+        let catalog = self.files.engine.catalog.clone();
         let server = Server::start(config, move |root, q| {
             fs_http::finish_search(root, q, |offset| {
                 let c = catalog.read().expect("catalog");
@@ -290,10 +316,10 @@ impl App {
                 fs_http::search_candidates(index, root, q, offset)
             })
         })?;
+        let share = &mut self.sharing;
         share.log = server.log.clone();
-        share.expires_at = share
-            .effective_minutes()
-            .map(|mins| Instant::now() + Duration::from_secs(u64::from(mins) * 60));
+        share.expires_at =
+            minutes.map(|mins| Instant::now() + Duration::from_secs(u64::from(mins) * 60));
         share.server = Some(server);
         Ok(())
     }
@@ -303,6 +329,60 @@ impl App {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn sharing_checks_inputs_before_authentication_and_rechecks_folders_before_listening()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("selected");
+        std::fs::create_dir(&root)?;
+        let mut share = Sharing::new();
+        share.address = Ipv4Addr::LOCALHOST.to_string();
+        share.port = 0;
+        let s = crate::i18n::Locale::EN.strings();
+        assert!(share.config(s).is_err());
+        share.propose(&root)?;
+        assert!(share.config(s).is_err());
+        share.apply(&egui::Context::default(), Action::Confirm, s)?;
+        share.mode = Mode::Basic;
+        assert!(share.config(s).is_err());
+        share.mode = Mode::Pin;
+        let config = share.config(s)?;
+        assert!(share.server.is_none() && share.expires_at.is_none());
+        std::fs::rename(&root, temp.path().join("old"))?;
+        std::fs::create_dir(&root)?;
+        assert!(Server::start(config, |_, _| Err(fs_http::BUSY)).is_err());
+        assert!(share.config(s).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn changing_share_options_cancels_the_pending_start() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut share = Sharing::new();
+        let ctx = egui::Context::default();
+        let s = crate::i18n::Locale::EN.strings();
+        share.propose(tmp.path())?;
+        share.apply(&ctx, Action::Confirm, s)?;
+        for change in [
+            Action::Address("127.0.0.1".into()),
+            Action::Port(8081),
+            Action::Limit(ShareLimit::Unlimited),
+            Action::Mode(Mode::None),
+            Action::Rotate,
+            Action::Upload(true),
+            Action::Write(0, true),
+            Action::Remove(0),
+        ] {
+            share.starting = true;
+            share.apply(&ctx, change, s)?;
+            assert!(!share.starting && share.server.is_none() && share.expires_at.is_none());
+        }
+        share.starting = true;
+        share.propose(tmp.path())?;
+        assert!(!share.starting);
+        Ok(())
+    }
 
     #[test]
     fn share_duration_defaults_to_ten_minutes_and_clamps_custom() {

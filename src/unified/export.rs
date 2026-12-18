@@ -178,13 +178,7 @@ fn write_export(
 
 fn write_entries(w: &Work, rows: &Rows, format: &Format, out: &mut impl Write) -> Outcome<()> {
     if let Format::Csv(fields) = format {
-        for (i, f) in fields.iter().enumerate() {
-            if i > 0 {
-                out.write_all(b",")?;
-            }
-            out.write_all(f.title().as_bytes())?;
-        }
-        out.write_all(b"\r\n")?;
+        csv_header(out, fields)?;
     }
     let mut path = Vec::new();
     rows.walk(
@@ -200,13 +194,7 @@ fn write_entries(w: &Work, rows: &Rows, format: &Format, out: &mut impl Write) -
                         txt(&mut buf, &path)?;
                     }
                     Format::Csv(fields) => {
-                        for (i, &f) in fields.iter().enumerate() {
-                            if i > 0 {
-                                buf.push(b',');
-                            }
-                            cell(&mut buf, v, id, f, &mut path)?;
-                        }
-                        buf.extend_from_slice(b"\r\n");
+                        csv_row(&mut buf, v, id, fields, &mut path)?;
                     }
                 }
             }
@@ -214,6 +202,32 @@ fn write_entries(w: &Work, rows: &Rows, format: &Format, out: &mut impl Write) -
         },
         |buf| Ok(out.write_all(&buf)?),
     )
+}
+pub(crate) fn csv_header(out: &mut impl Write, fields: &[Field]) -> io::Result<()> {
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        out.write_all(f.title().as_bytes())?;
+    }
+    out.write_all(b"\r\n")?;
+    Ok(())
+}
+pub(crate) fn csv_row(
+    out: &mut Vec<u8>,
+    v: &VolumeIndex,
+    id: EntryId,
+    fields: &[Field],
+    path: &mut Vec<u8>,
+) -> io::Result<()> {
+    for (i, &f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        cell(out, v, id, f, path)?;
+    }
+    out.extend_from_slice(b"\r\n");
+    Ok(())
 }
 fn cell(
     out: &mut Vec<u8>,

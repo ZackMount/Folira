@@ -33,7 +33,7 @@ use std::{
 pub(super) const CLOSE_DOCK_HIDE_DELAY: Duration = Duration::from_millis(450);
 
 /// Delay before promoting `Accessory -> Regular` after summoning the window so `LaunchServices`
-/// never contends with first-press hotkey activation or the 120 Hz entrance animation.
+/// never contends with first-press hotkey activation or the window entrance animation.
 pub(super) const REOPEN_DOCK_SHOW_DELAY: Duration = Duration::from_millis(220);
 
 /// Hard minimum interval between any two OS `NSApplication::setActivationPolicy` calls.

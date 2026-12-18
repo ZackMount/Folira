@@ -125,6 +125,25 @@ impl Presence {
         Self::appear_if(ctx, id, visible, spring, slide_px, enabled)
     }
 
+    /// Keep the settled endpoint when a layout first appears or tracks a live resize.
+    #[must_use]
+    pub(crate) fn section(ctx: &Context, id: Id, visible: bool, animate: bool) -> PresenceFrame {
+        let l = look(ctx);
+        if animate && l.motion.pages.reveals && !l.reduce_motion {
+            return Self::reveal(ctx, id, visible, Spring::ListSelection, 6.);
+        }
+        if !visible {
+            ScalarTrack::clear_spring(ctx, id);
+            return PresenceFrame::settled(false, 1., 0.);
+        }
+        let (progress, _) =
+            ScalarTrack::spring_tracked_if(ctx, id, 1., 1., Spring::ListSelection, false);
+        PresenceFrame {
+            progress,
+            ..PresenceFrame::settled(true, 1., 0.)
+        }
+    }
+
     fn appear_if(
         ctx: &Context,
         id: Id,
@@ -170,6 +189,12 @@ impl Presence {
     pub fn hover_reveal(ctx: &Context, id: Id, visible: bool) -> PresenceFrame {
         let enabled = look(ctx).motion.lists.hover_transitions;
         Self::appear_if(ctx, id, visible, Spring::Snappy, 5., enabled)
+    }
+
+    /// Inline success messages expire once per action, even on an otherwise idle page.
+    #[must_use]
+    pub fn feedback_expired(ctx: &Context, id: Id, action: Option<u64>) -> bool {
+        Self::dwell(ctx, id, action, 3.0).is_some()
     }
 
     #[must_use]

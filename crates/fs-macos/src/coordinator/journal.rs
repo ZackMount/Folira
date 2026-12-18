@@ -219,7 +219,7 @@ impl IndexCoordinator {
             if !obs.peer_check
                 && let Some(next) = pending.peek()
                 && !next.peer_check
-                && self.paired_move(&obs, next)?
+                && self.paired_move(&obs, next, &mut repairs)?
             {
                 pending.next();
                 continue;
@@ -302,18 +302,7 @@ impl IndexCoordinator {
             self.index.remove(id);
         }
         if repairs.len() != pending_before {
-            if self.deferred.len() == super::PENDING_EVENT_CAP {
-                self.deferred.pop_front();
-                self.lost_events += 1;
-            }
-            self.deferred.push_back(self.journal_event(
-                obs.time,
-                event,
-                ext.unwrap_or(0),
-                before,
-                None,
-                EventKind::Rescan,
-            ));
+            self.defer_observation(&obs, ext.unwrap_or(0), before);
             return Ok(());
         }
         let current = self.lookup(&event.path);
@@ -396,7 +385,26 @@ impl IndexCoordinator {
         }
         false
     }
-    fn paired_move(&mut self, old: &Observation, new: &Observation) -> io::Result<bool> {
+    fn defer_observation(&mut self, obs: &Observation, ext: u16, before: Option<u64>) {
+        if self.deferred.len() == super::PENDING_EVENT_CAP {
+            self.deferred.pop_front();
+            self.lost_events += 1;
+        }
+        self.deferred.push_back(self.journal_event(
+            obs.time,
+            &obs.event,
+            ext,
+            before,
+            None,
+            EventKind::Rescan,
+        ));
+    }
+    fn paired_move(
+        &mut self,
+        old: &Observation,
+        new: &Observation,
+        repairs: &mut Vec<Repair>,
+    ) -> io::Result<bool> {
         let rename = |o: &Observation| {
             o.event.flags & (0x800 | INVALIDATED | HISTORY | GAP) == 0x800
                 && o.target == o.event.path
@@ -455,6 +463,13 @@ impl IndexCoordinator {
         if !self.covers(&new.target) || self.lookup(&new.target).is_some() {
             return Ok(false);
         }
+        // The producer may already have started the next build at the old path.
+        let Ok(previous) = old.meta else {
+            return Ok(false);
+        };
+        if previous.is_some_and(|m| !same_object(m, meta)) {
+            return Ok(false);
+        }
         let (parent, name) = self.destination(&new.target)?;
         let before = self.index.observed_logical(id);
         let ext = self.index.ext(id);
@@ -468,6 +483,14 @@ impl IndexCoordinator {
             None,
             EventKind::Renamed,
         ));
+        // FSEvents may report coalesced writes under the vanished staging name.
+        // Keep the moved IDs, then reconcile only the destination off-lock before
+        // publishing its size or advancing the journal checkpoint.
+        if meta.flags.contains(F::IS_DIR) && !meta.flags.contains(F::IS_DATALESS) {
+            repairs.push(self.repair(new.target.clone(), "directory rename"));
+            self.defer_observation(new, self.index.ext(id), None);
+            return Ok(true);
+        }
         self.publish(self.journal_event(
             new.time,
             &new.event,

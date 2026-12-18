@@ -173,16 +173,129 @@ pub(super) fn now(ctx: &Context) -> f64 {
     ctx.input(|i| i.time)
 }
 
+// A covered window can still receive a state change. Finish finite transitions
+// on that pass because AppKit may not deliver another frame until it is exposed.
+fn can_repaint() -> bool {
+    crate::macos::presentation() != crate::macos::Presentation::Occluded
+}
+
 /// Request an immediate repaint only while the application is not occluded.
 pub fn request_repaint_if_visible(ctx: &Context) {
-    if crate::macos::presentation() != crate::macos::Presentation::Occluded {
+    if can_repaint() {
         ctx.request_repaint();
     }
 }
 
 /// Request a delayed repaint only while the application is not occluded.
 pub fn request_repaint_after_if_visible(ctx: &Context, duration: std::time::Duration) {
-    if crate::macos::presentation() != crate::macos::Presentation::Occluded {
+    if can_repaint() {
         ctx.request_repaint_after(duration);
+    }
+}
+
+/// Fade controls in as their full rectangle clears the neighboring rows.
+pub(crate) fn row_reveal_opacity(revealed: f32, height: f32, gap: f32) -> f32 {
+    let margin = gap * 0.5;
+    Easing::EaseInOut.at(((revealed - height + margin) / (gap + margin)).clamp(0., 1.))
+}
+
+/// Text occupying the same slot must disappear before its replacement appears.
+pub(crate) fn replacement_alpha(progress: f32, incoming: bool) -> f32 {
+    let progress = if incoming { progress } else { 1. - progress };
+    (2. * progress - 1.).clamp(0., 1.)
+}
+
+/// The container already supplies the overall fade. Only suppress a
+/// row's remaining opacity where the centered card covers its text.
+pub(crate) fn handoff_row_alpha(progress: f32, height: f32, band: f32, row: egui::Rect) -> f32 {
+    let clearance = (row.center().y - height * 0.5).abs() - f32::midpoint(row.height(), band);
+    let clear = (clearance / row.height()).clamp(0., 1.);
+    let covered = replacement_alpha(progress, true) / progress.max(f32::EPSILON);
+    egui::lerp(covered..=1., clear)
+}
+
+/// The display clock advances even when the application isn't repainting.
+/// Keep the same presets and curves as the context-driven tracks.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Phase {
+    start: f64,
+    span: f64,
+}
+
+impl Phase {
+    pub fn start(now: f64, preset: DurationPreset, look: Look) -> Self {
+        Self {
+            start: now,
+            span: f64::from(preset.seconds(look)),
+        }
+    }
+
+    // EaseInOut is symmetric. Reversing the current phase keeps the last
+    // painted card visible if Back is pressed during lift-off.
+    pub fn reversed(self, now: f64) -> Self {
+        let remaining = (self.end() - now).clamp(0., self.span);
+        Self {
+            start: now - remaining,
+            span: self.span,
+        }
+    }
+
+    pub fn end(self) -> f64 {
+        self.start + self.span
+    }
+
+    pub fn value(self, time: f64, curve: Easing) -> f32 {
+        if self.span <= 0. || time >= self.end() {
+            return 1.;
+        }
+        curve.at(((time - self.start) / self.span).max(0.) as f32)
+    }
+}
+
+pub(crate) struct DisplayRect {
+    from: egui::Rect,
+    pub target: egui::Rect,
+    phase: Phase,
+}
+
+impl DisplayRect {
+    pub fn fixed(rect: egui::Rect) -> Self {
+        Self {
+            from: rect,
+            target: rect,
+            phase: Phase::default(),
+        }
+    }
+
+    pub fn retarget(&mut self, now: f64, rect: egui::Rect, phase: Phase) {
+        if rect != self.target {
+            *self = Self {
+                from: self.sample(now),
+                target: rect,
+                phase,
+            };
+        }
+    }
+
+    pub fn sample(&self, time: f64) -> egui::Rect {
+        let progress = self.phase.value(time, Easing::EaseOutQuint);
+        if progress >= 1. {
+            return self.target;
+        }
+        egui::Rect::from_min_max(
+            self.from.min.lerp(self.target.min, progress),
+            self.from.max.lerp(self.target.max, progress),
+        )
+    }
+
+    // The stationary row takes over the last part of the same movement.
+    // The native shadow dissolves only once the parent is painted underneath.
+    pub fn handoff_opacity(&self, time: f64) -> f32 {
+        let end = self.phase.value(time, Easing::Linear);
+        1. - Easing::EaseInOut.at(((end - 0.8) / 0.2).clamp(0., 1.))
+    }
+
+    pub fn end(&self) -> f64 {
+        self.phase.end()
     }
 }

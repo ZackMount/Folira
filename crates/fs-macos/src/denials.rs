@@ -1,4 +1,5 @@
 use crate::{apfs, permissions};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs, io,
@@ -11,7 +12,7 @@ use std::{
 const SF_RESTRICTED: u32 = 0x0008_0000;
 
 /// Stage where a permission denial occurred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DenialSource {
     Scan,
     Journal,
@@ -19,7 +20,7 @@ pub enum DenialSource {
 }
 
 /// Diagnosed macOS cause for an `EPERM` / `EACCES` refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DenialReason {
     TccFullDiskAccess,
     TccProtectedFolder,
@@ -33,7 +34,7 @@ pub enum DenialReason {
 }
 
 /// macOS permission or privilege required to read the denied path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MissingPermission {
     FullDiskAccess,
     FilesAndFolders,
@@ -90,8 +91,9 @@ impl MissingPermission {
 }
 
 /// One deduplicated denied path with Darwin diagnostic metadata and hit counts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeniedEntry {
+    #[serde(with = "native_path")]
     pub path: PathBuf,
     pub reason: DenialReason,
     pub missing: MissingPermission,
@@ -102,6 +104,23 @@ pub struct DeniedEntry {
     pub sip_restricted: bool,
     pub occurrences: u64,
     pub last_seen_us: i64,
+}
+
+// PathBuf's default JSON representation cannot round-trip non-UTF-8 names.
+mod native_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+    };
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        path.as_os_str().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        OsString::deserialize(deserializer).map(PathBuf::from)
+    }
 }
 
 impl DeniedEntry {

@@ -79,6 +79,16 @@ pub(super) enum SettingTarget {
     ShortcutsCommand(Command),
     AboutInfo,
     AboutUpdates,
+    McpAccess,
+    McpConnections,
+    McpFormat,
+    McpExtra,
+    McpScope,
+    McpContent,
+    McpEvents,
+    McpLibrary,
+    McpActions,
+    McpSave,
 }
 
 #[derive(Default)]

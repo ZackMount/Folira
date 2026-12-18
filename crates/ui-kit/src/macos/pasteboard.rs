@@ -1,7 +1,7 @@
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString,
-    NSPasteboardWriting,
+    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeFileURL,
+    NSPasteboardTypeString, NSPasteboardWriting,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{
@@ -11,6 +11,35 @@ use std::{
 };
 
 const FILENAMES_PBOARD_TYPE: &str = "NSFilenamesPboardType";
+const CONCEALED: &str = "org.nspasteboard.ConcealedType";
+
+/// Keeps locally scoped secrets off Universal Clipboard and marks them for
+/// clipboard managers that honor the concealed type.
+///
+/// # Errors
+/// Returns an error if `AppKit` cannot create or publish the clipboard item.
+pub fn write_sensitive_text(text: &str) -> io::Result<()> {
+    sensitive_text_to(&NSPasteboard::generalPasteboard(), text)
+}
+
+fn sensitive_text_to(board: &NSPasteboard, text: &str) -> io::Result<()> {
+    let item = NSPasteboardItem::new();
+    // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
+    let ty = unsafe { NSPasteboardTypeString };
+    if !item.setString_forType(&NSString::from_str(text), ty)
+        || !item.setString_forType(&NSString::from_str(""), &NSString::from_str(CONCEALED))
+    {
+        return Err(io::Error::other(
+            "Could not prepare a private clipboard item",
+        ));
+    }
+    let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item);
+    board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    if !board.writeObjects(&NSArray::from_retained_slice(&[writer])) {
+        return Err(io::Error::other("Could not copy to the local clipboard"));
+    }
+    Ok(())
+}
 
 pub struct ClipboardFiles {
     pub paths: Vec<PathBuf>,
@@ -202,6 +231,25 @@ mod tests {
     use std::{fs, io};
 
     const MARKER: &str = "test.files.cut";
+
+    #[test]
+    fn private_clipboard_preserves_the_text_and_concealed_marker() -> io::Result<()> {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        super::sensitive_text_to(&board, "config\nsecond line")?;
+        let item = board.pasteboardItems().expect("items").objectAtIndex(0);
+        // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
+        let plain = unsafe { NSPasteboardTypeString };
+        assert_eq!(
+            item.stringForType(plain).expect("text").to_string(),
+            "config\nsecond line"
+        );
+        assert!(
+            item.stringForType(&NSString::from_str(super::CONCEALED))
+                .is_some()
+        );
+        board.clearContents();
+        Ok(())
+    }
 
     #[test]
     fn pasteboard_copy_and_cut_round_trip_standardized_urls_and_filenames() -> io::Result<()> {

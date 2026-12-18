@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.2.0 - Unreleased
+
+### New
+
+- Connect Codex and other MCP clients to Folira’s live index. Folira starts in the background when needed.
+- Choose which folders and data each client can access. Edit permissions, copy configurations, or revoke access in Preferences.
+- Ask for the largest folders or compare build outputs, dependencies, and caches by project.
+- Confirm sensitive MCP changes and the start of LAN sharing with Touch ID, Apple Watch, or your Mac login password.
+
+### Improved
+
+- On macOS 27.3 and later, follow the Full Disk Access guide alongside System Settings. Folira rechecks access after reopening.
+- Closing System Settings brings back the choice between Full Disk Access and selected folders.
+- Disk access and restart dialogs adapt to longer translations and larger text.
+
 ## v0.1.9 - 2026-12-15
 
 ### New

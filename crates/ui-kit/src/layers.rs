@@ -1,5 +1,7 @@
 mod blur;
 mod popover;
+pub(crate) mod snapshot;
+pub use snapshot::Snapshot;
 mod tooltip;
 pub(crate) use blur::pin_shape_textures;
 pub use blur::{

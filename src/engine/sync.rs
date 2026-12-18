@@ -67,9 +67,9 @@ impl Worker {
         let snapshot = fs_index::snapshot::SnapshotFile::create(&cache)?;
         let cursor = {
             let catalog = self.catalog.read().expect("catalog");
-            let index = catalog.volumes[&id].index();
-            index.encode_snapshot(&snapshot)?;
-            index.last_fsevent_id
+            let coordinator = &catalog.volumes[&id].coordinator;
+            coordinator.encode_snapshot(&snapshot)?;
+            coordinator.index.last_fsevent_id
         };
         let result = snapshot.commit();
         self.log.info(||json!({"event":"checkpoint","reason":reason,"volume":id.0,"cursor":cursor,"elapsed_ms":start.elapsed().as_millis(),"error":result.as_ref().err().map(ToString::to_string)}));

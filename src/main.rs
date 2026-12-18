@@ -10,6 +10,7 @@ mod file_types;
 mod i18n;
 mod logging;
 mod map;
+mod mcp;
 mod native;
 mod notifications;
 mod panels;
@@ -24,6 +25,10 @@ pub(crate) const NAME: &str = "Folira";
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/Folira.png");
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--mcp") {
+        mcp::run(args.skip(1))?;
+        return Ok(());
+    }
     if args.peek().and_then(|v| v.to_str()) == Some("--deep-io-pipe") {
         let _ = args.next();
         let path = args.next().ok_or("missing socket")?;
@@ -39,6 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let start_hidden = args.any(|arg| arg == "--background");
+    let Some(instance) = mcp::claim_desktop(&app::resolve_data_home()?)? else {
+        return Ok(());
+    };
     if let Some(home) = std::env::var_os("HOME") {
         logging::init(std::path::Path::new(&home));
     }
@@ -75,11 +83,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         });
     }
+    let reopen = app::reopen::Reopen::default();
+    let request = reopen.clone();
     if let Err(e) = eframe::run_native(
         NAME,
         options,
         Box::new(move |cc| {
-            app::App::new(cc, start_hidden)
+            app::App::new(cc, start_hidden, request)
                 .map(|a| Box::new(a) as Box<dyn eframe::App>)
                 .map_err(|err| {
                     logging::record_error("startup", &err);
@@ -90,5 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         logging::record_error_detail("fatal", &format!("eframe exited with error: {e}"));
         return Err(e.into());
     }
+    drop(instance);
+    reopen.finish()?;
     Ok(())
 }

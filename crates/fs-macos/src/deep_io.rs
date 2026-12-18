@@ -2,7 +2,7 @@
 //! event ownership stay in the unprivileged process.
 mod authorization;
 mod bridge;
-mod darwin;
+pub(crate) mod darwin;
 mod parse;
 pub use bridge::run as run_helper;
 use fs_events::{LiveEvent, Origin};

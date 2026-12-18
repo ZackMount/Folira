@@ -103,7 +103,7 @@ pub fn shadow(painter: &Painter, r: Rect) {
 
 /// Points around a rounded rectangle, clockwise from the top left corner's start. Every call returns the same number
 /// of points in the same order, so two outlines can be joined into a band.
-fn outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+pub(crate) fn outline(rect: Rect, radius: f32) -> Vec<Pos2> {
     const STEPS: usize = 8;
     let radius = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
     let corners = [

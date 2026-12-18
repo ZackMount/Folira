@@ -71,6 +71,7 @@ enum Task {
 }
 
 pub struct Engine {
+    pub(crate) background_notices: Arc<AtomicBool>,
     pub jobs: crate::unified::Jobs,
     pub timeline: crate::timeline::Timeline,
     pub catalog: Arc<RwLock<Catalog>>,
@@ -116,6 +117,7 @@ impl Engine {
         let generation = Arc::new(Generation::default());
         let wake_pending = Arc::new(AtomicBool::new(false));
         let ui_visible = Arc::new(AtomicBool::new(!ui_kit::macos::is_hidden()));
+        let background_notices = Arc::new(AtomicBool::new(false));
         let (tx, rx) = unbounded();
         let (send, notices) = unbounded();
         let timeline = crate::timeline::Timeline::new(ctx.clone())?;
@@ -131,6 +133,7 @@ impl Engine {
             })
         };
         let worker = Worker {
+            background_notices: background_notices.clone(),
             wake: wake.clone(),
             log: log.clone(),
             activity: Activity::default(),
@@ -168,6 +171,7 @@ impl Engine {
             IndexTarget::Paused | IndexTarget::FullDisk => apfs::AccessScope::default(),
         };
         Ok(Self {
+            background_notices,
             jobs: crate::unified::Jobs::new(
                 catalog.clone(),
                 ui_visible.clone(),
@@ -513,6 +517,7 @@ fn mounts_changed(prev: &[Mount], next: &[Mount]) -> bool {
 }
 
 struct Worker {
+    background_notices: Arc<AtomicBool>,
     volumes_refresh: Refresh,
     presentation: ui_kit::macos::Presentation,
     panels: u8,

@@ -78,6 +78,7 @@ impl App {
             .set_ui_listening(active_app && events);
         self.poll_updater(ctx);
         self.poll_dialogs(ctx);
+        self.poll_owner(ctx);
         let share_visible = active_app
             && (self.state.tiles.is_open(Panel::Server)
                 || self.state.tiles.is_open(Panel::Transfers));
@@ -121,6 +122,7 @@ impl App {
             }
         }
         self.poll_access(ctx, hidden);
+        self.poll_mcp(ctx);
     }
 
     fn poll_updater(&mut self, ctx: &Context) {
@@ -153,29 +155,30 @@ impl App {
 
     fn poll_access(&mut self, ctx: &Context, hidden: bool) {
         let active_app = macos::presentation() == macos::Presentation::Active;
-        // When Permission Guide is open side-by-side with System Settings, keep probing at 2 s
-        // so dragging Folira.app into Full Disk Access unlocks immediately without needing click-back.
-        // Otherwise only probe while Active so background state stays at strict 0% CPU/GPU.
-        let allow_poll = if self.overlays.permission_guide.open {
-            !hidden
-        } else {
-            active_app
-        };
-        let probe_interval = if self.overlays.permission_guide.open {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(30)
-        };
-        if allow_poll
-            && ((self.probe_on_focus && ctx.input(|i| i.focused))
-                || (self.access != Access::LikelyGranted
-                    && self.last_probe.elapsed() >= probe_interval))
+        let now = Instant::now();
+        let (returned, watching) = self
+            .overlays
+            .permission_guide
+            .probe_schedule(active_app, now);
+        if hidden {
+            return;
+        }
+        let elapsed = now.duration_since(self.last_probe);
+        let interval = Duration::from_secs(if watching { 2 } else { 30 });
+        if returned
+            || (self.probe_on_focus && active_app)
+            || ((active_app || watching)
+                && self.access != Access::LikelyGranted
+                && elapsed >= interval)
         {
-            self.last_probe = Instant::now();
             self.probe_on_focus = false;
             if let Err(e) = self.refresh_access(ctx, false) {
                 self.error_with(ctx, "permission", &e);
             }
+        }
+        // The root may be idle while System Settings owns the keyboard.
+        if watching && self.access != Access::LikelyGranted {
+            ctx.request_repaint_after(interval.saturating_sub(self.last_probe.elapsed()));
         }
     }
 

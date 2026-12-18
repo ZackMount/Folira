@@ -19,6 +19,7 @@ struct Slot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GuideNavCommand {
     Close,
+    Escape,
     Probe,
 }
 
@@ -31,6 +32,7 @@ pub(super) struct GuideNav {
     activate: bool,
     adjust: i8,
     scroll_to_focused: bool,
+    viewport_height: f32,
     last_tab: Option<PermissionTab>,
 }
 
@@ -43,6 +45,7 @@ impl GuideNav {
         self.activate = false;
         self.adjust = 0;
         self.scroll_to_focused = false;
+        self.viewport_height = 0.;
         self.last_tab = None;
     }
 
@@ -56,8 +59,6 @@ impl GuideNav {
         self.cur_slots.clear();
         self.activate = false;
         self.adjust = 0;
-        self.scroll_to_focused = false;
-
         let clicked_any = ctx.input(|i| {
             i.events
                 .iter()
@@ -66,6 +67,11 @@ impl GuideNav {
         if clicked_any {
             c::set_keyboard_focus_visible(ctx, false);
         }
+        // Tab can arrive while the native sheet is still shrinking. A
+        // previously visible button may then end up behind the footer.
+        let height = ctx.content_rect().height();
+        self.scroll_to_focused = height < self.viewport_height && c::keyboard_focus_visible(ctx);
+        self.viewport_height = height;
 
         // Disarm egui's native button focus traversal so Tab/Arrows never fight our slot model.
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
@@ -75,10 +81,14 @@ impl GuideNav {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
 
-        let (close, probe, tab1, tab2) = ctx.input_mut(|i| {
+        if egui::Popup::is_any_open(ctx) {
+            self.sync_active_reg();
+            return None;
+        }
+        let (close, escape, probe, tab1, tab2) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::COMMAND, Key::W)
-                    || i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::COMMAND, Key::W),
+                i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::COMMAND, Key::R),
                 i.consume_key(Modifiers::COMMAND, Key::Num1),
                 i.consume_key(Modifiers::COMMAND, Key::Num2),
@@ -86,6 +96,9 @@ impl GuideNav {
         });
         if close {
             return Some(GuideNavCommand::Close);
+        }
+        if escape {
+            return Some(GuideNavCommand::Escape);
         }
         if probe {
             return Some(GuideNavCommand::Probe);
@@ -107,11 +120,6 @@ impl GuideNav {
 
         if self.last_tab != Some(*tab) {
             self.on_tab_changed(*tab);
-        }
-
-        if egui::Popup::is_any_open(ctx) {
-            self.sync_active_reg();
-            return None;
         }
 
         self.handle_keys(ctx);
@@ -142,11 +150,16 @@ impl GuideNav {
     }
 
     #[cfg(test)]
+    pub(super) fn slot_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.prev_order.iter().map(|s| s.rect)
+    }
+
+    #[cfg(test)]
     pub(super) fn slot_count(&self) -> usize {
         self.prev_order.len()
     }
 
-    fn on_tab_changed(&mut self, tab: PermissionTab) {
+    pub(super) fn on_tab_changed(&mut self, tab: PermissionTab) {
         self.last_tab = Some(tab);
         self.focus_idx = 0;
         self.prev_order.clear();
@@ -207,6 +220,9 @@ impl GuideNav {
     }
 
     fn register(&mut self, ui: &Ui, rect: Rect, kind: SlotKind, radius: f32) -> bool {
+        if !ui.is_enabled() {
+            return false;
+        }
         let reg_id = self.cur_slots.len();
         self.cur_slots.push(Slot { reg_id, rect, kind });
         let focused = self.active_reg_id == Some(reg_id);
@@ -220,6 +236,9 @@ impl GuideNav {
     }
 
     pub(super) fn click_res(&mut self, ui: &Ui, res: &Response, radius: f32) -> bool {
+        if !res.enabled() {
+            return false;
+        }
         let focused = self.register(ui, res.rect, SlotKind::Click, radius);
         res.clicked() || (focused && self.activate)
     }
@@ -270,7 +289,10 @@ impl GuideNav {
         options: &[(T, &str)],
         enabled: bool,
     ) -> bool {
-        let scope = ui.add_enabled_ui(enabled, |ui| c::segmented(ui, current, options));
+        let width = ui.available_width();
+        let scope = ui.add_enabled_ui(enabled, |ui| {
+            c::segmented_or_menu(ui, "disk-mode", current, options, width)
+        });
         let mut changed = scope.inner;
         let focused = self.register(ui, scope.response.rect, SlotKind::Segmented, 10.);
         if enabled && focused && !options.is_empty() {
@@ -305,11 +327,11 @@ enum GuideKey {
 
 fn read_key(ctx: &Context, kind: SlotKind) -> Option<GuideKey> {
     ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::NONE, Key::Tab) {
-            return Some(GuideKey::Tab(false));
-        }
         if i.consume_key(Modifiers::SHIFT, Key::Tab) {
             return Some(GuideKey::Tab(true));
+        }
+        if i.consume_key(Modifiers::NONE, Key::Tab) {
+            return Some(GuideKey::Tab(false));
         }
         if kind == SlotKind::Segmented {
             if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
@@ -329,8 +351,19 @@ fn read_key(ctx: &Context, kind: SlotKind) -> Option<GuideKey> {
                 return Some(GuideKey::Arrow(dir));
             }
         }
-        if i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Space)
-        {
+        if let Some(idx) = i.events.iter().position(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::Enter | Key::Space,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                    ..
+                }
+            )
+        }) {
+            i.events.remove(idx);
             return Some(GuideKey::Activate);
         }
         None
