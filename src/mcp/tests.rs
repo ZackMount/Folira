@@ -195,7 +195,7 @@ fn scoped_pages_and_totals_match_the_desktop() -> Result<()> {
     assert_eq!(directories["direct"]["files"], 0);
     assert_eq!(directories["covered"], stats["covered"]);
     let filters = call(cl, "folira_filters", json!({}))?;
-    assert_eq!(filters["total"], 8);
+    assert_eq!(filters["total"], 13);
     let data = call(
         cl,
         "folira_export",

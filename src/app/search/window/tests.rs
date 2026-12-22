@@ -158,16 +158,16 @@ fn arrows_enter_and_escape_apply_the_current_row_and_leave_edits_isolated() {
     let mut h = Harness::new();
     h.win.show_page(Tool::Filters, &h.model, &h.library, &EN);
     assert!(h.frame(&EN, vec![]).is_none());
-    assert!(h.frame(&EN, vec![key(Key::ArrowDown)]).is_none());
-    let Some(Change::Apply(state)) = h.frame(&EN, vec![key(Key::Enter)]) else {
+    assert!(h.frame(&EN, tap(Key::ArrowDown)).is_none());
+    let Some(Change::Apply(state)) = h.frame(&EN, tap(Key::Enter)) else {
         panic!("apply")
     };
     assert_eq!(state.filter.unwrap().id, FilterId::Applications);
     assert_eq!(state.text, "Aurora");
     h.win
         .start(Draft::Filter(None), "Disk images".into(), "ext:".into());
-    assert!(h.frame(&EN, vec![key(Key::Enter)]).is_none());
-    assert!(h.frame(&EN, vec![key(Key::Escape)]).is_none());
+    assert!(h.frame(&EN, tap(Key::Enter)).is_none());
+    assert!(h.frame(&EN, tap(Key::Escape)).is_none());
     assert!(h.win.draft.is_none());
     h.win.start(
         Draft::Filter(None),
@@ -175,7 +175,7 @@ fn arrows_enter_and_escape_apply_the_current_row_and_leave_edits_isolated() {
         "ext:dmg;iso".into(),
     );
     assert!(matches!(
-        h.frame(&EN, vec![key(Key::Enter)]),
+        h.frame(&EN, tap(Key::Enter)),
         Some(Change::Edit(Edit::CreateFilter { .. }))
     ));
     assert!(h.model.filter.state.filter.is_none());
@@ -476,3 +476,180 @@ fn only_one_filter_is_reordered_for_a_single_key_press() {
 }
 
 mod changes;
+
+#[test]
+fn visual_edits_are_bound_to_the_original_library_draft_until_explicit_save() {
+    use crate::unified::advanced::Draft as Visual;
+    let mut h = Harness::new();
+    h.win.propose_filter("ext:pdf", &h.library, &EN);
+    assert!(h.win.busy());
+    let id = h.win.draft_id;
+    let start = SearchState {
+        advanced: "ext:pdf".into(),
+        ..Default::default()
+    };
+    let edited = Visual::filter("ext:pdf size:>3mb", &mut 1)
+        .validate()
+        .unwrap();
+    assert!(h.win.draft_matches(id, &start));
+    h.win.expr = "ext:mp4".into();
+    assert!(!h.win.finish_visual(id, &start, &edited));
+    assert_eq!(h.win.expr, "ext:mp4");
+    h.win.propose_filter("ext:pdf", &h.library, &EN);
+    assert!(!h.win.finish_visual(id, &start, &edited));
+    assert!(h.win.finish_visual(h.win.draft_id, &start, &edited));
+    assert_eq!(h.win.expr, edited.expression);
+    assert!(
+        h.library
+            .filter_with_expression(&edited.expression)
+            .is_none()
+    );
+    h.win.name = "PDF".into();
+    h.frame(&EN, vec![]);
+    let Some(Change::Edit(Edit::CreateFilter { expression, .. })) = h.frame(&EN, tap(Key::Enter))
+    else {
+        panic!()
+    };
+    assert_eq!(expression, "ext:pdf size:>3mb");
+    let video = h
+        .library
+        .filters()
+        .iter()
+        .find(|f| f.id == FilterId::Videos)
+        .unwrap();
+    h.win.propose_filter(&video.expression, &h.library, &EN);
+    assert!(matches!(
+        h.win.draft,
+        Some(Draft::Filter(Some(FilterId::Videos)))
+    ));
+    let old = SearchState {
+        advanced: "size:>1mb".into(),
+        ..Default::default()
+    };
+    h.win.propose_bookmark(&old, &h.library, &EN);
+    let new = SearchState {
+        advanced: "size:>9mb".into(),
+        ..Default::default()
+    };
+    let changed = Visual::search(&new, &mut 1).validate().unwrap();
+    assert!(h.win.finish_visual(h.win.draft_id, &old, &changed));
+    h.frame(&EN, vec![]);
+    let Some(Change::Edit(Edit::CreateBookmark { state, .. })) = h.frame(&EN, tap(Key::Enter))
+    else {
+        panic!()
+    };
+    assert_eq!(state, new);
+    assert_eq!(h.library.bookmarks().len(), 0);
+}
+
+#[test]
+fn holding_enter_in_an_editor_cannot_submit_the_draft_twice() {
+    let mut h = Harness::new();
+    h.win.show_page(Tool::Save, &h.model, &h.library, &EN);
+    h.frame(&EN, vec![]);
+    assert!(matches!(
+        h.frame(&EN, vec![key(Key::Enter)]),
+        Some(Change::Edit(Edit::CreateBookmark { .. }))
+    ));
+    for _ in 0..5 {
+        assert!(h.frame(&EN, vec![key(Key::Enter)]).is_none());
+    }
+    let release = tap(Key::Enter).pop().unwrap();
+    assert!(h.frame(&EN, vec![release]).is_none());
+    assert!(matches!(
+        h.frame(&EN, tap(Key::Enter)),
+        Some(Change::Edit(Edit::CreateBookmark { .. }))
+    ));
+}
+
+#[test]
+fn all_bookmark_origins_paint_the_same_form_at_the_same_width() {
+    for &locale in Locale::ALL {
+        let s = locale.strings();
+        for width in [452., 704.] {
+            let frame = |origin| {
+                let mut h = Harness::new();
+                h.model.filter.state.advanced = "ext:mp4;mov;mkv size:>500mb dm:last7d".into();
+                match origin {
+                    super::EditOrigin::Shortcut => {
+                        h.win.show_page(Tool::Save, &h.model, &h.library, s);
+                    }
+                    super::EditOrigin::Advanced => {
+                        h.win.propose_bookmark(&h.model.filter.state, &h.library, s);
+                    }
+                    super::EditOrigin::Library => {
+                        h.win.show_page(Tool::Bookmarks, &h.model, &h.library, s);
+                        h.win.bookmark(&h.model.filter.state, &h.library, s);
+                    }
+                }
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 520.))),
+                    ..RawInput::default()
+                };
+                let out = h.ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(h.win.editor(ui, &h.library, &h.model, s).is_none());
+                    });
+                });
+                let bounds = |label: &str| {
+                    let boxes = ui_kit::text::frame_text_bounds(&h.ctx, &out.shapes, label);
+                    assert_eq!(boxes.len(), 1, "{} {width} {label}", locale.code());
+                    boxes[0]
+                };
+                let cancel = bounds(s.cancel);
+                let save = bounds(s.save_item);
+                assert!(cancel.right() < save.left());
+                assert!((cancel.center().y - save.center().y).abs() <= 1.);
+                [
+                    bounds(s.name),
+                    bounds(s.search),
+                    bounds(s.adv_edit),
+                    cancel,
+                    save,
+                ]
+            };
+            let normal = frame(super::EditOrigin::Library);
+            assert_eq!(frame(super::EditOrigin::Shortcut), normal);
+            assert_eq!(frame(super::EditOrigin::Advanced), normal);
+        }
+    }
+}
+
+#[test]
+fn number_row_switches_library_pages_but_keeps_open_drafts_and_confirmations() {
+    let mut h = Harness::new();
+    let press = |key| {
+        tap(key)
+            .into_iter()
+            .map(|mut event| {
+                if let Event::Key { modifiers, .. } = &mut event {
+                    *modifiers = Modifiers::COMMAND;
+                }
+                event
+            })
+            .collect::<Vec<_>>()
+    };
+    h.win.show_page(Tool::Bookmarks, &h.model, &h.library, &EN);
+    for (key, page) in [
+        (Key::Num2, Page::History),
+        (Key::Num1, Page::Filters),
+        (Key::Num3, Page::Bookmarks),
+        (Key::Num4, Page::Export),
+    ] {
+        assert!(h.frame(&EN, press(key)).is_none());
+        assert_eq!(h.win.page, page);
+    }
+    h.win.show_page(Tool::Save, &h.model, &h.library, &EN);
+    let name = h.win.name.clone();
+    assert!(h.frame(&EN, press(Key::Num1)).is_none());
+    assert_eq!(h.win.name, name);
+    assert!(h.win.draft.is_some());
+    assert_eq!(h.win.page, Page::Bookmarks);
+    h.win.show_page(Tool::Filters, &h.model, &h.library, &EN);
+    h.frame(&EN, tap(Key::ArrowDown));
+    h.frame(&EN, tap(Key::Delete));
+    assert!(h.win.confirm.is_some());
+    h.frame(&EN, press(Key::Num2));
+    assert!(h.win.confirm.is_some());
+    assert_eq!(h.win.page, Page::Filters);
+}

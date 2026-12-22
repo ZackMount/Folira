@@ -276,17 +276,6 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                 root.place(ui, r, &hidden, key, &mut placed);
             }
         }
-        if placed.is_empty() {
-            text::paint_line(
-                ui.painter(),
-                r,
-                Align::Center,
-                labels.empty,
-                TextRole::Body,
-                false,
-                p.subtext,
-            );
-        }
         let drag_id = key.with("drag");
         let dragging = ctx.data(|d| d.get_temp::<(P, Pos2)>(drag_id));
 
@@ -315,6 +304,19 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             &placed,
             self.maximized(),
         );
+        if placed.is_empty() {
+            frames.empty(ui, |area| {
+                text::paint_line(
+                    ui.painter(),
+                    area,
+                    Align::Center,
+                    labels.empty,
+                    TextRole::Body,
+                    false,
+                    p.subtext,
+                );
+            });
+        }
         for tile in &mut placed {
             let id = Id::new(("tile", tile.id));
             frames.draw(ui, tile.id, tile.rect, |ui, rect| {

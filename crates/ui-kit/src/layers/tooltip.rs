@@ -1,4 +1,4 @@
-use super::{Z, transform};
+use super::{PaintRange, Z};
 use crate::{
     motion::Presence,
     text,
@@ -512,7 +512,7 @@ pub fn show_tooltip(ctx: &Context) {
     let mut state = ctx
         .data(|d| d.get_temp::<TooltipState>(sid))
         .unwrap_or_default();
-    let popup_open = egui::Popup::is_any_open(ctx);
+    let popup_open = egui::Popup::is_any_open(ctx) || super::popover::popup_departing(ctx);
     let secondary_active = ctx.input(|i| {
         i.pointer.secondary_down() || i.pointer.secondary_pressed() || i.pointer.secondary_clicked()
     });
@@ -562,7 +562,7 @@ pub fn show_tooltip(ctx: &Context) {
         let p = palette(ctx);
         // Paint directly to Order::Tooltip without registering an Area/WidgetRect so a
         // floating tooltip can never steal hit-testing or close menus beneath it.
-        let start = ctx.graphics_mut(|g| g.entry(layer_id).next_idx());
+        let paint = PaintRange::on_layer(ctx, layer_id);
         let painter = ctx.layer_painter(layer_id);
         tokens::shadow(&painter, rect);
         painter.rect(
@@ -574,16 +574,7 @@ pub fn show_tooltip(ctx: &Context) {
         );
         let body_painter = painter.with_clip_rect(rect.shrink(1.));
         paint_tooltip_body(ctx, &body_painter, rect, inner_w, &shown.content);
-        let end = ctx.graphics_mut(|g| g.entry(layer_id).next_idx());
-        let xform = transform(rect.center(), frame.scale, Vec2::ZERO);
-        super::blur_layer_range(
-            ctx,
-            layer_id,
-            start,
-            end,
-            super::BlurSpec::new(screen, frame.blur_radius, frame.opacity).with_transform(xform),
-        );
-        ctx.set_transform_layer(layer_id, egui::emath::TSTransform::IDENTITY);
+        paint.area(ctx, screen, frame, rect);
     }
     state.pointer_candidate = None;
     state.focus_candidate = None;

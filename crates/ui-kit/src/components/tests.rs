@@ -2498,3 +2498,59 @@ fn inline_choice_switch_keeps_popup_anchor_and_glides_to_its_new_width() {
         assert_eq!(resized, 57.);
     }
 }
+
+#[test]
+fn choice_menus_share_keyboard_cursor_shrink_and_dismissal() {
+    for reduced in [false, true] {
+        let ctx = test_context(true, reduced);
+        let id = Id::new("choice-popup");
+        let mut time = 0.;
+        let mut run = |open: bool, count: usize, enabled: bool, key: Option<egui::Key>| {
+            time += 1. / 60.;
+            let mut input = screen(440., 2., time);
+            if let Some(key) = key {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                        repeat: false,
+                    });
+                }
+            }
+            let mut value = None;
+            drop(ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let trigger = field_button(ui, 160., None, "source");
+                        let (choice, _) = select_popup(ui, &trigger, id, open, None, || {
+                            (0..count).map(|n| (n, "label", Some(n == 1))).collect()
+                        });
+                        if let Some(choice) = choice {
+                            assert!(value.replace(choice).is_none());
+                        }
+                    });
+                });
+            }));
+            (value, egui::Popup::is_id_open(&ctx, id))
+        };
+        assert_eq!(run(false, 4, true, None), (None, false));
+        assert_eq!(run(true, 4, true, None), (None, true));
+        assert_eq!(run(false, 4, true, Some(egui::Key::End)), (None, true));
+        assert_eq!(
+            run(false, 2, true, Some(egui::Key::Enter)),
+            (Some(1), false)
+        );
+        assert_eq!(run(true, 3, true, None), (None, true));
+        assert_eq!(run(false, 3, true, Some(egui::Key::Escape)), (None, false));
+        assert_eq!(run(true, 3, true, None), (None, true));
+        assert_eq!(run(false, 0, true, None), (None, false));
+        assert_eq!(run(true, 3, true, None), (None, true));
+        assert_eq!(run(false, 3, false, Some(egui::Key::Enter)), (None, false));
+        assert!(
+            ctx.data(|d| d.get_temp::<usize>(id.with("option")))
+                .is_none()
+        );
+    }
+}

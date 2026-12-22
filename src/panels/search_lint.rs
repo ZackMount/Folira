@@ -296,7 +296,6 @@ pub(crate) fn diagnostic_strip(
         } else {
             Tone::Warning
         };
-        ui.add_space(Space::XS);
         c::animated_height(ui, "search-lint-rows", |ui| {
             c::surface(ui, c::SurfaceKind::Tinted(tone), Space::SM, |ui| {
                 ui.set_width(ui.available_width());

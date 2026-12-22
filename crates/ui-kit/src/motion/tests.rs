@@ -573,20 +573,23 @@ fn crossfade_and_overlays_blur_only_on_fade_out() {
     let ctx = Context::default();
     let look = Look::default();
     apply(&ctx, look, Palette::new(false, look.accent));
-    let enter_id = Id::new("cf-enter");
-    let depart_id = Id::new("cf-depart");
     let overlay_id = Id::new("ov-dir");
     time(&ctx, 1.0);
-    let e0 = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Smooth, 180.0);
-    let d0 = Presence::crossfade_depart(&ctx, depart_id, DurationPreset::Smooth, 1.0, -180.0);
+    let (clock, travel) = Crossfade::page(
+        &ctx,
+        PageChange::between(0, 1).unwrap(),
+        egui::vec2(1000., 0.),
+    );
+    let e0 = clock.enter(&ctx, travel.x);
+    let d0 = clock.depart(&ctx, 1., -travel.x);
     assert!((e0.opacity + d0.opacity - 1.0).abs() < 1e-4);
     assert_eq!(e0.blur_radius, 0.0);
 
     // Sample mid-transition: entering stays razor-sharp (blur == 0), departing melts into blur.
     for dt in [0.09, 0.15] {
         time(&ctx, 1.0 + dt);
-        let e = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Smooth, 180.0);
-        let d = Presence::crossfade_depart(&ctx, depart_id, DurationPreset::Smooth, 1.0, -180.0);
+        let e = clock.enter(&ctx, travel.x);
+        let d = clock.depart(&ctx, 1., -travel.x);
         assert!(
             (e.opacity + d.opacity - 1.0).abs() < 1e-4,
             "dt={dt}: opacity sum {} != 1.0",
@@ -620,8 +623,8 @@ fn crossfade_and_overlays_blur_only_on_fade_out() {
     );
 
     time(&ctx, 4.0);
-    let e_done = Presence::crossfade_enter(&ctx, enter_id, DurationPreset::Smooth, 180.0);
-    let d_done = Presence::crossfade_depart(&ctx, depart_id, DurationPreset::Smooth, 1.0, -180.0);
+    let e_done = clock.enter(&ctx, travel.x);
+    let d_done = clock.depart(&ctx, 1., -travel.x);
     assert_eq!(e_done.opacity, 1.0);
     assert_eq!(e_done.blur_radius, 0.0);
     assert!(!d_done.alive);
@@ -809,5 +812,39 @@ fn a_panel_morph_keeps_clear_rows_visible_without_double_painting_text() {
         assert!((alpha(above) - progress).abs() < f32::EPSILON);
         assert!((alpha(below) - progress).abs() < f32::EPSILON);
         assert!(card + alpha(above) >= 0.5);
+    }
+}
+
+#[test]
+fn list_overlay_blurs_both_directions_and_reversals_preserve_the_sample() {
+    for rate in [60, 120, 160, 300] {
+        let ctx = context(false);
+        let id = Id::new("menu");
+        time(&ctx, 0.);
+        let mut last = 0.;
+        for step in 0..=rate {
+            time(&ctx, f64::from(step) / f64::from(rate));
+            let frame = popup_frame(&ctx, id, true, true);
+            assert!(frame.opacity >= last && frame.progress >= frame.opacity - 0.001);
+            if step == 1 {
+                assert!(frame.blur_radius > 0. && frame.scale < 1. && frame.slide_y > 0.);
+            }
+            last = frame.opacity;
+        }
+        assert_eq!(last.to_bits(), 1f32.to_bits());
+        let end = popup_frame(&ctx, id, false, true);
+        assert_eq!(end.opacity.to_bits(), last.to_bits());
+        time(&ctx, 1.06);
+        let mid = popup_frame(&ctx, id, false, true);
+        assert!(mid.blur_radius > 0. && mid.opacity > 0. && mid.opacity < 1.);
+        let back = popup_frame(&ctx, id, true, true);
+        assert_eq!(mid.opacity.to_bits(), back.opacity.to_bits());
+        let mut look = crate::tokens::look(&ctx);
+        look.motion.blur.enabled = false;
+        apply(&ctx, look, Palette::new(false, look.accent));
+        time(&ctx, 1.07);
+        let sharp = popup_frame(&ctx, id, true, true);
+        assert_eq!(sharp.blur_radius.to_bits(), 0f32.to_bits());
+        assert!(sharp.opacity > back.opacity && sharp.opacity < 1.);
     }
 }

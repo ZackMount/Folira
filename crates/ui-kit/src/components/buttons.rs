@@ -58,6 +58,33 @@ impl ButtonSpec<'_> {
         }
     }
 
+    fn measure(self, ctx: &egui::Context, label: &str) -> (f32, f32, f32) {
+        let text_w = text::measure_line(
+            ctx,
+            label,
+            self.label_role(),
+            self.variant == Variant::Primary,
+        )
+        .width_pt;
+        let hint_w = self.shortcut.map_or(0., |hint| {
+            text::measure_line(ctx, hint, TextRole::MonoSmall, false).width_pt + 14.
+        });
+        let lead = if self.icon.is_some() {
+            22.
+        } else if self.leading_dot.is_some() {
+            14.
+        } else {
+            0.
+        };
+        (text_w, hint_w, lead)
+    }
+
+    #[must_use]
+    pub fn width(self, ctx: &egui::Context, label: &str) -> f32 {
+        let (text, hint, lead) = self.measure(ctx, label);
+        2. * TEXT_INSET + lead + text.ceil() + hint.ceil()
+    }
+
     #[must_use]
     pub fn height(self, ctx: &egui::Context) -> f32 {
         let line =
@@ -94,17 +121,7 @@ pub fn button(ui: &mut Ui, label: impl AsRef<str>, spec: ButtonSpec<'_>) -> Resp
     let strong = spec.variant == Variant::Primary;
     let height = spec.height(ui.ctx());
     let label_str = label.as_ref();
-    let text_w = text::measure_line(ui.ctx(), label_str, role, strong).width_pt;
-    let hint_w = spec.shortcut.map_or(0., |v| {
-        text::measure_line(ui.ctx(), v, TextRole::MonoSmall, false).width_pt + 14.
-    });
-    let lead = if spec.icon.is_some() {
-        22.
-    } else if spec.leading_dot.is_some() {
-        14.
-    } else {
-        0.
-    };
+    let (text_w, hint_w, lead) = spec.measure(ui.ctx(), label_str);
     let width = (2. * TEXT_INSET + lead + text_w.ceil() + hint_w.ceil()).min(ui.max_rect().width());
     let (r, res) = ui.allocate_exact_size(
         vec2(width, height),
@@ -137,7 +154,6 @@ pub fn button(ui: &mut Ui, label: impl AsRef<str>, spec: ButtonSpec<'_>) -> Resp
     let mut content = r.shrink2(vec2(TEXT_INSET, 0.));
     content.min.x += lead;
     if let Some(hint) = spec.shortcut {
-        let hw = text::measure_line(ui.ctx(), hint, TextRole::MonoSmall, false).width_pt;
         ink(
             &paint,
             content,
@@ -147,7 +163,7 @@ pub fn button(ui: &mut Ui, label: impl AsRef<str>, spec: ButtonSpec<'_>) -> Resp
             false,
             fg,
         );
-        content.max.x -= hw + 14.;
+        content.max.x -= hint_w;
     }
     let fg_now = if spec.variant == Variant::Ghost {
         mix(fg, p.text, hover)
@@ -224,6 +240,7 @@ pub fn select_button(ui: &mut Ui, label: impl AsRef<str>, open: bool, min_width:
         open,
         min_width,
         ui.available_width().max(60.),
+        None,
     )
 }
 
@@ -252,16 +269,25 @@ pub fn option_button(ui: &mut Ui, which: Icon, label: &str, active: bool, limit:
     )
     .0
     .clamp(tokens::BUTTON, max);
-    select_trigger(ui, label, Some((which, active)), false, width, width)
+    select_trigger(
+        ui,
+        label,
+        Some((which, active)),
+        false,
+        width,
+        width,
+        Some(target),
+    )
 }
 
-fn select_trigger(
+pub(super) fn select_trigger(
     ui: &mut Ui,
     label_str: &str,
     leading: Option<(Icon, bool)>,
     open: bool,
     min_width: f32,
     max_width: f32,
+    settled_width: Option<f32>,
 ) -> Response {
     let p = palette(ui.ctx());
     let enabled = ui.is_enabled();
@@ -332,11 +358,15 @@ fn select_trigger(
         mix(p.subtext, p.text, hover),
         std::f32::consts::PI,
     );
-    let content = Rect::from_min_max(
+    let mut content = Rect::from_min_max(
         pos2(r.left() + 10. + lead, r.top()),
         pos2((r.right() - 26.).max(r.left() + 12.), r.bottom()),
     );
     let clipped = paint.with_clip_rect(content.intersect(paint.clip_rect()));
+    // Decide the ellipsis once, and let the moving edge reveal the label.
+    if let Some(target) = settled_width {
+        content.max.x = r.left() + target - 26.;
+    }
     if text_w > content.width() {
         text::paint_truncated(
             &clipped,
@@ -384,6 +414,10 @@ impl Default for MenuItemSpec<'_> {
     }
 }
 
+pub(super) fn menu_row_height(ctx: &egui::Context, selected: bool) -> f32 {
+    (text::line_height(ctx, TextRole::Body, selected).ceil() + 8.).max(28.)
+}
+
 /// Full-width macOS-style context menu row with optional leading SF Symbol and trailing shortcut.
 pub fn menu_item(ui: &mut Ui, label: impl AsRef<str>, spec: MenuItemSpec<'_>) -> Response {
     let p = palette(ui.ctx());
@@ -394,9 +428,7 @@ pub fn menu_item(ui: &mut Ui, label: impl AsRef<str>, spec: MenuItemSpec<'_>) ->
     } else {
         Sense::hover()
     };
-    let row_h = (text::line_height(ui.ctx(), TextRole::Body, spec.checked == Some(true)).ceil()
-        + 8.)
-        .max(28.);
+    let row_h = menu_row_height(ui.ctx(), spec.checked == Some(true));
     let (r, res) = ui.allocate_exact_size(vec2(width, row_h), sense);
     let hover = ScalarTrack::hover(
         ui.ctx(),
@@ -512,70 +544,6 @@ pub fn menu_divider(ui: &mut Ui) {
     );
 }
 
-pub fn icon_button(ui: &mut Ui, which: Icon, label: &str, dot: bool) -> Response {
-    icon_button_styled(ui, which, label, dot, false, true)
-}
-
-pub fn icon_button_enabled(ui: &mut Ui, which: Icon, label: &str, enabled: bool) -> Response {
-    icon_button_styled(ui, which, label, false, false, enabled)
-}
-
-pub fn icon_button_danger(ui: &mut Ui, which: Icon, label: &str) -> Response {
-    icon_button_styled(ui, which, label, false, true, true)
-}
-
-fn icon_button_styled(
-    ui: &mut Ui,
-    which: Icon,
-    label: &str,
-    dot: bool,
-    danger_hover: bool,
-    enabled: bool,
-) -> Response {
-    let p = palette(ui.ctx());
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (r, res) = ui.allocate_exact_size(Vec2::splat(tokens::BUTTON), sense);
-    let hover = ScalarTrack::hover(
-        ui.ctx(),
-        res.id.with("icon"),
-        enabled && (res.hovered() || res.has_focus()),
-    );
-    let press = ScalarTrack::hover(
-        ui.ctx(),
-        res.id.with("press"),
-        enabled && res.is_pointer_button_down_on(),
-    );
-    let (bg_hot, fg_hot) = if danger_hover {
-        let d = p.tone(Tone::Danger);
-        (d.bg, d.fg)
-    } else {
-        (p.surface0, p.text)
-    };
-    let mut paint = ui.painter().clone();
-    if !enabled {
-        paint.multiply_opacity(0.45);
-    }
-    paint.rect_filled(
-        r,
-        Radius::CONTROL,
-        mix(bg_hot, p.surface1, press * 0.35).gamma_multiply(hover),
-    );
-    icon(
-        &paint,
-        Rect::from_center_size(r.center(), Vec2::splat(tokens::ICON)),
-        which,
-        mix(p.subtext, fg_hot, hover),
-    );
-    if dot {
-        paint.circle_filled(r.right_top() + vec2(-4., 4.), 3., p.red);
-    }
-    tooltip(res, label)
-}
-
 pub fn confirm_buttons(ui: &mut Ui, cancel: &str, accept: &str, danger: bool) -> Option<bool> {
     ui.separator();
     let row_h = (text::line_height(ui.ctx(), TextRole::Body, true).ceil() + 10.)
@@ -605,4 +573,38 @@ pub fn confirm_buttons(ui: &mut Ui, cancel: &str, accept: &str, danger: bool) ->
         },
     )
     .inner
+}
+
+pub(super) fn calendar_cell(
+    ui: &Ui,
+    res: &Response,
+    rect: Rect,
+    day: u32,
+    selected: bool,
+    today: bool,
+) {
+    let p = palette(ui.ctx());
+    let active = ScalarTrack::hover(ui.ctx(), res.id, res.hovered() || res.has_focus());
+    let bg = if selected {
+        p.accent[0]
+    } else {
+        mix(p.base, p.surface1, active)
+    };
+    let fg = if selected {
+        p.on_accent
+    } else if today {
+        p.accent[0]
+    } else {
+        p.text
+    };
+    ui.painter().rect_filled(rect, Radius::CONTROL, bg);
+    ink(
+        ui.painter(),
+        rect,
+        Align::Center,
+        &day.to_string(),
+        TextRole::Body,
+        today || selected,
+        fg,
+    );
 }

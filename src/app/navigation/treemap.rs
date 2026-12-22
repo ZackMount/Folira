@@ -1,6 +1,5 @@
 use super::{
-    ARROWS, EXT_PAGE_ROWS_KEY, ExtensionsFocus, ListNav, TREEMAP_BLOCKS_KEY, consume_list_key,
-    consume_tab,
+    EXT_PAGE_ROWS_KEY, ExtensionsFocus, TREEMAP_BLOCKS_KEY, consume_list_key, consume_tab,
 };
 use crate::{
     app::{Action, App, Command, Context, Panel},
@@ -11,6 +10,7 @@ use crate::{
 use egui::{Id, Key, Modifiers, Rect, Vec2};
 use fs_index::GlobalEntryId as KeyId;
 use std::sync::Arc;
+use ui_kit::components::ControlKey;
 use ui_kit::{components as c, tiles::NavDir};
 
 const TREEMAP_KEY_PAN_ACTIVE: &str = "folira-treemap-key-pan-active";
@@ -98,7 +98,7 @@ impl App {
         }
         let enter_or_open = crate::commands::consume_command(ctx, table, Command::OpenItem, false);
         let (back_up, esc, arrow) = ctx.input_mut(|i| {
-            let dir = ARROWS
+            let dir = c::ARROWS
                 .into_iter()
                 .find_map(|(k, d)| i.consume_key(Modifiers::NONE, k).then_some(d));
             (
@@ -147,6 +147,30 @@ impl App {
     }
 
     fn cycle_treemap_block(&mut self, ctx: &Context, reverse: bool) {
+        self.move_in_treemap(ctx, |leaves, current| {
+            let len = leaves.len();
+            let next = match current {
+                Some(i) if reverse => (i + len - 1) % len,
+                Some(i) => (i + 1) % len,
+                None if reverse => len - 1,
+                None => 0,
+            };
+            Some(leaves[next])
+        });
+    }
+
+    fn navigate_treemap_block(&mut self, ctx: &Context, dir: NavDir) {
+        self.move_in_treemap(ctx, |leaves, current| match current {
+            Some(i) => pick_treemap_neighbor(leaves, leaves[i], dir),
+            None => leaves.first().copied(),
+        });
+    }
+
+    fn move_in_treemap(
+        &mut self,
+        ctx: &Context,
+        select: impl FnOnce(&[Block], Option<usize>) -> Option<Block>,
+    ) {
         let Some(blocks) = ctx.data(|d| d.get_temp::<Arc<Vec<Block>>>(Id::new(TREEMAP_BLOCKS_KEY)))
         else {
             return;
@@ -166,7 +190,6 @@ impl App {
         if leaves.is_empty() {
             return;
         }
-        let len = leaves.len();
         let cur = self
             .files
             .model
@@ -174,48 +197,7 @@ impl App {
             .primary
             .filter(|k| k.volume == vol)
             .and_then(|k| leaves.iter().position(|b| b.id == k.entry));
-        let next = match cur {
-            Some(i) if reverse => (i + len - 1) % len,
-            Some(i) => (i + 1) % len,
-            None if reverse => len - 1,
-            None => 0,
-        };
-        self.select_treemap_leaf(ctx, &c, vol, leaves[next]);
-    }
-
-    fn navigate_treemap_block(&mut self, ctx: &Context, dir: NavDir) {
-        let Some(blocks) = ctx.data(|d| d.get_temp::<Arc<Vec<Block>>>(Id::new(TREEMAP_BLOCKS_KEY)))
-        else {
-            return;
-        };
-        let Some(disk) = self.files.model.disk.as_ref() else {
-            return;
-        };
-        let vol = disk.volume;
-        let catalog = self.files.engine.catalog.clone();
-        let Ok(c) = catalog.try_read() else {
-            return;
-        };
-        if c.index(vol).is_none() {
-            return;
-        }
-        let leaves: Vec<Block> = blocks.iter().copied().filter(|b| !b.expanded).collect();
-        if leaves.is_empty() {
-            return;
-        }
-        let current = self
-            .files
-            .model
-            .selected
-            .primary
-            .filter(|k| k.volume == vol)
-            .and_then(|k| leaves.iter().find(|b| b.id == k.entry).copied());
-        let target = if let Some(cur) = current {
-            pick_treemap_neighbor(&leaves, cur, dir)
-        } else {
-            leaves.first().copied()
-        };
-        if let Some(picked) = target {
+        if let Some(picked) = select(&leaves, cur) {
             self.select_treemap_leaf(ctx, &c, vol, picked);
         }
     }
@@ -309,14 +291,8 @@ impl App {
             .as_ref()
             .and_then(|value| exts.iter().position(|e| e.value == *value));
         let len = exts.len();
-        let target = match action {
-            ListNav::Up(mv) => current.map_or(0, |r| r.saturating_sub(mv.step(page, len))),
-            ListNav::Down(mv) => current.map_or(0, |r| (r + mv.step(page, len)).min(len - 1)),
-            ListNav::PageUp(_) => current.map_or(0, |r| r.saturating_sub(page)),
-            ListNav::PageDown(_) => current.map_or(0, |r| (r + page).min(len - 1)),
-            ListNav::Home(_) => 0,
-            ListNav::End(_) => len - 1,
-            ListNav::Escape | ListNav::Horiz(_) => return,
+        let Some((target, ..)) = action.target(current, page, len, 0) else {
+            return;
         };
         let picked = exts[target].value.clone();
         self.files.model.insights.pick(Some(picked));
@@ -325,19 +301,10 @@ impl App {
     }
 
     fn handle_extensions_control_keys(&mut self, ctx: &Context, idx: u8, controls: u8) {
-        let (tab, shift_tab, left, right, down, activate, esc) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
-                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
-                i.consume_key(Modifiers::NONE, Key::ArrowRight),
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::NONE, Key::Space)
-                    || i.consume_key(Modifiers::NONE, Key::Enter),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-            )
-        });
-        if tab || right {
+        let Some(key) = c::toolbar_key(ctx) else {
+            return;
+        };
+        if key == ControlKey::Tab(false) {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.extensions = if idx + 1 < controls {
                 ExtensionsFocus::Control(idx + 1)
@@ -345,7 +312,7 @@ impl App {
                 ExtensionsFocus::List
             };
             ctx.request_repaint();
-        } else if shift_tab || left {
+        } else if key == ControlKey::Tab(true) {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.extensions = if idx > 0 {
                 ExtensionsFocus::Control(idx - 1)
@@ -353,11 +320,11 @@ impl App {
                 ExtensionsFocus::List
             };
             ctx.request_repaint();
-        } else if down || esc {
+        } else if matches!(key, ControlKey::Arrow(c::NavDir::Down) | ControlKey::Esc) {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.extensions = ExtensionsFocus::List;
             ctx.request_repaint();
-        } else if activate {
+        } else if key == ControlKey::Activate {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.activate = true;
             ctx.request_repaint();

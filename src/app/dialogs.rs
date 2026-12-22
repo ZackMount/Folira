@@ -23,6 +23,7 @@ pub(super) enum DialogResult {
         result: anyhow::Result<Option<super::mcp::KeyResult>>,
     },
     SearchFolder(PathBuf),
+    AdvancedFolder(u64, Option<PathBuf>),
     List(super::search::Plan, PathBuf),
     ExclusionFolder(PathBuf),
     ColorExport(PathBuf),
@@ -204,6 +205,9 @@ impl App {
                 original,
                 result,
             } => self.finish_mcp(ctx, ticket, original.as_deref(), result),
+            DialogResult::AdvancedFolder(ticket, path) => {
+                self.advanced_folder(ctx, ticket, path.as_deref());
+            }
             DialogResult::SearchFolder(path) => self.folder_chosen(ctx, &path),
             DialogResult::List(plan, path) => self.start_export(ctx, plan, path),
             DialogResult::ExclusionFolder(dir) => {

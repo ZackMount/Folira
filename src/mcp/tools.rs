@@ -164,7 +164,7 @@ fn describe(state: &SearchState) -> Value {
         SearchSort::Relevance => json!({"by":"relevance"}),
         SearchSort::Column(col, order) => json!({"by":col,"order":order}),
     };
-    json!({"query":state.text,"scope":scope,"sort":sort,
+    json!({"query":state.text,"advanced":state.advanced,"scope":scope,"sort":sort,
         "filter":state.filter.as_ref().map(|f| &f.name),
         "extension":state.extension.as_ref().map(|e|String::from_utf8_lossy(&e.value)),
         "case_sensitive":opts.case,"regex":opts.regex,"typo":opts.typo.is_enabled(),

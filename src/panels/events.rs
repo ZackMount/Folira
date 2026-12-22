@@ -254,27 +254,22 @@ impl View<'_> {
         } else {
             3_u64
         };
-        c::animated_content_fade(
-            ui,
-            ui.id().with("events-body-stage"),
-            body_state,
-            stage,
-            |ui| {
-                if self.monitor.invalid.is_some() {
-                    c::empty_state(
-                        ui,
-                        c::Icon::Pulse,
-                        s.filter_error,
-                        s.lint_invalid_regex,
-                        None,
-                    );
-                } else if store.is_empty() {
-                    c::empty_state(ui, c::Icon::Pulse, s.no_events, s.event_help, None);
-                } else {
-                    self.table(ui, store, out);
-                }
-            },
-        );
+        c::animated_list(ui, ui.id().with("events-body-stage"), stage, |ui| {
+            if self.monitor.invalid.is_some() {
+                c::empty_state(
+                    ui,
+                    c::Icon::Pulse,
+                    s.filter_error,
+                    s.lint_invalid_regex,
+                    None,
+                );
+            } else if store.is_empty() {
+                c::empty_state(ui, c::Icon::Pulse, s.no_events, s.event_help, None);
+            } else {
+                self.table(ui, store, out);
+            }
+            (body_state, ())
+        });
     }
     fn controls(&self, ui: &mut Ui, store: &EventStore, focus: PanelFocus, out: &mut Vec<Op>) {
         let s = self.strings;
@@ -329,8 +324,7 @@ impl View<'_> {
                 ) {
                     egui::Popup::toggle_id(ui.ctx(), popup_id);
                 }
-                let shown = egui::Popup::menu(&info).show(|ui| self.stats(ui));
-                ui_kit::layers::animate_popup(ui.ctx(), popup_id, shown.as_ref());
+                ui_kit::layers::show_popup(egui::Popup::menu(&info), |ui| self.stats(ui));
             }
         });
         ui.ctx()
@@ -526,10 +520,10 @@ impl View<'_> {
         ) {
             egui::Popup::toggle_id(ui.ctx(), egui::Popup::default_response_id(&filter));
         }
-        let filter_popup_id = egui::Popup::default_response_id(&filter);
-        let shown = egui::Popup::menu(&filter)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
+        ui_kit::layers::show_popup(
+            egui::Popup::menu(&filter)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            |ui| {
                 ui.set_width(300.);
                 ui.horizontal_wrapped(|ui| {
                     if pill(ui, s.all, *mask == 0).clicked() {
@@ -561,8 +555,8 @@ impl View<'_> {
                         }
                     }
                 });
-            });
-        ui_kit::layers::animate_popup(ui.ctx(), filter_popup_id, shown.as_ref());
+            },
+        );
     }
     fn stats(&self, ui: &mut Ui) {
         let s = self.strings;

@@ -36,11 +36,25 @@ pub fn combined_at(
     source: &(impl TimeSource + ?Sized),
 ) -> Result<Query, QueryError> {
     let clock = Clock(source, OnceCell::new());
-    let mut query = parse_with_at(text, options, &clock).map_err(|error| QueryError {
-        input: Input::Text,
-        error,
-    })?;
-    if !filter.is_empty() {
+    // An empty search box need not add an empty conjunction around the
+    // directory constraint for every candidate in a large index. Only the
+    // item-kind switch applies to a filter, never the text matching modes.
+    let filter_only = text.is_empty() && !filter.is_empty();
+    let (primary, modes, input) = if filter_only {
+        (
+            filter,
+            Options {
+                directories: options.directories,
+                ..Options::default()
+            },
+            Input::Filter,
+        )
+    } else {
+        (text, options, Input::Text)
+    };
+    let mut query =
+        parse_with_at(primary, modes, &clock).map_err(|error| QueryError { input, error })?;
+    if !filter_only && !filter.is_empty() {
         let other = parse_at(filter, &clock).map_err(|error| QueryError {
             input: Input::Filter,
             error,

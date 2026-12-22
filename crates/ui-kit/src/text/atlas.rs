@@ -426,6 +426,38 @@ pub(super) fn with_atlas<R>(ctx: &Context, f: impl FnOnce(&mut Atlas, f32) -> R)
     f(atlas, scale)
 }
 
+/// Locate visible glyph quads for this label in a headless frame.
+/// Unlike the live text trace this includes retained, non-interactive rows.
+/// Only for frame diagnostics. Normal rendering never scans the atlas.
+#[must_use]
+pub fn frame_text_bounds(
+    ctx: &Context,
+    shapes: &[egui::epaint::ClippedShape],
+    label: &str,
+) -> Vec<egui::Rect> {
+    with_atlas(ctx, |atlas, _| {
+        let mut bounds = Vec::new();
+        for (_, entry) in atlas.entries.iter().filter(|(key, _)| key.text == label) {
+            let texture = atlas.pages[entry.page].texture.id();
+            for s in shapes {
+                if let egui::Shape::Mesh(m) = &s.shape
+                    && m.texture_id == texture
+                    && m.vertices.len() == 4
+                    && m.vertices[0].uv == entry.uv.min
+                    && m.vertices[3].uv == entry.uv.max
+                    && m.vertices[0].color.a() > 0
+                {
+                    let rect = s.clip_rect.intersect(m.calc_bounds());
+                    if rect.is_positive() {
+                        bounds.push(rect);
+                    }
+                }
+            }
+        }
+        bounds
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::native;

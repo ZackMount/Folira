@@ -83,12 +83,140 @@ impl DurationPreset {
         if l.reduce_motion {
             return 0.;
         }
-        (match self {
+        self.unscaled_seconds() / l.motion_speed
+    }
+
+    /// For a shared clock that already applies motion speed and reduced motion.
+    #[must_use]
+    pub const fn unscaled_seconds(self) -> f32 {
+        match self {
             Self::Fast => 0.12,
             Self::Normal => 0.22,
             Self::Smooth => 0.34,
             Self::Slow => 0.48,
-        }) / l.motion_speed
+        }
+    }
+}
+
+/// Keep a reflow gap covered until its moving neighbours have settled.
+#[must_use]
+pub fn underlay_opacity(elapsed: f32) -> f32 {
+    (1. - (elapsed - 0.4) / 0.2).clamp(0., 1.)
+}
+
+/// Sample a staggered change in a virtual table. All rows in one batch
+/// share a clock, with no individual spring allocations.
+#[derive(Clone, Copy)]
+pub struct RowDeparture {
+    pub remaining: f32,
+    pub opacity: f32,
+    pub shift: f32,
+}
+
+impl WaveClock {
+    fn glide(self, ctx: &Context, delay: f32) -> Option<f32> {
+        let elapsed = self.elapsed(ctx)?;
+        let t = wave_ease(
+            elapsed,
+            delay,
+            DurationPreset::Normal.unscaled_seconds(),
+            Easing::EaseOutCubic,
+        );
+        (t < 1.).then_some(t)
+    }
+
+    #[must_use]
+    pub fn row_arrival(self, ctx: &Context, rank: usize, distance: f32) -> Option<(f32, f32)> {
+        let opacity = self.glide(ctx, (rank as f32 * 0.013).min(0.090))?;
+        Some((opacity, distance * (1. - opacity)))
+    }
+
+    #[must_use]
+    pub fn row_departure(self, ctx: &Context, rank: usize) -> Option<RowDeparture> {
+        let t = self.glide(ctx, (rank as f32 * 0.018).min(0.056))?;
+        let remaining = 1. - t;
+        Some(RowDeparture {
+            remaining,
+            opacity: remaining.powf(1.35),
+            shift: -8. * t,
+        })
+    }
+
+    #[must_use]
+    pub fn fade_out(self, ctx: &Context) -> Option<f32> {
+        self.glide(ctx, 0.)
+            .map(|progress| (1. - progress).powf(1.2))
+    }
+}
+
+#[must_use]
+pub fn smoothstep(t: f32, edge0: f32, edge1: f32) -> f32 {
+    let x = ((t - edge0) / (edge1 - edge0)).clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
+/// Transient focus highlight for a jump to a setting. Under Reduce Motion
+/// the resting portion needs only one wakeup, at the start of its fade.
+#[derive(Clone, Copy, Default)]
+pub struct SpotlightPulse(f64);
+
+impl SpotlightPulse {
+    const SECONDS: f64 = 2.6;
+
+    #[must_use]
+    pub fn start(ctx: &Context) -> Self {
+        ctx.request_repaint();
+        Self(now(ctx))
+    }
+
+    #[must_use]
+    pub fn sample(self, ctx: &Context) -> Option<f32> {
+        let elapsed = (now(ctx) - self.0).max(0.);
+        let remaining = Self::SECONDS - elapsed;
+        if remaining <= 0. {
+            return None;
+        }
+        if crate::tokens::look(ctx).reduce_motion {
+            if elapsed < 2. {
+                request_repaint_after_if_visible(
+                    ctx,
+                    std::time::Duration::from_secs_f64(2. - elapsed),
+                );
+            } else {
+                request_repaint_if_visible(ctx);
+            }
+            return Some((remaining / 0.6).min(1.) as f32 * 0.88);
+        }
+        request_repaint_if_visible(ctx);
+        let intensity = if elapsed < 0.16 {
+            (elapsed / 0.16) as f32
+        } else if elapsed < 1.8 {
+            let phase = (elapsed - 0.16) * std::f64::consts::TAU * 1.15;
+            0.78 + 0.22 * phase.cos() as f32
+        } else {
+            (remaining / (Self::SECONDS - 1.8)) as f32
+        };
+        Some(intensity)
+    }
+}
+
+const FEEDBACK_SECS: f64 = 3.;
+
+/// Timestamped action feedback starts with the successful action, even
+/// when its control is in a hidden panel or a different viewport.
+#[derive(Default, Clone, Copy)]
+pub struct Feedback(Option<f64>);
+
+impl Feedback {
+    #[must_use]
+    pub fn start(ctx: &Context) -> Self {
+        ctx.request_repaint();
+        Self(Some(Presence::deadline(ctx, FEEDBACK_SECS)))
+    }
+
+    #[must_use]
+    pub fn active(self, ctx: &Context) -> bool {
+        self.0.is_some_and(|until| !Presence::expired(ctx, until))
     }
 }
 
@@ -96,28 +224,24 @@ impl DurationPreset {
 /// also drops its timing state, including midway through an interruption.
 #[derive(Clone, Copy)]
 pub(crate) struct Crossfade {
-    start: f64,
-    duration: f32,
+    phase: Phase,
+    reversed: bool,
 }
 
 impl Crossfade {
     pub(crate) fn new(ctx: &Context, duration: DurationPreset) -> Self {
         Self {
-            start: now(ctx),
-            duration: duration.seconds(crate::tokens::look(ctx)),
+            phase: Phase::start(now(ctx), duration, crate::tokens::look(ctx)),
+            reversed: false,
         }
     }
 
     fn progress(self, ctx: &Context) -> f32 {
         let l = crate::tokens::look(ctx);
-        if self.duration == 0.
-            || l.reduce_motion
-            || !l.motion.pages.page_transitions
-            || !can_repaint()
-        {
+        if l.reduce_motion || !l.motion.pages.page_transitions || !can_repaint() {
             return 1.;
         }
-        let progress = ((now(ctx) - self.start) as f32 / self.duration).clamp(0., 1.);
+        let progress = self.phase.value(now(ctx), Easing::Linear);
         if progress < 1. {
             request_repaint_if_visible(ctx);
         }
@@ -125,11 +249,30 @@ impl Crossfade {
     }
 
     pub(crate) fn enter(self, ctx: &Context, travel: f32) -> PresenceFrame {
-        Presence::enter_at(self.progress(ctx), travel)
+        let u = self.progress(ctx);
+        if self.reversed {
+            Presence::depart_at(ctx, 1. - u, 1., travel)
+        } else {
+            Presence::enter_at(u, travel)
+        }
     }
 
     pub(crate) fn depart(self, ctx: &Context, scale: f32, travel: f32) -> PresenceFrame {
-        Presence::depart_at(ctx, self.progress(ctx), scale, travel)
+        let u = self.progress(ctx);
+        if self.reversed {
+            Presence::enter_at(1. - u, travel)
+        } else {
+            Presence::depart_at(ctx, u, scale, travel)
+        }
+    }
+
+    // Retrace both curves at their current positions. Reversing an
+    // entrance must not turn its barely-visible content fully opaque.
+    pub(crate) fn reverse(self, ctx: &Context) -> Self {
+        Self {
+            phase: self.phase.reversed(now(ctx)),
+            reversed: !self.reversed,
+        }
     }
 }
 
@@ -152,6 +295,42 @@ pub fn fade_blur_radius(l: Look, opacity: f32) -> f32 {
     let defocus = (1. - opacity.clamp(0., 1.)).powf(l.motion.blur.curve.clamp(0.6, 2.5));
     let radius = l.motion.blur.radius * defocus;
     if radius < 0.15 { 0. } else { radius.min(32.) }
+}
+
+/// Large result surfaces need a shallower zoom than a floating menu so
+/// text stays aligned with the persistent column headers.
+pub(crate) fn list_content_scale(look: Look, opacity: f32) -> f32 {
+    egui::lerp(look.enter_scale.max(0.99)..=1., opacity)
+}
+
+/// A list is revealed from its anchor. Reversals start at the visible
+/// fraction instead of restarting an entrance from zero.
+pub(crate) fn popup_frame(
+    ctx: &Context,
+    id: egui::Id,
+    visible: bool,
+    animate: bool,
+) -> PresenceFrame {
+    let l = crate::tokens::look(ctx);
+    let to = f32::from(visible);
+    let alpha = if animate && !l.reduce_motion && l.motion.overlays.overlays {
+        let (duration, curve) = if visible {
+            (DurationPreset::Normal, Easing::EaseOutCubic)
+        } else {
+            (DurationPreset::Fast, Easing::EaseInOut)
+        };
+        ScalarTrack::sample_from(ctx, id, 0., to, duration, curve)
+    } else {
+        ScalarTrack::snap(ctx, id, to)
+    };
+    PresenceFrame {
+        progress: 1. - (1. - alpha).powi(2),
+        opacity: alpha,
+        scale: egui::lerp(l.enter_scale..=1., alpha),
+        slide_y: (1. - alpha) * 8. * l.motion.overlays.slide_distance,
+        blur_radius: fade_blur_radius(l, alpha),
+        alive: visible || alpha > 0.002,
+    }
 }
 
 /// Pure-math timing & scale descriptor consumed by native macOS window transitions.
@@ -197,7 +376,7 @@ pub(crate) fn window_transition(l: Look, opening: bool) -> Option<WindowTransiti
     let easing = if opening {
         Easing::EaseOutQuint
     } else {
-        Easing::EaseInCubic
+        Easing::EaseInOut
     };
     Some(WindowTransition {
         duration_secs,
@@ -208,6 +387,44 @@ pub(crate) fn window_transition(l: Look, opening: bool) -> Option<WindowTransiti
         bezier: easing.control_points(),
         easing,
     })
+}
+
+/// A navigation event, including coalesced workspace shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageChange {
+    pub from: usize,
+    pub to: usize,
+    pub direction: f32,
+}
+
+impl PageChange {
+    pub(crate) fn between(from: usize, to: usize) -> Option<Self> {
+        (from != to).then_some(Self {
+            from,
+            to,
+            direction: if to > from { 1. } else { -1. },
+        })
+    }
+}
+
+/// The axis is a layout decision. All page hosts share the same travel
+/// fraction, clock and curve, even when the destination has a different size.
+impl Crossfade {
+    pub(crate) fn page(ctx: &Context, change: PageChange, span: egui::Vec2) -> (Self, egui::Vec2) {
+        let travel =
+            span * (0.18 * change.direction * crate::tokens::look(ctx).motion.pages.page_travel);
+        (Self::new(ctx, DurationPreset::Smooth), travel)
+    }
+
+    pub(crate) fn content(ctx: &Context) -> (Self, egui::Vec2) {
+        let travel = egui::vec2(0., 7. * crate::tokens::look(ctx).motion.pages.page_travel);
+        (Self::new(ctx, DurationPreset::Normal), travel)
+    }
+
+    pub(crate) fn coalesce_content(ctx: &Context, last_switch: &mut f64) -> bool {
+        let time = now(ctx);
+        time - std::mem::replace(last_switch, time) < 0.085
+    }
 }
 
 pub(super) fn now(ctx: &Context) -> f64 {

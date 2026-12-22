@@ -1,5 +1,5 @@
 use super::View;
-use crate::app::search::{Action, filter_name};
+mod filters;
 use crate::{
     app::navigation::{ControlSlots, panel_control_slots_key},
     browser::{Op, bytes, fraction, grouped},
@@ -250,110 +250,12 @@ fn show_inner(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                             volume_card(view, ui, id, card, content_w, &mut slots, out);
                         }
                     }
-                    presets(view, ui, &mut slots, out);
+                    filters::show(view, ui, &mut slots, out);
                 });
         });
     ui.ctx()
         .data_mut(|d| d.insert_temp(panel_control_slots_key(Panel::Volumes), slots));
 }
-fn presets(view: &View, ui: &mut Ui, slots: &mut ControlSlots, out: &mut Vec<Op>) {
-    let s = view.strings;
-
-    let state = &view.model.filter.state;
-    ui.horizontal(|ui| {
-        c::strong(ui, s.presets);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = c::icon_button(ui, c::Icon::Settings, s.manage_filters, false);
-            if button.clicked()
-                || view.control_slot(
-                    ui,
-                    Panel::Volumes,
-                    slots,
-                    button.rect,
-                    theme::Radius::CONTROL,
-                )
-            {
-                out.push(Op::Run(crate::commands::Command::SearchTool(
-                    crate::commands::SearchTool::Filters,
-                )));
-            }
-        });
-    });
-    if let Some(library) = view.library {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::Vec2::splat(Space::XS);
-            for f in library.filters() {
-                let active = state
-                    .filter
-                    .as_ref()
-                    .map_or(f.id == crate::unified::FilterId::All, |active| active == f);
-                let label = filter_name(f, s);
-                let chip = c::filter_chip(ui, label, active);
-                let chip = if f.expression.is_empty() {
-                    chip
-                } else {
-                    c::tooltip(chip, &f.expression)
-                };
-                if chip.clicked()
-                    || view.control_slot(
-                        ui,
-                        Panel::Volumes,
-                        slots,
-                        chip.rect,
-                        chip.rect.height() * 0.5,
-                    )
-                {
-                    out.push(Action::Filter(f.id).op());
-                }
-            }
-        });
-    }
-    let presets = [
-        (s.code, "ext:rs;py;js;ts;swift;cpp;c;h;go;java"),
-        (s.large, "file: size:>100mb"),
-        (s.huge, "file: size:>1gb"),
-        (
-            s.hogs,
-            "DerivedData | node_modules | /target/ | /Library/Caches/ | .dmg",
-        ),
-        (s.dataless, "dataless:"),
-    ];
-    {
-        let group = &presets;
-        c::small(ui, s.cleanup);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(Space::XS, Space::XS);
-            for &(label, query) in group {
-                let opts = view.model.filter.state.options;
-                let active = view.model.filter.state.scope == crate::unified::Scope::Global
-                    && view.model.filter.state.filter.is_none()
-                    && view.model.filter.state.extension.is_none()
-                    && view.model.filter.state.text == query
-                    && !opts.case
-                    && !opts.regex
-                    && (!query.is_empty() || opts.directories != Some(true));
-                let chip = c::filter_chip(ui, label, active);
-                let chip = if query.is_empty() {
-                    chip
-                } else {
-                    c::tooltip(chip, query)
-                };
-                if chip.clicked()
-                    || view.control_slot(
-                        ui,
-                        Panel::Volumes,
-                        slots,
-                        chip.rect,
-                        chip.rect.height() * 0.5,
-                    )
-                {
-                    out.push(Op::Preset(query));
-                }
-            }
-        });
-    }
-}
-
 fn status(
     view: &View<'_>,
     ui: &mut Ui,

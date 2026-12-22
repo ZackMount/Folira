@@ -20,6 +20,13 @@ pub enum ShareLimit {
     Unlimited,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    Url,
+    Pin,
+    Bundle,
+}
+
 pub enum Action {
     Address(String),
     Detect,
@@ -38,9 +45,7 @@ pub enum Action {
     Remove(usize),
     Write(usize, bool),
     Alias(usize, String),
-    Copy,
-    CopyPin,
-    CopyBundle,
+    Copy(CopyTarget),
     Clear,
 }
 
@@ -61,6 +66,7 @@ pub struct Sharing {
     pub cap: u32,
     pub roots: Vec<SharedRoot>,
     pub pending: Option<(SharedRoot, bool)>,
+    copied: Option<(CopyTarget, ui_kit::motion::Feedback)>,
     next: u32,
 }
 
@@ -89,6 +95,7 @@ impl Sharing {
             cap: 1024,
             roots: vec![],
             pending: None,
+            copied: None,
             next: 1,
         }
     }
@@ -121,7 +128,13 @@ impl Sharing {
         })
     }
 
+    pub fn copied(&self, ctx: &egui::Context, target: CopyTarget) -> bool {
+        self.copied
+            .is_some_and(|(part, feedback)| part == target && feedback.active(ctx))
+    }
+
     pub fn stop(&mut self) -> Result<()> {
+        self.copied = None;
         self.starting = false;
         self.expires_at = None;
         if let Some(mut server) = self.server.take() {
@@ -181,19 +194,17 @@ impl Sharing {
 
     pub fn apply(&mut self, ctx: &egui::Context, a: Action, s: &Strings) -> Result<()> {
         match a {
-            Action::Copy => {
-                ctx.copy_text(format!(
-                    "http://{}/",
-                    self.server.as_ref().context(s.offline)?.address
-                ));
-                return Ok(());
-            }
-            Action::CopyPin => {
-                ctx.copy_text(self.pin.clone());
-                return Ok(());
-            }
-            Action::CopyBundle => {
-                ctx.copy_text(self.bundle_text().context(s.offline)?);
+            Action::Copy(part) => {
+                let text = match part {
+                    CopyTarget::Url => format!(
+                        "http://{}/",
+                        self.server.as_ref().context(s.offline)?.address
+                    ),
+                    CopyTarget::Pin => self.pin.clone(),
+                    CopyTarget::Bundle => self.bundle_text().context(s.offline)?,
+                };
+                ctx.copy_text(text);
+                self.copied = Some((part, ui_kit::motion::Feedback::start(ctx)));
                 return Ok(());
             }
             Action::Clear => {
@@ -209,10 +220,16 @@ impl Sharing {
             Action::Address(v) => self.address = v,
             Action::Detect => self.address = fs_http::lan_address()?.to_string(),
             Action::Port(v) => self.port = v,
-            Action::Mode(v) => self.mode = v,
+            Action::Mode(v) => {
+                self.mode = v;
+                self.copied = None;
+            }
             Action::Limit(v) => self.limit = v,
             Action::CustomMinutes(v) => self.custom_minutes = v.clamp(1, 1440),
-            Action::Rotate => self.pin = generate_pin(),
+            Action::Rotate => {
+                self.pin = generate_pin();
+                self.copied = None;
+            }
             Action::User(v) => self.user = v,
             Action::Password(v) => self.password = v,
             Action::Upload(v) => self.upload = v,
@@ -229,7 +246,7 @@ impl Sharing {
             }
             Action::Write(i, v) => self.roots[i].allow_upload = v,
             Action::Alias(i, v) => self.roots[i].alias = v,
-            Action::Clear | Action::Copy | Action::CopyPin | Action::CopyBundle | Action::Pick => {
+            Action::Clear | Action::Copy(_) | Action::Pick => {
                 unreachable!()
             }
         }
@@ -424,8 +441,16 @@ mod tests {
         let bundle = s.bundle_text().expect("running bundle");
         assert!(bundle.starts_with("http://127.0.0.1:"));
         assert!(bundle.ends_with("\nPIN: 123456"));
-        s.apply(&ctx, Action::CopyPin, &crate::i18n::EN).unwrap();
-        s.apply(&ctx, Action::CopyBundle, &crate::i18n::EN).unwrap();
+        s.apply(&ctx, Action::Copy(super::CopyTarget::Pin), &crate::i18n::EN)
+            .unwrap();
+        s.apply(
+            &ctx,
+            Action::Copy(super::CopyTarget::Bundle),
+            &crate::i18n::EN,
+        )
+        .unwrap();
+        assert!(s.copied(&ctx, super::CopyTarget::Bundle));
+        assert!(!s.copied(&ctx, super::CopyTarget::Pin));
         assert!(!s.poll(&ctx, false).unwrap());
         assert!(s.server.is_some());
 
@@ -434,5 +459,11 @@ mod tests {
         assert!(s.poll(&ctx, false).unwrap());
         assert!(s.server.is_none());
         assert!(s.expires_at.is_none());
+        assert!(!s.copied(&ctx, super::CopyTarget::Bundle));
+        assert!(
+            s.apply(&ctx, Action::Copy(super::CopyTarget::Url), &crate::i18n::EN)
+                .is_err()
+        );
+        assert!(!s.copied(&ctx, super::CopyTarget::Url));
     }
 }

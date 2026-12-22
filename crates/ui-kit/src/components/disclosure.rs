@@ -1,4 +1,4 @@
-use super::{Icon, badge_at, badge_size, icon, rotated_icon_at, tooltip};
+use super::{Icon, badge_at, badge_size, disclosure_chevron, icon, tooltip};
 use crate::{
     motion::ScalarTrack,
     text,
@@ -157,14 +157,12 @@ fn paint_chrome(
     }
     let chevron =
         Rect::from_center_size(pos2(inner.right() - 7., inner.center().y), Vec2::splat(14.));
-    rotated_icon_at(
-        ui,
-        chevron,
+    disclosure_chevron(
+        paint,
         response.id.with("open"),
+        chevron,
         expanded,
-        Icon::ChevronRight,
         p.subtext,
-        std::f32::consts::FRAC_PI_2,
     );
     inner.max.x = chevron.left() - Space::SM;
     inner

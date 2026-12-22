@@ -15,6 +15,7 @@ struct Harness {
     width: f32,
     height: f32,
     words: Vec<String>,
+    frame_ink: Vec<egui::epaint::ClippedShape>,
 }
 
 fn grant(name: &str) -> Connection {
@@ -60,6 +61,7 @@ impl Harness {
             width: 480.,
             height: 0.,
             words: Vec::new(),
+            frame_ink: Vec::new(),
         }
     }
 
@@ -107,6 +109,7 @@ impl Harness {
             },
         );
         assert_ne!(output.shapes.len(), 0);
+        self.frame_ink = output.shapes;
         self.words = text::take_captured(&self.ctx);
         edits
             .into_iter()
@@ -148,6 +151,10 @@ impl Harness {
         self.frame(pointer(false))
     }
 
+    fn painted(&self, name: &str) -> bool {
+        !text::frame_text_bounds(&self.ctx, &self.frame_ink, name).is_empty()
+    }
+
     fn saw(&self, name: &str) -> bool {
         self.words.iter().any(|s| s == name)
     }
@@ -179,13 +186,17 @@ fn insert_and_remove_keep_the_exit_visible_but_not_focusable() {
         h.settings.mcp.connections.pop().unwrap();
         h.idle(4);
         assert_eq!(h.slots().len(), 10);
-        assert_eq!(h.saw("Inserted"), !reduce);
+        assert!(
+            !h.saw("Inserted"),
+            "the outgoing row must no longer run its controls"
+        );
+        assert_eq!(h.painted("Inserted"), !reduce);
         if !reduce {
             assert!(original < h.height && h.height < final_height);
             assert!(h.slots()[2].top() > before);
         }
         h.idle(60);
-        assert!(!h.saw("Inserted"));
+        assert!(!h.saw("Inserted") && !h.painted("Inserted"));
         assert_eq!(h.height, original);
         assert_eq!(h.slots()[2].top(), before);
     }
@@ -260,7 +271,7 @@ fn removal_during_entry_last_row_and_live_resize_settle_without_ghost_actions() 
     h.settings.mcp.connections.clear();
     h.draft.revoked(None);
     h.idle(2);
-    assert!(h.saw("Test 0"));
+    assert!(h.painted("Test 0") && !h.saw("Test 0"));
     assert_eq!(h.slots().len(), 2);
     assert!(h.click_pos(old_confirm).is_empty());
     h.settings.mcp.connections.push(grant("New 1"));
@@ -272,6 +283,7 @@ fn removal_during_entry_last_row_and_live_resize_settle_without_ghost_actions() 
     h.width = 354.;
     h.idle(1);
     assert!(!h.saw("New 1") && h.saw("New 2") && !h.saw("Test 0"));
+    assert!(!h.painted("New 1") && !h.painted("Test 0"));
     assert_eq!(h.slots().len(), 6);
     h.settings.mcp.connections.clear();
     h.idle(65);
@@ -397,11 +409,11 @@ fn interrupting_a_confirmation_does_not_move_focus_to_an_exiting_action() {
     h.idle(1);
     assert_eq!(h.nav.zone, PrefsZone::Content(6));
     assert_eq!(h.slots().len(), 10);
-    assert!(h.saw("Test 1"));
+    assert!(h.painted("Test 1") && !h.saw("Test 1"));
     assert!(!h.draft.confirming(&id));
     assert!(h.frame(key(Key::Enter)).is_empty());
     h.idle(60);
-    assert!(!h.saw("Test 1"));
+    assert!(!h.saw("Test 1") && !h.painted("Test 1"));
     assert!(h.saw("Test 0"));
 }
 
@@ -679,8 +691,18 @@ fn saved_grants_support_copy_and_edit_even_at_capacity_and_while_paused() {
 #[test]
 fn mcp_immediately_precedes_about_with_matching_keyboard_shortcuts() {
     assert_eq!(Page::ALL[6..], [Page::Mcp, Page::About]);
-    assert_eq!(
-        Page::SHORTCUTS[6..],
-        [(Key::Num7, Page::Mcp), (Key::Num8, Page::About)]
-    );
+    for (key, page) in [(Key::Num7, Page::Mcp), (Key::Num8, Page::About)] {
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        assert_eq!(
+            crate::commands::take_page(&mut input, &Page::ALL),
+            Some(page)
+        );
+    }
 }

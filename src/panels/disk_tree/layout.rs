@@ -6,11 +6,7 @@ use crate::{
 };
 use egui::{Context, Id, Rect, Sense, Ui, pos2, vec2};
 use fs_index::{VolumeIndex, sort::SortOrder};
-use ui_kit::{
-    components as c,
-    motion::ScalarTrack,
-    theme::{self, palette},
-};
+use ui_kit::{components as c, motion::ScalarTrack, theme};
 
 /// Fixed horizontal chrome before the filename cell: left margin + chevron + icon + gap.
 pub(super) const TREE_PREFIX_W: f32 = 4. + 20. + 9. + theme::ICON * 0.5 + 2.;
@@ -412,13 +408,14 @@ pub(super) fn draw_header(
     strings: &crate::i18n::Strings,
     out: &mut Vec<Op>,
 ) {
-    let p = palette(ui.ctx());
     let (header, header_res) = ui.allocate_exact_size(
         vec2(spec.table_w, theme::header_height(ui.ctx())),
         Sense::click(),
     );
     c::table_header(ui, header);
-    header_res.context_menu(|ui| draw_header_menu(ui, disk, spec.auto_active, strings, out));
+    ui_kit::layers::context_menu(&header_res, |ui| {
+        draw_header_menu(ui, disk, spec.auto_active, strings, out);
+    });
     let share_col = if disk.metric == Metric::Allocated {
         TreeSort::Allocated
     } else {
@@ -444,22 +441,14 @@ pub(super) fn draw_header(
             continue;
         }
         let active = disk.tree_sort == sort_col && i != 1;
-        let mut label_rect = rect;
-        if active {
-            label_rect.max.x -= 16.;
-            let arrow =
-                Rect::from_center_size(rect.right_center() - vec2(10., 0.), egui::Vec2::splat(13.));
-            c::rotated_icon_at(
-                ui,
-                arrow,
-                ("tree-sort-arrow", i),
-                disk.tree_order == SortOrder::Asc,
-                c::Icon::ChevronDown,
-                p.accent[0],
-                std::f32::consts::PI,
-            );
-        }
-        c::heading_cell(ui, label_rect, label, i != 0);
+        c::sort_heading(
+            ui,
+            i,
+            rect,
+            label,
+            i != 0,
+            active.then_some(disk.tree_order == SortOrder::Asc),
+        );
         let mut hit = rect;
         if i == 0 {
             hit.max.x -= 4.;
@@ -470,7 +459,9 @@ pub(super) fn draw_header(
         if hit_res.clicked() {
             out.push(Op::TreeSort(sort_col));
         }
-        hit_res.context_menu(|ui| draw_header_menu(ui, disk, spec.auto_active, strings, out));
+        ui_kit::layers::context_menu(&hit_res, |ui| {
+            draw_header_menu(ui, disk, spec.auto_active, strings, out);
+        });
         if i == 0 {
             let edge = Rect::from_center_size(rect.right_center(), vec2(8., rect.height()));
             let res = ui

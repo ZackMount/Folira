@@ -29,6 +29,7 @@ impl App {
                 .state
                 .set_scope(crate::unified::Scope::Global);
             self.files.model.filter.state.filter = None;
+            self.files.model.filter.state.advanced.clear();
             self.files.model.filter.state.text = format!("path:\"{}\"", text.replace('"', "\\\""));
             self.files.model.filter.state.options = fs_query::parser::Options {
                 fuzzy: self.state.general.search.matching.pinyin_fuzzy_search,

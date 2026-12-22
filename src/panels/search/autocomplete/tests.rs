@@ -243,3 +243,62 @@ fn clicking_empty_input_lists_recent_searches_with_saved_filters() {
     ]);
     assert_eq!(applied(ops), Some(saved));
 }
+
+#[test]
+fn visual_history_ranks_the_readable_title_and_original_syntax() {
+    let mut h = Harness::new();
+    let visual = SearchState {
+        advanced: "ext:jpg;png size:>33mb dm:last7d".into(),
+        ..Default::default()
+    };
+    h.store.apply(Edit::Record(visual.clone())).unwrap();
+    let mut ac = AutocompleteState::default();
+    for query in ["last7d", "33 MB", EN.modified] {
+        assert_eq!(
+            ac.ranked(h.store.data(), query, &SearchState::default(), &EN),
+            [0]
+        );
+    }
+    h.store.apply(Edit::ClearHistory).unwrap();
+    assert_eq!(
+        ac.ranked(h.store.data(), "last7d", &SearchState::default(), &EN)
+            .len(),
+        0
+    );
+    h.store.apply(Edit::Record(visual.clone())).unwrap();
+    h.query("last7");
+    assert_eq!(
+        applied(h.frame(vec![key(Key::ArrowDown), key(Key::Enter)])),
+        Some(visual)
+    );
+}
+
+#[test]
+fn escape_after_arrow_selection_keeps_the_query_caret_and_does_not_reopen() {
+    let mut h = Harness::new();
+    h.record("2025");
+    h.record("2026");
+    h.query("20");
+    h.frame(vec![key(Key::ArrowDown)]);
+    h.frame(vec![key(Key::ArrowDown)]);
+    let id = h.ctx.memory(egui::Memory::focused).unwrap();
+    let caret = |ctx: &Context| {
+        egui::TextEdit::load_state(ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap()
+    };
+    let before = caret(&h.ctx);
+    assert!(h.menu().open && h.menu().user_selected);
+    let result = h.frame(vec![key(Key::Escape)]);
+    assert!(applied(result).is_none());
+    assert_eq!(h.ctx.memory(egui::Memory::focused), Some(id));
+    assert_eq!(caret(&h.ctx), before);
+    assert_eq!(h.menu().dismissed_for, Some(("20".into(), 2)));
+    for _ in 0..24 {
+        h.frame(vec![]);
+        assert!(!h.menu().open);
+    }
+    assert_eq!(h.model.filter.state.text, "20");
+}

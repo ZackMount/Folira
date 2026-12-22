@@ -1,14 +1,15 @@
 mod captures;
 mod diff;
+mod page;
+mod rows;
+pub(crate) use page::{PageFrame, PageTransition};
+pub use rows::animated_rows;
 mod text_diff;
 
-use super::{Rect, ScalarTrack, Ui, Vec2, pos2, vec2};
+use super::{Rect, Ui, Vec2, vec2};
 use crate::{
-    layers::{
-        BlurSpec, blur_cached_shapes, blur_layer_range, blur_shapes, pin_shape_textures,
-        resolve_captured_shapes,
-    },
-    motion::{Crossfade, DurationPreset, Presence, PresenceFrame, Spring, fade_blur_radius},
+    layers::{BlurSpec, PaintSnapshot, blur_shapes},
+    motion::{Crossfade, fade_blur_radius, list_content_scale},
     text::{TextQuadMeta, begin_text_record},
     tokens::{FOCUS_RING_BLEED, look},
 };
@@ -16,290 +17,27 @@ use diff::{FadePartition, FadeSnapshot, diff_fade_shapes, partition_frame_shapes
 use egui::{Id, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx};
 use std::sync::Arc;
 
-/// Smoothly animates vertical height transitions when dynamic content expands or collapses,
-/// returning `(body_result, natural_height)` so callers can synchronize outer layouts on frame 0.
-pub fn animated_height_measured<R>(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    body: impl FnOnce(&mut Ui) -> R,
-) -> (R, f32) {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id(id_salt);
-    let origin = ui.cursor().min;
-    let width = ui.available_width().max(1.);
-    let layer = ui.layer_id();
-    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(id.with("content"))
-            .max_rect(Rect::from_min_size(origin, vec2(width, 10_000.)))
-            .layout(*ui.layout()),
-    );
-    let result = body(&mut child);
-    let natural_h = (child.min_rect().max.y - origin.y).max(0.);
-    let l = look(&ctx);
-    let (anim_h, settled) = ScalarTrack::spring_tracked_if(
-        &ctx,
-        id,
-        natural_h,
-        natural_h,
-        Spring::Scroll,
-        l.motion.pages.reveals,
-    );
-
-    if !settled || (anim_h - natural_h).abs() > 0.5 {
-        let clip_rect = ui.clip_rect().intersect(Rect::from_min_size(
-            pos2(origin.x - FOCUS_RING_BLEED, origin.y - FOCUS_RING_BLEED),
-            vec2(
-                width + 2. * FOCUS_RING_BLEED,
-                (anim_h + FOCUS_RING_BLEED).max(0.),
-            ),
-        ));
-        let fade = if natural_h > 1. {
-            (anim_h / natural_h.min(36.)).clamp(0., 1.)
-        } else {
-            1.
-        };
-        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-        let blur = if natural_h < anim_h {
-            fade_blur_radius(l, fade)
-        } else {
-            0.
-        };
-        blur_layer_range(
-            &ctx,
-            layer,
-            start,
-            end,
-            BlurSpec::new(clip_rect, blur, fade),
-        );
-    }
-
-    if anim_h > 0.5 || natural_h > 0.5 {
-        ui.allocate_space(vec2(width, anim_h.max(0.)));
-    }
-    (result, natural_h)
-}
-
-/// Smoothly animates vertical height transitions when dynamic content changes size (such as
-/// wrapped headings or dynamic cards pushing sibling widgets below), with critically-damped,
-/// velocity-preserving interruption and zero alpha-dimming of visible content. Pass `animate =
-/// false` during live window or split-divider resizes for 1:1 immediate sizing.
-pub fn animated_flow_height<R>(
-    ui: &mut Ui,
-    id: egui::Id,
-    animate: bool,
-    body: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let ctx = ui.ctx().clone();
-    let origin = ui.cursor().min;
-    let width = ui.available_width().max(1.);
-    let layer = ui.layer_id();
-    let start_idx = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
-
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(id.with("content"))
-            .max_rect(Rect::from_min_size(origin, vec2(width, 10_000.)))
-            .layout(*ui.layout()),
-    );
-    let result = body(&mut child);
-    let natural_h = (child.min_rect().max.y - origin.y).max(0.);
-    let (anim_h, settled) = ScalarTrack::spring_tracked_if(
-        &ctx,
-        id,
-        natural_h,
-        natural_h,
-        Spring::Layout,
-        animate && look(&ctx).motion.pages.reveals,
-    );
-
-    if !settled || (anim_h - natural_h).abs() > 0.5 {
-        let clip_rect = ui.clip_rect().intersect(Rect::from_min_size(
-            pos2(origin.x - FOCUS_RING_BLEED, origin.y - FOCUS_RING_BLEED),
-            vec2(
-                width + 2. * FOCUS_RING_BLEED,
-                (anim_h + FOCUS_RING_BLEED).max(0.),
-            ),
-        ));
-        ctx.graphics_mut(|g| {
-            let list = g.entry(layer);
-            let end_idx = list.next_idx().0;
-            for i in start_idx..end_idx {
-                list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
-                    item.clip_rect = item.clip_rect.intersect(clip_rect);
-                });
-            }
-        });
-    }
-
-    if anim_h > 0.5 || natural_h > 0.5 {
-        ui.allocate_space(vec2(width, anim_h.max(0.)));
-    }
-    result
-}
-
-/// Clear a cached [`animated_flow_height`] spring so the next render snaps cleanly.
-pub fn clear_flow_height(ctx: &egui::Context, id: egui::Id) {
-    ScalarTrack::clear_spring(ctx, id);
-}
-
-/// Smoothly animates vertical height transitions when dynamic content expands or collapses.
-pub fn animated_height<R>(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    body: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    animated_height_measured(ui, id_salt, body).0
-}
-
-/// Smoothly reveals and collapses a dynamic bar with critically-damped height, vertical slide,
-/// and opacity transitions — keeping exiting content visible (non-interactive) until fully closed.
-/// Returns the allocated animated height (`0.0` when hidden and settled).
-pub fn animated_reveal(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    visible: bool,
-    body: impl FnOnce(&mut Ui),
-) -> f32 {
-    let id = ui.make_persistent_id(id_salt);
-    let frame = Presence::reveal(ui.ctx(), id.with("presence"), visible, Spring::Layout, 6.);
-    reveal_body(ui, id, frame, visible, visible, body)
-}
-
-/// A keyed section keeps its layout position and contents until its exit finishes.
-/// Partially clipped controls must not intercept input intended for adjacent rows.
-pub fn animated_section(
-    ui: &mut Ui,
-    salt: impl std::hash::Hash,
-    visible: bool,
-    animate: bool,
-    body: impl FnOnce(&mut Ui),
-) -> bool {
-    let id = ui.make_persistent_id(salt);
-    let frame = Presence::section(ui.ctx(), id.with("presence"), visible, animate);
-    reveal_body(
-        ui,
-        id,
-        frame,
-        visible,
-        visible && frame.progress >= 0.999,
-        body,
-    );
-    frame.alive
-}
-
-/// Keep the leading field available to the keyboard as soon as the user opens
-/// the form. The callback receives whether the remaining controls are exposed.
-pub fn animated_editor(
-    ui: &mut Ui,
-    salt: impl std::hash::Hash,
-    visible: bool,
-    animate: bool,
-    body: impl FnOnce(&mut Ui, bool),
-) {
-    let id = ui.make_persistent_id(salt);
-    let frame = Presence::section(ui.ctx(), id.with("presence"), visible, animate);
-    reveal_body(ui, id, frame, visible, visible, |ui| {
-        body(ui, visible && frame.progress >= 0.999);
-    });
-}
-
-fn reveal_body(
-    ui: &mut Ui,
-    id: Id,
-    frame: PresenceFrame,
-    visible: bool,
-    interactive: bool,
-    body: impl FnOnce(&mut Ui),
-) -> f32 {
-    if !frame.alive {
-        return 0.;
-    }
-    let ctx = ui.ctx().clone();
-    let origin = ui.cursor().min;
-    // Containers like `CentralPanel` pre-expand `min_rect` to fill the viewport; clamp to
-    // `origin.y` so `top_y` never jumps below the live cursor.
-    let prev_min_y = ui.min_rect().max.y.min(origin.y);
-    let gap_above = (origin.y - prev_min_y).max(0.);
-    let p = frame.progress.clamp(0., 1.);
-    let top_y = prev_min_y + gap_above * p;
-    let width = ui.available_width().max(1.);
-    let layer = ui.layer_id();
-    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-    let child_origin = pos2(origin.x, top_y - frame.slide_y);
-
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(id.with("content"))
-            .max_rect(Rect::from_min_size(child_origin, vec2(width, 10_000.)))
-            .layout(*ui.layout()),
-    );
-    if !interactive {
-        // Keep exiting shapes at full visual fidelity before the reveal fade multiplier below.
-        let opacity = child.opacity();
-        child.disable();
-        child.set_opacity(opacity);
-    }
-    body(&mut child);
-    let natural_h = (child.min_rect().max.y - child_origin.y).max(0.);
-    let shown_h = (natural_h * p).max(0.);
-
-    if !visible || p < 0.999 {
-        let clip_rect = ui.clip_rect().intersect(Rect::from_min_size(
-            pos2(origin.x - FOCUS_RING_BLEED, top_y),
-            vec2(width + 2. * FOCUS_RING_BLEED, shown_h),
-        ));
-        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-        blur_layer_range(
-            &ctx,
-            layer,
-            start,
-            end,
-            BlurSpec::new(clip_rect, frame.blur_radius, frame.opacity),
-        );
-    }
-
-    // Scale `item_spacing` alongside `gap_above` so both `min_rect.max.y` and the next sibling's
-    // `cursor.min.y` land continuously at the exact hidden/visible endpoints (zero `item_spacing`
-    // snap when `frame.alive` transitions).
-    if natural_h > 0. && (shown_h > 0. || gap_above * p > 0.) {
-        let alloc = Rect::from_min_size(pos2(origin.x, top_y), vec2(width, shown_h));
-        let saved_spacing = ui.spacing().item_spacing.y;
-        ui.spacing_mut().item_spacing.y = gap_above + (saved_spacing - gap_above) * p;
-        ui.advance_cursor_after_rect(alloc);
-        ui.spacing_mut().item_spacing.y = saved_spacing;
-    }
-    shown_h
-}
+mod flow;
+#[cfg(test)]
+use crate::motion::ScalarTrack;
+pub use flow::{
+    animated_editor, animated_flow_height, animated_height, animated_height_measured,
+    animated_reveal, animated_section, clear_flow_height,
+};
 
 /// Axis along which [`animated_page_switch`] slides departing and arriving pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageAxis {
     Horizontal,
     Vertical,
-    Fade,
 }
 
 #[derive(Clone)]
 struct PageGhost {
-    shapes: Arc<[ClippedShape]>,
-    _textures: Arc<[egui::TextureHandle]>,
-    origin_min: egui::Pos2,
+    paint: PaintSnapshot,
     clock: Crossfade,
     travel: Vec2,
-}
-
-#[derive(Clone, Default)]
-struct PageSwitchState {
-    last_page: Option<u64>,
-    last_origin: egui::Pos2,
-    last_shapes: Arc<[ClippedShape]>,
-    last_textures: Arc<[egui::TextureHandle]>,
-    ghost: Option<PageGhost>,
-    arrival: Option<(Crossfade, Vec2)>,
-    redirect: bool,
+    list: bool,
 }
 
 #[derive(Clone)]
@@ -312,11 +50,9 @@ struct FadeArrival {
 #[derive(Clone, Default)]
 struct FadeSwitchState {
     last_page: Option<u64>,
-    last_origin: egui::Pos2,
+    last: Option<PaintSnapshot>,
     last_clip: Option<Rect>,
-    last_shapes: Arc<[ClippedShape]>,
     last_texts: Arc<[TextQuadMeta]>,
-    last_textures: Arc<[egui::TextureHandle]>,
     last_switch_time: f64,
     ghost: Option<PageGhost>,
     arrival: Option<FadeArrival>,
@@ -324,37 +60,46 @@ struct FadeSwitchState {
 
 fn replay_page_ghost(ui: &Ui, stage_origin: egui::Pos2, clip: Rect, ghost: &PageGhost) -> bool {
     let frame = ghost.clock.depart(ui.ctx(), 1., 1.);
-    if !frame.alive {
+    if !frame.alive || !ghost.paint.compatible(ui.ctx()) {
         return false;
     }
     // Anchor translation to `stage_origin` (never the bleed-expanded `clip.min`), so cross-axis
     // focus-ring expansion cannot shift the departing page left or upward by `FOCUS_RING_BLEED`.
-    let shift = (stage_origin - ghost.origin_min) + ghost.travel * frame.slide_y;
-    blur_cached_shapes(
+    let offset = ghost.travel * frame.slide_y;
+    let scale = if ghost.list {
+        list_content_scale(look(ui.ctx()), frame.opacity)
+    } else {
+        1.
+    };
+    let transform = crate::layers::transform(stage_origin, scale, offset)
+        * TSTransform::from_translation(stage_origin - ghost.paint.origin);
+    ghost.paint.replay(
         ui,
-        &ghost.shapes,
-        BlurSpec::new(clip, frame.blur_radius, frame.opacity)
-            .with_transform(TSTransform::from_translation(shift)),
+        BlurSpec::new(clip, frame.blur_radius, frame.opacity).with_transform(transform),
     );
     true
 }
 
-fn page_clip_rect(outer: Rect, stage: Rect, axis: PageAxis, settled: bool) -> Rect {
-    let expanded = if settled || axis == PageAxis::Fade {
-        stage.expand(FOCUS_RING_BLEED)
-    } else {
-        match axis {
-            PageAxis::Horizontal => stage.expand2(vec2(0., FOCUS_RING_BLEED)),
-            PageAxis::Vertical => stage.expand2(vec2(FOCUS_RING_BLEED, 0.)),
-            PageAxis::Fade => stage.expand(FOCUS_RING_BLEED),
-        }
+fn page_clip_rect(outer: Rect, stage: Rect, moving: Option<PageAxis>) -> Rect {
+    let expanded = match moving {
+        Some(PageAxis::Horizontal) => stage.expand2(vec2(0., FOCUS_RING_BLEED)),
+        Some(PageAxis::Vertical) => stage.expand2(vec2(FOCUS_RING_BLEED, 0.)),
+        None => stage.expand(FOCUS_RING_BLEED),
     };
     outer.intersect(expanded)
 }
 
+/// Once the native host has captured the closing frame, none of the
+/// nested page, inline or row pictures should keep their textures alive.
+pub(crate) fn release_transitions(ctx: &egui::Context, viewport: egui::ViewportId) {
+    captures::release::<page::State>(ctx, viewport);
+    captures::release::<FadeSwitchState>(ctx, viewport);
+    captures::release::<rows::Rows>(ctx, viewport);
+}
+
 /// A reopened native window has no outgoing page or inline content.
 pub fn clear_transition(ctx: &egui::Context, id: Id) {
-    captures::clear::<PageSwitchState>(ctx, id);
+    captures::clear::<page::State>(ctx, id);
     captures::clear::<FadeSwitchState>(ctx, id);
 }
 
@@ -369,10 +114,7 @@ pub fn animated_page_switch<R>(
     stage_rect: Rect,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    if axis == PageAxis::Fade {
-        return animated_content_fade(ui, id, page_index as u64, stage_rect, body);
-    }
-    animated_slide_switch(ui, id, page_index as u64, axis, stage_rect, body)
+    page::slide(ui, id, page_index, axis, stage_rect, body)
 }
 
 /// Diff-aware state crossfade for empty <-> content, filter switches, and Inspector/Detail changes:
@@ -385,19 +127,53 @@ pub fn animated_content_fade<R>(
     stage_rect: Rect,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let clip_stage = page_clip_rect(ui.clip_rect(), stage_rect, PageAxis::Fade, true);
-    fade_content(ui, id, state_key, stage_rect.min, clip_stage, |ui| {
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt(id.with(("page-body", state_key)))
-                .max_rect(stage_rect)
-                .layout(*ui.layout()),
-        );
-        child.set_clip_rect(clip_stage);
-        let result = body(&mut child);
-        ui.advance_cursor_after_rect(child.min_rect());
-        result
+    fade_stage(ui, id, Some(state_key), stage_rect, |ui| {
+        (state_key, body(ui))
     })
+}
+
+/// Virtual lists can only detect a full replacement after comparing the
+/// visible rows. Read the generation after layout, before saving this pass.
+pub fn animated_list<R>(
+    ui: &mut Ui,
+    id: Id,
+    stage: Rect,
+    draw: impl FnOnce(&mut Ui) -> (u64, R),
+) -> R {
+    fade_stage(ui, id, None, stage, draw)
+}
+
+fn fade_stage<R>(
+    ui: &mut Ui,
+    id: Id,
+    page: Option<u64>,
+    stage: Rect,
+    body: impl FnOnce(&mut Ui) -> (u64, R),
+) -> R {
+    let clip = page_clip_rect(ui.clip_rect(), stage, None);
+    let child_id = page.map_or_else(|| id.with("list-body"), |key| id.with(("page-body", key)));
+    fade_content(ui, id, page.is_none(), stage.min, clip, |ui| {
+        page_content(ui, child_id, stage, clip, body)
+    })
+}
+
+pub(super) fn page_content<R>(
+    ui: &mut Ui,
+    child_id: Id,
+    stage: Rect,
+    clip: Rect,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(child_id)
+            .max_rect(stage)
+            .layout(*ui.layout()),
+    );
+    child.set_clip_rect(clip);
+    let result = body(&mut child);
+    ui.advance_cursor_after_rect(child.min_rect());
+    result
 }
 
 /// Animate only the changed paint in a flow layout. Leave space allocation, widget
@@ -412,39 +188,34 @@ pub fn animated_inline<R>(
     let key = Id::new(value).value();
     let clip = ui.clip_rect();
     let origin = ui.available_rect_before_wrap().min;
-    fade_content(ui, id, key, origin, clip, body)
+    fade_content(ui, id, false, origin, clip, |ui| (key, body(ui)))
 }
 
 fn fade_content<R>(
     ui: &mut Ui,
     id: Id,
-    state_key: u64,
+    list: bool,
     origin: egui::Pos2,
     clip_stage: Rect,
-    body: impl FnOnce(&mut Ui) -> R,
+    body: impl FnOnce(&mut Ui) -> (u64, R),
 ) -> R {
     let ctx = ui.ctx().clone();
     let l = look(&ctx);
     if l.reduce_motion || !l.motion.pages.page_transitions {
         captures::clear::<FadeSwitchState>(&ctx, id);
-        return body(ui);
+        return body(ui).1;
     }
-    let now = ctx.input(|i| i.time);
     let mut state = captures::take::<FadeSwitchState>(&ctx, id);
     let layer = ui.layer_id();
     let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
     let text_guard = begin_text_record();
-    let result = body(ui);
+    let (state_key, result) = body(ui);
     let curr_texts: Arc<[TextQuadMeta]> = text_guard.finish().into();
-    let (end, raw_captured): (ShapeIdx, Vec<ClippedShape>) = ctx.graphics_mut(|g| {
-        let list = g.entry(layer);
-        let end = list.next_idx();
-        let captured = list.all_entries().skip(start.0).cloned().collect();
-        (end, captured)
-    });
-    let captured = resolve_captured_shapes(&ctx, raw_captured);
+    let (end, paint) = PaintSnapshot::capture(&ctx, layer, start, origin, Rect::EVERYTHING);
+    let captured = &paint.shapes;
 
     let frame_ctx = FadeFrame {
+        list,
         layer,
         start,
         end,
@@ -454,16 +225,14 @@ fn fade_content<R>(
     if let Some(prev) = state.last_page
         && prev != state_key
     {
-        begin_diff_fade(&ctx, now, &mut state, &captured, &curr_texts, frame_ctx);
+        begin_diff_fade(&ctx, &mut state, captured, &curr_texts, frame_ctx);
     }
     state.last_page = Some(state_key);
 
-    apply_diffed_fade(ui, frame_ctx, &captured, &mut state);
+    apply_diffed_fade(ui, frame_ctx, captured, &mut state);
 
-    state.last_origin = origin;
+    state.last = Some(paint);
     state.last_clip = Some(clip_stage);
-    state.last_textures = pin_shape_textures(&ctx, &captured);
-    state.last_shapes = captured;
     state.last_texts = curr_texts;
     captures::save(&ctx, id, state);
     result
@@ -471,6 +240,7 @@ fn fade_content<R>(
 
 #[derive(Clone, Copy)]
 struct FadeFrame {
+    list: bool,
     layer: egui::LayerId,
     start: ShapeIdx,
     end: ShapeIdx,
@@ -480,7 +250,6 @@ struct FadeFrame {
 
 fn begin_diff_fade(
     ctx: &egui::Context,
-    now: f64,
     state: &mut FadeSwitchState,
     captured: &[ClippedShape],
     curr_texts: &[TextQuadMeta],
@@ -488,9 +257,19 @@ fn begin_diff_fade(
 ) {
     let l = look(ctx);
     let instant = l.reduce_motion || !l.motion.pages.page_transitions;
-    let rapid_fade = (now - state.last_switch_time) < 0.085;
-    state.last_switch_time = now;
-    if instant || rapid_fade {
+    let rapid_fade = Crossfade::coalesce_content(ctx, &mut state.last_switch_time);
+    if rapid_fade && frame.list && !instant && state.ghost.is_some() {
+        // Keep the legible outgoing rows when the new result changes again
+        // before its first transition finishes.
+        return;
+    }
+    if instant || (rapid_fade && !frame.list) {
+        state.ghost = None;
+        state.arrival = None;
+        return;
+    }
+    let last = state.last.as_ref().expect("previously rendered page");
+    if !last.compatible(ctx) {
         state.ghost = None;
         state.arrival = None;
         return;
@@ -498,9 +277,9 @@ fn begin_diff_fade(
     let prev_clip = state.last_clip.unwrap_or(frame.clip);
     let diff = diff_fade_shapes(
         FadeSnapshot {
-            shapes: &state.last_shapes,
+            shapes: &last.shapes,
             texts: &state.last_texts,
-            origin: state.last_origin,
+            origin: last.origin,
             clip: prev_clip,
         },
         FadeSnapshot {
@@ -515,18 +294,14 @@ fn begin_diff_fade(
         state.arrival = None;
         return;
     }
-    let clock = Crossfade::new(ctx, DurationPreset::Normal);
-    let travel = vec2(0., 7. * l.motion.pages.page_travel);
+    let (clock, travel) = Crossfade::content(ctx);
     state.ghost = if diff.departing.is_empty() {
         None
     } else {
-        let shapes: Arc<[ClippedShape]> = diff.departing.into();
-        let textures = pin_shape_textures(ctx, &shapes);
         Some(PageGhost {
-            shapes,
-            _textures: textures,
-            origin_min: state.last_origin,
+            paint: PaintSnapshot::new(ctx, last.origin, diff.departing.into()),
             clock,
+            list: frame.list,
             travel: -travel,
         })
     };
@@ -537,7 +312,7 @@ fn begin_diff_fade(
             .then(|| Arc::new(diff.partition));
         Some(FadeArrival {
             clock,
-            travel,
+            travel: if frame.list { -travel } else { travel },
             partition,
         })
     } else {
@@ -590,8 +365,17 @@ fn apply_diffed_fade(
         return;
     };
 
-    let arrive_spec = BlurSpec::new(frame.clip, arrive_blur, arrive_opacity)
-        .with_transform(TSTransform::from_translation(arrive_offset));
+    let (blur, scale) = if frame.list {
+        let l = look(ctx);
+        (
+            fade_blur_radius(l, arrive_opacity),
+            list_content_scale(l, arrive_opacity),
+        )
+    } else {
+        (arrive_blur, 1.)
+    };
+    let arrive_spec = BlurSpec::new(frame.clip, blur, arrive_opacity)
+        .with_transform(crate::layers::transform(frame.origin, scale, arrive_offset));
 
     // Clear raw `body` slots so we can composite in exact z-order:
     // crisp `static_under` -> departing `ghost` -> fading `arriving` -> crisp `static_over`.
@@ -622,131 +406,6 @@ fn apply_diffed_fade(
         }
         blur_shapes(ui, captured, arrive_spec);
     }
-}
-
-impl PageSwitchState {
-    fn arrival_frame(&mut self, ctx: &egui::Context) -> (Vec2, f32, f32) {
-        if let Some((clock, travel)) = self.arrival {
-            let frame = clock.enter(ctx, 1.);
-            if frame.progress < 1. {
-                return (travel * frame.slide_y, frame.opacity, frame.blur_radius);
-            }
-            self.arrival = None;
-        }
-        (Vec2::ZERO, 1., 0.)
-    }
-}
-
-fn animated_slide_switch<R>(
-    ui: &mut Ui,
-    id: Id,
-    page_index: u64,
-    axis: PageAxis,
-    stage_rect: Rect,
-    body: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let ctx = ui.ctx().clone();
-    let mut state = captures::take::<PageSwitchState>(&ctx, id);
-    let l = look(&ctx);
-    let instant = l.reduce_motion || !l.motion.pages.page_transitions;
-
-    if let Some(prev) = state.last_page
-        && prev != page_index
-        && !state.redirect
-    {
-        if instant {
-            state.ghost = None;
-            state.arrival = None;
-        } else {
-            let dir = if page_index > prev { 1.0 } else { -1.0 };
-            let scale = l.motion.pages.page_travel;
-            let travel = match axis {
-                PageAxis::Horizontal => vec2(
-                    (stage_rect.width() * 0.14).clamp(28., 76.) * dir * scale,
-                    0.,
-                ),
-                PageAxis::Vertical => vec2(
-                    0.,
-                    (stage_rect.height() * 0.085).clamp(22., 48.) * dir * scale,
-                ),
-                PageAxis::Fade => vec2(0., 7. * scale),
-            };
-            let clock = Crossfade::new(&ctx, DurationPreset::Normal);
-            if !state.last_shapes.is_empty() {
-                state.ghost = Some(PageGhost {
-                    shapes: state.last_shapes.clone(),
-                    _textures: state.last_textures.clone(),
-                    origin_min: state.last_origin,
-                    clock,
-                    travel: -travel,
-                });
-            }
-            state.arrival = Some((clock, travel));
-        }
-    }
-    state.last_page = Some(page_index);
-
-    // Clip strictly along the travel axis while sliding so pages vanish cleanly behind dividers,
-    // while preserving `FOCUS_RING_BLEED` cross-axis (and on all 4 edges once settled).
-    let slide_clip = page_clip_rect(ui.clip_rect(), stage_rect, axis, false);
-    if let Some(ghost) = &state.ghost
-        && !replay_page_ghost(ui, stage_rect.min, slide_clip, ghost)
-    {
-        state.ghost = None;
-    }
-
-    let (arrive_offset, arrive_opacity, arrive_blur) = state.arrival_frame(&ctx);
-    let settled = state.ghost.is_none() && state.arrival.is_none();
-    let clip_stage = page_clip_rect(ui.clip_rect(), stage_rect, axis, settled);
-
-    let layer = ui.layer_id();
-    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(id.with(("page-body", page_index)))
-            .max_rect(stage_rect)
-            .layout(*ui.layout()),
-    );
-    child.set_clip_rect(clip_stage);
-    let result = body(&mut child);
-    ui.advance_cursor_after_rect(child.min_rect());
-
-    // A fast second navigation can arrive before the new page is visible.
-    // Keep the dominant outgoing image and redirect its existing transition
-    // rather than replaying a still-transparent page at full opacity.
-    state.redirect = state.ghost.is_some() && arrive_opacity < 0.5;
-    let (end, raw_captured) = ctx.graphics_mut(|g| {
-        let list = g.entry(layer);
-        let end = list.next_idx();
-        let captured = (!instant && !state.redirect).then(|| {
-            list.all_entries()
-                .skip(start.0)
-                .cloned()
-                .collect::<Vec<_>>()
-        });
-        (end, captured)
-    });
-    if arrive_offset != Vec2::ZERO || arrive_opacity < 0.999 {
-        blur_layer_range(
-            &ctx,
-            layer,
-            start,
-            end,
-            BlurSpec::new(clip_stage, arrive_blur, arrive_opacity)
-                .with_transform(TSTransform::from_translation(arrive_offset)),
-        );
-    }
-
-    if !instant {
-        if let Some(shapes) = raw_captured {
-            let captured = resolve_captured_shapes(&ctx, shapes);
-            state.last_origin = stage_rect.min;
-            state.last_textures = pin_shape_textures(&ctx, &captured);
-            state.last_shapes = captured;
-        }
-        captures::save(&ctx, id, state);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -1414,5 +1073,60 @@ mod tests {
                 .all(|(r, _)| r.min.y > base.top() + 20.0 && r.width() < 55.0),
             "animated slices must cover only the bottom-line suffix: {meshes:?}"
         );
+    }
+
+    #[test]
+    fn a_generation_reported_by_the_list_fades_the_actual_previous_frame() {
+        let ctx = egui::Context::default();
+        let l = crate::tokens::Look::default();
+        crate::tokens::apply(&ctx, l, crate::tokens::Palette::new(false, l.accent));
+        let values = [
+            egui::Color32::RED,
+            egui::Color32::GREEN,
+            egui::Color32::BLUE,
+        ];
+        let draw = |time: f64, page: usize| {
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(441., 322.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let stage = ui.available_rect_before_wrap();
+                        super::animated_list(ui, ui.id().with("list"), stage, |ui| {
+                            ui.painter().rect_filled(stage.shrink(9.), 0., values[page]);
+                            (page as u64, ())
+                        });
+                    });
+                },
+            );
+            let mut rgb = [0u8; 3];
+            for item in output.shapes {
+                if let egui::Shape::Rect(r) = item.shape {
+                    let c = r.fill;
+                    for (i, x) in [c.r(), c.g(), c.b()].into_iter().enumerate() {
+                        if x > 0
+                            && c.r().max(c.g()).max(c.b()) == x
+                            && c.r().min(c.g()).min(c.b()) == 0
+                        {
+                            rgb[i] = rgb[i].max(x);
+                        }
+                    }
+                }
+            }
+            rgb
+        };
+        assert_eq!(draw(1., 0), [255, 0, 0]);
+        assert_eq!(draw(1.5, 1), [255, 0, 0]);
+        let mid = draw(1.54, 1);
+        assert!(mid[0] > 0 && mid[1] > 0 && mid[0] < 255 && mid[1] < 255);
+        let interrupted = draw(1.56, 2);
+        assert!(interrupted[0] > 0 && interrupted[2] > 0 && interrupted[1] == 0);
+        assert_eq!(draw(2., 2), [0, 0, 255]);
     }
 }

@@ -1,54 +1,125 @@
 use super::{
     super::{View, search_lint},
-    autocomplete,
+    autocomplete, focused,
 };
-use crate::{
-    app::navigation::{SEARCH_INPUT_ID_KEY, SearchFocus},
-    browser::Op,
-    commands::Panel,
-};
+use crate::{app::navigation::SEARCH_INPUT_ID_KEY, browser::Op};
 use egui::Ui;
 use ui_kit::{
     components::{self as c, Icon, icon_button},
     theme,
 };
 
-fn trailing_filter_width(ctx: &egui::Context, strings: &crate::i18n::Strings) -> f32 {
-    // Measure each control's maximum (regular vs. active bold) width across all states so
-    // cycling filters or typing into the search box never shifts input width or wraps `?`.
-    let pill_max_w = |text: &str, role: theme::TextRole| {
-        let reg = ui_kit::text::measure_line(ctx, text, role, false).width_pt;
-        let bold = ui_kit::text::measure_line(ctx, text, role, true).width_pt;
-        reg.max(bold).ceil() + 18.
-    };
-    let mode_w = [
-        strings.filter_show_all,
-        strings.filter_show_files,
-        strings.filter_show_folders,
+fn modes(s: &crate::i18n::Strings) -> [&str; 3] {
+    [
+        s.filter_show_all,
+        s.filter_show_files,
+        s.filter_show_folders,
     ]
-    .into_iter()
-    .map(|lbl| {
-        let reg = ui_kit::text::measure_line(ctx, lbl, theme::TextRole::Body, false).width_pt;
-        let bold = ui_kit::text::measure_line(ctx, lbl, theme::TextRole::Body, true).width_pt;
-        reg.max(bold).ceil() + 20.
-    })
-    .fold(0.0_f32, f32::max);
-    let rel_w = {
-        let reg =
-            ui_kit::text::measure_line(ctx, strings.sort_relevance, theme::TextRole::Body, false)
-                .width_pt;
-        let bold =
-            ui_kit::text::measure_line(ctx, strings.sort_relevance, theme::TextRole::Body, true)
-                .width_pt;
-        reg.max(bold).ceil() + 20.
-    };
-    pill_max_w("Aa", theme::TextRole::Mono)
-        + pill_max_w(".*", theme::TextRole::Mono)
-        + mode_w
-        + rel_w
-        + theme::BUTTON
-        + theme::Space::XS * 5.
-        + 4.
+}
+
+struct BarLayout {
+    input: f32,
+    insets: [Option<f32>; 5],
+}
+
+impl BarLayout {
+    fn new(ctx: &egui::Context, s: &crate::i18n::Strings, width: f32) -> Self {
+        let w = [
+            c::pill_width(ctx, "Aa", theme::TextRole::Mono),
+            c::pill_width(ctx, ".*", theme::TextRole::Mono),
+            c::cycle_pill_width(ctx, &modes(s)),
+            c::pill_width(ctx, s.sort_relevance, theme::TextRole::Body),
+            theme::BUTTON,
+        ];
+        let gap = theme::Space::XS;
+        let input = width - w.iter().sum::<f32>() - gap * w.len() as f32;
+        let mut insets = [None; 5];
+        if input >= 120. {
+            return Self { input, insets };
+        }
+        // Keep the search field intact and pack complete rows from the
+        // help button back. All rows end on the export/more button's edge.
+        let mut end = w.len();
+        while end > 0 {
+            let mut start = end - 1;
+            let mut left = (width - w[start]).max(0.);
+            while start > 0 && w[start - 1] + gap <= left {
+                if start == 2 && w[0] + w[1] + 2. * gap > left {
+                    break;
+                }
+                start -= 1;
+                left -= w[start] + gap;
+            }
+            insets[start] = Some(left);
+            end = start;
+        }
+        Self {
+            input: width,
+            insets,
+        }
+    }
+
+    fn begin(&self, ui: &mut Ui, slot: usize) {
+        if let Some(inset) = self.insets[slot] {
+            super::next_toolbar_row(ui, ui.spacing().interact_size.y);
+            ui.add_space(inset);
+        }
+    }
+}
+
+fn lock_query_keys(ui: &Ui, id: egui::Id) {
+    // egui otherwise clears focus on Escape before navigation can tell
+    // whether the suggestion list or the results have the keyboard.
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                escape: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                tab: false,
+            },
+        );
+    });
+}
+
+fn focus_query(
+    ui: &Ui,
+    focus: crate::browser::InputFocus,
+    edit: &egui::Response,
+    text: &str,
+    out: &mut Vec<Op>,
+) {
+    match focus {
+        crate::browser::InputFocus::Blur => {
+            edit.surrender_focus();
+            out.push(Op::InputBlurred);
+        }
+        crate::browser::InputFocus::Focus => {
+            edit.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
+                let range = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(text.chars().count()),
+                );
+                state.cursor.set_char_range(Some(range));
+                state.store(ui.ctx(), edit.id);
+            }
+            out.push(Op::Focused);
+        }
+        crate::browser::InputFocus::FocusEnd => {
+            edit.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
+                let end = egui::text::CCursor::new(text.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ui.ctx(), edit.id);
+            }
+            out.push(Op::Focused);
+        }
+        crate::browser::InputFocus::Idle => {}
+    }
 }
 
 pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
@@ -58,21 +129,22 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let report = search_lint::cached_lint(ui.ctx(), &text, model.filter.state.options);
     let highlights = search_lint::input_highlights(&report);
     let border_tone = search_lint::border_tone(&report);
+    let h = [theme::TextRole::Body, theme::TextRole::Mono]
+        .into_iter()
+        .map(|role| ui_kit::text::line_height(ui.ctx(), role, true).ceil() + 8.)
+        .fold(theme::BUTTON, f32::max);
+    ui.spacing_mut().interact_size.y = h;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = theme::Space::XS;
-        let ctrl_h = (ui_kit::text::line_height(ui.ctx(), theme::TextRole::Body, true).ceil() + 8.)
-            .max(theme::BUTTON);
-        ui.spacing_mut().interact_size.y = ctrl_h;
-        let avail = ui.available_width();
-        let trailing_w = trailing_filter_width(ui.ctx(), strings);
-        let width = (avail - trailing_w).max(avail.min(120.)).max(1.);
+        let layout = BarLayout::new(ui.ctx(), strings, ui.available_width());
         let key = autocomplete::before_input(ui.ctx());
         let edit = c::text_input(
             ui,
             &mut text,
             c::TextInputSpec {
-                width,
+                width: layout.input,
                 placeholder: strings.search_placeholder,
+                compact_placeholder: Some(strings.search),
                 leading_icon: Some(Icon::Search),
                 clearable: true,
                 border_tone,
@@ -82,41 +154,14 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         );
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new(SEARCH_INPUT_ID_KEY), edit.id));
-        match model.input_focus {
-            crate::browser::InputFocus::Blur => {
-                edit.surrender_focus();
-                out.push(Op::InputBlurred);
-            }
-            crate::browser::InputFocus::Focus => {
-                edit.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
-                    let range = egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(text.chars().count()),
-                    );
-                    state.cursor.set_char_range(Some(range));
-                    state.store(ui.ctx(), edit.id);
-                }
-                out.push(Op::Focused);
-            }
-            crate::browser::InputFocus::FocusEnd => {
-                edit.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
-                    let end = egui::text::CCursor::new(text.chars().count());
-                    state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                    state.store(ui.ctx(), edit.id);
-                }
-                out.push(Op::Focused);
-            }
-            crate::browser::InputFocus::Idle => {}
-        }
+        focus_query(ui, model.input_focus, &edit, &text, out);
         if edit.changed() {
             out.push(Op::Text(text.clone()));
         }
         autocomplete::show(view, ui, &edit, &text, key, out);
-        filter_pills(view, ui, out);
+        lock_query_keys(ui, edit.id);
+        filter_pills(view, ui, &layout, out);
+        layout.begin(ui, 4);
         let help = icon_button(ui, Icon::Help, "", false);
         let help = c::tooltip_card(help, 1, || {
             (
@@ -134,9 +179,7 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                 ],
             )
         });
-        let help_focused = view.focus.active_panel == Some(Panel::Search)
-            && view.focus.search == SearchFocus::Filter(4);
-        c::paint_focus_ring_if(ui, help.rect, theme::Radius::CONTROL, help_focused);
+        focused(view, ui, &help, 4);
     });
     search_lint::diagnostic_strip(
         ui,
@@ -148,77 +191,55 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     );
 }
 
-fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+fn filter_pills(view: &View<'_>, ui: &mut Ui, layout: &BarLayout, out: &mut Vec<Op>) {
     let strings = view.strings;
     let model = view.model;
     let mut options = model.filter.state.options;
-    let filter_slot = |slot: u8| {
-        view.focus.active_panel == Some(Panel::Search)
-            && view.focus.search == SearchFocus::Filter(slot)
-    };
+    layout.begin(ui, 0);
     let case_res = c::tooltip(c::mono_pill(ui, "Aa", options.case), strings.case_sensitive);
-    let case_f = filter_slot(0);
-    c::paint_focus_ring_if(ui, case_res.rect, case_res.rect.height() * 0.5, case_f);
-    if case_res.clicked() || (case_f && view.focus.activate) {
+    if focused(view, ui, &case_res, 0) || case_res.clicked() {
         options.case = !options.case;
     }
+    layout.begin(ui, 1);
     let rx_res = c::tooltip(c::mono_pill(ui, ".*", options.regex), strings.regex);
-    let rx_f = filter_slot(1);
-    c::paint_focus_ring_if(ui, rx_res.rect, rx_res.rect.height() * 0.5, rx_f);
-    if rx_res.clicked() || (rx_f && view.focus.activate) {
+    if focused(view, ui, &rx_res, 1) || rx_res.clicked() {
         options.regex = !options.regex;
     }
-    let (mode_idx, next_dirs) = match model.filter.state.effective_options().directories {
-        None if model.filter.state.filter.as_ref().is_some_and(|f| {
-            matches!(
-                f.id,
-                crate::unified::FilterId::Applications | crate::unified::FilterId::Folders
-            )
-        }) =>
-        {
-            (2usize, None)
-        }
+    let forced = model.filter.state.filter_kind();
+    let (mode_idx, next_dirs) = match forced.or(options.directories) {
         None => (0usize, Some(false)),
         Some(false) => (1usize, Some(true)),
         Some(true) => (2usize, None),
     };
-    let mode_labels = [
-        strings.filter_show_all,
-        strings.filter_show_files,
-        strings.filter_show_folders,
-    ];
+    let mode_labels = modes(strings);
+    layout.begin(ui, 2);
     let mode_res = c::tooltip(
         c::cycle_pill(
             ui,
             "search-dir-mode",
             &mode_labels,
             mode_idx,
-            options.directories.is_some(),
+            forced.is_some() || options.directories.is_some(),
         ),
         strings.filter_mode_tip,
     );
-    let mode_f = filter_slot(2);
-    c::paint_focus_ring_if(ui, mode_res.rect, mode_res.rect.height() * 0.5, mode_f);
-    if mode_res.clicked() || (mode_f && view.focus.activate) {
-        if model.filter.state.filter.as_ref().is_some_and(|f| {
-            matches!(
-                f.id,
-                crate::unified::FilterId::Applications | crate::unified::FilterId::Folders
-            )
-        }) {
-            out.push(crate::app::search::Action::Filter(crate::unified::FilterId::All).op());
+    if focused(view, ui, &mode_res, 2) || mode_res.clicked() {
+        if forced.is_some() {
+            let mut state = model.filter.state.clone();
+            state.filter = None;
+            state.options.directories = next_dirs;
+            out.push(crate::app::search::Action::Apply(state).op());
         } else {
             options.directories = next_dirs;
         }
     }
     let is_rel = model.filter.state.sort == fs_query::SearchSort::Relevance;
+    layout.begin(ui, 3);
     let rel_res = c::tooltip(
         c::pill(ui, strings.sort_relevance, is_rel),
         strings.sort_relevance_tip,
     );
-    let rel_f = filter_slot(3);
-    c::paint_focus_ring_if(ui, rel_res.rect, rel_res.rect.height() * 0.5, rel_f);
-    if rel_res.clicked() || (rel_f && view.focus.activate) {
+    if focused(view, ui, &rel_res, 3) || rel_res.clicked() {
         out.push(Op::SortRelevance);
     }
     if options != model.filter.state.options {
@@ -229,12 +250,11 @@ fn filter_pills(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{app::navigation::SearchFocus, commands::Panel};
     use crate::{
         app::{events::Monitor, navigation::PanelFocus, sharing::Sharing},
         browser::Model,
         i18n::Locale,
-        panels::AccessState,
-        preferences::DragConfig,
     };
 
     fn run_bar_frame(
@@ -266,28 +286,8 @@ mod tests {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let view = View {
-                        sharing,
-                        events: crate::panels::events::View {
-                            monitor,
-                            store: None,
-                            drops: 0,
-                            exporting: false,
-                            strings: s,
-                            focused: false,
-                        },
-                        model,
-                        widths: ui_kit::tokens::COLUMNS,
-                        created_width: 140.,
-                        show_created_column: false,
-                        tree_name_width: None,
-                        catalog: None,
-                        strings: s,
-                        table: &[],
-                        access: AccessState::FullDisk,
                         focus,
-                        drag: DragConfig::default(),
-                        library: None,
-                        can_paste_files: false,
+                        ..View::for_test(model, sharing, monitor, s)
                     };
                     let mut out = vec![];
                     row_h = ui

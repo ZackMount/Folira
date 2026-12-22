@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.1 - Unreleased
+
+### New
+
+- Open Advanced Search with ⌥⌘A to group conditions, exclude matches, and edit the search expression directly.
+- Save conditions as a filter or bookmark the whole search. Edit both visually in the search library.
+
+### Improved
+
+- Folira checks for updates directly from GitHub Releases and reuses recent results at startup.
+
+### Fixed
+
+- Update checks now show when to retry after GitHub rate limits a request, with a link to download manually.
+- Updates stop safely if Folira is still running or the app has changed during the download.
+
 ## v0.2.0 - 2026-12-19
 
 ### New

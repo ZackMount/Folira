@@ -17,6 +17,8 @@ pub(in crate::app::search) enum Focus {
     Delete,
     Name,
     Expression,
+    RestoreExpression,
+    Visual,
     Save,
     Cancel,
     Replace,
@@ -60,8 +62,11 @@ impl Window {
             let mut fields = vec![F::Name];
             if matches!(draft, Draft::Filter(_)) {
                 fields.push(F::Expression);
+                if self.original(lib).is_some_and(|v| v != self.expr) {
+                    fields.push(F::RestoreExpression);
+                }
             }
-            fields.extend([F::Save, F::Cancel]);
+            fields.extend([F::Visual, F::Save, F::Cancel]);
             if matches!(draft, Draft::Bookmark { id: Some(_), .. }) {
                 fields.push(F::Replace);
             }
@@ -113,7 +118,7 @@ impl Window {
         }
         slots
     }
-    fn move_focus(&mut self, ctx: &Context, next: Focus) {
+    pub(super) fn move_focus(&mut self, ctx: &Context, next: Focus) {
         self.focus = next;
         self.keys.scroll = true;
         self.keys.request_field = matches!(next, Focus::Name | Focus::Expression).then_some(next);
@@ -125,6 +130,18 @@ impl Window {
         c::set_keyboard_focus_visible(ctx, true);
         ctx.request_repaint();
     }
+    fn escape(&mut self, ctx: &Context, lib: &Library, open: &mut bool) {
+        if self.origin == super::EditOrigin::Advanced {
+            *open = false;
+            return;
+        }
+        if self.draft.take().is_none() && self.confirm.take().is_none() {
+            *open = false;
+        }
+        self.error = None;
+        self.move_focus(ctx, self.primary(lib));
+    }
+
     pub(super) fn handle_keys(&mut self, ui: &Ui, lib: &Library, open: &mut bool) {
         let ctx = ui.ctx();
         self.keys.activate = false;
@@ -159,11 +176,7 @@ impl Window {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
         if take(ctx, Modifiers::NONE, Key::Escape) {
-            if self.draft.take().is_none() && self.confirm.take().is_none() {
-                *open = false;
-            }
-            self.error = None;
-            self.move_focus(ctx, self.primary(lib));
+            self.escape(ctx, lib, open);
             return;
         }
         if let Some(confirm) = &self.confirm {
@@ -178,18 +191,21 @@ impl Window {
             }
             return;
         }
-        let reverse = take(ctx, Modifiers::SHIFT, Key::Tab);
-        if reverse || take(ctx, Modifiers::NONE, Key::Tab) {
+        if self.draft.is_none()
+            && let Some(page) = ctx.input_mut(|i| crate::commands::take_page(i, &Page::ALL))
+        {
+            if page != self.page {
+                self.switch(page);
+            }
+            self.move_focus(ctx, Focus::Sidebar);
+            return;
+        }
+        if let Some(reverse) = crate::app::navigation::consume_tab(ctx) {
             self.cycle(ctx, lib, reverse);
             return;
         }
         if self.draft.is_some() {
-            let text = matches!(self.focus, Focus::Name | Focus::Expression);
-            if take(ctx, Modifiers::NONE, Key::Enter)
-                || (!text && take(ctx, Modifiers::NONE, Key::Space))
-            {
-                self.keys.activate = true;
-            }
+            self.keys.activate = editor_activation(ctx, self.focus);
             return;
         }
         suppress_held_actions(ctx);
@@ -384,27 +400,18 @@ fn take(ctx: &Context, modifiers: Modifiers, key: Key) -> bool {
     ctx.input_mut(|i| i.consume_key(modifiers, key))
 }
 
+fn editor_activation(ctx: &Context, focus: Focus) -> bool {
+    // Space belongs to the text field while editing.
+    let keys: &[_] = if matches!(focus, Focus::Name | Focus::Expression) {
+        &[Key::Enter]
+    } else {
+        &[Key::Enter, Key::Space]
+    };
+    ctx.input_mut(|i| c::take_activation(i, keys))
+}
+
 fn confirm_key(ctx: &Context) -> bool {
-    ctx.input_mut(|input| {
-        let mut accepted = false;
-        input.events.retain(|event| {
-            if let Event::Key {
-                key: Key::Enter,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } = event
-                && modifiers.is_none()
-            {
-                accepted |= !*repeat;
-                false
-            } else {
-                true
-            }
-        });
-        accepted
-    })
+    ctx.input_mut(|i| c::take_activation(i, &[Key::Enter]))
 }
 
 fn suppress_held_actions(ctx: &Context) {

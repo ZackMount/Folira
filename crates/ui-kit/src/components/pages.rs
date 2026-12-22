@@ -78,11 +78,11 @@ pub fn sidebar_keys<T: Copy + PartialEq>(
         if input.consume_key(Modifiers::NONE, Key::Escape) {
             return Some(SidebarAction::Close);
         }
-        let last = input.consume_key(Modifiers::SHIFT, Key::Tab);
+        let last = super::take_tab(input, true);
         (last
-            || [Key::ArrowRight, Key::Tab, Key::Enter, Key::Space]
-                .into_iter()
-                .any(|key| input.consume_key(Modifiers::NONE, key)))
+            || super::take_tab(input, false)
+            || input.consume_key(Modifiers::NONE, Key::ArrowRight)
+            || super::take_activation(input, &[Key::Enter, Key::Space]))
         .then_some(SidebarAction::Content { last })
     });
     if action.is_some() {
@@ -104,11 +104,34 @@ pub fn sidebar_ui(ui: &mut Ui, salt: impl std::hash::Hash, size: Vec2) -> Ui {
     nav
 }
 
+fn card_part<R>(
+    ui: &mut Ui,
+    id: Id,
+    page: Option<usize>,
+    stage: Rect,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    if let Some(page) = page {
+        animated_page_switch(ui, id, page, PageAxis::Vertical, stage, body)
+    } else {
+        super::reveal::page_content(
+            ui,
+            id,
+            stage,
+            ui.clip_rect()
+                .intersect(stage.expand(tokens::FOCUS_RING_BLEED)),
+            body,
+        )
+    }
+}
+
+/// A standalone card passes None. Its parent already owns the slide and
+/// snapshot, so nested headers and bodies need no additional tracks.
 pub fn page_card<R>(
     ui: &mut Ui,
     id: Id,
     size: Vec2,
-    page: usize,
+    page: Option<usize>,
     icon: Icon,
     title: &str,
     body: impl FnOnce(&mut Ui) -> R,
@@ -125,34 +148,20 @@ pub fn page_card<R>(
             .layout(Layout::top_down(Align::Min)),
     );
     content_ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-    animated_page_switch(
-        &mut content_ui,
-        id.with("header"),
-        page,
-        PageAxis::Vertical,
-        text_rect,
-        |ui| {
-            ui.allocate_ui_with_layout(
-                text_rect.size(),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    glyph(ui, icon, p.accent[0]);
-                    strong(ui, title);
-                },
-            );
-        },
-    );
+    card_part(&mut content_ui, id.with("header"), page, text_rect, |ui| {
+        ui.allocate_ui_with_layout(
+            text_rect.size(),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                glyph(ui, icon, p.accent[0]);
+                strong(ui, title);
+            },
+        );
+    });
     content_ui
         .painter()
         .line_segment([head.left_bottom(), head.right_bottom()], (1., p.surface0));
-    animated_page_switch(
-        &mut content_ui,
-        id.with("body"),
-        page,
-        PageAxis::Vertical,
-        stage,
-        body,
-    )
+    card_part(&mut content_ui, id.with("body"), page, stage, body)
 }
 
 pub fn page_scroll<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {

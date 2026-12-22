@@ -1,6 +1,6 @@
 use super::{DenialsAction, DenialsWindow, format, nav::DenialsZone};
 use crate::{
-    app::navigation::list::accel_step,
+    app::navigation::list::{KeyHold, accel_step},
     browser::grouped,
     i18n::Strings,
     panels::{ScrollMetrics, cancel_scroll_on_manual_input, chase_row_scroll, step_row_scroll},
@@ -30,11 +30,11 @@ pub(super) fn handle_list_keys(
 ) {
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
-    if let Some(dir) = win.hold_dir {
-        let released = ctx.input(|i| !i.key_down(dir) || (now - win.hold_last) > 1.2);
-        if released {
-            win.clear_hold();
-        }
+    if win
+        .hold
+        .is_some_and(|hold| !hold.active(now) || !ctx.input(|i| i.key_down(hold.key)))
+    {
+        win.hold = None;
     }
     if win.nav.zone != DenialsZone::List || ctx.wants_keyboard_input() {
         return;
@@ -79,37 +79,38 @@ fn consume_nav_keys(
             let plain = !modifiers.command && !modifiers.ctrl && !modifiers.alt && !modifiers.shift;
             match *key {
                 Key::ArrowUp if modifiers.command => {
-                    win.clear_hold();
+                    win.hold = None;
                     target = Some(0);
                     false
                 }
                 Key::ArrowDown if modifiers.command => {
-                    win.clear_hold();
+                    win.hold = None;
                     target = Some(max_idx);
                     false
                 }
                 Key::Home if plain => {
-                    win.clear_hold();
+                    win.hold = None;
                     target = Some(0);
                     false
                 }
                 Key::End if plain => {
-                    win.clear_hold();
+                    win.hold = None;
                     target = Some(max_idx);
                     false
                 }
                 Key::PageUp if plain => {
-                    win.clear_hold();
+                    win.hold = None;
                     target = Some(cur.saturating_sub(page));
                     false
                 }
                 Key::PageDown if plain => {
-                    win.clear_hold();
+                    win.hold = None;
                     target = Some((cur + page).min(max_idx));
                     false
                 }
                 Key::ArrowUp | Key::ArrowDown if plain => {
-                    let step = advance_hold_step(win, *key, *repeat, now, page, max_idx + 1);
+                    let (elapsed, repeats) = KeyHold::advance(&mut win.hold, *key, *repeat, now);
+                    let step = accel_step(elapsed, repeats, false, page, max_idx + 1);
                     let base = target.unwrap_or(cur);
                     target = Some(if *key == Key::ArrowDown {
                         (base + step).min(max_idx)
@@ -123,34 +124,6 @@ fn consume_nav_keys(
         });
     });
     target
-}
-
-fn advance_hold_step(
-    win: &mut DenialsWindow,
-    key: Key,
-    repeat: bool,
-    now: f64,
-    page: usize,
-    len: usize,
-) -> usize {
-    if repeat && win.hold_dir == Some(key) && now >= win.hold_last && (now - win.hold_last) <= 1.2 {
-        let start = *win.hold_start.get_or_insert(now);
-        win.hold_last = now;
-        win.hold_repeats = win.hold_repeats.saturating_add(1);
-        accel_step((now - start).max(0.), win.hold_repeats, false, page, len)
-    } else if repeat {
-        win.hold_dir = Some(key);
-        win.hold_start = Some(now);
-        win.hold_last = now;
-        win.hold_repeats = 1;
-        accel_step(0., 1, false, page, len)
-    } else {
-        win.hold_dir = Some(key);
-        win.hold_start = None;
-        win.hold_last = now;
-        win.hold_repeats = 0;
-        1
-    }
 }
 
 pub(super) fn render_denied_list(

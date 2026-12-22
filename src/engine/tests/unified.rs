@@ -373,3 +373,92 @@ fn selection_does_not_follow_reused_slot() -> Result<()> {
     }));
     Ok(())
 }
+
+#[test]
+fn visual_conditions_match_text_in_the_same_scoped_index() -> Result<()> {
+    use crate::unified::advanced::Draft;
+    let mut fx = Fixture::new()?;
+    let matching = |state: SearchState| -> Result<Vec<Key>> {
+        fx.query(state)?;
+        let c = fx.engine.catalog.read().unwrap();
+        assert!(c.query_error.is_none());
+        Ok(c.page(0..c.rows.len()).collect())
+    };
+    for (q, amount) in [
+        ("ext:pdf size:>=3b", 2),
+        ("(ext:txt | ext:pdf) !path:nested", 1),
+        ("file: empty: hidden:", 1),
+        ("file: !empty: (alloc:>=0b | depth:1)", 3),
+        (r#"regex:"(?-i)PDF$""#, 1),
+        ("!(ext:txt | hidden:) file:", 2),
+        ("file: dm:last7d", 4),
+    ] {
+        let state = SearchState {
+            scope: Scope::Folder(fx.location(A, &["box"]), Depth::Recursive),
+            sort: SearchSort::Relevance,
+            text: q.into(),
+            ..SearchState::default()
+        };
+        let expected = matching(state.clone())?;
+        assert_eq!(expected.len(), amount, "{q}");
+        let source = Draft::search(&state, &mut 1);
+        let applied = source.applied(&source.validate().unwrap());
+        assert_eq!(matching(applied)?, expected, "projected: {q}");
+        let visual = SearchState {
+            advanced: q.into(),
+            text: String::new(),
+            ..state
+        };
+        let draft = Draft::search(&visual, &mut 0);
+        assert_eq!(matching(draft.validate().unwrap().state)?, expected, "{q}");
+    }
+    for (i, q) in [
+        "a ext:pdf",
+        "x | b size:>3",
+        "(a | b) ext:pdf",
+        r#""a" (file: | !empty:)"#,
+        "typo:b !hidden: file:",
+        r#"!name regex:"^.*[.]pdf$" !hidden:"#,
+        "a (case:b | file:) dm:last7d",
+        "!!file: !folder: !(ext:txt | size:<=1)",
+        "!(!hidden: | size:>2b) file:",
+        "path:box ext:pdf (file: | empty:)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (fuzzy, typo) in [(true, true), (false, false)] {
+            let mut state = SearchState {
+                text: (*q).into(),
+                sort: SearchSort::Relevance,
+                ..Default::default()
+            };
+            if i % 2 == 0 {
+                state.filter = Some(Definition {
+                    preset: None,
+                    id: FilterId::Custom(33),
+                    name: "Sample".into(),
+                    expression: "file: | folder:".into(),
+                });
+            }
+            state.options.fuzzy = fuzzy;
+            if typo {
+                state.options.typo = fs_query::parser::TypoMode::Edit1;
+            }
+            let original = matching(state.clone())?;
+            let source = Draft::search(&state, &mut 1);
+            let applied = source.applied(&source.validate().unwrap());
+            let decoded: SearchState = serde_json::from_value(serde_json::to_value(&applied)?)?;
+            assert_eq!(decoded, applied);
+            assert_eq!(matching(decoded)?, original, "{q}, fuzzy: {fuzzy}");
+        }
+    }
+    let mut state = SearchState {
+        advanced: "size:>=4b".into(),
+        text: r"(?i)\.pdf$".into(),
+        ..SearchState::default()
+    };
+    state.options.regex = true;
+    assert_eq!(matching(state)?.len(), 1);
+    fx.engine.shutdown()
+}

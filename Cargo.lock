@@ -1038,7 +1038,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folira"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1053,12 +1053,14 @@ dependencies = [
  "fs-macos",
  "fs-query",
  "global-hotkey",
+ "httpdate",
  "image",
  "muda",
  "pollster",
  "rand",
  "rayon",
  "security-framework",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
@@ -1107,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "fs-events"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "regex",
  "serde",
@@ -1117,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "fs-http"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64",
@@ -1145,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "fs-index"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",
@@ -1164,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "fs-macos"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -1185,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "fs-query"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "fs-index",
@@ -3728,9 +3730,10 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "block2 0.6.2",
+ "chrono",
  "dispatch2",
  "eframe",
  "egui",

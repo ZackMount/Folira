@@ -20,11 +20,6 @@ impl PresenceFrame {
         distance * (1. - self.progress)
     }
 
-    #[must_use]
-    pub fn flash(self) -> f32 {
-        (1. - self.progress).clamp(0., 1.)
-    }
-
     fn settled(visible: bool, scale_from: f32, slide_px: f32) -> Self {
         let p = f32::from(visible);
         Self {
@@ -74,15 +69,6 @@ impl Presence {
         }
     }
 
-    #[must_use]
-    pub fn item_enter(ctx: &Context, id: Id, is_new: bool, slide_px: f32) -> PresenceFrame {
-        let l = look(ctx);
-        if !is_new || l.reduce_motion || !l.motion.lists.selection_glide {
-            return PresenceFrame::settled(true, 1., 0.);
-        }
-        Self::appear(ctx, id, true, Spring::Smooth, slide_px)
-    }
-
     pub fn forget(ctx: &Context, id: Id) {
         ScalarTrack::forget(ctx, id);
     }
@@ -130,7 +116,9 @@ impl Presence {
     pub(crate) fn section(ctx: &Context, id: Id, visible: bool, animate: bool) -> PresenceFrame {
         let l = look(ctx);
         if animate && l.motion.pages.reveals && !l.reduce_motion {
-            return Self::reveal(ctx, id, visible, Spring::ListSelection, 6.);
+            let mut frame = Self::reveal(ctx, id, visible, Spring::ListSelection, 6.);
+            frame.blur_radius = fade_blur_radius(l, frame.opacity);
+            return frame;
         }
         if !visible {
             ScalarTrack::clear_spring(ctx, id);
@@ -194,7 +182,7 @@ impl Presence {
     /// Inline success messages expire once per action, even on an otherwise idle page.
     #[must_use]
     pub fn feedback_expired(ctx: &Context, id: Id, action: Option<u64>) -> bool {
-        Self::dwell(ctx, id, action, 3.0).is_some()
+        Self::dwell(ctx, id, action, super::FEEDBACK_SECS).is_some()
     }
 
     #[must_use]
@@ -239,22 +227,7 @@ impl Presence {
         }
     }
 
-    /// Constant-energy (`enter_opacity + depart_opacity == 1.0`) arrival transition pairing
-    /// silky `EaseOutQuint` spatial glide with razor-sharp focus (no blur on fade-in).
-    #[must_use]
-    pub fn crossfade_enter(
-        ctx: &Context,
-        id: Id,
-        duration: DurationPreset,
-        slide_px: f32,
-    ) -> PresenceFrame {
-        let u = ScalarTrack::sample_from(ctx, id, 0., 1., duration, Easing::Linear);
-        if u >= 1. {
-            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
-        }
-        Self::enter_at(u, slide_px)
-    }
-
+    // The same phase drives both pages, with complementary opacity.
     pub(super) fn enter_at(u: f32, slide_px: f32) -> PresenceFrame {
         let slide_t = Easing::EaseOutQuint.at(u);
         let rem = (1. - u).max(0.);
@@ -267,24 +240,6 @@ impl Presence {
             blur_radius: 0.,
             alive: true,
         }
-    }
-
-    /// Constant-energy departure counterpart to [`Self::crossfade_enter`]: begins softening into
-    /// optical Gaussian blur immediately as the departing page or workspace glides away.
-    #[must_use]
-    pub fn crossfade_depart(
-        ctx: &Context,
-        id: Id,
-        duration: DurationPreset,
-        scale_from: f32,
-        slide_px: f32,
-    ) -> PresenceFrame {
-        let u = ScalarTrack::sample_from(ctx, id, 0., 1., duration, Easing::Linear);
-        let frame = Self::depart_at(ctx, u, scale_from, slide_px);
-        if !frame.alive {
-            ctx.data_mut(|d| d.remove::<ScalarTrack>(id));
-        }
-        frame
     }
 
     pub(super) fn depart_at(

@@ -13,6 +13,7 @@ use egui::{Align, Color32, Context, Id, Pos2, Rect, Response, Sense, Ui, vec2};
 use std::sync::{Arc, Mutex};
 
 mod atlas;
+pub use atlas::frame_text_bounds;
 mod paint;
 
 pub(crate) use atlas::release_retired;

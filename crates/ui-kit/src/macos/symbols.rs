@@ -18,6 +18,8 @@ pub struct AlphaBitmap {
     pub ink_height_pt: f32,
     /// Bottom edge of non-transparent symbol ink, measured downward from bitmap top in points.
     pub ink_bottom_from_top_pt: f32,
+    /// Midpoint of visible coverage, excluding asymmetric SF Symbol side bearings.
+    pub ink_center_x_pt: f32,
     /// Optical vertical midpoint of non-transparent symbol ink, measured downward from bitmap top in points.
     pub ink_center_y_pt: f32,
     pub alpha: Vec<u8>,
@@ -140,7 +142,7 @@ pub fn rasterize_sf_symbol(name: &str, point_size: f32, scale: f32) -> Option<Al
             ywsum += (y as f64 + 0.5) * row_ink;
         }
     }
-    let (ink_width_pt, ink_height_pt, ink_bottom_from_top_pt, ink_center_y_pt) =
+    let (ink_width_pt, ink_height_pt, ink_bottom_from_top_pt, ink_center) =
         if min_y <= max_y && min_x <= max_x {
             let bbox_mid = f32::midpoint(min_y as f32, (max_y + 1) as f32) / actual_scale;
             let centroid = if wsum > 0.0 {
@@ -154,10 +156,18 @@ pub fn rasterize_sf_symbol(name: &str, point_size: f32, scale: f32) -> Option<Al
                 (max_x + 1 - min_x) as f32 / actual_scale,
                 (max_y + 1 - min_y) as f32 / actual_scale,
                 (max_y + 1) as f32 / actual_scale,
-                f32::midpoint(bbox_mid, centroid),
+                [
+                    f32::midpoint(min_x as f32, (max_x + 1) as f32) / actual_scale,
+                    f32::midpoint(bbox_mid, centroid),
+                ],
             )
         } else {
-            (width_pt, height_pt, height_pt, height_pt * 0.5)
+            (
+                width_pt,
+                height_pt,
+                height_pt,
+                [width_pt * 0.5, height_pt * 0.5],
+            )
         };
     let bitmap_width_pt = rgba.width_px as f32 / actual_scale;
     let bitmap_height_pt = rgba.height_px as f32 / actual_scale;
@@ -169,7 +179,8 @@ pub fn rasterize_sf_symbol(name: &str, point_size: f32, scale: f32) -> Option<Al
         ink_width_pt,
         ink_height_pt,
         ink_bottom_from_top_pt,
-        ink_center_y_pt,
+        ink_center_x_pt: ink_center[0],
+        ink_center_y_pt: ink_center[1],
         alpha,
     })
 }

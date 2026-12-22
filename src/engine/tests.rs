@@ -673,6 +673,7 @@ fn relative_time_query_auto_refreshes_on_clock_advance_and_pauses_while_hidden()
     filter.enabled.insert(id);
     filter.state.text = "file:".into();
     filter.state.filter = Some(crate::unified::Definition {
+        preset: None,
         id: crate::unified::FilterId::Custom(1),
         name: "Recent".into(),
         expression: "dm:last5min".into(),

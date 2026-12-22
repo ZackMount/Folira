@@ -41,8 +41,10 @@ impl App {
 
     fn handle_occluded_update(&mut self, ctx: &Context, close_requested: bool) -> bool {
         if macos::presentation() != macos::Presentation::Occluded
+            || self.advanced.open
+            || ui_kit::viewport::is_auxiliary_closing(ctx, super::search::ADVANCED_ID)
             || self.search.open
-            || ui_kit::viewport::is_auxiliary_closing(ctx, "search-library")
+            || ui_kit::viewport::is_auxiliary_closing(ctx, super::search::LIBRARY_ID)
             || self.prefs.open
             || ui_kit::viewport::is_auxiliary_closing(ctx, "preferences")
             || self.overlays.permission_guide.open
@@ -165,6 +167,7 @@ impl eframe::App for App {
         self.show_permission_guide_window(ctx, frame);
         self.show_denials_window(ctx);
         self.show_search_window(ctx);
+        self.show_advanced(ctx);
         ui_kit::layers::show_tooltip(ctx);
         ui_kit::layers::tick_blur_idle(ctx);
         self.sync_native(ctx, &before, active, selected, was_recording);

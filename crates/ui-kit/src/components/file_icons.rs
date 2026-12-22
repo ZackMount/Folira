@@ -6,23 +6,14 @@
 //! extension; plain directories share one native macOS folder glyph. Per-frame rasterization is
 //! budgeted so rapid scrolling through `/Applications` stays locked at 120 FPS.
 
-use super::{Icon, file_icon_texture, icon};
+use super::{Icon, file_icon_texture, icon, icon_atlas::IconAtlas};
 use crate::{
     macos::symbols,
     tokens::{FileIconStyle, Radius, look, palette},
 };
-use egui::{
-    Color32, ColorImage, Context, Id, Mesh, Painter, Rect, Shape, TextureHandle, TextureOptions,
-    Ui, pos2, vec2,
-};
-use rustc_hash::FxHashMap;
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-};
+use egui::{Color32, ColorImage, Mesh, Painter, Rect, Shape, Ui, pos2, vec2};
+use std::path::{Path, PathBuf};
 
-const ATLAS_SIDE: usize = 1024;
-const PAD: usize = 1;
 const MAX_RASTERS_PER_PASS: u8 = 8;
 
 /// macOS bundle / package extensions whose instances carry individual custom icons.
@@ -89,124 +80,7 @@ struct AtlasKey {
     scale_q: u16,
 }
 
-#[derive(Clone, Copy)]
-struct AtlasEntry {
-    uv: Rect,
-}
-
-struct NativeIconAtlas {
-    texture: TextureHandle,
-    entries: FxHashMap<AtlasKey, Option<AtlasEntry>>,
-    cursor_x: usize,
-    cursor_y: usize,
-    shelf_h: usize,
-    last_pass: u64,
-    rasters_this_pass: u8,
-}
-
-impl NativeIconAtlas {
-    fn new(ctx: &Context) -> Self {
-        let blank = ColorImage::filled([ATLAS_SIDE, ATLAS_SIDE], Color32::TRANSPARENT);
-        let texture = ctx.load_texture("folira-native-file-icons", blank, TextureOptions::LINEAR);
-        Self {
-            texture,
-            entries: FxHashMap::default(),
-            cursor_x: PAD,
-            cursor_y: PAD,
-            shelf_h: 0,
-            last_pass: 0,
-            rasters_this_pass: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.cursor_x = PAD;
-        self.cursor_y = PAD;
-        self.shelf_h = 0;
-        let blank = ColorImage::filled([ATLAS_SIDE, ATLAS_SIDE], Color32::TRANSPARENT);
-        self.texture.set(blank, TextureOptions::LINEAR);
-    }
-
-    fn begin_pass(&mut self, pass: u64) {
-        if self.last_pass != pass {
-            self.last_pass = pass;
-            self.rasters_this_pass = 0;
-        }
-    }
-
-    fn lookup_or_rasterize(
-        &mut self,
-        ctx: &Context,
-        key: AtlasKey,
-        source_path: &Path,
-        size_pt: f32,
-        scale: f32,
-        bypass_budget: bool,
-    ) -> Option<AtlasEntry> {
-        if let Some(&cached) = self.entries.get(&key) {
-            return cached;
-        }
-        if !bypass_budget && self.rasters_this_pass >= MAX_RASTERS_PER_PASS {
-            ctx.request_repaint();
-            return None;
-        }
-        self.rasters_this_pass = self.rasters_this_pass.saturating_add(1);
-        let Some(bitmap) = symbols::rasterize_file_icon(source_path, size_pt, scale) else {
-            self.entries.insert(key, None);
-            return None;
-        };
-        let width = bitmap.width_px;
-        let height = bitmap.height_px;
-        if width + 2 * PAD > ATLAS_SIDE || height + 2 * PAD > ATLAS_SIDE {
-            self.entries.insert(key, None);
-            return None;
-        }
-        if self.cursor_x + width + PAD > ATLAS_SIDE {
-            self.cursor_x = PAD;
-            self.cursor_y += self.shelf_h + PAD;
-            self.shelf_h = 0;
-        }
-        if self.cursor_y + height + PAD > ATLAS_SIDE {
-            self.clear();
-        }
-        let ox = self.cursor_x;
-        let oy = self.cursor_y;
-        self.cursor_x += width + PAD;
-        self.shelf_h = self.shelf_h.max(height);
-
-        let image = ColorImage::from_rgba_premultiplied([width, height], &bitmap.rgba);
-        self.texture
-            .set_partial([ox, oy], image, TextureOptions::LINEAR);
-        let side = ATLAS_SIDE as f32;
-        let entry = AtlasEntry {
-            uv: Rect::from_min_max(
-                pos2(ox as f32 / side, oy as f32 / side),
-                pos2((ox + width) as f32 / side, (oy + height) as f32 / side),
-            ),
-        };
-        self.entries.insert(key, Some(entry));
-        Some(entry)
-    }
-}
-
-fn with_atlas<R>(ctx: &Context, f: impl FnOnce(&mut NativeIconAtlas) -> R) -> R {
-    let id = Id::new("folira-native-file-icon-atlas");
-    let handle = if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Mutex<NativeIconAtlas>>>(id))
-    {
-        existing
-    } else {
-        let created = Arc::new(Mutex::new(NativeIconAtlas::new(ctx)));
-        ctx.data_mut(|d| {
-            d.get_temp_mut_or_insert_with(id, || created.clone())
-                .clone()
-        })
-    };
-    let pass = ctx.cumulative_pass_nr();
-    let mut guard = handle.lock().expect("native file icon atlas lock");
-    guard.begin_pass(pass);
-    f(&mut guard)
-}
+type FileAtlas = IconAtlas<AtlasKey, (), 1024>;
 
 fn is_special_directory(path: &Path) -> bool {
     let mut comps = path.components();
@@ -289,45 +163,43 @@ pub fn paint_entry_icon(painter: &Painter, rect: Rect, path: &Path, is_dir: bool
     let scale_q = (scale * 100.).round() as u16;
     let (kind, source) = classify_icon_key(path, is_dir);
 
-    let resolved = with_atlas(ctx, |atlas| {
-        let primary = atlas.lookup_or_rasterize(
-            ctx,
-            AtlasKey {
-                kind,
-                pt_q,
-                scale_q,
-            },
-            &source,
-            side,
-            scale,
-            false,
-        );
-        let entry = primary.or_else(|| {
-            let (fb_kind, fb_path) = if is_dir {
-                (NativeIconKey::GenericFolder, Path::new("/private/tmp"))
-            } else {
-                (
-                    NativeIconKey::GenericFile,
-                    Path::new("/.folira-generic-file-icon"),
-                )
-            };
-            atlas.lookup_or_rasterize(
+    let resolved = FileAtlas::with(ctx, "folira-native-file-icons", |atlas| {
+        let mut draw = |kind, path: &Path, budget| {
+            atlas.lookup(
                 ctx,
                 AtlasKey {
-                    kind: fb_kind,
+                    kind,
                     pt_q,
                     scale_q,
                 },
-                fb_path,
-                side,
-                scale,
-                true,
+                budget,
+                || {
+                    let bitmap = symbols::rasterize_file_icon(path, side, scale)?;
+                    let image = ColorImage::from_rgba_premultiplied(
+                        [bitmap.width_px, bitmap.height_px],
+                        &bitmap.rgba,
+                    );
+                    Some((image, ()))
+                },
             )
-        })?;
-        Some((atlas.texture.id(), entry.uv))
+        };
+        draw(kind, &source, Some(MAX_RASTERS_PER_PASS)).or_else(|| {
+            if is_dir {
+                draw(
+                    NativeIconKey::GenericFolder,
+                    Path::new("/private/tmp"),
+                    None,
+                )
+            } else {
+                draw(
+                    NativeIconKey::GenericFile,
+                    Path::new("/.folira-generic-file-icon"),
+                    None,
+                )
+            }
+        })
     });
-
-    let Some((tex_id, uv)) = resolved else {
+    let Some((tex_id, uv, ())) = resolved else {
         paint_vector_entry_icon(painter, rect, is_dir, in_trash);
         return;
     };
@@ -422,7 +294,7 @@ mod tests {
 
     #[test]
     fn system_and_vector_icon_modes_render_distinct_textures() {
-        let ctx = Context::default();
+        let ctx = egui::Context::default();
         let app_path = Path::new("/System/Applications/Finder.app");
 
         let render_mode = |style: FileIconStyle| -> Vec<egui::TextureId> {

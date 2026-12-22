@@ -6,16 +6,10 @@ use std::{
 };
 use ui_kit::{
     components as c,
-    motion::{Easing, WaveClock, request_repaint_if_visible, wave_ease},
+    motion::{RowDeparture, WaveClock, request_repaint_if_visible},
     theme::{self, palette},
 };
 
-const EXIT_DURATION: f32 = 0.20;
-const EXIT_STAGGER: f32 = 0.018;
-const MAX_EXIT_STAGGER: f32 = 0.056;
-const ENTER_DURATION: f32 = 0.21;
-const ENTER_STAGGER: f32 = 0.013;
-const MAX_ENTER_STAGGER: f32 = 0.090;
 const MAX_DEPARTING_ROWS: usize = 24;
 const MAX_ENTERING_ROWS: usize = 48;
 
@@ -40,13 +34,13 @@ struct DepartingRow {
     in_trash: bool,
     indent_x: f32,
     clock: WaveClock,
-    delay: f32,
+    rank: usize,
 }
 
 #[derive(Clone, Copy)]
 struct EnteringRow {
     clock: WaveClock,
-    delay: f32,
+    rank: usize,
     travel_y: f32,
 }
 
@@ -68,7 +62,7 @@ struct ListExitState {
 pub(super) struct ListExitFrame {
     state_id: Id,
     state: ListExitState,
-    ghosts: Vec<(usize, f32, f32, usize)>,
+    ghosts: Vec<(usize, RowDeparture)>,
     entering: HashMap<Key, (f32, f32)>,
 }
 
@@ -105,7 +99,7 @@ impl ListExitFrame {
         self.ghosts
             .iter()
             .filter(|(anchor, ..)| *anchor <= row_index)
-            .map(|(_, rem, ..)| rem * row_h)
+            .map(|(_, frame)| frame.remaining * row_h)
             .sum()
     }
 
@@ -118,22 +112,11 @@ impl ListExitFrame {
         row_h: f32,
         name_col_width: f32,
     ) {
-        for &(anchor, rem, progress, idx) in &self.ghosts {
-            if anchor == row_index {
-                paint_ghost_row(
-                    ui,
-                    &self.state.departing[idx],
-                    width,
-                    row_h,
-                    name_col_width,
-                    rem,
-                    progress,
-                );
-            }
-        }
+        self.paint_matching(ui, width, row_h, name_col_width, |anchor| {
+            anchor == row_index
+        });
     }
 
-    /// Allocate and paint any departing rows anchored at or past the end of the visible range.
     pub(super) fn paint_trailing(
         &self,
         ui: &mut Ui,
@@ -142,17 +125,22 @@ impl ListExitFrame {
         row_h: f32,
         name_col_width: f32,
     ) {
-        for &(anchor, rem, progress, idx) in &self.ghosts {
-            if anchor >= first_unpainted_row {
-                paint_ghost_row(
-                    ui,
-                    &self.state.departing[idx],
-                    width,
-                    row_h,
-                    name_col_width,
-                    rem,
-                    progress,
-                );
+        self.paint_matching(ui, width, row_h, name_col_width, |anchor| {
+            anchor >= first_unpainted_row
+        });
+    }
+
+    fn paint_matching(
+        &self,
+        ui: &mut Ui,
+        width: f32,
+        row_h: f32,
+        name_col_width: f32,
+        matches: impl Fn(usize) -> bool,
+    ) {
+        for (&(anchor, frame), ghost) in self.ghosts.iter().zip(&self.state.departing) {
+            if matches(anchor) {
+                paint_ghost_row(ui, ghost, width, row_h, name_col_width, frame);
             }
         }
     }
@@ -175,13 +163,13 @@ pub(super) struct ListExitSync {
     pub total_rows: usize,
 }
 
-/// Current wholesale replacement epoch stored for `id` (used before rendering rows so the parent
-/// container crossfades cleanly on full result swaps such as Files <-> Folders or Clear All).
+/// Read only the generation. Cloning this state would also clone all
+/// visible names, paths, and in-flight exits on every repaint.
 #[must_use]
 pub(super) fn current_wholesale_epoch(ctx: &egui::Context, id: Id) -> u64 {
-    ctx.data(|d| {
-        d.get_temp::<ListExitState>(id.with("list-exit-state"))
-            .map_or(0, |s| s.wholesale_epoch)
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<ListExitState>(id.with("list-exit-state"))
+            .wholesale_epoch
     })
 }
 
@@ -192,7 +180,7 @@ pub(super) fn current_wholesale_epoch(ctx: &egui::Context, id: Id) -> u64 {
 /// - Query widening, clear-all restore, or folder expand: newly visible rows stagger-fade in.
 /// - Wholesale viewport swap (`overlap == 0`): bumps `wholesale_epoch` for a single departing
 ///   blur-fade crossfade while incoming rows cascade in cleanly.
-/// - Steady frames and pure scrolling run in O(1) with zero allocations.
+/// - Idle frames reuse the previous visible rows. Scrolling only touches the new viewport.
 pub(super) fn sync<FBuild>(
     ctx: &egui::Context,
     spec: ListExitSync,
@@ -206,28 +194,20 @@ where
     let mut state =
         ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<ListExitState>(state_id)));
 
-    // O(1) steady-state fast path when nothing changed and no row animation is active.
-    if state.departing.is_empty()
-        && state.entering.is_empty()
-        && state.context_hash == spec.context_hash
+    // Display-link ticks move existing rows without rebuilding file paths.
+    let motion_on = theme::look(ctx).motion.lists.selection_glide;
+    if state.context_hash == spec.context_hash
         && state.data_rev == spec.data_rev
         && state.scroll_row == spec.scroll_row
         && state.visible_len == spec.visible_len
     {
-        return ListExitFrame {
-            state_id,
-            state,
-            ghosts: Vec::new(),
-            entering: HashMap::new(),
-        };
+        return sample(ctx, state_id, state, spec.total_rows, motion_on);
     }
 
     let had_prev = !state.prev_visible.is_empty();
     let same_context = state.context_hash == spec.context_hash && had_prev;
     let context_changed = had_prev && state.context_hash != spec.context_hash;
     let small_scroll = spec.scroll_row.abs_diff(state.scroll_row) <= 2;
-    let motion_on = theme::look(ctx).motion.lists.selection_glide;
-
     let current = build_visible();
     let mut curr_map = HashMap::with_capacity(current.len());
     for row in &current {
@@ -300,7 +280,21 @@ where
     state.visible_len = spec.visible_len;
     state.prev_visible = current;
 
-    let ghosts = advance_departing(ctx, &mut state.departing, spec.total_rows);
+    sample(ctx, state_id, state, spec.total_rows, motion_on)
+}
+
+fn sample(
+    ctx: &egui::Context,
+    state_id: Id,
+    mut state: ListExitState,
+    total: usize,
+    motion_on: bool,
+) -> ListExitFrame {
+    if !motion_on {
+        state.departing.clear();
+        state.entering.clear();
+    }
+    let ghosts = advance_departing(ctx, &mut state.departing, total);
     let entering = advance_entering(ctx, &mut state.entering);
 
     ListExitFrame {
@@ -328,7 +322,6 @@ fn spawn_departing(
             continue;
         }
         let anchor_row = resolve_anchor(&state.prev_visible, pos, curr_map, scroll_row);
-        let delay = (spawned as f32 * EXIT_STAGGER).min(MAX_EXIT_STAGGER);
         state.departing.push(DepartingRow {
             key: prev.key,
             anchor_row: anchor_row.min(total_rows),
@@ -338,7 +331,7 @@ fn spawn_departing(
             in_trash: prev.in_trash,
             indent_x: prev.indent_x,
             clock,
-            delay,
+            rank: spawned,
         });
         spawned += 1;
     }
@@ -362,12 +355,11 @@ fn spawn_entering(
         if state.entering.len() >= MAX_ENTERING_ROWS {
             break;
         }
-        let delay = (rank as f32 * ENTER_STAGGER).min(MAX_ENTER_STAGGER);
         state.entering.insert(
             row.key,
             EnteringRow {
                 clock,
-                delay,
+                rank,
                 travel_y,
             },
         );
@@ -379,23 +371,19 @@ fn advance_departing(
     ctx: &egui::Context,
     departing: &mut Vec<DepartingRow>,
     total_rows: usize,
-) -> Vec<(usize, f32, f32, usize)> {
-    let mut ghosts = Vec::new();
-    let mut keep = Vec::with_capacity(departing.len());
-    for mut g in departing.drain(..) {
-        g.anchor_row = g.anchor_row.min(total_rows);
-        let Some(elapsed) = g.clock.elapsed(ctx) else {
-            continue;
-        };
-        let t = wave_ease(elapsed, g.delay, EXIT_DURATION, Easing::EaseOutCubic);
-        if t >= 1.0 {
-            continue;
-        }
-        let idx = keep.len();
-        ghosts.push((g.anchor_row, (1.0 - t).max(0.0), t, idx));
-        keep.push(g);
+) -> Vec<(usize, RowDeparture)> {
+    if departing.is_empty() {
+        return Vec::new();
     }
-    *departing = keep;
+    let mut ghosts = Vec::with_capacity(departing.len());
+    departing.retain_mut(|g| {
+        g.anchor_row = g.anchor_row.min(total_rows);
+        let Some(frame) = g.clock.row_departure(ctx, g.rank) else {
+            return false;
+        };
+        ghosts.push((g.anchor_row, frame));
+        true
+    });
     ghosts
 }
 
@@ -408,16 +396,10 @@ fn advance_entering(
     }
     let mut active = HashMap::with_capacity(entering.len());
     entering.retain(|&key, e| {
-        let Some(elapsed) = e.clock.elapsed(ctx) else {
+        let Some(sample) = e.clock.row_arrival(ctx, e.rank, e.travel_y) else {
             return false;
         };
-        let t = wave_ease(elapsed, e.delay, ENTER_DURATION, Easing::EaseOutCubic);
-        if t >= 1.0 {
-            return false;
-        }
-        let alpha = t.clamp(0.0, 1.0);
-        let dy = e.travel_y * (1.0 - alpha);
-        active.insert(key, (alpha, dy));
+        active.insert(key, sample);
         true
     });
     active
@@ -455,66 +437,50 @@ fn paint_ghost_row(
     width: f32,
     row_h: f32,
     name_col_width: f32,
-    rem: f32,
-    progress: f32,
+    frame: RowDeparture,
 ) {
-    let height = (row_h * rem).max(0.0);
+    let height = row_h * frame.remaining;
     if height <= 0.25 {
         return;
     }
     let (slot, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let alpha = (1.0 - progress).powf(1.35);
-    if alpha <= 0.01 {
-        return;
-    }
-    let ctx = ui.ctx().clone();
-    let p = palette(&ctx);
-    let clip = slot.intersect(ui.clip_rect());
-    if !clip.is_positive() {
-        return;
-    }
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
-    child.set_clip_rect(clip);
-    child.set_opacity(alpha);
-    let wash = if ghost.in_trash {
-        p.red.gamma_multiply(0.11)
-    } else {
-        p.surface1.gamma_multiply(0.35)
-    };
-    child.painter().rect_filled(slot, 0., wash);
-
-    let dx = -8.0 * progress;
-    let virtual_row = Rect::from_min_size(
-        pos2(slot.left() + dx, slot.center().y - row_h * 0.5),
-        vec2(width, row_h),
-    );
-    let icon_center = pos2(
-        virtual_row.left() + ghost.indent_x + theme::PAD,
-        virtual_row.center().y,
-    );
-    let icon_rect = Rect::from_center_size(icon_center, egui::Vec2::splat(theme::ICON));
-    c::paint_entry_icon(
-        child.painter(),
-        icon_rect,
-        &ghost.path,
-        ghost.dir,
-        ghost.in_trash,
-    );
-
-    let text_left = icon_center.x + theme::ICON * 0.5 + 4.;
-    let text_right = (virtual_row.left() + name_col_width).max(text_left + 16.);
-    let text_rect = Rect::from_min_max(
-        pos2(text_left, virtual_row.top()),
-        pos2(text_right.min(virtual_row.right()), virtual_row.bottom()),
-    );
-    if text_rect.is_positive() {
-        let ink = if ghost.in_trash { p.red } else { p.text };
-        if ghost.in_trash {
-            c::table_cell_strikethrough(&child, text_rect, &ghost.name, ink, false);
+    c::departing_row(ui, slot, row_h, frame, |child, virtual_row| {
+        let p = palette(child.ctx());
+        let wash = if ghost.in_trash {
+            p.red.gamma_multiply(0.11)
         } else {
-            c::table_cell(&child, text_rect, &ghost.name, ink, false);
+            p.surface1.gamma_multiply(0.35)
+        };
+        child.painter().rect_filled(slot, 0., wash);
+
+        let icon_center = pos2(
+            virtual_row.left() + ghost.indent_x + theme::PAD,
+            virtual_row.center().y,
+        );
+        let icon_rect = Rect::from_center_size(icon_center, egui::Vec2::splat(theme::ICON));
+        c::paint_entry_icon(
+            child.painter(),
+            icon_rect,
+            &ghost.path,
+            ghost.dir,
+            ghost.in_trash,
+        );
+
+        let text_left = icon_center.x + theme::ICON * 0.5 + 4.;
+        let text_right = (virtual_row.left() + name_col_width).max(text_left + 16.);
+        let text_rect = Rect::from_min_max(
+            pos2(text_left, virtual_row.top()),
+            pos2(text_right.min(virtual_row.right()), virtual_row.bottom()),
+        );
+        if text_rect.is_positive() {
+            let ink = if ghost.in_trash { p.red } else { p.text };
+            if ghost.in_trash {
+                c::table_cell_strikethrough(child, text_rect, &ghost.name, ink, false);
+            } else {
+                c::table_cell(child, text_rect, &ghost.name, ink, false);
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -650,5 +616,65 @@ mod tests {
         let (exiting_s, entering_s, epoch_s, _, _) =
             sync_at(&ctx, list_id, 0.20, 200, 4, &swapped, key(99));
         assert!(!exiting_s && entering_s && epoch_s == 1);
+    }
+
+    #[test]
+    fn motion_ticks_reuse_paths_and_expose_replacement_generation_immediately() {
+        let ctx = egui::Context::default();
+        let l = theme::Look::default();
+        theme::apply(&ctx, l, theme::Palette::new(false, l.accent));
+        let id = Id::new("visible-row-cache");
+        let built = std::cell::Cell::new(0);
+        let tick = |time: f64, context: u64, ids: &[u32]| {
+            let mut result = (0, false, false);
+            drop(ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let frame = sync(
+                        ctx,
+                        ListExitSync {
+                            id,
+                            context_hash: context,
+                            data_rev: context,
+                            scroll_row: 0,
+                            visible_len: ids.len(),
+                            total_rows: ids.len(),
+                        },
+                        || {
+                            built.set(built.get() + 1);
+                            ids.iter()
+                                .enumerate()
+                                .map(|(i, k)| row(i, *k, "file"))
+                                .collect()
+                        },
+                        None,
+                    );
+                    let outgoing = frame.is_active();
+                    let incoming = frame.has_entering();
+                    frame.finish(ctx);
+                    result = (current_wholesale_epoch(ctx, id), outgoing, incoming);
+                },
+            ));
+            result
+        };
+        assert_eq!(tick(1., 1, &[1, 2, 3]), (0, false, false));
+        assert_eq!(tick(1.4, 2, &[1, 3]), (0, true, false));
+        for n in 1..=30 {
+            assert_eq!(
+                tick(1.4 + f64::from(n) / 300., 2, &[1, 3]),
+                (0, true, false)
+            );
+        }
+        assert_eq!(built.get(), 2);
+        assert_eq!(tick(1.8, 2, &[1, 3]), (0, false, false));
+        assert_eq!(tick(2., 3, &[4, 5]), (1, false, true));
+        for n in 1..=12 {
+            assert_eq!(tick(2. + f64::from(n) / 160., 3, &[4, 5]), (1, false, true));
+        }
+        assert_eq!(tick(2.5, 3, &[4, 5]), (1, false, false));
+        assert_eq!(built.get(), 3);
     }
 }

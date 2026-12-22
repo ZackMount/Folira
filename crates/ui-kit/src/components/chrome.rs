@@ -2,76 +2,9 @@ use crate::{
     components::{Icon, Variant, icon, icon_transformed, tooltip},
     motion::{ScalarTrack, Spring},
     text,
-    tokens::{self, Radius, TextRole, Tone, mix, palette},
+    tokens::{Radius, Space, TextRole, Tone, mix, palette},
 };
 use egui::{Align, Color32, CursorIcon, Rect, Response, Sense, StrokeKind, Ui, Vec2, vec2};
-
-/// State-to-state icon button that morphs between `icon_off` and `icon_on` via a 0%->100% spring.
-pub fn morph_icon_button(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    active: bool,
-    icon_off: Icon,
-    icon_on: Icon,
-    label: &str,
-    dot: bool,
-) -> Response {
-    let ctx = ui.ctx().clone();
-    let p = palette(&ctx);
-    let (r, res) = ui.allocate_exact_size(Vec2::splat(tokens::BUTTON), Sense::click());
-    let track_id = ui.id().with(id_salt);
-    let hover = ScalarTrack::hover(
-        &ctx,
-        track_id.with("hover"),
-        res.hovered() || res.has_focus(),
-    );
-    let press = ScalarTrack::hover(
-        &ctx,
-        track_id.with("press"),
-        res.is_pointer_button_down_on(),
-    );
-    let morph = ScalarTrack::spring(
-        &ctx,
-        track_id.with("morph"),
-        if active { 1. } else { 0. },
-        Spring::Snappy,
-    )
-    .clamp(0., 1.);
-    ui.painter().rect_filled(
-        r,
-        Radius::CONTROL,
-        mix(p.surface0, p.surface1, press * 0.35).gamma_multiply(hover),
-    );
-    let fg = mix(p.subtext, p.text, hover);
-    let box_rect = Rect::from_center_size(r.center(), Vec2::splat(tokens::ICON));
-    if morph < 0.99 {
-        let a = (1. - morph).clamp(0., 1.);
-        icon_transformed(
-            ui.painter(),
-            box_rect,
-            icon_off,
-            fg.gamma_multiply(a),
-            1. - 0.38 * morph,
-            -0.55 * morph,
-        );
-    }
-    if morph > 0.01 {
-        let a = morph.clamp(0., 1.);
-        icon_transformed(
-            ui.painter(),
-            box_rect,
-            icon_on,
-            fg.gamma_multiply(a),
-            0.62 + 0.38 * morph,
-            0.55 * (1. - morph),
-        );
-    }
-    if dot {
-        ui.painter()
-            .circle_filled(r.right_top() + vec2(-4., 4.), 3., p.red);
-    }
-    tooltip(res, label)
-}
 
 /// Draw an icon that smoothly rotates between `0` and `target_angle_rad` via a 0%->100% spring.
 pub fn rotated_icon_at(
@@ -112,16 +45,53 @@ pub fn rotated_icon_on(
     icon_transformed(painter, rect, which, color, 1., angle);
 }
 
-/// Refined compact macOS tag chip used for Smart Filters (6px radius, crisp 1px border).
+fn chip_height(ui: &Ui) -> f32 {
+    (text::line_height(ui.ctx(), TextRole::Caption, true).ceil() + 6.).max(24.)
+}
+
 pub fn filter_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    let w =
+        super::pill_width(ui.ctx(), label, TextRole::Caption).min(ui.max_rect().width().max(32.));
+    let (r, res) = ui.allocate_exact_size(vec2(w, chip_height(ui)), Sense::click());
+    paint_chip(ui, label, selected, r, res)
+}
+
+/// Large collections use equal columns so offscreen items need no text
+/// layout. Every chip still has a navigation rect, even outside the clip.
+pub fn filter_chip_flow<'a, K: std::hash::Hash>(
+    ui: &mut Ui,
+    items: impl ExactSizeIterator<Item = (K, &'a str, bool)>,
+    mut visit: impl FnMut(&Ui, usize, Rect, Option<Response>),
+) {
+    let gap = Space::XS;
+    let width = ui.available_width().max(1.);
+    let h = chip_height(ui);
+    let columns = ((width + gap) / (4. * h + gap)).floor().max(1.);
+    let uniform =
+        (items.len() > super::MAX_MEASURED_LABELS).then(|| ((width + gap) / columns - gap).floor());
+    let id = ui.make_persistent_id("filter-chips");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(gap);
+        for (i, (key, label, selected)) in items.enumerate() {
+            let w = uniform.unwrap_or_else(|| {
+                super::pill_width(ui.ctx(), label, TextRole::Caption).min(width)
+            });
+            let (_, rect) = ui.allocate_space(vec2(w, h));
+            let button = ui.is_rect_visible(rect).then(|| {
+                let res = ui.interact(rect, id.with(key), Sense::click());
+                paint_chip(ui, label, selected, rect, res)
+            });
+            visit(ui, i, rect, button);
+        }
+    });
+}
+
+fn paint_chip(ui: &Ui, label: &str, selected: bool, r: Rect, res: Response) -> Response {
     let ctx = ui.ctx().clone();
     let p = palette(&ctx);
     let text_w = text::measure_line(&ctx, label, TextRole::Caption, selected)
         .width_pt
         .ceil();
-    let w = (text_w + 18.).min(ui.max_rect().width().max(32.));
-    let h = (text::line_height(&ctx, TextRole::Caption, selected).ceil() + 6.).max(24.);
-    let (r, res) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let res = res.on_hover_cursor(CursorIcon::PointingHand);
     let hover = ScalarTrack::hover(&ctx, res.id.with("hot"), res.hovered());
     let active = ScalarTrack::spring(
@@ -275,5 +245,73 @@ pub fn action_button_fill(
             fg,
         );
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::{Look, Palette, apply};
+    #[test]
+    fn large_chip_flow_keeps_navigation_geometry_and_paints_only_visible_buttons() {
+        let ctx = egui::Context::default();
+        let look = Look::default();
+        apply(&ctx, look, Palette::new(false, look.accent));
+        for width in [168., 296., 643.] {
+            let mut rects: Vec<Rect> = Vec::new();
+            let mut visible = Vec::new();
+            let last = 4999;
+            for end in [false, true] {
+                let offset = if end { rects[last].bottom() - 240. } else { 0. };
+                let response = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 300.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        rects.clear();
+                        visible.clear();
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .vertical_scroll_offset(offset)
+                                .show(ui, |ui| {
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin::same(
+                                            crate::tokens::FOCUS_RING_BLEED as i8,
+                                        ))
+                                        .show(ui, |ui| {
+                                            filter_chip_flow(
+                                                ui,
+                                                (0..5000).map(|i| {
+                                                    (
+                                                        i,
+                                                        "Long label · 特别长的自定义名称 12345",
+                                                        i == last,
+                                                    )
+                                                }),
+                                                |_, i, rect, button| {
+                                                    rects.push(rect);
+                                                    if let Some(res) = button {
+                                                        assert_eq!(rect, res.rect);
+                                                        visible.push(i);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                });
+                        });
+                    },
+                );
+                assert_ne!(response.shapes.len(), 0);
+                assert_eq!(rects.len(), last + 1);
+                assert!(visible.len() < 100);
+                assert_eq!(visible.contains(&last), end);
+                assert_eq!(visible.contains(&0), !end);
+                for pair in rects.windows(2) {
+                    assert!(!pair[0].intersects(pair[1]));
+                }
+            }
+        }
     }
 }

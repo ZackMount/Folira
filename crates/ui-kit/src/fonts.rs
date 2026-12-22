@@ -358,6 +358,40 @@ fn align_baseline(primary: SfntMetrics, fallback: SfntMetrics) -> FontTweak {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hangul {
+    Requested,
+    Installed,
+    Unavailable,
+}
+
+fn hangul_id() -> egui::Id {
+    egui::Id::new("ui-input-hangul")
+}
+
+/// CoreText automatically cascades to a Hangul face, but editable egui text
+/// needs that face explicitly. Request it only on first use, outside painting.
+pub fn request_input_glyphs(ctx: &egui::Context, sample: &str) {
+    let hangul = |ch| matches!(ch, '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}');
+    if sample.is_ascii() || !sample.chars().any(hangul) {
+        return;
+    }
+    if ctx.data_mut(|d| {
+        if d.get_temp::<Hangul>(hangul_id()).is_some() {
+            return false;
+        }
+        d.insert_temp(hangul_id(), Hangul::Requested);
+        true
+    }) {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+#[must_use]
+pub fn input_fonts_pending(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Hangul>(hangul_id())) == Some(Hangul::Requested)
+}
+
 /// Install dynamically discovered macOS fonts into `egui` for `TextEdit` and tooltips.
 ///
 /// # Panics
@@ -414,6 +448,26 @@ pub fn install(ctx: &egui::Context, system: bool) -> io::Result<()> {
         }
     }
 
+    if matches!(
+        ctx.data(|d| d.get_temp::<Hangul>(hangul_id())),
+        Some(Hangul::Requested | Hangul::Installed)
+    ) {
+        ctx.data_mut(|d| d.insert_temp(hangul_id(), Hangul::Unavailable));
+        if let Some((mut data, metrics)) =
+            resolve_named(&["AppleSDGothicNeo-Regular", "AppleGothic"])?
+        {
+            if let Some(primary) = prop_metrics {
+                data = data.tweak(align_baseline(primary, metrics));
+            }
+            fonts.font_data.insert("SystemHangul".into(), data.into());
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                let list = fonts.families.entry(family).or_default();
+                list.insert(2.min(list.len()), "SystemHangul".into());
+            }
+            ctx.data_mut(|d| d.insert_temp(hangul_id(), Hangul::Installed));
+        }
+    }
+
     ctx.set_fonts(fonts);
     Ok(())
 }
@@ -461,6 +515,30 @@ mod tests {
                 panic!("expected gray bitmap for CJK+Latin text");
             };
             assert!(coverage.iter().any(|&v| v > 200));
+        }
+    }
+
+    #[test]
+    fn hangul_is_loaded_only_on_demand_for_both_editor_fonts() {
+        let ctx = egui::Context::default();
+        request_input_glyphs(&ctx, "Filename 名称 ファイル");
+        assert!(!input_fonts_pending(&ctx));
+        request_input_glyphs(&ctx, "확장자 추가");
+        assert!(input_fonts_pending(&ctx));
+        for system in [true, false] {
+            install(&ctx, system).unwrap();
+            drop(ctx.run(egui::RawInput::default(), |ctx| {
+                for font in [
+                    egui::FontId::proportional(13.),
+                    egui::FontId::monospace(18.),
+                ] {
+                    assert!(
+                        ctx.fonts_mut(|f| f.has_glyphs(&font, "한국어 확장자 추가 보고서 ㅎ 検索"))
+                    );
+                }
+            }));
+            request_input_glyphs(&ctx, "한국어");
+            assert!(!input_fonts_pending(&ctx));
         }
     }
 

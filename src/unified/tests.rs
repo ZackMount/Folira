@@ -5,7 +5,7 @@ use std::fs;
 fn history_filter_and_bookmark_round_trip() {
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path());
-    assert_eq!(store.data().filters().len(), 8);
+    assert_eq!(store.data().filters().len(), 13);
     let mut state = SearchState {
         text: "a | b".into(),
         sort: SearchSort::Relevance,

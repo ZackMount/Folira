@@ -6,8 +6,8 @@ mod search;
 mod tests;
 mod treemap;
 
-pub(crate) use controls::pick_control_neighbor;
 use list::{ListNav, clear_list_accel, consume_list_key, sync_list_accel_release};
+pub(crate) use ui_kit::components::pick_control_neighbor;
 
 use super::{Action, App, Command, Context, Panel};
 use crate::browser::{InputFocus, Op};
@@ -535,13 +535,6 @@ impl App {
     }
 }
 
-pub(super) const ARROWS: [(Key, NavDir); 4] = [
-    (Key::ArrowUp, NavDir::Up),
-    (Key::ArrowDown, NavDir::Down),
-    (Key::ArrowLeft, NavDir::Left),
-    (Key::ArrowRight, NavDir::Right),
-];
-
 #[derive(Clone, Copy)]
 enum GlobalKey {
     TabPrev,
@@ -601,9 +594,9 @@ pub(super) fn clear_egui_focus(ctx: &Context) {
 
 pub(super) fn consume_tab(ctx: &Context) -> Option<bool> {
     ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::NONE, Key::Tab) {
+        if c::take_tab(i, false) {
             Some(false)
-        } else if i.consume_key(Modifiers::SHIFT, Key::Tab) {
+        } else if c::take_tab(i, true) {
             Some(true)
         } else {
             None

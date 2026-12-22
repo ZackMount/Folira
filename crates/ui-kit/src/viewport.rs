@@ -87,27 +87,26 @@ fn setup_drag_region(ui: &mut Ui) {
     }
 }
 
-struct AuxFrameOutcome {
-    close_requested: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Host {
+    Standard,
+    Setup,
+    Fading,
 }
+const AUX_PAINT: &str = "auxiliary-content";
 
-fn render_aux_viewport(
-    ctx: &Context,
-    spec: AuxiliarySpec<'_>,
-    geo: &mut AuxGeometry,
-    setup: bool,
-    body: &mut impl FnMut(&mut Ui, &mut bool),
-) -> AuxFrameOutcome {
-    let mut close_requested = ctx.input(|i| i.viewport().close_requested())
-        || (!spec.capture_keys
+fn requested_close(ctx: &Context, capture_keys: bool) -> bool {
+    ctx.input(|i| i.viewport().close_requested())
+        || (!capture_keys
             && !egui::Popup::is_any_open(ctx)
             && !crate::components::is_text_input_focused(ctx)
             && ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                     || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
-            }));
-    track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
-    let l = look(ctx);
+            }))
+}
+
+fn configure_chrome(spec: AuxiliarySpec<'_>, setup: bool, l: theme::Look) -> f32 {
     let bar_h = l.bar_height();
     let inset = if setup {
         macos::setup_titlebar(spec.window_title);
@@ -123,6 +122,22 @@ fn render_aux_viewport(
     if spec.floating {
         macos::set_floating_named(spec.window_title);
     }
+    inset
+}
+
+fn render_aux_viewport(
+    ctx: &Context,
+    spec: AuxiliarySpec<'_>,
+    geo: &mut AuxGeometry,
+    host: Host,
+    body: &mut impl FnMut(&mut Ui, &mut bool),
+) -> bool {
+    let setup = host == Host::Setup;
+    let mut close_requested = requested_close(ctx, spec.capture_keys);
+    track_viewport_geometry(ctx, &mut geo.last_size, &mut geo.last_pos);
+    let l = look(ctx);
+    let bar_h = l.bar_height();
+    let inset = configure_chrome(spec, setup, l);
     if !close_requested {
         geo.presented_window =
             macos::present_named_animated(spec.window_title, geo.presented_window);
@@ -132,69 +147,79 @@ fn render_aux_viewport(
             step_adaptive_height(ctx, spec, geo);
         }
     }
-    // Paint full backdrop + UI even on the closing frame so the last frame before macOS closes
-    // the window never flashes black.
+    let native_close = close_requested;
+    let mut paint = |ui: &mut Ui| {
+        let backing = geo.presented_window.and_then(macos::backing_pixels);
+        if setup || backing.is_some() {
+            paint_sheet_background(ui, setup, backing);
+        }
+        if setup {
+            setup_drag_region(ui);
+            let mut keep_open = true;
+            if close_requested {
+                ui.disable();
+            }
+            body(ui, &mut keep_open);
+            close_requested |= !keep_open;
+            return;
+        }
+        layers::backdrop(ui);
+        let bounds = ui.max_rect().shrink(l.margin);
+        if !bounds.is_positive() {
+            return;
+        }
+        let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + bar_h);
+        let content =
+            egui::Rect::from_min_max(egui::pos2(rest.left(), rest.top() + l.gap), rest.max);
+        paint_window_bar(
+            ui,
+            top,
+            WindowBarSpec {
+                inset,
+                margin: l.margin,
+                glyph: spec.icon,
+                title: spec.title,
+                dock_label: None,
+                resizable: spec.resizable,
+            },
+        );
+        if content.is_positive() {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("aux-body", spec.id_salt))
+                    .max_rect(content)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            child.set_clip_rect(content);
+            if close_requested {
+                crate::layers::freeze(&mut child);
+            }
+            let mut keep_open = true;
+            body(&mut child, &mut keep_open);
+            if !keep_open {
+                close_requested = true;
+            }
+        }
+    };
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
-            let backing = geo.presented_window.and_then(macos::backing_pixels);
-            if setup || backing.is_some() {
-                paint_sheet_background(ui, setup, backing);
-            }
-            if setup {
-                setup_drag_region(ui);
-                let mut keep_open = true;
-                if close_requested {
-                    ui.disable();
-                }
-                body(ui, &mut keep_open);
-                close_requested |= !keep_open;
-                return;
-            }
-            layers::backdrop(ui);
-            let bounds = ui.max_rect().shrink(l.margin);
-            if !bounds.is_positive() {
-                return;
-            }
-            let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + bar_h);
-            let content =
-                egui::Rect::from_min_max(egui::pos2(rest.left(), rest.top() + l.gap), rest.max);
-            paint_window_bar(
-                ui,
-                top,
-                WindowBarSpec {
-                    inset,
-                    margin: l.margin,
-                    glyph: spec.icon,
-                    title: spec.title,
-                    dock_label: None,
-                    resizable: spec.resizable,
-                },
-            );
-            if content.is_positive() {
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(("aux-body", spec.id_salt))
-                        .max_rect(content)
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                child.set_clip_rect(content);
-                if close_requested {
-                    let op = child.opacity();
-                    child.disable();
-                    child.set_opacity(op);
-                }
-                let mut keep_open = true;
-                body(&mut child, &mut keep_open);
-                if !keep_open {
-                    close_requested = true;
-                }
+            if host == Host::Fading {
+                layers::retained(ui, AUX_PAINT, !native_close, |ui| {
+                    if !native_close {
+                        paint(ui);
+                    }
+                });
+            } else {
+                paint(ui);
             }
         });
-    if !close_requested {
+    if close_requested {
+        layers::clear_popups(ctx);
+    } else {
         layers::show_tooltip(ctx);
     }
-    AuxFrameOutcome { close_requested }
+    close_requested
 }
 
 /// Host an auxiliary native macOS window (such as Preferences) using real `AppKit`
@@ -206,7 +231,18 @@ pub fn auxiliary_window(
     open: &mut bool,
     body: impl FnMut(&mut Ui, &mut bool),
 ) {
-    auxiliary(ctx, spec, open, false, body);
+    auxiliary(ctx, spec, open, Host::Standard, body);
+}
+
+/// Keep the last painted content inert during the `AppKit` fade. The caller
+/// continues hosting the window while `is_auxiliary_closing` is true.
+pub fn fading_auxiliary_window(
+    ctx: &Context,
+    spec: AuxiliarySpec<'_>,
+    open: &mut bool,
+    body: impl FnMut(&mut Ui, &mut bool),
+) {
+    auxiliary(ctx, spec, open, Host::Fading, body);
 }
 
 /// A setup sheet has a single close control and no workspace title strip.
@@ -221,43 +257,51 @@ pub fn setup_window(
         spec.default_size[1] = spec.default_size[1].min(available);
         spec.target_height = spec.target_height.map(|h| h.min(available));
     }
-    auxiliary(ctx, spec, open, true, body);
+    auxiliary(ctx, spec, open, Host::Setup, body);
 }
 
 fn auxiliary(
     ctx: &Context,
     spec: AuxiliarySpec<'_>,
     open: &mut bool,
-    setup: bool,
+    host: Host,
     mut body: impl FnMut(&mut Ui, &mut bool),
 ) {
     let geo_key = Id::new(("aux-window-geo", spec.id_salt));
     let mut geo = load_aux_geometry(ctx, geo_key, spec);
-
-    if *open {
+    let id = ViewportId::from_hash_of(("aux-window", spec.id_salt));
+    let rendered = *open;
+    if rendered {
         prepare_aux_geometry(&mut geo, spec);
-    } else {
-        if geo.was_open {
-            close_aux_native(ctx, spec, &mut geo);
-            ctx.data_mut(|d| d.insert_temp(geo_key, Some(geo)));
+        let builder = build_aux_viewport(spec, &geo);
+        let mut close = false;
+        ctx.show_viewport_immediate(id, builder, |ctx, _| {
+            close |= render_aux_viewport(ctx, spec, &mut geo, host, &mut body);
+        });
+        if close {
+            *open = false;
         }
-        return;
     }
-
-    let builder = build_aux_viewport(spec, &geo);
-    let mut outcome = AuxFrameOutcome {
-        close_requested: false,
-    };
-    ctx.show_viewport_immediate(
-        ViewportId::from_hash_of(("aux-window", spec.id_salt)),
-        builder,
-        |ctx, _| {
-            outcome = render_aux_viewport(ctx, spec, &mut geo, setup, &mut body);
-        },
-    );
-    if outcome.close_requested {
-        *open = false;
-        close_aux_native(ctx, spec, &mut geo);
+    if !*open && geo.was_open {
+        crate::components::release_transitions(ctx, id);
+        let fading = host == Host::Fading && geo.fading(spec.window_title);
+        if fading {
+            if !rendered {
+                let builder = build_aux_viewport(spec, &geo);
+                ctx.show_viewport_immediate(id, builder, |ctx, _| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            layers::retained(ui, AUX_PAINT, false, |_| {});
+                        });
+                });
+            }
+        } else {
+            close_aux_native(ctx, spec, &mut geo);
+            if host == Host::Fading {
+                layers::forget_retained(ctx, id, AUX_PAINT);
+            }
+        }
     }
     ctx.data_mut(|d| d.insert_temp(geo_key, Some(geo)));
 }
@@ -380,56 +424,54 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                 builder = builder.with_position(pos);
             }
             let mut docked = false;
-            ctx.show_viewport_immediate(
-                ViewportId::from_hash_of(("detached", panel)),
-                builder,
-                |ctx, _| {
-                    if ctx.input(|i| i.viewport().close_requested()) {
-                        actions.push(Intent::Dock(panel));
-                        docked = true;
-                    }
-                    if !docked {
-                        track_viewport_geometry(ctx, &mut w.size, &mut w.position);
-                    }
-                    let l = look(ctx);
-                    let bar_h = l.bar_height();
-                    let inset =
-                        macos::align_named(&name, l.margin + bar_h / 2., l.margin + theme::PAD)
-                            .unwrap_or(76.);
-                    if !docked {
-                        seed.presented_window =
-                            macos::present_named_animated(&name, seed.presented_window);
-                    }
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            layers::backdrop(ui);
-                            let bounds = ui.max_rect().shrink(l.margin);
-                            if !bounds.is_positive() {
-                                return;
-                            }
-                            let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + bar_h);
-                            if paint_window_bar(
-                                ui,
-                                top,
-                                WindowBarSpec {
-                                    inset,
-                                    margin: l.margin,
-                                    glyph,
-                                    title,
-                                    dock_label: Some(labels.dock),
-                                    resizable: true,
-                                },
-                            ) {
-                                actions.push(Intent::Dock(panel));
-                                docked = true;
-                            }
-                            paint_detached_card(ui, panel, rest, padding(panel), body);
-                        });
-                    layers::show_tooltip(ctx);
-                },
-            );
+            let viewport = ViewportId::from_hash_of(("detached", panel));
+            ctx.show_viewport_immediate(viewport, builder, |ctx, _| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    actions.push(Intent::Dock(panel));
+                    docked = true;
+                }
+                if !docked {
+                    track_viewport_geometry(ctx, &mut w.size, &mut w.position);
+                }
+                let l = look(ctx);
+                let bar_h = l.bar_height();
+                let inset = macos::align_named(&name, l.margin + bar_h / 2., l.margin + theme::PAD)
+                    .unwrap_or(76.);
+                if !docked {
+                    seed.presented_window =
+                        macos::present_named_animated(&name, seed.presented_window);
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        layers::backdrop(ui);
+                        let bounds = ui.max_rect().shrink(l.margin);
+                        if !bounds.is_positive() {
+                            return;
+                        }
+                        let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + bar_h);
+                        if paint_window_bar(
+                            ui,
+                            top,
+                            WindowBarSpec {
+                                inset,
+                                margin: l.margin,
+                                glyph,
+                                title,
+                                dock_label: Some(labels.dock),
+                                resizable: true,
+                            },
+                        ) {
+                            actions.push(Intent::Dock(panel));
+                            docked = true;
+                        }
+                        paint_detached_card(ui, panel, rest, padding(panel), body);
+                    });
+                layers::show_tooltip(ctx);
+            });
             if docked {
+                crate::components::release_transitions(ctx, viewport);
+                layers::forget_retained(ctx, viewport, panel);
                 ctx.data_mut(|d| d.remove::<DetachedSeed>(seed_key));
             } else {
                 ctx.data_mut(|d| d.insert_temp(seed_key, seed));

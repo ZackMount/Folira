@@ -242,8 +242,7 @@ fn notice_trailing(ui: &mut Ui, g: NoticeGeom, spec: NoticeCardSpec<'_>) -> bool
         ),
         Vec2::splat(tokens::BUTTON),
     );
-    let layer = ui.layer_id();
-    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+    let paint = crate::layers::PaintRange::begin(ui);
     let mut btn_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(g.card_id.with("btn"))
@@ -256,12 +255,8 @@ fn notice_trailing(ui: &mut Ui, g: NoticeGeom, spec: NoticeCardSpec<'_>) -> bool
         icon_button_danger(&mut btn_ui, Icon::Close, spec.dismiss_tip).clicked()
     };
     if btn_opacity < 0.999 {
-        let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-        crate::layers::blur_layer_range(
+        paint.apply(
             &ctx,
-            layer,
-            start,
-            end,
             crate::layers::BlurSpec::new(ui.clip_rect(), btn_blur, btn_opacity),
         );
     }

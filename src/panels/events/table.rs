@@ -4,7 +4,6 @@ use egui::{Id, Pos2, Rect, ScrollArea, Sense, Ui, vec2};
 use fs_events::{EventStore, LiveEvent, Origin};
 use ui_kit::{
     components as c,
-    motion::{Presence, ScalarTrack},
     theme::{self, palette},
     tokens::TextRole,
 };
@@ -13,61 +12,16 @@ impl View<'_> {
         const RIGHT_COL: [bool; 8] = [false, false, false, false, true, false, true, true];
         let s = self.strings;
         let deep = self.deep_controls();
-        let avail_w = ui.available_width().floor().max(1.);
-        let width = avail_w.max(if deep { 1120. } else { 690. });
+        let table = c::TableViewport::new(ui, "event-columns", if deep { 1120. } else { 690. });
+        let width = table.width;
         let max_seq = if store.is_empty() {
             0
         } else {
             store.sequence(store.len() - 1)
         };
-        let baseline_id = Id::new("event-table-initial-seq");
-        let initial_seq = ui
-            .ctx()
-            .data_mut(|d| *d.get_temp_mut_or(baseline_id, max_seq));
-        let animate_from = initial_seq.max(max_seq.saturating_sub(32));
-        // Evict expired per-event enter springs so long-running sessions stay bounded in memory.
-        let prev_id = Id::new("event-table-prev-animate-from");
-        let prev_from = ui.ctx().data_mut(|d| {
-            let slot = d.get_temp_mut_or(prev_id, animate_from);
-            let old = *slot;
-            *slot = animate_from;
-            old
-        });
-        if animate_from > prev_from {
-            let start = prev_from.max(animate_from.saturating_sub(64));
-            for expired in start..=animate_from {
-                Presence::forget(ui.ctx(), Id::new(("event-enter", expired)));
-            }
-        }
-
-        let avail_h = ui.available_height();
-        let h_scroll = width > avail_w + 1.;
-        let row_h = theme::row_height(ui.ctx());
+        let arrivals = c::RowArrivals::new(ui.ctx(), ui.id().with("event-arrivals"), max_seq);
         let header_h = theme::header_height(ui.ctx());
-        let v_height = (avail_h - header_h - if h_scroll { 12. } else { 0. }).max(row_h);
-        let h_id = ui.id().with("event-columns");
-        let h_rect_key = h_id.with("rect");
-        let prev_h_rect = ui.ctx().data(|d| d.get_temp::<Rect>(h_rect_key));
-        let shift_dx = super::super::shift_horiz_delta(ui.ctx(), prev_h_rect);
-        let mut h_area = ScrollArea::horizontal()
-            .id_salt(h_id)
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(if h_scroll {
-                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-            } else {
-                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-            });
-        if !h_scroll {
-            h_area = h_area.horizontal_scroll_offset(0.);
-        } else if shift_dx.abs() > 0.1
-            && let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id))
-        {
-            h_area = h_area
-                .horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., width - avail_w));
-        }
-        let h_out = h_area.show(ui, |ui| {
-            ui.set_min_width(width);
-            ui.spacing_mut().item_spacing.y = 0.;
+        table.show(ui, 0., true, |ui| {
             let (r, _response) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
             c::table_header(ui, r);
             for (idx, (rect, label)) in columns(r, deep)
@@ -87,10 +41,8 @@ impl View<'_> {
             {
                 c::heading_cell(ui, rect, label, RIGHT_COL[idx]);
             }
-            self.event_rows(ui, store, (width, v_height), deep, animate_from, out);
+            self.event_rows(ui, store, (width, table.body_height), deep, arrivals, out);
         });
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
     }
     fn prepare_event_scroll(
         &self,
@@ -110,31 +62,24 @@ impl View<'_> {
             self.monitor.follow.is_on() && !store.paused() && !egui::Popup::is_any_open(ui.ctx());
         let follow_jump = self.monitor.follow == crate::app::events::Follow::Jump;
         let spring_id = v_id.with("scroll-spring");
-        let prev_follow_key = v_id.with("was-following");
-        let was_following = ui.ctx().data_mut(|d| {
-            let slot = d.get_temp_mut_or(prev_follow_key, false);
-            let prev = *slot;
-            *slot = follow;
-            prev
-        });
-        let metrics = super::super::ScrollMetrics::load(ui.ctx(), v_id.with("metrics"), v_height);
+        let metrics = c::ScrollMetrics::load(ui.ctx(), v_id.with("metrics"), v_height);
         let max_scroll =
             (total_with_pad as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
-        let user_scrolled_up = follow
-            && metrics.rect.is_positive()
-            && ui.ctx().input(|i| {
-                let hovered = i
-                    .pointer
-                    .hover_pos()
-                    .is_some_and(|p| metrics.rect.contains(p));
-                hovered && (i.smooth_scroll_delta.y > 0.5 || i.raw_scroll_delta.y > 0.5)
-            });
-        let follow_active = follow && !user_scrolled_up;
-        if user_scrolled_up {
-            ScalarTrack::cancel_scroll_spring(ui.ctx(), spring_id);
+        let tracking = metrics.follow(
+            ui.ctx(),
+            v_id,
+            follow.then_some(c::FollowEdge::Bottom),
+            follow_jump,
+            max_scroll,
+            row_h,
+        );
+        let follow_active = follow && !tracking.stopped;
+        if tracking.stopped {
             send(out, Action::StopFollow);
+        } else if follow_jump && tracking.reached {
+            send(out, Action::FollowJumped);
         } else if !follow_active {
-            super::super::cancel_scroll_on_manual_input(
+            c::cancel_scroll_on_manual_input(
                 ui.ctx(),
                 spring_id,
                 metrics.rect,
@@ -151,18 +96,7 @@ impl View<'_> {
             .auto_shrink([false, false])
             .stick_to_bottom(follow_active);
         let explicit_offset = if follow_active {
-            resolve_follow_offset(
-                ui.ctx(),
-                FollowSpec {
-                    spring_id,
-                    metrics,
-                    max_scroll,
-                    row_h,
-                    jump: follow_jump,
-                    was_following,
-                },
-                out,
-            )
+            tracking.offset
         } else {
             super::super::step_row_scroll(
                 ui.ctx(),
@@ -182,7 +116,7 @@ impl View<'_> {
         store: &EventStore,
         (width, v_height): (f32, f32),
         deep: bool,
-        animate_from: u64,
+        arrivals: c::RowArrivals,
         out: &mut Vec<Op>,
     ) {
         let row_h = theme::row_height(ui.ctx());
@@ -244,7 +178,7 @@ impl View<'_> {
                         event: &event,
                         width,
                         deep,
-                        is_new: seq > animate_from,
+                        arrivals,
                         selected: self.monitor.selected_seq == Some(seq),
                     };
                     ui.push_id(seq, |ui| row(ui, spec, out));
@@ -255,12 +189,7 @@ impl View<'_> {
             },
         );
         let page_rows = ((v_out.inner_rect.height() / row_h).floor() as usize).max(1);
-        super::super::ScrollMetrics {
-            offset: v_out.offset,
-            viewport: v_out.inner_rect.height(),
-            rect: v_out.inner_rect,
-        }
-        .store(ui.ctx(), v_metrics_key);
+        v_out.store_metrics(ui.ctx(), v_metrics_key);
         ui.ctx()
             .data_mut(|d| d.insert_temp(Id::new(EVENTS_PAGE_ROWS_KEY), page_rows));
     }
@@ -272,69 +201,6 @@ struct EventScrollSpec {
     v_height: f32,
     total_with_pad: usize,
     selected_idx: Option<usize>,
-}
-
-#[derive(Clone, Copy)]
-struct FollowSpec {
-    spring_id: Id,
-    metrics: super::super::ScrollMetrics,
-    max_scroll: f64,
-    row_h: f32,
-    jump: bool,
-    was_following: bool,
-}
-
-fn resolve_follow_offset(ctx: &egui::Context, spec: FollowSpec, out: &mut Vec<Op>) -> Option<f64> {
-    let FollowSpec {
-        spring_id,
-        metrics,
-        max_scroll,
-        row_h,
-        jump,
-        was_following,
-    } = spec;
-    if jump || !was_following {
-        if max_scroll <= 0.5 || metrics.offset >= max_scroll - 1. {
-            ScalarTrack::cancel_scroll_spring(ctx, spring_id);
-            if jump {
-                send(out, Action::FollowJumped);
-            }
-            return Some(max_scroll);
-        }
-        if ScalarTrack::scroll_spring_target(ctx, spring_id)
-            .is_none_or(|t| (t - max_scroll).abs() > 0.5)
-        {
-            ScalarTrack::chase_scroll(
-                ctx,
-                spring_id,
-                metrics.offset,
-                max_scroll,
-                f64::from((metrics.viewport * 2.5).max(row_h * 20.)),
-            );
-        }
-        if let Some(off) = ScalarTrack::step_scroll_spring(ctx, spring_id) {
-            let clamped = off.clamp(0., max_scroll);
-            if clamped >= max_scroll - 1. && jump {
-                send(out, Action::FollowJumped);
-            }
-            return Some(clamped);
-        }
-        if jump {
-            send(out, Action::FollowJumped);
-        }
-        return Some(max_scroll);
-    }
-    if let Some(off) = ScalarTrack::step_scroll_spring(ctx, spring_id) {
-        return Some(off.clamp(0., max_scroll));
-    }
-    if metrics.offset < max_scroll - 2. {
-        if ctx.input(|i| i.pointer.primary_down()) {
-            send(out, Action::StopFollow);
-            return None;
-        }
-        return Some(max_scroll);
-    }
-    None
 }
 
 fn find_seq_index(store: &EventStore, target: Option<u64>) -> Option<usize> {
@@ -378,7 +244,7 @@ struct RowSpec<'a> {
     event: &'a LiveEvent,
     width: f32,
     deep: bool,
-    is_new: bool,
+    arrivals: c::RowArrivals,
     selected: bool,
 }
 
@@ -455,54 +321,45 @@ fn paint_origin_cells(
 fn row(ui: &mut Ui, spec: RowSpec<'_>, out: &mut Vec<Op>) {
     let pal = palette(ui.ctx());
     let row_h = theme::row_height(ui.ctx());
-    let (rect, res) = ui.allocate_exact_size(vec2(spec.width, row_h), Sense::click());
-    let enter = Presence::item_enter(
-        ui.ctx(),
-        Id::new(("event-enter", spec.seq)),
-        spec.is_new,
-        10.,
-    );
-    super::super::row_hover(ui, rect, res.hovered() && !spec.selected);
+    let (_, res) = ui.allocate_exact_size(vec2(spec.width, row_h), Sense::click());
     if res.clicked() {
         send(out, Action::Select(Some(spec.seq)));
     }
     if res.double_clicked() && spec.event.path.is_absolute() {
         send(out, Action::Reveal(spec.event.path.clone()));
     }
-    if enter.flash() > 0.01 {
-        let tint = pal.tone(tone(spec.event.kind)).bg;
-        ui.painter()
-            .rect_filled(rect, 0., tint.gamma_multiply(0.55 * enter.flash()));
-    }
-    let cols = columns(rect.translate(vec2(enter.slide_y, 0.)), spec.deep);
-    let prev_opacity = ui.opacity();
-    if enter.opacity < 0.999 {
-        ui.multiply_opacity(enter.opacity);
-    }
     let time = chrono::DateTime::from_timestamp_micros(spec.event.timestamp_us)
         .expect("native timestamp")
         .with_timezone(&chrono::Local);
-    c::cell_role(
-        ui,
-        cols[0],
-        time.format("%H:%M:%S%.6f"),
-        pal.subtext,
-        false,
-        TextRole::MonoSmall,
-    );
-    c::badge_compact_at(
-        ui,
-        cols[2],
-        title(spec.strings, spec.event.kind),
-        tone(spec.event.kind),
-    );
-    let has_path = !spec.event.path.as_os_str().is_empty();
     let path = spec.event.path.to_string_lossy();
-    let display = display_path(spec.event, spec.strings, &path);
-    super::super::cell(ui, cols[3], display.as_ref(), pal.text, false);
-    let detail = paint_origin_cells(ui, spec.strings, spec.event, &cols);
-    ui.set_opacity(prev_opacity);
-    if has_path {
+    let detail = spec.arrivals.show(
+        ui,
+        spec.seq,
+        &res,
+        spec.selected,
+        tone(spec.event.kind),
+        |ui, bounds| {
+            let cols = columns(bounds, spec.deep);
+            c::cell_role(
+                ui,
+                cols[0],
+                time.format("%H:%M:%S%.6f"),
+                pal.subtext,
+                false,
+                TextRole::MonoSmall,
+            );
+            c::badge_compact_at(
+                ui,
+                cols[2],
+                title(spec.strings, spec.event.kind),
+                tone(spec.event.kind),
+            );
+            let display = display_path(spec.event, spec.strings, &path);
+            super::super::cell(ui, cols[3], display.as_ref(), pal.text, false);
+            paint_origin_cells(ui, spec.strings, spec.event, &cols)
+        },
+    );
+    if !spec.event.path.as_os_str().is_empty() {
         let open = super::super::show_context_popup(&res, |ui| {
             menu_body(ui, spec.strings, &spec.event.path, out);
         });

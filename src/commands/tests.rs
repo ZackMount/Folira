@@ -280,3 +280,69 @@ fn map_camera_shortcuts_are_customizable_and_isolated_from_tree_expand() {
     assert!(Command::MapPanUp.allows_bare_key());
     assert!(Command::MapPanUp.handled_by_navigation());
 }
+
+#[test]
+fn page_shortcuts_reach_only_the_focused_window_and_exact_binding() {
+    use egui::{Event, Key, Modifiers, RawInput};
+    let table = table(Locale::EN, &defaults(), &ShortcutMap::new(), true);
+    let cmd = Modifiers::COMMAND;
+    let option_cmd = cmd | Modifiers::ALT;
+    let event = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+
+    // An AppKit key equivalent fires before an auxiliary viewport sees
+    // KeyDown. Verify the same hints the native menu receives.
+    for spec in &table {
+        if matches!(
+            spec.command,
+            Command::Workspace(_) | Command::Rescan | Command::FocusSearch
+        ) {
+            let b = spec.binding.expect("default keyboard binding");
+            assert!(
+                b.menu_key_hint(spec.command.yields_to_text_input())
+                    .display_only
+            );
+        }
+    }
+    assert!(
+        !Binding::from_event(Key::Num2, option_cmd)
+            .unwrap()
+            .menu_key_hint(false)
+            .display_only
+    );
+    let run = |focused| {
+        let ctx = egui::Context::default();
+        let mut selected = Vec::new();
+        let raw = RawInput {
+            focused,
+            events: vec![
+                event(Key::Num2, cmd),
+                event(Key::F, cmd),
+                event(Key::R, cmd),
+            ],
+            ..RawInput::default()
+        };
+        drop(ctx.run(raw, |ctx| {
+            selected = pressed(ctx, &table, false);
+        }));
+        selected
+    };
+    assert_eq!(
+        run(true),
+        [Command::Workspace(1), Command::FocusSearch, Command::Rescan]
+    );
+    assert_eq!(run(false), Vec::new());
+    let mut input = egui::InputState::default();
+    input.events = vec![
+        event(Key::Num2, option_cmd),
+        event(Key::Num2, cmd),
+        event(Key::Num3, cmd),
+    ];
+    assert_eq!(super::take_page(&mut input, &["a", "b"]), Some("b"));
+    assert_eq!(input.events, [event(Key::Num2, option_cmd)]);
+}

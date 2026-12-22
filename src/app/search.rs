@@ -1,3 +1,8 @@
+pub(crate) mod advanced;
+
+pub(super) const ADVANCED_ID: &str = "advanced-search";
+pub(super) const LIBRARY_ID: &str = "search-library";
+pub(super) use advanced::Window as Advanced;
 mod export;
 mod tasks;
 mod window;
@@ -18,8 +23,13 @@ use ui_kit::macos;
 pub(super) use window::{Page, Window};
 
 pub enum Action {
+    EditAdvanced(u64),
+    DeleteAdvanced(u64),
+    ClearAdvanced,
     Scope(Scope),
     Filter(FilterId),
+    EditFilter(FilterId),
+    CopyExpression(egui::Id, String),
     Apply(SearchState),
     Origin(Origin),
     FindExtension(Vec<u8>),
@@ -62,8 +72,18 @@ pub(crate) fn error_text(e: &Error, s: &Strings) -> &'static str {
     }
 }
 pub(crate) fn filter_name<'a>(f: &'a unified::Definition, s: &Strings) -> &'a str {
-    if f.id.original_name() != Some(f.name.as_str()) {
+    if f.original_name() != Some(f.name.as_str()) {
         return &f.name;
+    }
+    if let Some(preset) = f.preset {
+        use crate::unified::Cleanup;
+        return match preset {
+            Cleanup::Code => s.code,
+            Cleanup::Large => s.large,
+            Cleanup::Huge => s.huge,
+            Cleanup::Hogs => s.hogs,
+            Cleanup::Dataless => s.dataless,
+        };
     }
     match f.id {
         FilterId::All => s.all_types,
@@ -138,6 +158,13 @@ fn query_parts(state: &SearchState, s: &Strings, full: bool, include_text: bool)
     if let Some(e) = &state.extension {
         parts.push(extension_label(&e.value, s));
     }
+    if !state.advanced.is_empty() && (include_text || !state.text.trim().is_empty()) {
+        parts.push(if full {
+            state.advanced.clone()
+        } else {
+            advanced::labels::chips(state, s).title.clone()
+        });
+    }
     if include_text && !state.text.is_empty() {
         parts.push(state.text.clone());
     }
@@ -151,7 +178,29 @@ pub(crate) fn saved_details(
     include_text: bool,
 ) -> String {
     let mut parts = query_parts(state, s, full, include_text);
-    if let Some(dirs) = state.options.directories {
+    add_search_options(&mut parts, state, s);
+    if full
+        || state.sort != SearchState::default().sort
+        || state.sort == fs_query::SearchSort::Relevance
+    {
+        parts.push(sort_label(state, s));
+    }
+    if full {
+        if state.options.fuzzy {
+            parts.push(s.pinyin_fuzzy_search.into());
+        }
+        if state.options.typo.is_enabled() {
+            parts.push(s.ac_typo.into());
+        }
+        if let Some(f) = &state.filter {
+            parts.push(f.expression.clone());
+        }
+    }
+    parts.join(" · ")
+}
+
+fn add_search_options(parts: &mut Vec<String>, state: &SearchState, s: &Strings) {
+    if let Some(dirs) = state.effective_options().directories {
         parts.push(
             if dirs {
                 s.filter_show_folders
@@ -167,33 +216,34 @@ pub(crate) fn saved_details(
     if state.options.case {
         parts.push("Aa".into());
     }
+}
+
+fn sort_label(state: &SearchState, s: &Strings) -> String {
     match state.sort {
-        fs_query::SearchSort::Relevance => parts.push(s.sort_relevance.into()),
-        fs_query::SearchSort::Column(column, order)
-            if full || state.sort != SearchState::default().sort =>
-        {
+        fs_query::SearchSort::Relevance => s.sort_relevance.into(),
+        fs_query::SearchSort::Column(column, order) => {
             let arrow = if order == fs_index::sort::SortOrder::Asc {
                 "↑"
             } else {
                 "↓"
             };
-            parts.push(format!("{} {arrow}", col_label(column, s)));
-        }
-        fs_query::SearchSort::Column(..) => {}
-    }
-    if full {
-        if state.options.fuzzy {
-            parts.push(s.pinyin_fuzzy_search.into());
-        }
-        if state.options.typo.is_enabled() {
-            parts.push(s.ac_typo.into());
-        }
-        if let Some(f) = &state.filter {
-            parts.push(f.expression.clone());
+            format!("{} {arrow}", col_label(column, s))
         }
     }
-    parts.join(" · ")
 }
+
+fn bookmark_summary(state: &SearchState, s: &Strings) -> (String, String) {
+    let mut parts = query_parts(state, s, false, true);
+    add_search_options(&mut parts, state, s);
+    let mut scope = parts.remove(0);
+    if matches!(state.scope, Scope::Folder(_, Depth::Recursive)) {
+        scope.push_str(" · ");
+        scope.push_str(s.recursive);
+    }
+    let details = format!("{} · {}", scope, sort_label(state, s));
+    (details, parts.join(" · "))
+}
+
 pub(crate) fn extension_label(ext: &[u8], s: &Strings) -> String {
     if ext.is_empty() {
         s.no_ext.into()
@@ -223,6 +273,10 @@ impl App {
     pub(super) fn search_tool(&mut self, ctx: &Context, tool: Tool) {
         let s = self.state.locale.strings();
         match tool {
+            Tool::Advanced => self.open_advanced(
+                ctx,
+                advanced::Request::Search(self.files.model.filter.state.clone(), None),
+            ),
             Tool::Global => self.search_action(ctx, Action::Scope(Scope::Global)),
             Tool::Folder => {
                 let tx = self.dialogs.tx.clone();
@@ -238,6 +292,10 @@ impl App {
                 }
             }
             Tool::Filters | Tool::History | Tool::Bookmarks | Tool::Save | Tool::Export => {
+                if self.search.busy() {
+                    macos::focus_named(&Window::title(s));
+                    return;
+                }
                 self.commit_search_history(ctx);
                 crate::panels::search::autocomplete_dismiss(ctx);
                 if tool == Tool::Export {
@@ -328,6 +386,17 @@ impl App {
         let s = self.state.locale.strings();
         let mut state = self.files.model.filter.state.clone();
         match action {
+            Action::EditAdvanced(id) => {
+                self.open_advanced(ctx, advanced::Request::Search(state, Some(id)));
+            }
+            Action::ClearAdvanced => {
+                state.clear_conditions();
+                self.apply_search(ctx, state);
+            }
+            Action::DeleteAdvanced(id) => match state.remove_condition(id) {
+                Ok(()) => self.apply_search(ctx, state),
+                Err(_) => self.search_error(ctx, s.query_syntax_error_title),
+            },
             Action::Scope(scope) => {
                 state.set_scope(scope);
                 self.apply_search(ctx, state);
@@ -338,6 +407,19 @@ impl App {
                 } else {
                     self.apply_search(ctx, state);
                 }
+            }
+            Action::EditFilter(id) => {
+                let busy = self.search.busy();
+                self.search_tool(ctx, Tool::Filters);
+                if !busy {
+                    self.search.edit_filter(id, self.files.searches.data(), s);
+                    ctx.request_repaint();
+                }
+            }
+            Action::CopyExpression(id, text) => {
+                ctx.copy_text(text);
+                let feedback = ui_kit::motion::Feedback::start(ctx);
+                ctx.data_mut(|d| d.insert_temp(id, feedback));
             }
             Action::Apply(state) => self.apply_search(ctx, state),
             Action::Origin(source) => {
@@ -401,15 +483,19 @@ impl App {
         ctx.request_repaint();
     }
     pub(super) fn folder_chosen(&mut self, ctx: &Context, path: &Path) {
+        match self.resolve_search_folder(ctx, path) {
+            Ok(location) => self.search_action(
+                ctx,
+                Action::Scope(Scope::Folder(location, Depth::Recursive)),
+            ),
+            Err(error) => self.search_error(ctx, error),
+        }
+    }
+    fn resolve_search_folder(&self, ctx: &Context, path: &Path) -> Result<Location, &'static str> {
         let s = self.state.locale.strings();
-        let Ok(path) = path.canonicalize() else {
-            self.search_error(ctx, s.scope_lost);
-            return;
-        };
+        let path = path.canonicalize().map_err(|_| s.scope_lost)?;
         let catalog = self.files.engine.catalog.clone();
-        let Some(c) = super::frame_read(ctx, &catalog) else {
-            return;
-        };
+        let c = super::frame_read(ctx, &catalog).ok_or(s.updating)?;
         let folder = c
             .volumes
             .values()
@@ -430,14 +516,10 @@ impl App {
                 })
             })
             .max_by_key(|(enabled, n, _)| (*enabled, *n));
-        drop(c);
-        if let Some((_, _, location)) = folder {
-            self.search_action(
-                ctx,
-                Action::Scope(Scope::Folder(location, Depth::Recursive)),
-            );
-        } else {
-            self.search_error(ctx, s.not_indexed);
+        match folder {
+            Some((true, _, location)) => Ok(location),
+            Some((false, _, _)) => Err(s.scope_off),
+            None => Err(s.not_indexed),
         }
     }
 }

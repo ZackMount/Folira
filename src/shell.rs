@@ -277,9 +277,7 @@ impl View<'_> {
                         .layout(Layout::top_down(Align::Min)),
                 );
                 if self.modal_open {
-                    let opacity = tiles.opacity();
-                    tiles.disable();
-                    tiles.set_opacity(opacity);
+                    ui_kit::layers::freeze(&mut tiles);
                 }
                 let labels = Labels {
                     application: crate::NAME,
@@ -324,9 +322,7 @@ impl View<'_> {
                         );
                         strip.set_clip_rect(r);
                         if self.modal_open {
-                            let opacity = strip.opacity();
-                            strip.disable();
-                            strip.set_opacity(opacity);
+                            ui_kit::layers::freeze(&mut strip);
                         }
                         if id == "top" {
                             self.bar(

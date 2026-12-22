@@ -24,10 +24,12 @@ fs-index.workspace = true
 fs-macos = { path = "crates/fs-macos" }
 fs-query = { path = "crates/fs-query" }
 global-hotkey = "0.7"
+httpdate = "1"
 muda = { version = "0.17.1", default-features = false }
 rand = "0.8"
 rayon.workspace = true
 security-framework = { version = "3.7", default-features = false }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -57,7 +59,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.2.0"
+version = "0.2.1"
 license = "GPL-3.0-only"
 authors = ["ZackMount"]
 repository = "https://github.com/ZackMount/Folira"

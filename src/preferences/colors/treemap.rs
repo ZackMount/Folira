@@ -137,14 +137,12 @@ fn category_header_row(
             egui::pos2(left_rect.left() + 10., left_rect.center().y),
             egui::Vec2::splat(13.),
         );
-        c::rotated_icon_at(
-            ui,
+        c::disclosure_chevron(
+            ui.painter(),
+            ui.id().with(("tm-chev", id_salt)),
             chev,
-            ("tm-chev", id_salt),
             spec.is_open,
-            c::Icon::ChevronRight,
             if spec.is_open { p.text } else { p.subtext },
-            std::f32::consts::FRAC_PI_2,
         );
         let title_w =
             ui_kit::text::measure_line(ui.ctx(), spec.title, theme::TextRole::Body, false)

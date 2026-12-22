@@ -1,11 +1,10 @@
 use crate::{browser::grouped, engine::VolumeFailure, i18n::Strings};
-use egui::{Align, Context, Id, Layout};
+use egui::{Align, Context, Layout};
 use std::collections::VecDeque;
 use ui_kit::{
     components::{self as c, NoticeCardSpec},
     layers::ToastStack,
-    motion::Presence,
-    theme::palette,
+    theme::{self, palette},
     tokens::{Space, Tone},
 };
 
@@ -413,64 +412,55 @@ impl Notices {
             ui.add_space(Space::SM);
             ui.separator();
         }
-        if !self.history.is_empty() {
+        let stage = ui.available_rect_before_wrap();
+        let mut remove_id = None;
+        c::animated_list(ui, ui.id().with("notice-history"), stage, |ui| {
+            let len = self.history.len();
+            if len == 0 {
+                if scan.is_none() {
+                    c::empty_state(ui, c::Icon::Bell, s.no_notices, "", None);
+                }
+                return (0, ());
+            }
             ui.horizontal(|ui| {
-                c::small(
-                    ui,
-                    format!("{} {}", grouped(self.history.len()), s.notice_count),
-                );
+                c::small(ui, format!("{} {}", grouped(len), s.notice_count));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     clear = c::ghost(ui, s.clear).clicked();
                 });
             });
             ui.add_space(Space::XS);
-        }
-        if self.history.is_empty() && scan.is_none() {
-            c::empty_state(ui, c::Icon::Bell, s.no_notices, "", None);
-        } else {
-            let mut remove_id = None;
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height((height - if scan.is_some() { 154. } else { 44. }).max(100.))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    let len = self.history.len();
-                    for (idx, n) in self.history.iter().enumerate() {
-                        let ctx = ui.ctx().clone();
-                        let enter =
-                            Presence::item_enter(&ctx, Id::new(("notice-row", n.id)), true, 6.);
-                        let layer = ui.layer_id();
-                        let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-                        ui.scope(|ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::same(theme::FOCUS_RING_BLEED as i8))
+                        .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            let (dismissed, triggered) = drawer_card(ui, s, n, idx + 1 < len);
-                            if dismissed {
-                                remove_id = Some(n.id);
-                            }
-                            if triggered.is_some() {
-                                triggered_action = triggered;
-                            }
-                        });
-                        if enter.opacity < 0.999 {
-                            let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-                            ui_kit::layers::blur_layer_range(
-                                &ctx,
-                                layer,
-                                start,
-                                end,
-                                ui_kit::layers::BlurSpec::new(
-                                    ui.clip_rect(),
-                                    enter.blur_radius,
-                                    enter.opacity,
-                                ),
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            c::animated_rows(
+                                ui,
+                                "notices",
+                                self.history.iter().map(|n| n.id),
+                                true,
+                                |ui, idx| {
+                                    let n = &self.history[idx];
+                                    let (dismissed, triggered) =
+                                        drawer_card(ui, s, n, idx + 1 < len);
+                                    if dismissed {
+                                        remove_id = Some(n.id);
+                                    }
+                                    if triggered.is_some() {
+                                        triggered_action = triggered;
+                                    }
+                                },
                             );
-                        }
-                    }
+                        });
                 });
-            if let Some(id) = remove_id {
-                self.history.retain(|n| n.id != id);
-            }
+            (1, ())
+        });
+        if let Some(id) = remove_id {
+            self.history.retain(|n| n.id != id);
         }
         (clear, triggered_action)
     }

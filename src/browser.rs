@@ -126,7 +126,6 @@ pub enum Op {
     Run(Command),
     Text(String),
     Options(fs_query::parser::Options),
-    Preset(&'static str),
     Sort(SortColumn),
     SortRelevance,
     ToggleCreatedColumn(bool),

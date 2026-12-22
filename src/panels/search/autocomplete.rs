@@ -27,7 +27,6 @@ struct AutocompleteState {
     composing: Option<Id>,
     pointer: Option<egui::Pos2>,
     menu_rect: Option<Rect>,
-    last_anchor: Option<Rect>,
     pending_cursor: Option<(String, usize)>,
 }
 
@@ -113,7 +112,7 @@ fn set_edit_cursor(ctx: &Context, edit_id: Id, char_pos: usize) {
 #[derive(Clone)]
 enum Suggestion {
     Syntax(CompletionItem, Range<usize>),
-    History(SearchState),
+    History(Box<SearchState>),
 }
 #[derive(Clone)]
 struct HistoryMatches {
@@ -122,12 +121,18 @@ struct HistoryMatches {
     active: SearchState,
     locale: &'static str,
     indices: Vec<usize>,
+    titles: Arc<[String]>,
 }
 fn history_title<'a>(
     state: &'a SearchState,
     strings: &crate::i18n::Strings,
 ) -> std::borrow::Cow<'a, str> {
-    if state.text.trim().is_empty() {
+    if state.text.trim().is_empty() && !state.advanced.is_empty() {
+        crate::app::search::advanced::labels::chips(state, strings)
+            .title
+            .clone()
+            .into()
+    } else if state.text.trim().is_empty() {
         crate::app::search::description(state, strings).into()
     } else {
         state.text.as_str().into()
@@ -149,15 +154,30 @@ impl AutocompleteState {
                 || &h.active != active
                 || h.locale != strings.recent_searches
         }) {
-            let titles: Vec<_> = lib
-                .history()
-                .iter()
-                .map(|s| history_title(s, strings))
-                .collect();
+            // Parse the visual summaries once per library revision. Typing
+            // more characters re-ranks the same labels and original syntax.
+            let titles: Arc<[String]> = if let Some(cache) = &self.history
+                && cache.revision == revision
+                && cache.locale == strings.recent_searches
+            {
+                cache.titles.clone()
+            } else {
+                lib.history()
+                    .iter()
+                    .map(|entry| {
+                        let mut title = history_title(entry, strings).into_owned();
+                        if !entry.conditions().is_empty() {
+                            title.push(' ');
+                            title.push_str(entry.conditions());
+                        }
+                        title
+                    })
+                    .collect()
+            };
             let candidates = titles
                 .iter()
                 .enumerate()
-                .map(|(i, label)| (i, label.as_ref()));
+                .map(|(i, label)| (i, label.as_str()));
             let mut query = active.clone();
             text.clone_into(&mut query.text);
             let key = query.library_key();
@@ -169,6 +189,7 @@ impl AutocompleteState {
                 active: active.clone(),
                 locale: strings.recent_searches,
                 indices,
+                titles,
             });
         }
         &self.history.as_ref().expect("ranked").indices
@@ -198,6 +219,7 @@ impl AutocompleteState {
             let records: Vec<_> = ranked
                 .take(reserve)
                 .cloned()
+                .map(Box::new)
                 .map(Suggestion::History)
                 .collect();
             items.truncate(8 - records.len());
@@ -223,7 +245,7 @@ fn accept_item(
             (value, pos)
         }
         Suggestion::History(saved) => {
-            out.push(Action::Apply(saved.clone()).op());
+            out.push(Action::Apply((**saved).clone()).op());
             (saved.text.clone(), saved.text.chars().count())
         }
     };
@@ -305,7 +327,7 @@ pub(super) fn before_input(ctx: &Context) -> PopupKey {
             true
         });
         let dismiss = i.consume_key(Modifiers::NONE, Key::Escape);
-        let accept = i.consume_key(Modifiers::NONE, Key::Tab)
+        let accept = c::take_tab(i, false)
             || ((selected || delta != 0) && i.consume_key(Modifiers::NONE, Key::Enter));
         PopupKey {
             delta,
@@ -348,6 +370,23 @@ fn choose(
     }
     key.accept
 }
+
+fn retire_history(ctx: &Context, state: &mut AutocompleteState, library: Option<&Library>) {
+    let Some(h) = &state.history else { return };
+    if let Some(lib) = library
+        && lib.history_settings().0
+        && !lib.history().is_empty()
+    {
+        if lib.history_revision() != h.revision {
+            state.history = None;
+        }
+        return;
+    }
+    state.history = None;
+    // Clearing history must also release any fading, non-interactive copy.
+    layers::discard_popover(ctx, Id::new(POPOVER_KEY));
+}
+
 pub(super) fn show(
     view: &View<'_>,
     ui: &Ui,
@@ -386,7 +425,7 @@ pub(super) fn show(
         .dismissed_for
         .as_ref()
         .is_some_and(|(s, c)| s == text && *c == cursor);
-    let mut live =
+    let live =
         if focus && state.composing.is_none() && !dismissed && !egui::Popup::is_any_open(&ctx) {
             state.suggestions(view, text, cursor)
         } else {
@@ -400,26 +439,19 @@ pub(super) fn show(
         } else if key.dismiss {
             visible = false;
         }
-        state.last_menu = Some(std::mem::take(&mut live).into());
-        state.last_anchor = Some(c::text_input_frame_rect(&ctx, edit.id).unwrap_or(edit.rect));
     }
     state.open = visible;
-    if !visible
-        && state.history.as_ref().is_some_and(|h| {
-            view.library
-                .is_none_or(|lib| !lib.history_settings().0 || lib.history_revision() != h.revision)
-        })
-    {
-        state.history = None;
-        state.last_menu = None;
+    state.last_menu = visible.then(|| live.into());
+    state.menu_rect = None;
+    if !visible {
+        retire_history(&ctx, &mut state, view.library);
     }
-    if let Some(menu) = state.last_menu.clone()
-        && let Some(anchor) = state.last_anchor
-    {
+    if let Some(menu) = state.last_menu.clone() {
+        let anchor = c::text_input_frame_rect(&ctx, edit.id).unwrap_or(edit.rect);
         let size = anchor.width().clamp(300., 520.);
         let mut clicked = None;
         let mut rect = None;
-        layers::popover(&ctx, Id::new(POPOVER_KEY), anchor, size, visible, |ui| {
+        layers::popover(&ctx, Id::new(POPOVER_KEY), anchor, size, |ui| {
             ui.spacing_mut().item_spacing.y = 2.;
             for (i, item) in menu.iter().enumerate() {
                 let key_hint = (i == state.selected).then_some(if state.user_selected {
@@ -428,7 +460,10 @@ pub(super) fn show(
                     c::Icon::Tab
                 });
                 let res = paint_row(ui, item, view.strings, key_hint);
-                if visible && res.hovered() {
+                if key.delta != 0 && i == state.selected {
+                    res.scroll_to_me(None);
+                }
+                if res.hovered() {
                     if moved && key.delta == 0 && state.selected != i {
                         state.selected = i;
                         ctx.request_repaint();
@@ -438,7 +473,7 @@ pub(super) fn show(
                     }
                 }
             }
-            rect = Some(ui.min_rect());
+            rect = Some(ui.min_rect().intersect(ui.clip_rect()));
         });
         state.menu_rect = rect;
         if rect.is_none() {

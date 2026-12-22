@@ -95,11 +95,6 @@ fn axis(c0: f32, w0: f32, c1: f32, w1: f32, t: f32) -> (f32, f32) {
     (c, w)
 }
 
-fn smoothstep(t: f32, edge0: f32, edge1: f32) -> f32 {
-    let x = ((t - edge0) / (edge1 - edge0)).clamp(0., 1.);
-    x * x * (3. - 2. * x)
-}
-
 impl Zoom {
     fn new(direction: Direction, camera: Camera, local: Rect, top_sheet: Rect) -> Self {
         Self {
@@ -144,9 +139,9 @@ impl Zoom {
     pub(super) fn top_alpha(&self) -> f32 {
         let t = self.progress.value.clamp(0., 1.);
         match self.direction {
-            Direction::In => smoothstep(t, 0.0, 0.55),
-            Direction::Out => 1.0 - smoothstep(t, 0.15, 0.75),
-            Direction::Refit => smoothstep(t, 0.0, 1.0),
+            Direction::In => ui_kit::motion::smoothstep(t, 0.0, 0.55),
+            Direction::Out => 1.0 - ui_kit::motion::smoothstep(t, 0.15, 0.75),
+            Direction::Refit => ui_kit::motion::smoothstep(t, 0.0, 1.0),
         }
     }
 }

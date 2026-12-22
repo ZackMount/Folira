@@ -6,6 +6,24 @@ use crate::{
 };
 use egui::{Align, Color32, Rect, Response, Sense, StrokeKind, Ui, Vec2, vec2};
 
+/// Keep adjoining controls stationary as the emphasized label changes.
+#[must_use]
+pub fn pill_width(ctx: &egui::Context, label: &str, role: TextRole) -> f32 {
+    text::measure_line(ctx, label, role, false)
+        .width_pt
+        .max(text::measure_line(ctx, label, role, true).width_pt)
+        .ceil()
+        + 18.
+}
+
+#[must_use]
+pub fn cycle_pill_width(ctx: &egui::Context, labels: &[&str]) -> f32 {
+    labels
+        .iter()
+        .map(|s| pill_width(ctx, s, TextRole::Body) + 2.)
+        .fold(0., f32::max)
+}
+
 pub fn pill(ui: &mut Ui, label: impl AsRef<str>, selected: bool) -> Response {
     chip(ui, label.as_ref(), selected, TextRole::Body, None)
 }
@@ -31,15 +49,7 @@ pub fn cycle_pill(
     let p = palette(&ctx);
     let tone = p.tone(Tone::Accent);
     let role = TextRole::Body;
-    let max_text_w = labels
-        .iter()
-        .map(|lbl| {
-            let reg = text::measure_line(&ctx, lbl, role, false).width_pt;
-            let bold = text::measure_line(&ctx, lbl, role, true).width_pt;
-            reg.max(bold)
-        })
-        .fold(0.0_f32, f32::max);
-    let w = (max_text_w.ceil() + 20.).min(ui.max_rect().width());
+    let w = cycle_pill_width(&ctx, labels).min(ui.max_rect().width());
     let h = (text::line_height(&ctx, role, true).ceil() + 8.).max(tokens::BUTTON);
     let id = ui.make_persistent_id(id_salt);
     let (r, res) = ui.allocate_exact_size(vec2(w, h), Sense::click());
@@ -105,7 +115,7 @@ fn chip(
     let tone = p.tone(Tone::Accent);
     let text_w = text::measure_line(ui.ctx(), label, role, selected).width_pt;
     let lead = if colors.is_some() { 16. } else { 0. };
-    let w = (text_w.ceil() + 18. + lead).min(ui.max_rect().width());
+    let w = (pill_width(ui.ctx(), label, role) + lead).min(ui.max_rect().width());
     let h = (text::line_height(ui.ctx(), role, selected).ceil() + 8.).max(tokens::BUTTON);
     let (r, res) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let on = ScalarTrack::hover(ui.ctx(), res.id.with("selected"), selected);
@@ -170,6 +180,36 @@ fn chip(
     }
 }
 
+fn toggle_region(ui: &mut Ui, label: &str, ctrl_w: f32) -> (Rect, Response, f32) {
+    let text_w = if label.is_empty() {
+        0.
+    } else {
+        text::measure_line(ui.ctx(), label, TextRole::Body, false)
+            .width_pt
+            .ceil()
+    };
+    let width = ctrl_w
+        + if label.is_empty() {
+            0.
+        } else {
+            text_w + Space::SM + 4.
+        };
+    let row_h = if label.is_empty() {
+        22.
+    } else {
+        text::line_height(ui.ctx(), TextRole::Body, false)
+            .ceil()
+            .max(22.)
+    };
+    let (r, res) =
+        ui.allocate_exact_size(vec2(width.min(ui.available_width()), row_h), Sense::click());
+    (
+        r,
+        res.on_hover_cursor(egui::CursorIcon::PointingHand),
+        text_w,
+    )
+}
+
 fn paint_toggle_label(
     paint: &egui::Painter,
     r: Rect,
@@ -207,28 +247,7 @@ fn paint_toggle_label(
 pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let p = palette(ui.ctx());
     let ctrl_w = 34.0_f32;
-    let text_w = if label.is_empty() {
-        0.
-    } else {
-        text::measure_line(ui.ctx(), label, TextRole::Body, false)
-            .width_pt
-            .ceil()
-    };
-    let width = ctrl_w
-        + if label.is_empty() {
-            0.
-        } else {
-            text_w + Space::SM + 4.
-        };
-    let row_h = if label.is_empty() {
-        22.
-    } else {
-        text::line_height(ui.ctx(), TextRole::Body, false)
-            .ceil()
-            .max(22.)
-    };
-    let (r, mut res) =
-        ui.allocate_exact_size(vec2(width.min(ui.available_width()), row_h), Sense::click());
+    let (r, mut res, text_w) = toggle_region(ui, label, ctrl_w);
     if res.clicked() {
         *on = !*on;
         res.mark_changed();
@@ -295,29 +314,7 @@ pub enum CheckState {
 pub fn checkbox_tristate(ui: &mut Ui, state: CheckState, label: &str) -> Response {
     let p = palette(ui.ctx());
     let box_size = 16.0_f32;
-    let text_w = if label.is_empty() {
-        0.
-    } else {
-        text::measure_line(ui.ctx(), label, TextRole::Body, false)
-            .width_pt
-            .ceil()
-    };
-    let width = box_size
-        + if label.is_empty() {
-            0.
-        } else {
-            text_w + Space::SM + 4.
-        };
-    let row_h = if label.is_empty() {
-        22.
-    } else {
-        text::line_height(ui.ctx(), TextRole::Body, false)
-            .ceil()
-            .max(22.)
-    };
-    let (r, res) =
-        ui.allocate_exact_size(vec2(width.min(ui.available_width()), row_h), Sense::click());
-    let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (r, res, text_w) = toggle_region(ui, label, box_size);
     let active = state != CheckState::Unchecked;
     let t = ScalarTrack::spring(
         ui.ctx(),
@@ -388,10 +385,10 @@ pub fn checkbox_tristate(ui: &mut Ui, state: CheckState, label: &str) -> Respons
     if !label.is_empty() {
         paint_toggle_label(paint, r, box_size, text_w, label, p.text);
     }
-    if label.is_empty() {
-        res
-    } else {
+    if text_w > r.width() - box_size - Space::SM && !label.is_empty() {
         tooltip(res, label)
+    } else {
+        res
     }
 }
 

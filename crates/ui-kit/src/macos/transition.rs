@@ -30,10 +30,7 @@ use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
     rc::Rc,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 /// Opening windows start slightly above `0.0` (`< 3/255` alpha, visually invisible) so macOS
@@ -85,31 +82,32 @@ impl Drop for ActiveFade {
 }
 
 thread_local! {
+    static NEXT_TICKET: Cell<u64> = const { Cell::new(0) };
     static ACTIVE_FADES: RefCell<FxHashMap<isize, ActiveFade>> =
         RefCell::new(FxHashMap::default());
     static PENDING_PRESENTS: RefCell<FxHashMap<isize, u64>> =
         RefCell::new(FxHashMap::default());
 }
 
-fn aux_epochs() -> &'static Mutex<FxHashMap<isize, u64>> {
-    static EPOCHS: OnceLock<Mutex<FxHashMap<isize, u64>>> = OnceLock::new();
-    EPOCHS.get_or_init(|| Mutex::new(FxHashMap::default()))
+// AppKit can reuse a window number. Each queued launch and fade must
+// still own its ticket when called, including after close and rapid reopen.
+fn next_ticket() -> u64 {
+    NEXT_TICKET.with(|n| {
+        let next = n.get().wrapping_add(1);
+        n.set(next);
+        next
+    })
 }
 
-fn bump_aux_epoch(window_num: isize) -> u64 {
-    let mut map = aux_epochs().lock().expect("aux epochs");
-    let entry = map.entry(window_num).or_insert(0);
-    *entry = entry.wrapping_add(1);
-    *entry
-}
-
-fn current_aux_epoch(window_num: isize) -> u64 {
-    aux_epochs()
-        .lock()
-        .expect("aux epochs")
-        .get(&window_num)
-        .copied()
-        .unwrap_or(0)
+fn take_present(number: isize, ticket: u64) -> bool {
+    PENDING_PRESENTS.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.get(&number) != Some(&ticket) {
+            return false;
+        }
+        map.remove(&number);
+        true
+    })
 }
 
 /// Lock-free mirror of motion tokens consumed by native window summon/dismiss transitions.
@@ -159,36 +157,32 @@ pub(super) fn reset_window_visuals(window: &NSWindow) {
     window.setAnimationBehavior(NSWindowAnimationBehavior::Default);
 }
 
-struct AlphaSpec<E, C> {
+struct AlphaSpec<C> {
     window: Retained<NSWindow>,
-    epoch: u64,
+    root_epoch: Option<u64>,
     from_alpha: f64,
     to_alpha: f64,
     transition: WindowTransition,
     opening: bool,
-    abort_if_hidden: bool,
-    is_current: E,
     on_complete: C,
 }
 
-fn start_window_alpha<E, C>(spec: AlphaSpec<E, C>)
+fn start_window_alpha<C>(spec: AlphaSpec<C>)
 where
-    E: Fn() -> bool + 'static,
     C: FnOnce(Retained<NSWindow>) + 'static,
 {
     let win_num = spec.window.windowNumber();
     cancel_window(win_num);
+    let epoch = next_ticket();
     let latency = LatencyGuard::begin();
     let start = CACurrentMediaTime();
     let AlphaSpec {
         window,
-        epoch,
+        root_epoch,
         from_alpha,
         to_alpha,
         transition,
         opening,
-        abort_if_hidden,
-        is_current,
         on_complete,
     } = spec;
     let finished = Cell::new(Some(on_complete));
@@ -207,12 +201,12 @@ where
                 }
             })
         };
-        if !is_current() {
+        if root_epoch.is_some_and(|id| OPEN_EPOCH.load(Ordering::Acquire) != id || is_hidden()) {
             drop(finish());
             return;
         }
         if opening && !target.isVisible() {
-            if abort_if_hidden {
+            if root_epoch.is_none() {
                 drop(finish());
                 reset_window_visuals(&target);
                 return;
@@ -306,13 +300,11 @@ pub(super) fn present_animated(app: &NSApplication, window: &NSWindow, was_hidde
 
     start_window_alpha(AlphaSpec {
         window: window.retain(),
-        epoch,
+        root_epoch: Some(epoch),
         from_alpha,
         to_alpha: 1.0,
         transition: t,
         opening: true,
-        abort_if_hidden: false,
-        is_current: move || OPEN_EPOCH.load(Ordering::Acquire) == epoch && !is_hidden(),
         on_complete: |_: Retained<NSWindow>| {},
     });
 }
@@ -337,26 +329,24 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
         return Some(win_num);
     }
     configure_window_spaces(&window);
-    let epoch = bump_aux_epoch(win_num);
+    let interrupted_exit = is_dismissing(win_num);
     cancel_window(win_num);
     let Some(t) = current_transition(true) else {
         reset_window_visuals(&window);
         return Some(win_num);
     };
     window.setAnimationBehavior(NSWindowAnimationBehavior::None);
-    let reversing = window.isVisible() && window.alphaValue() < 0.999;
+    let reversing = window.isVisible() && (interrupted_exit || window.alphaValue() < 0.999);
     if reversing {
         let from_alpha = window.alphaValue().clamp(OPEN_MIN_ALPHA, 1.0);
         start_scale_in(&window, t, true);
         start_window_alpha(AlphaSpec {
             window: window.retain(),
-            epoch,
+            root_epoch: None,
             from_alpha,
             to_alpha: 1.0,
             transition: t,
             opening: true,
-            abort_if_hidden: true,
-            is_current: move || current_aux_epoch(win_num) == epoch,
             on_complete: |_: Retained<NSWindow>| presentation::request_root_repaint(),
         });
         return Some(win_num);
@@ -366,18 +356,13 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
     // non-zero so `WindowServer` still vends drawables) until `render_immediate_viewport` finishes
     // painting Frame 1, then start the entrance transition on the next main-queue turn.
     window.setAlphaValue(OPEN_MIN_ALPHA);
+    let ticket = next_ticket();
     PENDING_PRESENTS.with(|m| {
-        m.borrow_mut().insert(win_num, epoch);
+        m.borrow_mut().insert(win_num, ticket);
     });
     let win = window.retain();
     let launch = RcBlock::new(move || {
-        PENDING_PRESENTS.with(|m| {
-            let mut map = m.borrow_mut();
-            if map.get(&win_num).copied() == Some(epoch) {
-                map.remove(&win_num);
-            }
-        });
-        if current_aux_epoch(win_num) != epoch {
+        if !take_present(win_num, ticket) {
             return;
         }
         if !win.isVisible() {
@@ -387,13 +372,11 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
         start_scale_in(&win, t, false);
         start_window_alpha(AlphaSpec {
             window: win.clone(),
-            epoch,
+            root_epoch: None,
             from_alpha: OPEN_MIN_ALPHA,
             to_alpha: 1.0,
             transition: t,
             opening: true,
-            abort_if_hidden: true,
-            is_current: move || current_aux_epoch(win_num) == epoch,
             on_complete: |_: Retained<NSWindow>| presentation::request_root_repaint(),
         });
     });
@@ -404,6 +387,52 @@ pub(crate) fn present_named_animated(title: &str, last_window: Option<isize>) ->
     Some(win_num)
 }
 
+#[must_use]
+pub(crate) fn is_dismissing(number: isize) -> bool {
+    ACTIVE_FADES.with(|fades| {
+        fades
+            .borrow()
+            .get(&number)
+            .is_some_and(|fade| !fade.opening)
+    })
+}
+
+/// Retain the drawable until the last tick. Letting winit drop the viewport
+/// earlier would close its `NSWindow` before the display link can finish.
+pub(crate) fn dismiss_named_animated(title: &str, presented: Option<isize>) -> Option<isize> {
+    let window = titled(title)?;
+    let number = window.windowNumber();
+    if presented != Some(number) {
+        return None;
+    }
+    cancel_window(number);
+    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    let from_alpha = window.alphaValue();
+    let transition = current_transition(false).filter(|_| {
+        window.isVisible()
+            && !window.isMiniaturized()
+            && !is_hidden()
+            && from_alpha > OPEN_MIN_ALPHA
+    });
+    let Some(transition) = transition else {
+        window.orderOut(None);
+        return None;
+    };
+    start_window_alpha(AlphaSpec {
+        window,
+        root_epoch: None,
+        from_alpha,
+        to_alpha: 0.,
+        transition,
+        opening: false,
+        on_complete: |window: Retained<NSWindow>| {
+            window.orderOut(None);
+            presentation::request_root_repaint();
+        },
+    });
+    Some(number)
+}
+
 /// Cancel any in-flight open transition on a named auxiliary window and restore macOS's native
 /// `NSWindowAnimationBehavior::Default` so `AppKit` owns the close transition without conflict.
 pub(crate) fn prepare_named_close(title: &str) {
@@ -411,7 +440,6 @@ pub(crate) fn prepare_named_close(title: &str) {
         return;
     };
     let win_num = window.windowNumber();
-    let _ = bump_aux_epoch(win_num);
     cancel_window(win_num);
     reset_window_visuals(&window);
 }
@@ -441,17 +469,22 @@ mod tests {
     }
 
     #[test]
-    fn aux_epoch_and_pending_present_tracking_cancel_cleanly() {
-        let win = -999_001_isize;
-        let e1 = bump_aux_epoch(win);
-        let e2 = bump_aux_epoch(win);
-        assert_ne!(e1, e2);
-        assert_eq!(current_aux_epoch(win), e2);
-        PENDING_PRESENTS.with(|m| {
-            m.borrow_mut().insert(win, e2);
-        });
-        assert!(is_window_presenting(win));
-        cancel_window(win);
-        assert!(!is_window_presenting(win));
+    fn cancelled_launch_cannot_reopen_or_consume_a_reused_window() {
+        let number = -999_001;
+        let enqueue = || {
+            let ticket = next_ticket();
+            PENDING_PRESENTS.with(|m| m.borrow_mut().insert(number, ticket));
+            ticket
+        };
+        let first = enqueue();
+        assert!(is_window_presenting(number));
+        cancel_window(number);
+        assert!(!is_window_presenting(number));
+        assert!(!take_present(number, first));
+        let second = enqueue();
+        assert!(!take_present(number, first));
+        assert!(take_present(number, second));
+        assert!(!take_present(number, second));
+        assert!(!is_window_presenting(number));
     }
 }

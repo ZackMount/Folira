@@ -5,6 +5,7 @@ mod table;
 pub use search::SearchTool;
 
 pub use bindings::{Binding, DEFAULT_HOTKEY, ShortcutMap, format_global_hotkey};
+pub(crate) use dispatch::take_page;
 pub use dispatch::{Spec, consume_command, pressed, spec_for};
 pub use table::{capture_label, table, workspace_name};
 

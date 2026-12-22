@@ -80,6 +80,7 @@ pub struct App {
     monitor: events::Monitor,
     files: files::Files,
     search: search::Window,
+    advanced: search::Advanced,
     last_probe: Instant,
     probe_on_focus: bool,
     save_at: Option<Instant>,
@@ -143,6 +144,7 @@ impl App {
         let info = render_state.adapter.get_info();
         let renderer = format!("{:?} · {}", info.backend, info.name);
         crate::logging::info("boot", &format!("Folira · {renderer}"));
+        fonts::request_input_glyphs(ctx, state.locale.resolve().native_name());
         fonts::install(ctx, state.look.system_font)?;
         let initial_palette =
             Palette::from_scheme(resolve(state.look.mode)?, state.look.accent, &state.colors);
@@ -183,9 +185,9 @@ impl App {
         let (cli_roots, access, files, overlays) =
             init_files_and_access(ctx, &home, &mut state, &mut notices, start_hidden)?;
         let save_at = Some(Instant::now());
-        let mut updater = crate::updater::Updater::default();
+        let mut updater = crate::updater::Updater::new(&home);
         if state.general.auto_check_updates {
-            updater.check(ctx);
+            updater.check(ctx, crate::updater::Trigger::Automatic);
         }
         let launch_at_login = crate::autostart::is_enabled(&home);
         let mcp = Self::start_mcp(ctx, &home, &files, &mut state, &mut notices);
@@ -207,6 +209,7 @@ impl App {
             monitor: events::Monitor::default(),
             files,
             search: search::Window::default(),
+            advanced: search::Advanced::default(),
             last_probe: Instant::now(),
             probe_on_focus: false,
             save_at,
@@ -426,7 +429,8 @@ impl App {
         let l = self.state.look;
         let old = theme::look(ctx);
         let p = Palette::from_scheme(dark, l.accent, &self.state.colors);
-        if l.system_font != old.system_font
+        fonts::request_input_glyphs(ctx, self.state.locale.resolve().native_name());
+        if (l.system_font != old.system_font || fonts::input_fonts_pending(ctx))
             && let Err(e) = fonts::install(ctx, l.system_font)
         {
             self.state.look.system_font = old.system_font;

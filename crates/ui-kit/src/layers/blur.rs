@@ -95,7 +95,7 @@ pub fn install_blur_renderer(ctx: &Context, render_state: &RenderState) {
 pub fn tick_blur_idle(ctx: &Context) {
     let pass = ctx.cumulative_pass_nr();
     let active_pass = ctx.data(|d| d.get_temp::<u64>(Id::new(BLUR_ACTIVE_PASS_KEY)));
-    if active_pass == Some(pass) {
+    if active_pass == Some(pass) || super::popover::popup_departing(ctx) {
         return;
     }
     ctx.data_mut(|d| d.remove::<BlurTessCache>(Id::new(BLUR_TESS_CACHE_KEY)));
@@ -198,10 +198,7 @@ pub fn blur_layer_range(
     end: ShapeIdx,
     spec: BlurSpec,
 ) {
-    if start.0 >= end.0 {
-        return;
-    }
-    if spec.blur_radius >= 0.15 && spec.opacity > 0.002 {
+    composite_range(ctx, layer, start, end, spec, || {
         let raw_shapes: Vec<ClippedShape> = ctx.graphics(|g| {
             g.get(layer).map_or_default(|list| {
                 list.all_entries()
@@ -211,7 +208,23 @@ pub fn blur_layer_range(
                     .collect()
             })
         });
-        let flat_shapes = resolve_captured_shapes(ctx, raw_shapes);
+        resolve_captured_shapes(ctx, raw_shapes)
+    });
+}
+
+pub(super) fn composite_range(
+    ctx: &Context,
+    layer: LayerId,
+    start: ShapeIdx,
+    end: ShapeIdx,
+    spec: BlurSpec,
+    capture: impl FnOnce() -> Arc<[ClippedShape]>,
+) {
+    if start.0 >= end.0 {
+        return;
+    }
+    if spec.blur_radius >= 0.15 && spec.opacity > 0.002 {
+        let flat_shapes = capture();
         if let Some((_callback_rect, cb_clip, callback)) =
             build_callback(ctx, &flat_shapes, spec, false)
         {
@@ -232,21 +245,21 @@ pub fn blur_layer_range(
 /// Paint pre-captured static departing ghost `shapes` (e.g. page/workspace transitions) with
 /// unified GPU fade blur, caching tessellation across fade frames via `Weak` identity so frozen
 /// ghosts tessellate once instead of every 120 Hz frame.
-pub fn blur_cached_shapes(ui: &Ui, shapes: &Arc<[ClippedShape]>, spec: BlurSpec) {
+pub(super) fn replay_cached(painter: &egui::Painter, shapes: &Arc<[ClippedShape]>, spec: BlurSpec) {
     if shapes.is_empty() || spec.opacity <= 0.002 {
         return;
     }
-    let ctx = ui.ctx();
+    let ctx = painter.ctx();
     if spec.blur_radius >= 0.15
         && let Some((_, cb_clip, callback)) = build_callback(ctx, shapes, spec, true)
     {
         record_blur_fallback(ctx, &callback, shapes.clone(), spec);
-        ui.painter()
+        painter
             .with_clip_rect(cb_clip)
             .add(Shape::Callback(callback));
         return;
     }
-    replay_fallback_shapes(ui, shapes, spec);
+    replay_fallback_shapes(painter, shapes, spec);
 }
 
 /// Paint pre-captured departing ghost `shapes` with unified GPU fade blur, falling back cleanly
@@ -266,7 +279,7 @@ pub fn blur_shapes(ui: &Ui, shapes: &[ClippedShape], spec: BlurSpec) {
             return;
         }
     }
-    replay_fallback_shapes(ui, shapes, spec);
+    replay_fallback_shapes(ui.painter(), shapes, spec);
 }
 
 fn shape_textures_live(shape: &Shape, mgr: &egui::epaint::TextureManager) -> bool {
@@ -277,28 +290,15 @@ fn shape_textures_live(shape: &Shape, mgr: &egui::epaint::TextureManager) -> boo
     !matches!(tex_id, TextureId::Managed(id) if id != 0) || mgr.meta(tex_id).is_some()
 }
 
-fn replay_fallback_shapes(ui: &Ui, shapes: &[ClippedShape], spec: BlurSpec) {
-    let mgr = ui.ctx().tex_manager();
+fn replay_fallback_shapes(painter: &egui::Painter, shapes: &[ClippedShape], spec: BlurSpec) {
+    let mgr = painter.ctx().tex_manager();
     let guard = mgr.read();
     for original in shapes {
         if !shape_textures_live(&original.shape, &guard) {
             continue;
         }
-        let mut shape = original.clone();
-        if spec.transform != TSTransform::IDENTITY {
-            shape.transform(spec.transform);
-        }
-        if spec.opacity < 0.999 {
-            let opacity = spec.opacity;
-            shape_transform::adjust_colors(&mut shape.shape, move |c| {
-                if *c != Color32::PLACEHOLDER {
-                    *c = c.gamma_multiply(opacity);
-                }
-            });
-        }
-        let clip = spec.clip_rect.intersect(shape.clip_rect);
-        if clip.is_positive() {
-            ui.painter().with_clip_rect(clip).add(shape.shape);
+        if let Some(shape) = flatten_shape(original, spec, painter.clip_rect()) {
+            painter.with_clip_rect(shape.clip_rect).add(shape.shape);
         }
     }
 }

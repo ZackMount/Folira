@@ -2,7 +2,6 @@ use super::super::{
     View, entry_presence_key,
     list_exit::{self, ListExitSync, TrackedRow},
     percentage_bar, percentage_label, percentage_split, percentage_val_width,
-    row_selection_overlay,
     tooltip::{EntryTooltip, entry_tooltip},
 };
 use super::{layout, values};
@@ -289,7 +288,6 @@ fn paint_batched_tree_rows(
     batched: &[VisibleTreeRow],
 ) {
     let pal = palette(ui.ctx());
-    let base_opacity = ui.opacity();
     let clip = ui.clip_rect();
     // Reserve a 3 pt gutter inside the right edge so panned/clipped glyphs stay crisp next to
     // the Name column separator hairline without breaking single-batch GPU rendering.
@@ -300,69 +298,87 @@ fn paint_batched_tree_rows(
     // Pass 2a: batch disclosure chevrons (SF Symbol atlas), then Pass 2b: entry icons (single
     // native RGBA atlas or SF Symbol atlas) so GPU texture binds stay minimal.
     if name_clip.is_positive() {
-        for row in batched {
-            if row.dir
-                && row.toggle.max.x >= name_clip.left()
-                && row.toggle.min.x <= name_clip.right()
-            {
-                let name_painter = ui.painter().with_clip_rect(name_clip);
-                c::rotated_icon_on(
-                    &name_painter,
-                    ui.id().with(("tree-chevron", row.id)),
-                    row.toggle,
-                    row.expanded,
-                    c::Icon::ChevronRight,
-                    pal.subtext.gamma_multiply(row.enter_alpha),
-                    std::f32::consts::FRAC_PI_2,
-                );
-            }
-        }
-        for row in batched {
-            if row.glyph_rect.max.x >= name_clip.left() && row.glyph_rect.min.x <= name_clip.right()
-            {
-                ui.set_opacity(base_opacity * row.enter_alpha);
-                let name_painter = ui.painter().with_clip_rect(name_clip);
-                let full_path = path(index, row.id);
-                c::paint_entry_icon(
-                    &name_painter,
-                    Rect::from_center_size(row.glyph_rect.center(), egui::Vec2::splat(theme::ICON)),
-                    &full_path,
-                    row.dir,
-                    row.in_trash,
-                );
-            }
-        }
+        c::paint_row_batch(
+            ui,
+            batched,
+            |row| row.enter_alpha,
+            |ui, row| {
+                if row.dir
+                    && row.toggle.max.x >= name_clip.left()
+                    && row.toggle.min.x <= name_clip.right()
+                {
+                    let name_painter = ui.painter().with_clip_rect(name_clip);
+                    c::disclosure_chevron(
+                        &name_painter,
+                        ui.id().with(("tree-chevron", row.id)),
+                        row.toggle,
+                        row.expanded,
+                        pal.subtext,
+                    );
+                }
+            },
+        );
+        c::paint_row_batch(
+            ui,
+            batched,
+            |row| row.enter_alpha,
+            |ui, row| {
+                if row.glyph_rect.max.x >= name_clip.left()
+                    && row.glyph_rect.min.x <= name_clip.right()
+                {
+                    let name_painter = ui.painter().with_clip_rect(name_clip);
+                    let full_path = path(index, row.id);
+                    c::paint_entry_icon(
+                        &name_painter,
+                        Rect::from_center_size(
+                            row.glyph_rect.center(),
+                            egui::Vec2::splat(theme::ICON),
+                        ),
+                        &full_path,
+                        row.dir,
+                        row.in_trash,
+                    );
+                }
+            },
+        );
         // Pass 3a: batch all Name column CoreText cells under the shared column clip rect so
         // horizontal panning never re-rasterizes glyphs or breaks GPU draw-call batching.
-        for row in batched {
-            if row.label_rect.left() < name_clip.right() {
-                ui.set_opacity(base_opacity * row.enter_alpha);
-                let name_painter = ui.painter().with_clip_rect(name_clip);
-                let color = if row.in_trash { pal.red } else { pal.text };
-                c::table_cell_untruncated(
-                    &name_painter,
-                    row.label_rect,
-                    &name(index, row.id),
-                    color,
-                    row.in_trash,
-                );
-            }
-        }
-    }
-    // Pass 3b: batch all pinned metric CoreText cells into one texture run.
-    for row in batched {
-        ui.set_opacity(base_opacity * row.enter_alpha);
-        percentage_label(ui, row.pct_value, row.values.ratio);
-        numbers(
+        c::paint_row_batch(
             ui,
-            &row.cols[2..],
-            row.values.totals,
-            index.created_raw(row.id),
-            row.values.modified,
-            strings,
+            batched,
+            |row| row.enter_alpha,
+            |ui, row| {
+                if row.label_rect.left() < name_clip.right() {
+                    let name_painter = ui.painter().with_clip_rect(name_clip);
+                    let color = if row.in_trash { pal.red } else { pal.text };
+                    c::table_cell_untruncated(
+                        &name_painter,
+                        row.label_rect,
+                        &name(index, row.id),
+                        color,
+                        row.in_trash,
+                    );
+                }
+            },
         );
     }
-    ui.set_opacity(base_opacity);
+    // Pass 3b: batch all pinned metric CoreText cells into one texture run.
+    c::paint_row_batch(
+        ui,
+        batched,
+        |row| row.enter_alpha,
+        |ui, row| {
+            percentage_label(ui, row.pct_value, row.values.ratio);
+            numbers(
+                ui,
+                &row.cols[2..],
+                row.values.totals,
+                index.created_raw(row.id),
+                row.values.modified,
+                strings,
+            );
+        },
+    );
 }
 
 struct RowNameGeo {
@@ -428,13 +444,13 @@ fn prepare_tree_row(
     let res = ui.interact(hit, ui.id().with(("entry", id)), Sense::click_and_drag());
     let list_active =
         view.focus.active_panel == Some(Panel::Tree) && view.focus.tree == TreeFocus::List;
-    let selection_stroke = row_selection_overlay(
+    let selection_stroke = c::table_row_selection_overlay(
         ui,
         rect,
-        spec.selection,
         !spec.marquee_active
             && (res.hovered() || model.hover == Some(key))
             && !spec.is_single_primary,
+        spec.selection,
         list_active,
     );
     let dir = index.is_dir(id);

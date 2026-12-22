@@ -7,10 +7,7 @@ use egui::{Mesh, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 use fs_index::{GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
 use std::sync::Arc;
 use ui_kit::{
-    motion::{
-        DurationPreset, Easing, ScalarTrack, Spring, WaveClock, request_repaint_if_visible,
-        wave_ease,
-    },
+    motion::{DurationPreset, Easing, ScalarTrack, Spring, WaveClock, request_repaint_if_visible},
     theme::{self, Palette, palette},
 };
 
@@ -371,18 +368,12 @@ fn paint_departing_contours(
     core_w: f32,
     palette_values: Palette,
 ) {
-    const EXIT_DURATION: f32 = 0.22;
     let mut ghost_animating = false;
     state.departing.retain(|ghost| {
-        let Some(elapsed) = ghost.clock.elapsed(ui.ctx()) else {
+        let Some(alpha) = ghost.clock.fade_out(ui.ctx()) else {
             return false;
         };
-        let t = wave_ease(elapsed, 0., EXIT_DURATION, Easing::EaseOutCubic);
-        if t >= 1.0 {
-            return false;
-        }
         ghost_animating = true;
-        let alpha = (1.0 - t).powf(1.2);
         let accent = palette_values.accent[0].gamma_multiply(alpha);
         let halo = theme::contrast_ink(palette_values.accent[0]).gamma_multiply(0.85 * alpha);
         paint_contour_loops(painter, &ghost.contours, cam, halo_w, core_w, halo, accent);

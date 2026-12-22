@@ -10,6 +10,7 @@ pub enum SearchTool {
     Folder,
     Global,
     Filters,
+    Advanced,
     History,
     Bookmarks,
     Save,
@@ -20,10 +21,11 @@ pub enum SearchTool {
     Exact,
 }
 impl SearchTool {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Folder,
         Self::Global,
         Self::Filters,
+        Self::Advanced,
         Self::History,
         Self::Bookmarks,
         Self::Save,
@@ -37,7 +39,8 @@ impl SearchTool {
         match self {
             Self::Folder => s.choose_search_folder,
             Self::Global => s.everywhere,
-            Self::Filters => s.filter_library,
+            Self::Filters => s.presets,
+            Self::Advanced => s.advanced_search,
             Self::History => s.recent_searches,
             Self::Bookmarks => s.bookmarks,
             Self::Save => s.save_search,
@@ -59,6 +62,7 @@ impl SearchTool {
             Self::Folder => "scope_folder",
             Self::Global => "scope_all",
             Self::Filters => "filters",
+            Self::Advanced => "advanced_search",
             Self::History => "search_history",
             Self::Bookmarks => "bookmarks",
             Self::Save => "bookmark_search",
@@ -76,6 +80,7 @@ impl SearchTool {
             Self::Folder => cmd(Key::L),
             Self::Global => shift(Key::L),
             Self::Filters => cmd(Key::K),
+            Self::Advanced => binding_cmd_alt(Key::A),
             Self::History => cmd(Key::Y),
             Self::Bookmarks => cmd(Key::B),
             Self::Save => cmd(Key::D),

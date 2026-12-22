@@ -6,20 +6,38 @@ use crate::{
 };
 use egui::{Align, Color32, Id, Rect, Response, Sense, StrokeKind, Ui, Vec2, pos2, vec2};
 
+mod badges;
+pub use badges::{BadgeItem, badge_strip, badge_strip_height};
 mod breadcrumbs;
 mod buttons;
 mod callout;
+mod fields;
+mod token_field;
+pub use fields::{
+    begin_field_menus, choice, choice_focused, choice_popup, date_input, field_button, field_focus,
+    field_issue, select_popup,
+};
+pub use token_field::token_input;
 mod chrome;
+// Bound first-frame CoreText work on unbounded user-defined lists.
+const MAX_MEASURED_LABELS: usize = 128;
 mod color_picker;
 mod controls;
 mod disclosure;
 mod file_icons;
 mod forms;
+mod icon_atlas;
+mod icon_button;
 mod icons;
 mod inputs;
 mod keycaps;
 mod layout;
 mod markdown;
+mod navigation;
+pub use navigation::{
+    ARROWS, ControlKey, ControlKind, NavDir, control_key, pick_control_neighbor, take_activation,
+    take_tab, toolbar_key,
+};
 mod notice;
 mod pages;
 pub use pages::{
@@ -27,8 +45,10 @@ pub use pages::{
     sidebar_width,
 };
 mod reveal;
+pub(crate) use reveal::{PageFrame, PageTransition, release_transitions};
 mod segmented;
 pub mod setup;
+mod slots;
 mod suggestion;
 pub use suggestion::suggestion_row;
 mod table;
@@ -38,25 +58,28 @@ pub use breadcrumbs::{
     status_path_button, status_trailing_mono,
 };
 pub use buttons::{
-    ButtonSpec, MenuItemSpec, Size, Variant, button, confirm_buttons, ghost, icon_button,
-    icon_button_danger, icon_button_enabled, menu_divider, menu_item, option_button, secondary,
-    select_button,
+    ButtonSpec, MenuItemSpec, Size, Variant, button, confirm_buttons, ghost, menu_divider,
+    menu_item, option_button, secondary, select_button,
 };
 pub use callout::status_callout;
 pub use chrome::{
-    action_button_fill, filter_chip, morph_icon_button, rotated_icon_at, rotated_icon_on,
+    action_button_fill, filter_chip, filter_chip_flow, rotated_icon_at, rotated_icon_on,
 };
 pub use color_picker::{
     ColorEdit, color_picker_inline, color_picker_inline_with_nav, color_swatch_button,
     palette_strip,
 };
 pub use controls::{
-    CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, mono_pill, pill, switch,
-    workspace_pill, workspace_pill_height,
+    CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, cycle_pill_width, mono_pill,
+    pill, pill_width, switch, workspace_pill, workspace_pill_height,
 };
 pub use disclosure::{DisclosureCaption, disclosure_row};
 pub use file_icons::{paint_entry_hero_icon, paint_entry_icon, paint_vector_entry_icon};
 pub use forms::*;
+pub use icon_button::{
+    copy_button, disclosure_button, disclosure_chevron, icon_button, icon_button_danger,
+    icon_button_enabled, morph_icon_button,
+};
 pub use icons::{
     Icon, file_icon_texture, icon, icon_fitted_ink, icon_fitted_width, icon_on_baseline,
     icon_transformed, image_bytes_texture,
@@ -72,10 +95,10 @@ pub use markdown::{MarkdownBlock, MarkdownSpan, markdown_blocks, parse_markdown}
 pub use notice::{NoticeCardSpec, NoticeOutcome, drag_app_card, notice_card};
 pub use reveal::{
     PageAxis, animated_content_fade, animated_editor, animated_flow_height, animated_height,
-    animated_height_measured, animated_inline, animated_page_switch, animated_reveal,
-    animated_section, clear_flow_height, clear_transition,
+    animated_height_measured, animated_inline, animated_list, animated_page_switch,
+    animated_reveal, animated_rows, animated_section, clear_flow_height, clear_transition,
 };
-pub use segmented::{segmented, segmented_or_menu};
+pub use segmented::{adjust_segment, segmented, segmented_or_menu};
 pub use table::*;
 
 fn ink(
@@ -175,6 +198,9 @@ pub fn badge(ui: &mut Ui, text_str: impl AsRef<str>, tone: Tone) -> Response {
     res
 }
 
+const BADGE_TRAILING: f32 = 18.;
+const BADGE_CLOSE_HIT: f32 = 22.;
+
 pub fn badge_button(
     ui: &mut Ui,
     text_str: impl AsRef<str>,
@@ -183,7 +209,12 @@ pub fn badge_button(
 ) -> Response {
     let label = text_str.as_ref();
     let size = badge_size(ui.ctx(), label);
-    let width = size.x + if trailing.is_some() { 18. } else { 0. };
+    let width = size.x
+        + if trailing.is_some() {
+            BADGE_TRAILING
+        } else {
+            0.
+        };
     let (rect, res) = ui.allocate_exact_size(
         vec2(width.min(ui.available_width()), size.y),
         Sense::click(),
@@ -209,24 +240,40 @@ pub fn badge_button(
     let text_rect = if trailing.is_some() {
         Rect::from_min_max(
             pos2(rect.left() + 7., rect.top()),
-            pos2((rect.right() - 22.).max(rect.left() + 8.), rect.bottom()),
+            pos2(
+                (rect.right() - BADGE_CLOSE_HIT).max(rect.left() + 8.),
+                rect.bottom(),
+            ),
         )
     } else {
         rect
     };
-    ink(
-        paint,
-        text_rect,
-        if trailing.is_some() {
-            Align::Min
-        } else {
-            Align::Center
-        },
-        label,
-        TextRole::MonoSmall,
-        false,
-        style.fg,
-    );
+    if width > rect.width() {
+        let clipped = paint.with_clip_rect(text_rect);
+        text::paint_truncated(
+            &clipped,
+            text_rect,
+            Align::Min,
+            label,
+            TextRole::MonoSmall,
+            false,
+            style.fg,
+        );
+    } else {
+        ink(
+            paint,
+            text_rect,
+            if trailing.is_some() {
+                Align::Min
+            } else {
+                Align::Center
+            },
+            label,
+            TextRole::MonoSmall,
+            false,
+            style.fg,
+        );
+    }
     if let Some(ic) = trailing {
         let icon_rect =
             Rect::from_center_size(pos2(rect.right() - 12., rect.center().y), Vec2::splat(12.));
@@ -416,3 +463,33 @@ pub fn caption(ui: &mut Ui, text_str: impl AsRef<str>, numeric: bool) -> Respons
 
 #[cfg(test)]
 mod tests;
+
+/// A four-module quiet zone and pixel-aligned cells keep the settled code
+/// scannable. A single mesh lets the surrounding reveal transform it as a unit.
+pub fn qr_matrix(ui: &mut Ui, width: usize, modules: &[bool]) {
+    use egui::emath::GuiRounding;
+    let scale = ui.ctx().pixels_per_point();
+    let side = (width + 8) as f32;
+    let cell = (ui.available_width().min(210.) * scale / side)
+        .floor()
+        .max(1.)
+        / scale;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side * cell), Sense::hover());
+    let start = rect.min.round_to_pixels(scale);
+    ui.painter().rect_filled(
+        Rect::from_min_size(start, rect.size()),
+        Radius::CARD,
+        tokens::QR_PAPER,
+    );
+    let mut mesh = egui::Mesh::default();
+    for (i, &dark) in modules.iter().enumerate() {
+        if dark {
+            let xy = vec2((4 + i % width) as f32, (4 + i / width) as f32);
+            mesh.add_colored_rect(
+                Rect::from_min_size(start + xy * cell, Vec2::splat(cell)),
+                tokens::QR_INK,
+            );
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}

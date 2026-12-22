@@ -106,7 +106,7 @@ jobs:
             --team-id "$APPLE_TEAM_ID" \
             --wait
           xcrun stapler staple "$DMG"
-          shasum -a 256 "$DMG" | awk '{print $1 "  " FILENAME}' FILENAME="$(basename "$DMG")" > "${DMG}.sha256"
+          (cd dist && shasum -a 256 "$(basename "$DMG")") > "${DMG}.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -127,29 +127,25 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Combine SHA256SUMS and publish release
+      - name: Verify installers and prepare update metadata
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 scripts/release_metadata.py --tag "$TAG" --assets release-assets \
+            --notes "$RUNNER_TEMP/release-notes.md"
+
+      - name: Publish installers, checksums and update manifest
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cd release-assets
-          cat *.dmg.sha256 > SHA256SUMS.txt
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          if [ -f "$GITHUB_WORKSPACE/CHANGELOG.md" ]; then
-            awk -v tag="$TAG" '
-              $0 ~ "^## " tag "([[:space:]]|$)" { found=1; next }
-              found && /^## / { exit }
-              found && NF { print }
-            ' "$GITHUB_WORKSPACE/CHANGELOG.md" > "$NOTES_FILE"
-          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" *.dmg SHA256SUMS.txt --clobber
-          elif [ -s "$NOTES_FILE" ]; then
-            gh release create "$TAG" *.dmg SHA256SUMS.txt \
-              --title "Folira $TAG" \
-              --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            gh release upload "$TAG" update.json --clobber
           else
-            gh release create "$TAG" *.dmg SHA256SUMS.txt \
-              --title "Folira $TAG" \
-              --generate-notes
+            gh release create "$TAG" *.dmg SHA256SUMS.txt update.json \
+              --title "Folira $TAG" --notes-file "$NOTES_FILE"
           fi

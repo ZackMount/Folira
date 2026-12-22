@@ -25,7 +25,7 @@ pub(crate) struct Glob {
 
 /// Returns `true` when `s` contains an unescaped bash wildcard (`*`, `?`, or `[...]`).
 #[must_use]
-pub(crate) fn has_wildcard(s: &str) -> bool {
+pub fn has_wildcard(s: &str) -> bool {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {

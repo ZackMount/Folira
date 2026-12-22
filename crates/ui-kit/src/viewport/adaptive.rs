@@ -22,7 +22,19 @@ pub(super) struct AuxGeometry {
     /// Whether an adaptive height override is currently active.
     pub(super) auto_height_active: bool,
     pub(super) was_open: bool,
+    pub(super) departing: Option<isize>,
     pub(super) presented_window: Option<isize>,
+}
+
+impl AuxGeometry {
+    pub(super) fn fading(&mut self, title: &str) -> bool {
+        if let Some(number) = self.departing {
+            macos::is_dismissing(number)
+        } else {
+            self.departing = macos::dismiss_named_animated(title, self.presented_window);
+            self.departing.is_some()
+        }
+    }
 }
 
 fn size_changed(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -199,11 +211,15 @@ pub(super) fn load_aux_geometry(
             last_applied_height: None,
             auto_height_active: false,
             was_open: false,
+            departing: None,
             presented_window: None,
         })
 }
 
 pub(super) fn prepare_aux_geometry(geo: &mut AuxGeometry, spec: AuxiliarySpec<'_>) {
+    if geo.departing.take().is_some() {
+        geo.presented_window = None;
+    }
     if !geo.was_open {
         geo.builder_size = if spec.resizable {
             geo.last_size
@@ -237,7 +253,9 @@ pub(super) fn prepare_aux_geometry(geo: &mut AuxGeometry, spec: AuxiliarySpec<'_
 }
 
 pub(super) fn close_aux_native(ctx: &Context, spec: AuxiliarySpec<'_>, geo: &mut AuxGeometry) {
-    macos::prepare_named_close(spec.window_title);
+    if geo.departing.take().is_none() {
+        macos::prepare_named_close(spec.window_title);
+    }
     reset_adaptive_height(ctx, spec.id_salt, geo);
     geo.was_open = false;
     geo.presented_window = None;

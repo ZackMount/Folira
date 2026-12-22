@@ -257,8 +257,8 @@ impl DenialsNav {
     ) -> Option<NavCommand> {
         let (tab, shift_tab, esc, down, up, enter) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                c::take_tab(i, false),
+                c::take_tab(i, true),
                 i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
@@ -293,8 +293,8 @@ impl DenialsNav {
     fn handle_zone_keys(&mut self, ctx: &Context) -> Option<NavCommand> {
         let (tab, shift_tab, esc) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                c::take_tab(i, false),
+                c::take_tab(i, true),
                 i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });

@@ -64,6 +64,41 @@ pub struct View<'a> {
     pub library: Option<&'a crate::unified::Library>,
 }
 
+#[cfg(test)]
+impl<'a> View<'a> {
+    fn for_test(
+        model: &'a Model,
+        sharing: &'a crate::app::sharing::Sharing,
+        monitor: &'a crate::app::events::Monitor,
+        strings: &'static Strings,
+    ) -> Self {
+        Self {
+            sharing,
+            events: events::View {
+                monitor,
+                store: None,
+                drops: 0,
+                exporting: false,
+                strings,
+                focused: false,
+            },
+            model,
+            widths: ui_kit::tokens::COLUMNS,
+            created_width: 140.,
+            show_created_column: false,
+            tree_name_width: None,
+            catalog: None,
+            strings,
+            table: &[],
+            access: AccessState::FullDisk,
+            focus: crate::app::navigation::PanelFocus::default(),
+            drag: crate::preferences::DragConfig::default(),
+            library: None,
+            can_paste_files: false,
+        }
+    }
+}
+
 pub(super) fn control_slot_with(
     ui: &Ui,
     focus: crate::app::navigation::PanelFocus,
@@ -252,20 +287,6 @@ pub(super) fn entry_presence_key(key: Key) -> u64 {
     (u64::from(key.volume.0) << 32) | u64::from(key.entry.0)
 }
 
-pub(super) fn row_hover(ui: &Ui, r: Rect, hovered: bool) {
-    c::table_row_hover(ui, r, hovered);
-}
-
-pub(super) fn row_selection_overlay(
-    ui: &Ui,
-    r: Rect,
-    selection: ui_kit::motion::SelectionPresenceSample,
-    hovered: bool,
-    active_focus: bool,
-) -> Option<c::SelectionStroke> {
-    c::table_row_selection_overlay(ui, r, hovered, selection, active_focus)
-}
-
 #[derive(Clone, Copy)]
 struct MapSizeDebounce {
     size: egui::Vec2,
@@ -327,166 +348,10 @@ fn emit_debounced_map_size(ui: &Ui, current_request_size: egui::Vec2, out: &mut 
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ScrollMetrics {
-    pub offset: f64,
-    pub viewport: f32,
-    pub rect: Rect,
-}
-
-impl ScrollMetrics {
-    pub(crate) fn load(ctx: &Context, key: Id, fallback_viewport: f32) -> Self {
-        ctx.data(|d| d.get_temp::<Self>(key)).unwrap_or(Self {
-            offset: 0.,
-            viewport: fallback_viewport,
-            rect: Rect::NOTHING,
-        })
-    }
-
-    pub(crate) fn store(self, ctx: &Context, key: Id) {
-        ctx.data_mut(|d| d.insert_temp(key, self));
-    }
-}
-
-pub(crate) fn prepare_list_scroll(
-    ui: &Ui,
-    scroll_id: egui::Id,
-    row_h: f32,
-    total_rows: usize,
-    target: Option<usize>,
-    selected_idx: Option<usize>,
-) -> (egui::ScrollArea, Option<f64>) {
-    let spring_id = scroll_id.with("scroll-spring");
-    let metrics = ScrollMetrics::load(
-        ui.ctx(),
-        scroll_id.with("metrics"),
-        ui.available_height().max(row_h),
-    );
-    cancel_scroll_on_manual_input(ui.ctx(), spring_id, metrics.rect, target.is_some());
-    if let Some(target_row) = target {
-        chase_row_scroll(ui.ctx(), scroll_id, spring_id, metrics, target_row, row_h);
-    }
-    let scroll = egui::ScrollArea::vertical()
-        .id_salt(scroll_id)
-        .auto_shrink([false, false]);
-    let max_scroll = (total_rows as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
-    let explicit = step_row_scroll(
-        ui.ctx(),
-        scroll_id,
-        spring_id,
-        target.or(selected_idx),
-        row_h,
-        metrics.viewport,
-        max_scroll,
-    );
-    (scroll, explicit)
-}
-
-/// Cancel an active vertical scroll spring immediately when the user takes over manually
-/// with a mouse wheel, trackpad swipe, or scrollbar drag.
-pub(crate) fn cancel_scroll_on_manual_input(
-    ctx: &Context,
-    spring_id: Id,
-    scroll_rect: Rect,
-    has_new_target: bool,
-) {
-    let wheel =
-        ctx.input(|i| i.smooth_scroll_delta.y.abs() > 0.5 || i.raw_scroll_delta.y.abs() > 0.5);
-    let pointer_drag = !has_new_target
-        && scroll_rect.is_positive()
-        && ctx.input(|i| {
-            i.pointer.primary_down()
-                && i.pointer
-                    .interact_pos()
-                    .is_some_and(|pos| scroll_rect.contains(pos))
-        });
-    if wheel || pointer_drag {
-        ui_kit::motion::ScalarTrack::cancel_scroll_spring(ctx, spring_id);
-    }
-}
-
-/// Chase `target_row` smoothly into view using `Spring::ListSelection`, inheriting live momentum
-/// from the gliding selection pill so viewport scrolling and the selection box stay seamlessly in sync.
-pub(crate) fn chase_row_scroll(
-    ctx: &Context,
-    list_id: Id,
-    spring_id: Id,
-    metrics: ScrollMetrics,
-    target_row: usize,
-    row_h: f32,
-) {
-    let anchor =
-        ui_kit::motion::ScalarTrack::scroll_spring_target(ctx, spring_id).unwrap_or(metrics.offset);
-    let next = keep_row_visible(anchor, metrics.viewport, target_row, row_h);
-    if (next - anchor).abs() > 0.5 {
-        let max_travel = f64::from((metrics.viewport * 0.85).clamp(row_h * 4., row_h * 14.));
-        ui_kit::motion::ScalarTrack::chase_scroll_matched(
-            ctx,
-            spring_id,
-            c::list_selection_glide_id(list_id),
-            metrics.offset,
-            next,
-            max_travel,
-        );
-    }
-}
-
-/// Step the list's scroll spring while keeping the smoothly gliding selection highlight locked
-/// inside `[offset, offset + viewport]` even at maximum arrow-hold acceleration.
-pub(crate) fn step_row_scroll(
-    ctx: &Context,
-    list_id: Id,
-    spring_id: Id,
-    primary_row: Option<usize>,
-    row_h: f32,
-    viewport: f32,
-    max_scroll: f64,
-) -> Option<f64> {
-    ui_kit::motion::ScalarTrack::step_scroll_spring_synced(
-        ctx,
-        spring_id,
-        c::list_selection_glide_id(list_id),
-        primary_row,
-        row_h,
-        viewport,
-        max_scroll,
-    )
-}
-
-/// Minimal vertical scroll adjustment so `row_idx` stays cleanly inside the visible viewport
-/// during keyboard arrow navigation without jarring center jumps.
-pub(crate) fn keep_row_visible(offset: f64, viewport: f32, row_idx: usize, row_h: f32) -> f64 {
-    let row_h64 = f64::from(row_h);
-    let top = row_idx as f64 * row_h64;
-    let bottom = top + row_h64;
-    let vp = f64::from(viewport);
-    if top < offset {
-        top
-    } else if bottom > offset + vp {
-        (bottom - vp).max(0.)
-    } else {
-        offset
-    }
-}
-
-/// Convert `Shift + vertical mouse wheel` into horizontal scroll delta for wide tables.
-pub(super) fn shift_horiz_delta(ctx: &Context, rect: Option<Rect>) -> f32 {
-    let Some(rect) = rect else {
-        return 0.;
-    };
-    ctx.input(|i| {
-        if i.modifiers.shift
-            && !i.modifiers.command
-            && i.pointer.hover_pos().is_some_and(|pos| rect.contains(pos))
-            && i.smooth_scroll_delta.y.abs() > 0.1
-            && i.smooth_scroll_delta.x.abs() <= 0.1
-        {
-            -i.smooth_scroll_delta.y
-        } else {
-            0.
-        }
-    })
-}
+pub(crate) use c::{
+    ScrollMetrics, cancel_scroll_on_manual_input, chase_row_scroll, prepare_list_scroll,
+    shift_horiz_delta, step_row_scroll,
+};
 
 pub(super) fn percentage_val_width(ctx: &Context) -> f32 {
     (ui_kit::text::measure_line(ctx, "99.9%", ui_kit::tokens::TextRole::MonoSmall, false)

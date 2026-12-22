@@ -3,8 +3,7 @@ use super::{
     Ui, Vec2, ghost, glyph, icon, icon_button, icon_button_danger, mix, palette, secondary,
     surface, text, tokens, vec2,
 };
-use crate::motion::{RectTrack, Spring};
-use egui::{StrokeKind, pos2};
+use egui::pos2;
 
 pub fn section_header(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
     let color = palette(ui.ctx()).text;
@@ -390,39 +389,12 @@ pub fn navigation_list_focused<T: Copy + PartialEq>(
             paint.rect_filled(r, Radius::CONTROL, p.surface0.gamma_multiply(hover * 0.65));
         }
     }
-    let target_local = rows[active_idx].0.translate(-origin.to_vec2());
-    let tracked = RectTrack::spring(
-        ui.ctx(),
-        group_id.with("active"),
-        target_local,
-        true,
-        Spring::Smooth,
-    )
-    .translate(origin.to_vec2());
-    if !p.dark {
-        paint.add(
-            egui::epaint::Shadow {
-                offset: [0, 1],
-                blur: 4,
-                spread: 0,
-                color: p.shadow,
-            }
-            .as_shape(tracked, Radius::CONTROL),
-        );
-    }
-    paint.rect(
-        tracked.shrink(0.5),
-        Radius::CONTROL,
-        p.elevated_control,
-        (1., if p.dark { p.surface2 } else { p.surface0 }),
-        StrokeKind::Inside,
-    );
-    let accent_bar = Rect::from_center_size(
-        pos2(tracked.left() + 4.5, tracked.center().y),
-        vec2(3., 16.),
-    );
+    let tracked =
+        super::segmented::selection_thumb(ui, group_id, origin, rows[active_idx].0.shrink(0.5));
+    let accent_bar =
+        Rect::from_center_size(pos2(tracked.left() + 4., tracked.center().y), vec2(3., 16.));
     paint.rect_filled(accent_bar, 1.5, p.accent[0]);
-    super::paint_focus_ring_if(ui, tracked.shrink(0.5), Radius::CONTROL, focused);
+    super::paint_focus_ring_if(ui, tracked, Radius::CONTROL, focused);
     for &(r, value, g, label, _) in &rows {
         let selected = *current == value;
         let on = ScalarTrack::hover(ui.ctx(), group_id.with(("nav", label)), selected);

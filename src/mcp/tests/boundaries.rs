@@ -167,6 +167,12 @@ fn selection_pages_and_recorded_search_ids_have_stable_identity() -> Result<()> 
     ] {
         assert_eq!(run("folira_search", args)?["total"], 2);
     }
+    {
+        let mut view = client.backend.view.write().expect("MCP view");
+        let current = view.current.as_mut().expect("current");
+        current.advanced = "!ext:csv".into();
+    }
+    assert_eq!(run("folira_search", json!({"current":true}))?["total"], 0);
     assert!(run("folira_search", json!({"current":true,"history_id":id})).is_err());
     assert!(
         run(

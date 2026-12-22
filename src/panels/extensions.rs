@@ -1,6 +1,6 @@
 use super::{
-    ScrollMetrics, View, percentage_bar, percentage_label, percentage_split, percentage_val_width,
-    prepare_list_scroll, row_hover,
+    View, percentage_bar, percentage_label, percentage_split, percentage_val_width,
+    prepare_list_scroll,
 };
 use crate::{
     app::navigation::{EXT_PAGE_ROWS_KEY, ExtensionsFocus},
@@ -89,32 +89,59 @@ fn distribution<'a>(view: &'a View<'_>) -> Option<(Distribution<'a>, u64)> {
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
-    let p = palette(ui.ctx());
     let model = view.model;
     let disk = model.disk.as_ref().expect("ready");
     ui.spacing_mut().item_spacing.y = 0.;
     source_picker(view, ui, out);
-    let Some((report, total)) = distribution(view) else {
-        let status = if let Some(e) = model.insights.error.as_ref() {
-            search::error_text(e, strings)
-        } else if let Some(reason) = view.catalog.and_then(|c| c.resolution.unavailable) {
-            search::unavailable(reason, strings)
-        } else if view.catalog.is_some_and(|c| c.query_error.is_some()) {
-            strings.query_syntax_error_title
-        } else {
-            strings.updating
+    let stage = ui.available_rect_before_wrap();
+    c::animated_list(ui, ui.id().with("extensions-stage"), stage, |ui| {
+        let Some((report, total)) = distribution(view) else {
+            let status = if let Some(e) = model.insights.error.as_ref() {
+                search::error_text(e, strings)
+            } else if let Some(reason) = view.catalog.and_then(|c| c.resolution.unavailable) {
+                search::unavailable(reason, strings)
+            } else if view.catalog.is_some_and(|c| c.query_error.is_some()) {
+                strings.query_syntax_error_title
+            } else {
+                strings.updating
+            };
+            c::small(ui, status);
+            return (egui::Id::new(status).value(), ());
         };
-        c::small(ui, status);
-        return;
-    };
-    controls(view, ui, out);
-    if report.len() == 0 {
-        c::empty_state(ui, c::Icon::Stack, strings.no_files, "", None);
-        return;
-    }
+        controls(view, ui, out);
+        if report.len() == 0 {
+            c::empty_state(ui, c::Icon::Stack, strings.no_files, "", None);
+            return (1, ());
+        }
+        draw_table(view, ui, out, &report, total, disk);
+        (
+            egui::Id::new((
+                disk.volume,
+                disk.root,
+                disk.ext_sort,
+                disk.ext_order,
+                disk.metric,
+            ))
+            .value(),
+            (),
+        )
+    });
+}
+
+fn draw_table(
+    view: &View<'_>,
+    ui: &mut Ui,
+    out: &mut Vec<Op>,
+    report: &Distribution<'_>,
+    total: u64,
+    disk: &crate::disk::Request,
+) {
+    let strings = view.strings;
+    let model = view.model;
+    let p = palette(ui.ctx());
     let width = ui.available_width();
     let density = Density::from_width(width);
-    header_row(ui, width, density, disk, strings, p, out);
+    header_row(ui, width, density, disk, strings, out);
     let scroll_id = ui.id().with("ext-rows-scroll");
     let metrics_key = scroll_id.with("metrics");
     let row_h = theme::row_height(ui.ctx());
@@ -169,24 +196,19 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
             // Pass 1: allocate rows, paint untextured hover overlays, swatches, and share bars.
             for i in range {
                 if let Some(prepared) =
-                    prepare_ext_row(view, ui, &report, i, layout, &color_table, out)
+                    prepare_ext_row(view, ui, report, i, layout, &color_table, out)
                 {
                     batched.push(prepared);
                 }
             }
-            paint_batched_ext_rows(ui, &report, strings, p, &batched);
+            paint_batched_ext_rows(ui, report, strings, p, &batched);
             if let Some(stroke) = backdrop_stroke {
                 stroke.paint(ui.painter());
             }
         },
     );
     let page_rows = ((output.inner_rect.height() / row_h).floor() as usize).max(1);
-    ScrollMetrics {
-        offset: output.offset,
-        viewport: output.inner_rect.height(),
-        rect: output.inner_rect,
-    }
-    .store(ui.ctx(), metrics_key);
+    output.store_metrics(ui.ctx(), metrics_key);
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(EXT_PAGE_ROWS_KEY), page_rows));
 }
@@ -266,7 +288,7 @@ fn prepare_ext_row(
         stats.logical
     };
     let selected = model.insights.picked.as_deref() == Some(value);
-    row_hover(ui, row, res.hovered() && !selected);
+    c::table_row_hover(ui, row, res.hovered() && !selected);
     let cols = columns(row, layout.density);
     c::swatch(
         ui,
@@ -327,7 +349,6 @@ fn header_row(
     density: Density,
     disk: &crate::disk::Request,
     strings: &crate::i18n::Strings,
-    p: ui_kit::tokens::Palette,
     out: &mut Vec<Op>,
 ) {
     let (header, _) =
@@ -351,22 +372,14 @@ fn header_row(
             continue;
         }
         let active = disk.ext_sort == sort_col && idx != 1;
-        let mut label_rect = rect;
-        if active {
-            label_rect.max.x -= 15.;
-            let arrow =
-                Rect::from_center_size(rect.right_center() - vec2(9., 0.), Vec2::splat(13.));
-            c::rotated_icon_at(
-                ui,
-                arrow,
-                ("ext-sort-arrow", idx),
-                disk.ext_order == SortOrder::Asc,
-                c::Icon::ChevronDown,
-                p.accent[0],
-                std::f32::consts::PI,
-            );
-        }
-        c::heading_cell(ui, label_rect, label, right);
+        c::sort_heading(
+            ui,
+            idx,
+            rect,
+            label,
+            right,
+            active.then_some(disk.ext_order == SortOrder::Asc),
+        );
         if ui
             .interact(rect, ui.id().with(("ext-sort", idx)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)

@@ -269,6 +269,7 @@ impl Index<'_> {
         let text = args.text("query").unwrap_or("");
         let mut state = SearchState {
             text: text.into(),
+            advanced: String::new(),
             options: options(args),
             sort: if matches!(tool, Tool::Space | Tool::Extensions) {
                 SearchSort::Column(SortColumn::AllocSize, SortOrder::Desc)
@@ -402,7 +403,7 @@ pub(super) fn compile(state: &SearchState) -> Result<parser::Query> {
     Ok(parser::combined_at(
         &state.text,
         state.effective_options(),
-        state.expression(),
+        &state.expression(),
         state.extension.as_ref().map(|e| e.value.as_slice()),
         &LocalTimeSource,
     )?)

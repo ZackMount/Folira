@@ -5,8 +5,8 @@ use super::{
     Settings,
 };
 use crate::i18n::{Language, Locale};
-use egui::{Key, Modifiers, Ui};
-use ui_kit::{components as c, theme, tokens::Radius};
+use egui::Ui;
+use ui_kit::{components as c, tokens::Radius};
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -215,120 +215,36 @@ fn language_picker(
     let s = state.locale.strings();
     let system_label = format!("{} ({})", s.system, Locale::system().native_name());
     let current_label = match state.locale {
-        Language::System => system_label.clone(),
-        Language::Fixed(loc) => loc.native_name().to_owned(),
+        Language::System => system_label.as_str(),
+        Language::Fixed(loc) => loc.native_name(),
     };
     let button = c::button(
         ui,
-        &current_label,
+        current_label,
         c::ButtonSpec {
             icon: Some(c::Icon::Globe),
             ..c::ButtonSpec::default()
         },
     );
     let popup_id = ui.make_persistent_id("prefs-language-popup");
-    let cursor_key = popup_id.with("cursor");
-    let current_idx = match state.locale {
-        Language::System => 0,
-        Language::Fixed(loc) => Locale::ALL
-            .iter()
-            .position(|&l| l == loc)
-            .map_or(0, |i| i + 1),
-    };
-    if nav.click(ui, button.rect, Radius::CONTROL) {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(cursor_key, current_idx));
-        egui::Popup::toggle_id(ui.ctx(), popup_id);
-        ui.ctx().request_repaint();
-    }
-    let popup = egui::Popup::menu(&button)
-        .id(popup_id)
-        .align(egui::RectAlign::BOTTOM_END)
-        .show(|ui| {
-            language_popup_menu(ui, state, &system_label, cursor_key, current_idx);
-        });
-    (button, popup.map(|inner| inner.response.rect))
-}
-
-fn language_popup_menu(
-    ui: &mut Ui,
-    state: &mut Settings,
-    system_label: &str,
-    cursor_key: egui::Id,
-    current_idx: usize,
-) {
-    let total = 1 + Locale::ALL.len();
-    let mut cursor = ui
-        .ctx()
-        .data(|d| d.get_temp::<usize>(cursor_key))
-        .unwrap_or(current_idx)
-        .min(total - 1);
-    let (up, down, confirm, esc) = ui.ctx().input_mut(|i| {
-        (
-            i.consume_key(Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(Modifiers::NONE, Key::ArrowDown),
-            i.consume_key(Modifiers::NONE, Key::Enter)
-                || i.consume_key(Modifiers::NONE, Key::Space),
-            i.consume_key(Modifiers::NONE, Key::Escape),
-        )
-    });
-    if esc {
-        ui.close();
-        return;
-    }
-    if up || down {
-        cursor = if up {
-            (cursor + total - 1) % total
-        } else {
-            (cursor + 1) % total
-        };
-        c::set_keyboard_focus_visible(ui.ctx(), true);
-        ui.ctx().request_repaint();
-    }
-    ui.ctx().data_mut(|d| d.insert_temp(cursor_key, cursor));
-
-    let max_label_w = std::iter::once(system_label)
-        .chain(Locale::ALL.iter().map(|lang| lang.native_name()))
-        .map(|label| {
-            ui_kit::text::measure_line(ui.ctx(), label, theme::TextRole::Body, false)
-                .width_pt
-                .ceil()
-        })
-        .fold(0.0_f32, f32::max);
-    let menu_w = (max_label_w + 46.).clamp(156., 320.);
-    ui.set_width(menu_w);
-    ui.set_max_width(menu_w);
-    ui.spacing_mut().item_spacing.y = 2.;
-    let sys_res = c::menu_item(
-        ui,
-        system_label,
-        c::MenuItemSpec {
-            checked: Some(state.locale == Language::System),
-            ..c::MenuItemSpec::default()
-        },
-    );
-    c::paint_focus_ring_if(ui, sys_res.rect, Radius::CONTROL, cursor == 0);
-    if sys_res.clicked() || (confirm && cursor == 0) {
-        state.locale = Language::System;
-        ui.close();
-    }
-    c::menu_divider(ui);
-    for (i, &lang) in Locale::ALL.iter().enumerate() {
-        let item_idx = i + 1;
-        let res = c::menu_item(
-            ui,
-            lang.native_name(),
-            c::MenuItemSpec {
-                checked: Some(state.locale == Language::Fixed(lang)),
-                ..c::MenuItemSpec::default()
-            },
+    let activate = nav.click(ui, button.rect, Radius::CONTROL);
+    let (chosen, rect) = c::select_popup(ui, &button, popup_id, activate, Some(1), || {
+        let system = (
+            Language::System,
+            system_label.as_str(),
+            Some(state.locale == Language::System),
         );
-        c::paint_focus_ring_if(ui, res.rect, Radius::CONTROL, cursor == item_idx);
-        if res.clicked() || (confirm && cursor == item_idx) {
-            state.locale = Language::Fixed(lang);
-            ui.close();
-        }
+        std::iter::once(system)
+            .chain(Locale::ALL.iter().map(|&locale| {
+                let option = Language::Fixed(locale);
+                (option, locale.native_name(), Some(option == state.locale))
+            }))
+            .collect()
+    });
+    if let Some(language) = chosen {
+        state.locale = language;
     }
+    (button, rect)
 }
 
 #[cfg(test)]

@@ -22,7 +22,6 @@ pub(super) enum Panel {
 
 struct Row {
     grant: Connection,
-    live: bool,
     duplicate: bool,
     panel: Panel,
     focus_cancel: bool,
@@ -44,32 +43,27 @@ impl Rows {
         if self
             .entries
             .iter()
-            .filter(|r| r.live)
             .map(|r| &r.grant)
             .eq(grants.iter().rev())
         {
             return;
         }
-        // Keep a departing card at its old position. Its visual snapshot has no
-        // access token and stops participating in navigation immediately.
-        let mut prior: Vec<_> = self.entries.drain(..).enumerate().collect();
+        let mut prior = std::mem::take(&mut self.entries);
         for grant in grants.iter().rev() {
             let duplicate = grants.iter().any(|other| {
                 other.id() != grant.id() && other.name.eq_ignore_ascii_case(&grant.name)
             });
             let row = if let Some(i) = prior
                 .iter()
-                .position(|(_, r)| r.grant.row_id() == grant.row_id())
+                .position(|r| r.grant.row_id() == grant.row_id())
             {
-                let (_, mut row) = prior.remove(i);
-                row.live = true;
+                let mut row = prior.swap_remove(i);
                 row.duplicate = duplicate;
                 row.grant.clone_from(grant);
                 row
             } else {
                 Row {
                     grant: grant.clone(),
-                    live: true,
                     duplicate,
                     panel: Panel::Closed,
                     focus_cancel: false,
@@ -77,10 +71,6 @@ impl Rows {
                 }
             };
             self.entries.push(row);
-        }
-        for (i, mut row) in prior {
-            row.live = false;
-            self.entries.insert(i.min(self.entries.len()), row);
         }
     }
 
@@ -106,24 +96,23 @@ impl Rows {
             },
         );
         let mut action = None;
-        self.entries.retain_mut(|row| {
-            let key = egui::Id::new(("mcp-client", row.grant.row_id()));
-            c::animated_section(ui, key, row.live, animate, |ui| {
-                c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = Space::SM;
-                    let copied = self.copied.as_deref() == Some(row.grant.id());
-                    if let Some(event) = row.show(ui, s, nav, animate, focus, copied) {
-                        action = Some(event);
-                    }
-                });
-            })
+        let keys = state.mcp.connections.iter().rev().map(Connection::row_id);
+        c::animated_rows(ui, "mcp-clients", keys, animate, |ui, i| {
+            let row = &mut self.entries[i];
+            c::surface(ui, c::SurfaceKind::Inset, Space::SM, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = Space::SM;
+                let copied = self.copied.as_deref() == Some(row.grant.id());
+                if let Some(event) = row.show(ui, s, nav, animate, focus, copied) {
+                    action = Some(event);
+                }
+            });
         });
         action
     }
 
     pub(super) fn open(&mut self, id: &str, want: Panel) {
-        for entry in self.entries.iter_mut().filter(|r| r.live) {
+        for entry in &mut self.entries {
             entry.panel = if entry.grant.id() == id && entry.panel != want {
                 want
             } else {
@@ -139,20 +128,15 @@ impl Rows {
     pub(super) fn showing(&self, id: &str, panel: Panel) -> bool {
         self.entries
             .iter()
-            .any(|e| e.live && e.panel == panel && e.grant.id() == id)
+            .any(|e| e.panel == panel && e.grant.id() == id)
     }
 
     pub(super) fn has_open(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.live && e.panel != Panel::Closed)
+        self.entries.iter().any(|e| e.panel != Panel::Closed)
     }
 
     pub(super) fn collapse(&mut self) -> Option<String> {
-        let open = self
-            .entries
-            .iter_mut()
-            .find(|e| e.live && e.panel != Panel::Closed)?;
+        let open = self.entries.iter_mut().find(|e| e.panel != Panel::Closed)?;
         open.panel = Panel::Closed;
         open.focus_cancel = false;
         Some(open.grant.id().to_owned())
@@ -171,7 +155,7 @@ impl Row {
     ) -> Option<Action> {
         let mut event = None;
         let grant = &self.grant;
-        let can_act = ui.is_enabled() && self.live;
+        let can_act = ui.is_enabled();
         if can_act && matches!(focus,Focus::Row(id) if id==grant.id()) {
             nav.focus_next();
             *focus = Focus::None;
@@ -227,13 +211,14 @@ impl Row {
             if nav.click_res(ui, &header, Radius::CONTROL) && can_act {
                 event = Some(Action::Details(grant.id().to_owned()));
             }
-            let copy = c::animated_inline(ui, "copied", copied, |ui| {
-                if copied {
-                    c::icon_button(ui, c::Icon::Check, s.mcp_copied_again, false)
-                } else {
-                    c::icon_button(ui, c::Icon::Copy, s.mcp_copy, false)
-                }
-            });
+            let copy = c::copy_button(
+                ui,
+                "copied",
+                copied,
+                can_act,
+                s.mcp_copy,
+                s.mcp_copied_again,
+            );
             if nav.click_res(ui, &copy, Radius::CONTROL) && can_act {
                 event = Some(Action::Copy(grant.id().to_owned()));
             }
@@ -274,7 +259,7 @@ impl Row {
         focus: &mut Focus,
     ) -> Option<Action> {
         let grant = &self.grant;
-        let can_act = self.live && matches!(self.panel, Panel::Confirm | Panel::Replace);
+        let can_act = ui.is_enabled() && matches!(self.panel, Panel::Confirm | Panel::Replace);
         let mut event = None;
         c::animated_section(
             ui,

@@ -402,7 +402,7 @@ impl Worker {
         let result = parser::combined_at(
             &state.text,
             state.effective_options(),
-            state.expression(),
+            &state.expression(),
             state.extension.as_ref().map(|e| e.value.as_slice()),
             &*clock,
         );

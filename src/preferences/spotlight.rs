@@ -4,11 +4,9 @@ use crate::commands::Command;
 use egui::{Align, Context, Rect, Ui};
 use ui_kit::{
     components as c,
-    motion::request_repaint_if_visible,
-    theme::{Accent, Radius, ThemeColorSlot, TreemapCategory, look},
+    motion::SpotlightPulse,
+    theme::{Accent, Radius, ThemeColorSlot, TreemapCategory},
 };
-
-const SPOTLIGHT_DURATION: f64 = 2.6;
 
 /// Stable target identifier for every searchable row, section, and user-custom item in Preferences.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,17 +92,18 @@ pub(super) enum SettingTarget {
 #[derive(Default)]
 pub(super) struct Spotlight {
     target: Option<SettingTarget>,
-    started_at: f64,
+    pulse: SpotlightPulse,
+    intensity: f32,
     scroll_frames: u8,
 }
 
 impl Spotlight {
     pub(super) fn trigger(&mut self, target: SettingTarget, ctx: &Context) {
         self.target = Some(target);
-        self.started_at = ctx.input(|i| i.time);
+        self.pulse = SpotlightPulse::start(ctx);
+        self.begin_frame(ctx);
         // Keep scroll armed for 2 frames so page/tab switches settle before centering the row.
         self.scroll_frames = 2;
-        request_repaint_if_visible(ctx);
     }
 
     pub(super) fn clear(&mut self) {
@@ -116,11 +115,10 @@ impl Spotlight {
         if self.target.is_none() {
             return;
         }
-        let elapsed = (ctx.input(|i| i.time) - self.started_at).max(0.0);
-        if elapsed >= SPOTLIGHT_DURATION {
-            self.clear();
+        if let Some(intensity) = self.pulse.sample(ctx) {
+            self.intensity = intensity;
         } else {
-            request_repaint_if_visible(ctx);
+            self.clear();
         }
     }
 
@@ -141,25 +139,11 @@ impl Spotlight {
         if self.scroll_frames > 0 {
             ui.scroll_to_rect(rect.expand(42.), Some(Align::Center));
         }
-        let ctx = ui.ctx();
-        let elapsed = (ctx.input(|i| i.time) - self.started_at).max(0.0);
-        if elapsed >= SPOTLIGHT_DURATION {
-            return;
-        }
-        let intensity = if look(ctx).reduce_motion {
-            if elapsed < 2.0 {
-                0.88
-            } else {
-                ((SPOTLIGHT_DURATION - elapsed) / 0.6).clamp(0.0, 1.0) as f32 * 0.88
-            }
-        } else if elapsed < 0.16 {
-            (elapsed / 0.16) as f32
-        } else if elapsed < 1.80 {
-            let phase = (elapsed - 0.16) * std::f64::consts::TAU * 1.15;
-            0.78 + 0.22 * phase.cos() as f32
-        } else {
-            ((SPOTLIGHT_DURATION - elapsed) / (SPOTLIGHT_DURATION - 1.80)).clamp(0.0, 1.0) as f32
-        };
-        c::paint_spotlight(ui.painter(), rect.expand(3.0), Radius::CONTROL, intensity);
+        c::paint_spotlight(
+            ui.painter(),
+            rect.expand(3.0),
+            Radius::CONTROL,
+            self.intensity,
+        );
     }
 }

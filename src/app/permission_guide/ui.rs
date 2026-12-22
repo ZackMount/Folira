@@ -106,3 +106,50 @@ fn folder_page(
     let natural = scoped::scoped_tab_body(&mut inner, gctx.s, gctx.home, perms, guide, actions);
     header + natural + Space::LG + theme::FOCUS_RING_BLEED
 }
+
+/// The two tab bodies keep their footer fixed while a long form scrolls.
+pub(super) fn scroll_form(
+    ui: &mut Ui,
+    salt: &str,
+    measured: f32,
+    footer: f32,
+    body: impl FnOnce(&mut Ui),
+) -> f32 {
+    let bleed = theme::FOCUS_RING_BLEED;
+    let width = (ui.available_width() - 2. * bleed).max(200.);
+    let visibility = if measured > super::GUIDE_MAX_HEIGHT - 110. {
+        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+    } else {
+        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+    };
+    let height = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height((ui.available_height() - footer - Space::SM).max(160.))
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(visibility)
+        .show(ui, |ui| {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(bleed as i8))
+                .show(ui, |ui| {
+                    let y = ui.cursor().top();
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = Space::MD;
+                    body(ui);
+                    (ui.min_rect().max.y - y).max(0.) + 2. * bleed
+                })
+                .inner
+        })
+        .inner;
+    height + Space::MD + footer
+}
+
+pub(super) fn form_footer(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    let bleed = theme::FOCUS_RING_BLEED;
+    let width = (ui.available_width() - 2. * bleed).max(200.);
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(bleed as i8, 0))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.horizontal(body);
+        });
+}

@@ -73,16 +73,6 @@ impl Page {
         Self::Mcp,
         Self::About,
     ];
-    pub(super) const SHORTCUTS: [(egui::Key, Self); 8] = [
-        (egui::Key::Num1, Self::General),
-        (egui::Key::Num2, Self::Appearance),
-        (egui::Key::Num3, Self::Layouts),
-        (egui::Key::Num4, Self::Motion),
-        (egui::Key::Num5, Self::Indexing),
-        (egui::Key::Num6, Self::Shortcuts),
-        (egui::Key::Num7, Self::Mcp),
-        (egui::Key::Num8, Self::About),
-    ];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -351,7 +341,7 @@ impl Preferences {
             ui,
             egui::Id::new("prefs-pages"),
             egui::vec2(content_w, height),
-            page as usize,
+            Some(page as usize),
             sidebar::page_icon(page),
             page.title(state.locale.strings()),
             |ui| {

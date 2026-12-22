@@ -49,10 +49,7 @@ pub(super) struct DenialsWindow {
     header_h: f32,
     detail_natural_h: f32,
     detail_h_frames: u8,
-    hold_dir: Option<Key>,
-    hold_start: Option<f64>,
-    hold_last: f64,
-    hold_repeats: u32,
+    hold: Option<super::navigation::list::KeyHold<Key>>,
 }
 
 impl DenialsWindow {
@@ -85,7 +82,7 @@ impl DenialsWindow {
         self.detail_h_frames = 0;
         self.stage_epoch = self.stage_epoch.wrapping_add(1);
         self.nav.reset();
-        self.clear_hold();
+        self.hold = None;
     }
 
     /// Adaptive window height passed to `AuxiliarySpec::target_height` so wrapped paths or extra
@@ -106,12 +103,6 @@ impl DenialsWindow {
             + FOOTER_H)
             .ceil();
         (needed > DEFAULT_WINDOW_SIZE[1] + 2.).then(|| needed.min(MAX_ADAPTIVE_HEIGHT))
-    }
-
-    fn clear_hold(&mut self) {
-        self.hold_dir = None;
-        self.hold_start = None;
-        self.hold_repeats = 0;
     }
 }
 
@@ -257,7 +248,7 @@ fn render_content(
         win.nav.mark_list_present();
         handle_list_keys(ui, win, &filtered, &mut selected_idx);
     } else {
-        win.clear_hold();
+        win.hold = None;
     }
 
     let mut action = dispatch_nav_command(nav_cmd, volume_id, &filtered, selected_idx);

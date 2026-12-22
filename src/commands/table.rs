@@ -5,7 +5,7 @@ use super::{
 use crate::i18n::{Locale, Strings};
 use ui_kit::tiles::Tiles;
 
-const WORKSPACE_KEYS: [egui::Key; 9] = [
+pub(super) const PAGE_KEYS: [egui::Key; 9] = [
     egui::Key::Num1,
     egui::Key::Num2,
     egui::Key::Num3,
@@ -107,7 +107,7 @@ pub fn table(
     add(Clear, View, s.clear.into(), opt_shift_cmd(Key::N));
     // Expose fixed positional Layout 1..9 shortcut slots (⌘1..⌘9); layouts beyond 9 are
     // switched via the scrollable bar or Next/Previous layout commands without cluttering settings.
-    for (i, key) in WORKSPACE_KEYS.into_iter().enumerate() {
+    for (i, key) in PAGE_KEYS.into_iter().enumerate() {
         let slot_name = format!("{} {}", s.layout_prefix, i + 1);
         add(Workspace(i), View, locale.workspace(&slot_name), cmd(key));
     }
@@ -120,7 +120,7 @@ pub fn table(
         s.fda_guide_title.into(),
         opt_shift_cmd(Key::Comma),
     );
-    for (panel, key) in Panel::ALL.into_iter().zip(WORKSPACE_KEYS) {
+    for (panel, key) in Panel::ALL.into_iter().zip(PAGE_KEYS) {
         add(
             Open(panel),
             Panels,

@@ -61,7 +61,8 @@ pub use presentation::{
     Presentation, ensure_reopen_handler, observe_system, presentation, presented_windows,
 };
 pub(crate) use transition::{
-    is_named_presenting, prepare_named_close, present_named_animated, set_window_motion,
+    dismiss_named_animated, is_dismissing, is_named_presenting, prepare_named_close,
+    present_named_animated, set_window_motion,
 };
 
 fn set_hidden_state(hidden: bool) {

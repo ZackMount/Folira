@@ -13,8 +13,20 @@ struct Captures<T> {
 
 impl<T: Clone + Default + Send + Sync + 'static> Captures<T> {
     fn edit<R>(ctx: &Context, edit: impl FnOnce(&mut Self) -> R) -> R {
-        ctx.data_mut(|d| edit(d.get_temp_mut_or_default::<Self>(Id::new("transition-captures"))))
+        let owner = ctx.viewport_id();
+        ctx.data_mut(|d| edit(d.get_temp_mut_or_default::<Self>(map_id(owner))))
     }
+}
+
+fn map_id(owner: ViewportId) -> Id {
+    Id::new(("transition-captures", owner))
+}
+
+pub(super) fn release<T: Clone + Default + Send + Sync + 'static>(
+    ctx: &Context,
+    owner: ViewportId,
+) {
+    ctx.data_mut(|d| d.remove::<Captures<T>>(map_id(owner)));
 }
 
 pub(super) fn take<T: Clone + Default + Send + Sync + 'static>(ctx: &Context, id: Id) -> T {
@@ -48,6 +60,37 @@ pub(super) fn clear<T: Clone + Default + Send + Sync + 'static>(ctx: &Context, i
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn same_widget_id_in_two_windows_is_isolated_and_close_releases_only_its_paint() {
+        let ctx = Context::default();
+        let other = ViewportId::from_hash_of("second");
+        let id = Id::new("same-body");
+        let first = Arc::new(1);
+        let second = Arc::new(2);
+        let raw = |viewport_id| {
+            let mut raw = egui::RawInput {
+                viewport_id,
+                ..egui::RawInput::default()
+            };
+            raw.viewports.insert(other, egui::ViewportInfo::default());
+            raw
+        };
+        drop(ctx.run(raw(ViewportId::ROOT), |ctx| {
+            save(ctx, id, Some(first.clone()));
+        }));
+        drop(ctx.run(raw(other), |ctx| {
+            assert!(take::<Option<Arc<i32>>>(ctx, id).is_none());
+            save(ctx, id, Some(second.clone()));
+        }));
+        release::<Option<Arc<i32>>>(&ctx, other);
+        assert_eq!(Arc::strong_count(&second), 1);
+        assert_eq!(Arc::strong_count(&first), 2);
+        drop(ctx.run(raw(ViewportId::ROOT), |ctx| {
+            assert_eq!(take::<Option<Arc<i32>>>(ctx, id).as_deref(), Some(&1));
+        }));
+        assert_eq!(Arc::strong_count(&first), 1);
+    }
 
     #[test]
     fn offscreen_rows_release_pinned_resources_across_passes() {

@@ -1,84 +1,20 @@
 mod identity;
 use super::SearchState;
-use crate::file_types::{EXT_ARCHIVE, EXT_AUDIO, EXT_DOCUMENT, EXT_IMAGE, EXT_VIDEO};
+mod presets;
 use fs_query::{
     lint::{self, LintReport},
     parser::{self, Options, ParseError},
 };
 pub(crate) use identity::name_key;
+pub use presets::{Cleanup, Definition, FilterId};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum FilterId {
-    All,
-    Applications,
-    Documents,
-    Images,
-    Audio,
-    Videos,
-    Archives,
-    Folders,
-    Custom(u64),
-}
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Definition {
-    pub id: FilterId,
-    pub name: String,
-    pub expression: String,
-}
-impl FilterId {
-    pub(crate) fn original_name(self) -> Option<&'static str> {
-        match self {
-            Self::All => Some("All"),
-            Self::Applications => Some("Applications"),
-            Self::Documents => Some("Documents"),
-            Self::Images => Some("Images"),
-            Self::Audio => Some("Audio"),
-            Self::Videos => Some("Videos"),
-            Self::Archives => Some("Archives"),
-            Self::Folders => Some("Folders"),
-            Self::Custom(_) => None,
-        }
-    }
-    fn builtin(self) -> Definition {
-        let ext = |extensions: &[&str]| format!("ext:{}", extensions.join(";"));
-        let expression = match self {
-            Self::All => String::new(),
-            Self::Applications => "folder: *.app".into(),
-            Self::Documents => ext(EXT_DOCUMENT),
-            Self::Images => ext(EXT_IMAGE),
-            Self::Audio => ext(EXT_AUDIO),
-            Self::Videos => ext(EXT_VIDEO),
-            Self::Archives => ext(EXT_ARCHIVE),
-            Self::Folders => "folder:".into(),
-            Self::Custom(_) => unreachable!(),
-        };
-        Definition {
-            id: self,
-            name: self.original_name().expect("built-in").into(),
-            expression,
-        }
-    }
-    pub fn defaults() -> Vec<Definition> {
-        [
-            Self::All,
-            Self::Applications,
-            Self::Documents,
-            Self::Images,
-            Self::Audio,
-            Self::Videos,
-            Self::Archives,
-            Self::Folders,
-        ]
-        .map(Self::builtin)
-        .into()
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub id: u64,
@@ -141,25 +77,39 @@ pub enum EditError {
 #[serde(default)]
 pub struct Library {
     version: u32,
+    #[serde(default = "first_id")]
     next: u64,
+    #[serde(default = "FilterId::types")]
     filters: Vec<Definition>,
+    #[serde(default)]
+    cleanup_installed: bool,
+    #[serde(skip)]
+    by_expression: OnceLock<Arc<HashMap<String, usize>>>,
     history: Vec<SearchState>,
     #[serde(skip)]
     history_revision: u64,
+    #[serde(skip)]
+    filter_revision: u64,
     #[serde(skip)]
     revision: u64,
     bookmarks: Vec<Bookmark>,
     recording: bool,
     limit: usize,
 }
+const fn first_id() -> u64 {
+    1
+}
 impl Default for Library {
     fn default() -> Self {
         Self {
             version: 1,
-            next: 1,
+            next: first_id() + Cleanup::ALL.len() as u64,
             filters: FilterId::defaults(),
+            cleanup_installed: true,
+            by_expression: OnceLock::new(),
             history: vec![],
             history_revision: 0,
+            filter_revision: 0,
             revision: 0,
             bookmarks: vec![],
             recording: true,
@@ -230,6 +180,10 @@ impl Library {
         self.history_revision
     }
     #[must_use]
+    pub(crate) fn filter_revision(&self) -> u64 {
+        self.filter_revision
+    }
+    #[must_use]
     pub fn history_settings(&self) -> (bool, usize) {
         (self.recording, self.limit)
     }
@@ -252,6 +206,22 @@ impl Library {
     pub fn activate(&self, state: &mut SearchState, id: FilterId) -> Result<(), EditError> {
         let active = &self.filters[self.filter_pos(id)?];
         validate_filter(active)?;
+        // Replace only an entire matching predicate, never a component of
+        // an unrelated query or a regular expression in the search box.
+        if state.filter.is_none()
+            && (self.inline_filter(state).is_some() || active.covers_conditions(&state.advanced))
+        {
+            if state.advanced.is_empty() {
+                state.text.clear();
+            } else {
+                state.advanced.clear();
+            }
+        }
+        // The original space cleanup shortcut included build directories.
+        // Only set the initial mode for the unmodified template.
+        if state.options.directories == Some(false) && active.opens_with_folders() {
+            state.options.directories = None;
+        }
         state.filter = (id != FilterId::All).then(|| active.clone());
         Ok(())
     }
@@ -311,6 +281,7 @@ impl Library {
     fn save_filter(&mut self, filter: &Definition, at: Option<usize>) -> Result<bool, EditError> {
         let filter = Definition {
             id: filter.id,
+            preset: at.and_then(|i| self.filters[i].preset),
             name: filter.name.trim().to_owned(),
             expression: filter.expression.trim().to_owned(),
         };
@@ -318,7 +289,9 @@ impl Library {
             return Ok(false);
         }
         validate_filter(&filter)?;
-        self.check_filter(&filter)?;
+        if let Some(reason) = self.filter_conflict(&filter) {
+            return Err(reason);
+        }
         if let Some(i) = at {
             self.filters[i] = filter;
         } else {
@@ -345,10 +318,22 @@ impl Library {
         true
     }
     fn edit(&mut self, change: Edit) -> Result<bool, EditError> {
+        if matches!(
+            change,
+            Edit::CreateFilter { .. }
+                | Edit::UpdateFilter(_)
+                | Edit::DeleteFilter(_)
+                | Edit::MoveFilter(..)
+                | Edit::ResetBuiltins
+        ) {
+            self.by_expression = OnceLock::new();
+            self.filter_revision = self.filter_revision.wrapping_add(1);
+        }
         match change {
             Edit::CreateFilter { name, expression } => {
                 let f = Definition {
                     id: FilterId::Custom(self.next),
+                    preset: None,
                     name,
                     expression,
                 };
@@ -375,14 +360,7 @@ impl Library {
                 }
                 reorder(&mut self.filters, i, to)?;
             }
-            Edit::ResetBuiltins => {
-                let defaults = FilterId::defaults();
-                self.filters.retain(|d| matches!(d.id, FilterId::Custom(_)));
-                for f in &defaults {
-                    self.check_filter(f)?;
-                }
-                self.filters.splice(..0, defaults);
-            }
+            Edit::ResetBuiltins => self.restore_defaults()?,
             Edit::Record(state) => return Ok(self.record(state)),
             Edit::DeleteHistory(i) => {
                 if i >= self.history.len() {
@@ -439,11 +417,14 @@ impl Library {
     }
     fn valid(&self) -> bool {
         let mut filters = HashSet::new();
+        let mut presets = HashSet::new();
         let mut ids = HashSet::new();
         let mut unique = |id| id > 0 && id < self.next && ids.insert(id);
         self.next > 0
             && self.filters.iter().all(|f| {
                 filters.insert(f.id)
+                    && f.preset
+                        .is_none_or(|p| matches!(f.id, FilterId::Custom(_)) && presets.insert(p))
                     && match f.id {
                         FilterId::All => f.expression.is_empty(),
                         FilterId::Custom(id) => unique(id),
@@ -482,6 +463,7 @@ impl Store {
                 Ok(lib) if lib.version != 1 => Some(Recovery::Unsupported(lib.version)),
                 Ok(mut lib) if lib.valid() => {
                     lib.coalesce();
+                    lib.install_cleanup();
                     store.library = lib;
                     None
                 }
@@ -507,6 +489,47 @@ impl Store {
     pub fn data(&self) -> &Library {
         &self.library
     }
+    /// Follow the definition only when the live search had its current
+    /// version. Older bookmark and history snapshots stay as recorded.
+    pub(crate) fn apply_linked(
+        &mut self,
+        edit: Edit,
+        live: &mut SearchState,
+    ) -> Result<bool, EditError> {
+        let active = match &edit {
+            Edit::UpdateFilter(_) | Edit::DeleteFilter(_) | Edit::ResetBuiltins
+                if live.filter.is_some() || !live.advanced.is_empty() =>
+            {
+                self.library
+                    .selected(live)
+                    .filter(|f| f.id != FilterId::All)
+                    .cloned()
+            }
+            _ => None,
+        };
+        self.apply(edit)?;
+        let Some(previous) = active else {
+            return Ok(false);
+        };
+        let next = self.library.definition(previous.id);
+        if next == Some(&previous) {
+            return Ok(false);
+        }
+        if live.filter.is_some() {
+            live.filter = next.cloned();
+            return Ok(true);
+        }
+        // A visual match may follow an edit, but deleting its saved shortcut
+        // must not erase the user's independent conditions or typed text.
+        if let Some(next) = next
+            && previous.expression != next.expression
+        {
+            live.advanced.clone_from(&next.expression);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// # Errors
     /// Reports invalid edits and persistence errors.
     pub fn apply(&mut self, change: Edit) -> Result<(), EditError> {

@@ -2,7 +2,7 @@
 mod layouts;
 mod nav;
 mod stage;
-pub use nav::NavDir;
+pub use crate::components::NavDir;
 use serde::{Deserialize, Serialize};
 pub use stage::Labels;
 use std::{collections::HashSet, hash::Hash};
@@ -21,12 +21,7 @@ pub enum Side {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TileId(pub u64);
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WorkspaceTransition {
-    pub from: usize,
-    pub to: usize,
-    pub direction: f32,
-}
+pub use crate::motion::PageChange as WorkspaceTransition;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Node<P> {
     Tabs {
@@ -364,11 +359,7 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
     pub fn switch(&mut self, index: usize) {
         if self.current != index {
             let from = self.transition.map_or(self.current, |t| t.from);
-            self.transition = (from != index).then_some(WorkspaceTransition {
-                from,
-                to: index,
-                direction: if index > from { 1. } else { -1. },
-            });
+            self.transition = WorkspaceTransition::between(from, index);
             self.current = index;
         }
     }

@@ -22,15 +22,40 @@ impl AccelDir {
     }
 }
 
+type ListAccel = KeyHold<(Panel, AccelDir, bool)>;
+
+/// Counts keyboard repeat events independently of the display refresh rate.
+/// A different panel, key, or modifier starts a fresh hold.
 #[derive(Clone, Copy, Debug)]
-struct ListAccel {
-    panel: Panel,
-    dir: AccelDir,
-    shift: bool,
-    /// Timestamp of the first `repeat: true` event in this continuous hold.
-    ramp_start: Option<f64>,
-    last_time: f64,
+pub(crate) struct KeyHold<K> {
+    pub key: K,
+    start: Option<f64>,
+    last: f64,
     repeats: u32,
+}
+
+impl<K: Copy + PartialEq> KeyHold<K> {
+    pub fn active(&self, now: f64) -> bool {
+        (0.0..=1.2).contains(&(now - self.last))
+    }
+
+    pub fn advance(state: &mut Option<Self>, key: K, repeat: bool, now: f64) -> (f64, u32) {
+        let mut next = state
+            .filter(|s| repeat && s.key == key && s.active(now))
+            .unwrap_or(Self {
+                key,
+                start: None,
+                last: now,
+                repeats: 0,
+            });
+        next.last = now;
+        if repeat {
+            next.start.get_or_insert(now);
+            next.repeats = next.repeats.saturating_add(1);
+        }
+        *state = Some(next);
+        (next.start.map_or(0., |start| now - start), next.repeats)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +85,38 @@ pub(super) enum ListNav {
     End(bool),
     Horiz(f32),
     Escape,
+}
+
+impl ListNav {
+    /// Return destination, range selection, and whether to defer slow previews.
+    /// With no cursor, Up starts at the newest event or the first file.
+    pub(super) fn target(
+        self,
+        current: Option<usize>,
+        page: usize,
+        len: usize,
+        first_up: usize,
+    ) -> Option<(usize, bool, bool)> {
+        let last = len.checked_sub(1)?;
+        let up = |step: usize, start| current.map_or(start, |i| i.saturating_sub(step));
+        let down = |step: usize| current.map_or(0, |i| i.saturating_add(step).min(last));
+        Some(match self {
+            Self::Up(mv) | Self::Down(mv) => {
+                let step = mv.step(page, len);
+                let target = if matches!(self, Self::Up(_)) {
+                    up(step, first_up)
+                } else {
+                    down(step)
+                };
+                (target, mv.shift, mv.repeat && step > 1)
+            }
+            Self::PageUp(shift) => (up(page, 0), shift, false),
+            Self::PageDown(shift) => (down(page), shift, false),
+            Self::Home(shift) => (0, shift, false),
+            Self::End(shift) => (last, shift, false),
+            Self::Escape | Self::Horiz(_) => return None,
+        })
+    }
 }
 
 /// Progressive, smooth row-step acceleration for sustained `ArrowUp`/`ArrowDown` holds.
@@ -109,8 +166,9 @@ pub(super) fn sync_list_accel_release(ctx: &Context, active_panel: Option<Panel>
     let Some(state) = ctx.data(|d| d.get_temp::<Option<ListAccel>>(id).flatten()) else {
         return false;
     };
-    let (released, now) = ctx.input(|i| {
-        let key = state.dir.key();
+    let (panel, dir, _) = state.key;
+    let released = ctx.input(|i| {
+        let key = dir.key();
         let saw_release = i.events.iter().any(|ev| {
             matches!(
                 ev,
@@ -122,10 +180,9 @@ pub(super) fn sync_list_accel_release(ctx: &Context, active_panel: Option<Panel>
             )
         });
         let still_down = i.key_down(key);
-        let timed_out = (i.time - state.last_time) > 1.2;
-        (saw_release || !still_down || timed_out, i.time)
+        saw_release || !still_down || !state.active(i.time)
     });
-    if released || active_panel != Some(state.panel) || now < state.last_time {
+    if released || active_panel != Some(panel) {
         ctx.data_mut(|d| d.insert_temp::<Option<ListAccel>>(id, None));
         return true;
     }
@@ -144,44 +201,14 @@ fn advance_accel(
     repeat: bool,
     now: f64,
 ) -> (f64, u32) {
-    let id = Id::new(ACCEL_KEY);
-    let prev = ctx.data(|d| d.get_temp::<Option<ListAccel>>(id).flatten());
-    let next = match prev {
-        Some(mut s)
-            if repeat
-                && s.panel == panel
-                && s.dir == dir
-                && s.shift == shift
-                && now >= s.last_time
-                && (now - s.last_time) <= 1.2 =>
-        {
-            let ramp_start = s.ramp_start.unwrap_or(now);
-            s.ramp_start = Some(ramp_start);
-            s.last_time = now;
-            s.repeats = s.repeats.saturating_add(1);
-            s
-        }
-        _ if repeat => ListAccel {
-            // Seamless continuation when holding Down from an input box into the list.
-            panel,
-            dir,
-            shift,
-            ramp_start: Some(now),
-            last_time: now,
-            repeats: 1,
-        },
-        _ => ListAccel {
-            panel,
-            dir,
-            shift,
-            ramp_start: None,
-            last_time: now,
-            repeats: 0,
-        },
-    };
-    ctx.data_mut(|d| d.insert_temp::<Option<ListAccel>>(id, Some(next)));
-    let ramp_secs = next.ramp_start.map_or(0.0, |start| (now - start).max(0.0));
-    (ramp_secs, next.repeats)
+    ctx.data_mut(|d| {
+        KeyHold::advance(
+            d.get_temp_mut_or::<Option<ListAccel>>(Id::new(ACCEL_KEY), None),
+            (panel, dir, shift),
+            repeat,
+            now,
+        )
+    })
 }
 
 enum RawNav {

@@ -110,6 +110,7 @@ pub fn pressed(ctx: &egui::Context, table: &[Spec], blocked: bool) -> Vec<Comman
                             || s.binding
                                 .is_some_and(Binding::overlaps_standard_text_editing);
                         s.enabled
+                            && (viewport_focused || !s.binding.is_some_and(Binding::window_local))
                             && !s.command.handled_by_navigation()
                             && (!(editing && yields)
                                 && s.binding.is_some_and(|b| b.matches(*key, *modifiers))
@@ -133,4 +134,32 @@ pub fn pressed(ctx: &egui::Context, table: &[Spec], blocked: bool) -> Vec<Comman
         });
         out
     })
+}
+
+/// Use the same physical number row for workspaces and ordered sidebars.
+/// A command with another modifier (e.g. Option+Command+1) keeps its binding.
+pub(crate) fn take_page<T: Copy>(input: &mut egui::InputState, pages: &[T]) -> Option<T> {
+    let mut picked = None;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            repeat,
+            ..
+        } = event
+            && modifiers.command
+            && !modifiers.alt
+            && !modifiers.ctrl
+            && !modifiers.shift
+            && let Some(index) = super::table::PAGE_KEYS.iter().position(|k| k == key)
+        {
+            if !repeat && let Some(&page) = pages.get(index) {
+                picked = Some(page);
+            }
+            return false;
+        }
+        true
+    });
+    picked
 }

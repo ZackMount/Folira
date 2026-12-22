@@ -6,7 +6,7 @@ use super::ffi::{
     POSIX_PATH_STYLE, cf_string, from_cf_string, kCTFontURLAttribute, make_attrs, make_paragraph,
 };
 use super::raster::measure_ink_mid_above_baseline;
-use objc2::rc::Retained;
+use objc2::{ClassType, msg_send, rc::Retained};
 use objc2_app_kit::{NSFont, NSFontWeightRegular, NSFontWeightSemibold};
 use rustc_hash::FxHashMap;
 use std::{cell::RefCell, ffi::c_void, path::PathBuf, ptr};
@@ -239,18 +239,30 @@ fn ns_to_ct(font: &Retained<NSFont>) -> CfRef {
     CfRef::own(retained).expect("CFRetain(NSFont) returned null")
 }
 
-fn create_ct_font(style: FontStyle, size: f64, system: bool) -> CfRef {
-    if system {
-        // SAFETY: `NSFontWeightRegular` and `NSFontWeightSemibold` are immutable AppKit constants,
-        // and `NSFont` system constructors are safe to call without an active NSApplication loop.
-        let (reg, semi) = unsafe { (NSFontWeightRegular, NSFontWeightSemibold) };
-        let ns = match style {
-            FontStyle::Regular => NSFont::systemFontOfSize_weight(size, reg),
-            FontStyle::Semibold => NSFont::systemFontOfSize_weight(size, semi),
-            FontStyle::Mono => NSFont::monospacedSystemFontOfSize_weight(size, reg),
-            FontStyle::MonoBold => NSFont::monospacedSystemFontOfSize_weight(size, semi),
+fn system_font(style: FontStyle, size: f64) -> Option<Retained<NSFont>> {
+    // AppKit can return nil for its monospaced face during concurrent font
+    // initialization. The generated non-null binding would panic at that boundary.
+    // SAFETY: Both selectors accept CGFloat and NSFontWeight on the supported
+    // 64-bit ABIs. objc2 retains the returned +0 object when it is not nil.
+    unsafe {
+        let weight = match style {
+            FontStyle::Regular | FontStyle::Mono => NSFontWeightRegular,
+            FontStyle::Semibold | FontStyle::MonoBold => NSFontWeightSemibold,
         };
-        return ns_to_ct(&ns);
+        match style {
+            FontStyle::Regular | FontStyle::Semibold => {
+                msg_send![NSFont::class(), systemFontOfSize: size, weight: weight]
+            }
+            FontStyle::Mono | FontStyle::MonoBold => {
+                msg_send![NSFont::class(), monospacedSystemFontOfSize: size, weight: weight]
+            }
+        }
+    }
+}
+
+fn create_ct_font(style: FontStyle, size: f64, system: bool) -> CfRef {
+    if system && let Some(font) = system_font(style, size) {
+        return ns_to_ct(&font);
     }
     let name = match style {
         FontStyle::Regular => "HelveticaNeue",
@@ -339,6 +351,27 @@ fn font_file_and_ps(font: CTFontRef) -> Option<(PathBuf, String)> {
             None
         } else {
             Some((PathBuf::from(path), ps))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_text_fallback_resolves_every_face_without_appkit() {
+        for (style, expected) in [
+            (FontStyle::Regular, "HelveticaNeue"),
+            (FontStyle::Semibold, "HelveticaNeue-Medium"),
+            (FontStyle::Mono, "Menlo-Regular"),
+            (FontStyle::MonoBold, "Menlo-Bold"),
+        ] {
+            let ct = create_ct_font(style, 13., false);
+            let (_, name) = font_file_and_ps(ct.as_ptr()).expect("fallback face");
+            assert_eq!(name, expected);
+            let metrics = font_metrics(style, 13., false);
+            assert!(metrics.ascent > 0. && metrics.line_height >= metrics.ascent);
         }
     }
 }

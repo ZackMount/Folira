@@ -5,6 +5,8 @@ use crate::{
 };
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
+mod pages;
+
 fn pair() -> Tiles<u8> {
     Tiles::new([(
         Node::split(Axis::Across, 0.5, Node::tile(1), Node::tile(2)),

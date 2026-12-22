@@ -235,11 +235,25 @@ impl Binding {
             || (self.mods == (MOD_CMD | MOD_SHIFT) && self.key == egui::Key::Z)
     }
 
+    // AppKit dispatches menu key equivalents before KeyDown reaches the
+    // focused viewport. The same key can select a page, search, or refresh
+    // in that window. Mouse menu actions still use the application table.
+    pub(super) fn window_local(self) -> bool {
+        self.mods == MOD_CMD
+            && (super::table::PAGE_KEYS.contains(&self.key)
+                || matches!(
+                    self.key,
+                    egui::Key::F | egui::Key::R | egui::Key::O | egui::Key::Enter
+                ))
+    }
+
     pub fn menu_key_hint(self, display_only: bool) -> MenuKeyHint {
         MenuKeyHint {
             key: key_entry(self.key).expect("validated shortcut key").3,
             mods: self.mods,
-            display_only: display_only || self.overlaps_standard_text_editing(),
+            display_only: display_only
+                || self.overlaps_standard_text_editing()
+                || self.window_local(),
         }
     }
 

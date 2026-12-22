@@ -193,11 +193,12 @@ fn filter_creation_reset_and_invalid_bookmark_input() {
     };
     accept(&mut h, &mut store, edit);
     let id = h.library.filters().last().unwrap().id;
-    assert_eq!(h.win.cursor, 8);
+    assert_eq!(h.win.cursor, FilterId::defaults().len());
     accept(
         &mut h,
         &mut store,
         Edit::UpdateFilter(Definition {
+            preset: None,
             id: FilterId::Images,
             name: "Pictures".into(),
             expression: "ext:heic".into(),
@@ -209,7 +210,7 @@ fn filter_creation_reset_and_invalid_bookmark_input() {
         panic!("restore")
     };
     accept(&mut h, &mut store, Edit::ResetBuiltins);
-    assert_eq!(h.library.filters()[8].id, id);
+    assert_eq!(h.library.filters()[FilterId::defaults().len()].id, id);
     assert_eq!(h.library.filters()[3].name, "Images");
     h.model.filter.state = state("ext:");
     h.win.show_page(Tool::Save, &h.model, &h.library, &EN);
@@ -296,4 +297,47 @@ fn pointer_cancels_at_original_trash_position_and_explicit_confirmation_removes_
     };
     accept(&mut h, &mut store, edit);
     assert_eq!(h.library.history(), [state("Report 2"), state("Report 0")]);
+}
+
+#[test]
+fn gear_reveals_the_active_row_and_restore_only_changes_the_draft_until_saved() {
+    let (_home, mut store, mut h) = setup(0, Tool::Filters, true);
+    let mut docs = h.library.definition(FilterId::Documents).unwrap().clone();
+    let stock = docs.expression.clone();
+    docs.expression = "ext:docx".into();
+    docs.name = "Writing".into();
+    store.apply(Edit::UpdateFilter(docs.clone())).unwrap();
+    store.apply(Edit::MoveFilter(docs.id, 11)).unwrap();
+    h.library = store.data().clone();
+    h.model.filter.state.advanced = docs.expression.clone();
+    h.win.show_page(Tool::Filters, &h.model, &h.library, &EN);
+    h.frame(&EN, vec![]);
+    assert_eq!(h.win.page, Page::Filters);
+    assert_eq!(h.win.cursor, 11);
+    h.win.edit_filter(docs.id, &h.library, &EN);
+    h.frame(&EN, vec![]);
+    assert_eq!(h.win.expr, "ext:docx");
+    assert_eq!(h.win.original(&h.library), Some(stock.as_str()));
+    h.frame(&EN, tap(Key::Tab));
+    assert_eq!(h.win.focus, Focus::Expression);
+    h.frame(&EN, tap(Key::Tab));
+    assert_eq!(h.win.focus, Focus::RestoreExpression);
+    assert!(h.frame(&EN, tap(Key::Enter)).is_none());
+    assert_eq!(h.win.focus, Focus::Expression);
+    assert_eq!(h.win.expr, stock);
+    assert_eq!(h.library.definition(docs.id).unwrap(), &docs);
+    h.frame(&EN, tap(Key::Tab));
+    assert_eq!(h.win.focus, Focus::Visual);
+    h.frame(&EN, tap(Key::Tab));
+    let Some(Change::Edit(edit @ Edit::UpdateFilter(_))) = h.frame(&EN, tap(Key::Enter)) else {
+        panic!("Expected Save")
+    };
+    assert!(store.apply_linked(edit, &mut h.model.filter.state).unwrap());
+    assert_eq!(h.model.filter.state.text, "Aurora");
+    assert_eq!(h.model.filter.state.advanced, stock);
+    assert_eq!(store.data().definition(docs.id).unwrap().name, "Writing");
+    assert_eq!(
+        store.data().selected(&h.model.filter.state).unwrap().id,
+        docs.id
+    );
 }

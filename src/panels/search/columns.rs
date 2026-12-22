@@ -5,10 +5,7 @@ use crate::{
 };
 use egui::{Rect, Sense, Ui, vec2};
 use fs_index::sort::{SortColumn as Col, SortOrder};
-use ui_kit::{
-    components::{self as c, Icon},
-    theme::{self, palette},
-};
+use ui_kit::{components as c, theme};
 
 #[derive(Clone, Copy)]
 pub(super) struct SearchColumnSpec {
@@ -160,7 +157,6 @@ pub(super) fn header(
     out: &mut Vec<Op>,
 ) {
     let strings = view.strings;
-    let palette_values = palette(ui.ctx());
     let model = view.model;
     let (specs, count) = column_specs(view);
     let (rect, header_res) =
@@ -197,31 +193,21 @@ pub(super) fn header(
             ui.close();
         }
     };
-    header_res.context_menu(|ui| header_menu(ui, out));
+    ui_kit::layers::context_menu(&header_res, |ui| header_menu(ui, out));
     let cell_rects = cells(rect, &specs, count);
     for (i, (&cell_rect, &spec)) in cell_rects[..count].iter().zip(&specs[..count]).enumerate() {
         let active_order = match model.filter.state.sort {
             fs_query::SearchSort::Column(col, ord) if col == spec.col => Some(ord),
             _ => None,
         };
-        let mut label_rect = cell_rect;
-        if let Some(ord) = active_order {
-            label_rect.max.x -= 18.;
-            let arrow = Rect::from_center_size(
-                cell_rect.right_center() - vec2(11., 0.),
-                egui::Vec2::splat(14.),
-            );
-            c::rotated_icon_at(
-                ui,
-                arrow,
-                ("search-sort-arrow", spec.col as u8),
-                ord == SortOrder::Asc,
-                Icon::ChevronDown,
-                palette_values.accent[0],
-                std::f32::consts::PI,
-            );
-        }
-        c::heading_cell(ui, label_rect, col_label(spec.col, strings), spec.right);
+        c::sort_heading(
+            ui,
+            spec.col as u8,
+            cell_rect,
+            col_label(spec.col, strings),
+            spec.right,
+            active_order.map(|ord| ord == SortOrder::Asc),
+        );
         let mut hit = cell_rect;
         hit.max.x -= 4.;
         hit.min.x += 4.;
@@ -229,7 +215,7 @@ pub(super) fn header(
         if hit_res.clicked() {
             out.push(Op::Sort(spec.col));
         }
-        hit_res.context_menu(|ui| header_menu(ui, out));
+        ui_kit::layers::context_menu(&hit_res, |ui| header_menu(ui, out));
         if i + 1 < count {
             let edge =
                 Rect::from_center_size(cell_rect.right_center(), vec2(8., cell_rect.height()));

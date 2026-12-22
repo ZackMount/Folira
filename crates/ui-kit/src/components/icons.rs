@@ -1,13 +1,10 @@
+use super::icon_atlas::IconAtlas;
 use crate::{macos::symbols, tokens::palette};
 use egui::{
     Color32, ColorImage, Context, Id, Mesh, Painter, Rect, Shape, TextureHandle, TextureOptions,
     pos2, vec2,
 };
-use rustc_hash::FxHashMap;
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
@@ -47,6 +44,10 @@ pub enum Icon {
     Pause,
     Play,
     Filter,
+    Sliders,
+    Calendar,
+    Minus,
+    Redo,
     Help,
     Plus,
     Shield,
@@ -66,7 +67,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 56] = [
         Self::Search,
         Self::Grid,
         Self::Stack,
@@ -103,6 +104,10 @@ impl Icon {
         Self::Pause,
         Self::Play,
         Self::Filter,
+        Self::Sliders,
+        Self::Calendar,
+        Self::Minus,
+        Self::Redo,
         Self::Help,
         Self::Plus,
         Self::Shield,
@@ -160,6 +165,10 @@ impl Icon {
             Self::ExternalLink => "arrow.up.right.square",
             Self::Pause => "pause.fill",
             Self::Play => "play.fill",
+            Self::Sliders => "slider.horizontal.3",
+            Self::Calendar => "calendar",
+            Self::Minus => "minus",
+            Self::Redo => "arrow.uturn.forward",
             Self::Filter => "line.3.horizontal.decrease.circle",
             Self::Help => "questionmark.circle",
             Self::Plus => "plus",
@@ -181,9 +190,6 @@ impl Icon {
     }
 }
 
-const ATLAS_SIDE: usize = 512;
-const PAD: usize = 1;
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     icon: Icon,
@@ -193,153 +199,95 @@ struct Key {
 }
 
 #[derive(Clone, Copy)]
-struct Entry {
-    uv: Rect,
-    width_pt: f32,
-    height_pt: f32,
-    ink_width_pt: f32,
-    ink_height_pt: f32,
-    ink_bottom_from_top_pt: f32,
-    ink_center_y_pt: f32,
+struct Metrics {
+    size: egui::Vec2,
+    ink: egui::Vec2,
+    bottom: f32,
+    center: egui::Vec2,
 }
 
-struct SymbolAtlas {
-    texture: TextureHandle,
-    entries: FxHashMap<Key, Option<Entry>>,
-    cursor_x: usize,
-    cursor_y: usize,
-    shelf_h: usize,
-}
+type SymbolAtlas = IconAtlas<Key, Metrics, 512>;
 
-impl SymbolAtlas {
-    fn new(ctx: &Context) -> Self {
-        let blank = ColorImage::filled([ATLAS_SIDE, ATLAS_SIDE], Color32::TRANSPARENT);
-        let texture = ctx.load_texture("folira-sf-symbols", blank, TextureOptions::LINEAR);
-        Self {
-            texture,
-            entries: FxHashMap::default(),
-            cursor_x: PAD,
-            cursor_y: PAD,
-            shelf_h: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.cursor_x = PAD;
-        self.cursor_y = PAD;
-        self.shelf_h = 0;
-        let blank = ColorImage::filled([ATLAS_SIDE, ATLAS_SIDE], Color32::TRANSPARENT);
-        self.texture.set(blank, TextureOptions::LINEAR);
-    }
-
-    fn get_or_rasterize(&mut self, key: Key) -> Option<Entry> {
-        if let Some(&cached) = self.entries.get(&key) {
-            return cached;
-        }
-        let pt = f32::from(key.pt_q) / 4.;
-        let scale = f32::from(key.scale_q) / 100.;
-        let Some(bitmap) = symbols::rasterize_sf_symbol(key.icon.sf_symbol(), pt, scale) else {
-            self.entries.insert(key, None);
-            return None;
-        };
-        let width = bitmap.width_px;
-        let height = bitmap.height_px;
-        if width + 2 * PAD > ATLAS_SIDE || height + 2 * PAD > ATLAS_SIDE {
-            self.entries.insert(key, None);
-            return None;
-        }
-        if self.cursor_x + width + PAD > ATLAS_SIDE {
-            self.cursor_x = PAD;
-            self.cursor_y += self.shelf_h + PAD;
-            self.shelf_h = 0;
-        }
-        if self.cursor_y + height + PAD > ATLAS_SIDE {
-            self.clear();
-        }
-        let origin_x = self.cursor_x;
-        let origin_y = self.cursor_y;
-        self.cursor_x += width + PAD;
-        self.shelf_h = self.shelf_h.max(height);
-
-        let mut pixels = Vec::with_capacity(width * height);
-        for &raw in &bitmap.alpha {
-            let alpha = if key.dark {
-                let cov = f32::from(raw) / 255.;
-                ((2. * cov - cov * cov) * 255.).round() as u8
-            } else {
-                raw
+fn symbol(ctx: &Context, key: Key) -> Option<(egui::TextureId, Rect, Metrics)> {
+    SymbolAtlas::with(ctx, "folira-sf-symbols", |atlas| {
+        atlas.lookup(ctx, key, None, || {
+            let pt = f32::from(key.pt_q) / 4.;
+            let scale = f32::from(key.scale_q) / 100.;
+            let bitmap = symbols::rasterize_sf_symbol(key.icon.sf_symbol(), pt, scale)?;
+            let pixels = bitmap
+                .alpha
+                .iter()
+                .map(|&raw| {
+                    let alpha = if key.dark {
+                        let cov = f32::from(raw) / 255.;
+                        ((2. * cov - cov * cov) * 255.).round() as u8
+                    } else {
+                        raw
+                    };
+                    Color32::from_white_alpha(alpha)
+                })
+                .collect();
+            let image = ColorImage::new([bitmap.width_px, bitmap.height_px], pixels);
+            let metrics = Metrics {
+                size: vec2(bitmap.width_pt, bitmap.height_pt),
+                ink: vec2(bitmap.ink_width_pt, bitmap.ink_height_pt),
+                bottom: bitmap.ink_bottom_from_top_pt,
+                center: vec2(bitmap.ink_center_x_pt, bitmap.ink_center_y_pt),
             };
-            pixels.push(Color32::from_white_alpha(alpha));
-        }
-        self.texture.set_partial(
-            [origin_x, origin_y],
-            ColorImage {
-                size: [width, height],
-                source_size: vec2(width as f32, height as f32),
-                pixels,
-            },
-            TextureOptions::LINEAR,
-        );
-        let side = ATLAS_SIDE as f32;
-        let entry = Entry {
-            uv: Rect::from_min_max(
-                pos2(origin_x as f32 / side, origin_y as f32 / side),
-                pos2(
-                    (origin_x + width) as f32 / side,
-                    (origin_y + height) as f32 / side,
-                ),
-            ),
-            width_pt: bitmap.width_pt,
-            height_pt: bitmap.height_pt,
-            ink_width_pt: bitmap.ink_width_pt,
-            ink_height_pt: bitmap.ink_height_pt,
-            ink_bottom_from_top_pt: bitmap.ink_bottom_from_top_pt,
-            ink_center_y_pt: bitmap.ink_center_y_pt,
-        };
-        self.entries.insert(key, Some(entry));
-        Some(entry)
-    }
-}
-
-fn with_atlas<R>(ctx: &Context, f: impl FnOnce(&mut SymbolAtlas) -> R) -> R {
-    let id = Id::new("sf-symbol-atlas");
-    let handle = if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Mutex<SymbolAtlas>>>(id)) {
-        existing
-    } else {
-        let created = Arc::new(Mutex::new(SymbolAtlas::new(ctx)));
-        ctx.data_mut(|d| {
-            d.get_temp_mut_or_insert_with(id, || created.clone())
-                .clone()
-        })
-    };
-    let mut guard = handle.lock().expect("sf-symbol atlas lock");
-    f(&mut guard)
-}
-
-/// Measure the visual ink width of `which` when scaled to `target_ink_h` points tall.
-#[must_use]
-pub fn icon_fitted_width(ctx: &Context, target_ink_h: f32, which: Icon) -> f32 {
-    let target_ink_h = target_ink_h.max(6.);
-    let point_size = (target_ink_h * 1.15).clamp(8., 32.);
-    let scale = ctx.pixels_per_point().max(1.);
-    let key = Key {
-        icon: which,
-        pt_q: (point_size * 4.).round() as u16,
-        scale_q: (scale * 100.).round() as u16,
-        dark: palette(ctx).dark,
-    };
-    with_atlas(ctx, |atlas| {
-        atlas.get_or_rasterize(key).map_or(target_ink_h, |entry| {
-            let fit = target_ink_h / entry.ink_height_pt.max(1.);
-            (entry.ink_width_pt * fit).ceil().max(6.)
+            Some((image, metrics))
         })
     })
 }
 
-/// Draw `which` scaled so its actual rasterized ink height equals `target_ink_h` points, with
-/// its flat bottom ink edge anchored at `baseline_y + bottom_offset_pt` on the physical pixel grid
-/// (matching native macOS Finder `NSPathControl` baseline alignment).
+fn symbol_key(ctx: &Context, icon: Icon, points: f32) -> Key {
+    Key {
+        icon,
+        pt_q: (points * 4.).round() as u16,
+        scale_q: (ctx.pixels_per_point().max(1.) * 100.).round() as u16,
+        dark: palette(ctx).dark,
+    }
+}
+
+fn fitted(
+    ctx: &Context,
+    height: f32,
+    which: Icon,
+) -> Option<(egui::TextureId, Rect, Metrics, f32)> {
+    let height = height.max(6.);
+    let (texture, uv, metrics) =
+        symbol(ctx, symbol_key(ctx, which, (height * 1.15).clamp(8., 32.)))?;
+    Some((texture, uv, metrics, height / metrics.ink.y.max(1.)))
+}
+
+#[must_use]
+pub fn icon_fitted_width(ctx: &Context, target_ink_h: f32, which: Icon) -> f32 {
+    fitted(ctx, target_ink_h, which).map_or(target_ink_h.max(6.), |(_, _, m, k)| {
+        (m.ink.x * k).ceil().max(6.)
+    })
+}
+
+fn paint_fitted(
+    p: &Painter,
+    anchor: egui::Pos2,
+    height: f32,
+    which: Icon,
+    color: Color32,
+    align: impl FnOnce(Metrics) -> f32,
+) {
+    if color.a() == 0 {
+        return;
+    }
+    if let Some((texture, uv, entry, fit)) = fitted(p.ctx(), height, which) {
+        let scale = p.ctx().pixels_per_point().max(1.);
+        let size = entry.size * fit;
+        let origin = anchor - vec2(entry.center.x, align(entry)) * fit;
+        let rect = Rect::from_min_size((origin * scale).round() / scale, size);
+        let mut mesh = Mesh::with_texture(texture);
+        mesh.add_rect_with_uv(rect, uv, color);
+        p.add(Shape::mesh(mesh));
+    }
+}
+
 pub fn icon_on_baseline(
     p: &Painter,
     center_x: f32,
@@ -349,40 +297,16 @@ pub fn icon_on_baseline(
     which: Icon,
     color: Color32,
 ) {
-    if color.a() == 0 {
-        return;
-    }
-    let ctx = p.ctx();
-    let target_ink_h = target_ink_h.max(6.);
-    let point_size = (target_ink_h * 1.15).clamp(8., 32.);
-    let scale = ctx.pixels_per_point().max(1.);
-    let key = Key {
-        icon: which,
-        pt_q: (point_size * 4.).round() as u16,
-        scale_q: (scale * 100.).round() as u16,
-        dark: palette(ctx).dark,
-    };
-    let rendered = with_atlas(ctx, |atlas| {
-        let entry = atlas.get_or_rasterize(key)?;
-        Some((atlas.texture.id(), entry))
-    });
-    if let Some((tex_id, entry)) = rendered {
-        let fit = target_ink_h / entry.ink_height_pt.max(1.);
-        let draw_w = entry.width_pt * fit;
-        let draw_h = entry.height_pt * fit;
-        let left = ((center_x - draw_w * 0.5) * scale).round() / scale;
-        let top = ((baseline_y + bottom_offset_pt - entry.ink_bottom_from_top_pt * fit) * scale)
-            .round()
-            / scale;
-        let rect = Rect::from_min_size(pos2(left, top), vec2(draw_w, draw_h));
-        let mut mesh = Mesh::with_texture(tex_id);
-        mesh.add_rect_with_uv(rect, entry.uv, color);
-        p.add(Shape::mesh(mesh));
-    }
+    paint_fitted(
+        p,
+        pos2(center_x, baseline_y + bottom_offset_pt),
+        target_ink_h,
+        which,
+        color,
+        |m| m.bottom,
+    );
 }
 
-/// Draw `which` scaled so its actual rasterized ink height equals `target_ink_h` points, with
-/// its optical vertical midpoint locked onto `center.y` on the physical pixel grid.
 pub fn icon_fitted_ink(
     p: &Painter,
     center: egui::Pos2,
@@ -390,34 +314,7 @@ pub fn icon_fitted_ink(
     which: Icon,
     color: Color32,
 ) {
-    if color.a() == 0 {
-        return;
-    }
-    let ctx = p.ctx();
-    let target_ink_h = target_ink_h.max(6.);
-    let point_size = (target_ink_h * 1.15).clamp(8., 32.);
-    let scale = ctx.pixels_per_point().max(1.);
-    let key = Key {
-        icon: which,
-        pt_q: (point_size * 4.).round() as u16,
-        scale_q: (scale * 100.).round() as u16,
-        dark: palette(ctx).dark,
-    };
-    let rendered = with_atlas(ctx, |atlas| {
-        let entry = atlas.get_or_rasterize(key)?;
-        Some((atlas.texture.id(), entry))
-    });
-    if let Some((tex_id, entry)) = rendered {
-        let fit = target_ink_h / entry.ink_height_pt.max(1.);
-        let draw_w = entry.width_pt * fit;
-        let draw_h = entry.height_pt * fit;
-        let left = ((center.x - draw_w * 0.5) * scale).round() / scale;
-        let top = ((center.y - entry.ink_center_y_pt * fit) * scale).round() / scale;
-        let rect = Rect::from_min_size(pos2(left, top), vec2(draw_w, draw_h));
-        let mut mesh = Mesh::with_texture(tex_id);
-        mesh.add_rect_with_uv(rect, entry.uv, color);
-        p.add(Shape::mesh(mesh));
-    }
+    paint_fitted(p, center, target_ink_h, which, color, |m| m.center.y);
 }
 
 pub fn icon(p: &Painter, r: Rect, which: Icon, color: Color32) {
@@ -440,19 +337,11 @@ pub fn icon_transformed(
     let box_side = r.width().min(r.height()).max(8.);
     let point_size = (box_side * 0.82).clamp(8., 32.);
     let scale = ctx.pixels_per_point().max(1.);
-    let static_draw = angle_rad.abs() < 0.001 && (draw_scale - 1.).abs() < 0.001;
-    let key = Key {
-        icon: which,
-        pt_q: (point_size * 4.).round() as u16,
-        scale_q: (scale * 100.).round() as u16,
-        dark: palette(ctx).dark,
-    };
-    let mut rendered = with_atlas(ctx, |atlas| {
-        let entry = atlas.get_or_rasterize(key)?;
-        Some((atlas.texture.id(), entry))
-    });
-    if static_draw && let Some((_, entry)) = rendered {
-        let max_dim = entry.width_pt.max(entry.height_pt).max(1.);
+    let key = symbol_key(ctx, which, point_size);
+    let mut rendered = symbol(ctx, key);
+    // Use the same raster size throughout a rotation, including its final frame.
+    if let Some((_, _, entry)) = rendered {
+        let max_dim = entry.size.max_elem().max(1.);
         if max_dim > box_side {
             let shrunk_pt = (point_size * (box_side / max_dim)).clamp(8., 32.);
             let shrunk_key = Key {
@@ -460,38 +349,24 @@ pub fn icon_transformed(
                 ..key
             };
             if shrunk_key != key {
-                rendered = with_atlas(ctx, |atlas| {
-                    let entry = atlas.get_or_rasterize(shrunk_key)?;
-                    Some((atlas.texture.id(), entry))
-                });
+                rendered = symbol(ctx, shrunk_key);
             }
         }
     }
-    if let Some((tex_id, entry)) = rendered {
-        let max_dim = entry.width_pt.max(entry.height_pt).max(1.);
+    if let Some((tex_id, uv, entry)) = rendered {
+        let max_dim = entry.size.max_elem().max(1.);
         // Never upscale a rasterized SF Symbol past 1:1 texel resolution; bilinear upscaling
         // smears 1px strokes (`info.circle`, `magnifyingglass`, `gearshape`) across pixels.
-        let fit = (box_side / max_dim).min(1.0) * draw_scale;
-        let draw_w = entry.width_pt * fit;
-        let draw_h = entry.height_pt * fit;
-        // Anchor actual symbol ink midpoint to `r.center().y` so baseline-padded SF Symbols
-        // never float vertically relative to adjacent CoreText labels.
-        let left = r.center().x - draw_w * 0.5;
-        let top = r.center().y - entry.ink_center_y_pt * fit;
-        let quad = Rect::from_min_size(pos2(left, top), vec2(draw_w, draw_h));
-        let rect = if static_draw {
-            Rect::from_min_size(
-                pos2(
-                    (quad.left() * scale).round() / scale,
-                    (quad.top() * scale).round() / scale,
-                ),
-                quad.size(),
-            )
-        } else {
-            quad
-        };
+        let fit = (box_side / max_dim).min(1.);
+        let size = entry.size * fit;
+        let origin = r.center() - entry.center * fit;
+        let aligned = (origin * scale).round() / scale;
+        let rect = Rect::from_min_size(
+            r.center() + (aligned - r.center()) * draw_scale,
+            size * draw_scale,
+        );
         let mut mesh = Mesh::with_texture(tex_id);
-        mesh.add_rect_with_uv(rect, entry.uv, color);
+        mesh.add_rect_with_uv(rect, uv, color);
         if angle_rad.abs() >= 0.001 {
             mesh.rotate(egui::emath::Rot2::from_angle(angle_rad), r.center());
         }
@@ -601,7 +476,42 @@ mod tests {
     }
 
     #[test]
-    fn sf_symbols_center_ink_vertically() {
+    fn final_rotation_frame_reuses_the_same_symbol_and_pixel_origin() {
+        let ctx = Context::default();
+        let look = crate::tokens::Look::default();
+        crate::tokens::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let center = pos2(20.25, 18.75);
+        let rect = Rect::from_center_size(center, vec2(16., 16.));
+        for scale in [1., 1.5, 2.] {
+            ctx.set_pixels_per_point(scale);
+            for glyph in [Icon::ChevronRight, Icon::Copy, Icon::Check, Icon::Grid] {
+                let draw = |angle| {
+                    let output = ctx.run(egui::RawInput::default(), |ctx| {
+                        let painter = ctx.layer_painter(egui::LayerId::background());
+                        icon_transformed(&painter, rect, glyph, Color32::WHITE, 1., angle);
+                    });
+                    output
+                        .shapes
+                        .into_iter()
+                        .find_map(|shape| match shape.shape {
+                            Shape::Mesh(mesh) => Some(mesh),
+                            _ => None,
+                        })
+                        .expect("symbol quad")
+                };
+                let moving = draw(0.0011);
+                let idle = draw(0.);
+                assert_eq!(moving.texture_id, idle.texture_id);
+                for (a, b) in moving.vertices.iter().zip(&idle.vertices) {
+                    assert_eq!(a.uv, b.uv);
+                    assert!(a.pos.distance(b.pos) < 0.03, "{glyph:?} scale {scale}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sf_symbols_center_the_visible_ink_on_both_axes() {
         let scale = 2.0_f32;
         let target_center_y = 20.0_f32;
         for glyph in Icon::ALL {
@@ -618,11 +528,15 @@ mod tests {
                 "SF Symbol {glyph:?} bitmap must map 1:1 to physical pixels"
             );
             let (mut min_y, mut max_y) = (bmp.height_px, 0usize);
+            let (mut left, mut right) = (bmp.width_px, 0usize);
             let (mut wsum, mut ywsum) = (0.0_f64, 0.0_f64);
             for y in 0..bmp.height_px {
                 let mut row_ink = 0.0_f64;
-                for &a in &bmp.alpha[y * bmp.width_px..(y + 1) * bmp.width_px] {
+                let row = &bmp.alpha[y * bmp.width_px..(y + 1) * bmp.width_px];
+                for (x, &a) in row.iter().enumerate() {
                     if a >= 24 {
+                        left = left.min(x);
+                        right = right.max(x + 1);
                         min_y = min_y.min(y);
                         max_y = max_y.max(y);
                     }
@@ -637,6 +551,8 @@ mod tests {
             }
             let max_dim = bmp.width_pt.max(bmp.height_pt).max(1.);
             let fit = (16.0 / max_dim).min(1.0);
+            let mid = f32::midpoint(left as f32, right as f32) / scale;
+            assert!((bmp.ink_center_x_pt - mid).abs() < 1e-3, "{glyph:?}");
             let draw_top = ((target_center_y - bmp.ink_center_y_pt * fit) * scale).round() / scale;
             let bbox_mid_pt = f32::midpoint(min_y as f32, (max_y + 1) as f32) / scale;
             let centroid_pt = (ywsum / wsum) as f32 / scale;

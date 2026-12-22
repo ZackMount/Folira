@@ -36,7 +36,7 @@ fn release_card(
     let p = palette(ui.ctx());
     let updating = matches!(update, UpdateStatus::Updating { .. });
     let failed = matches!(update, UpdateStatus::Failed { .. });
-    let can_install = info.dmg.is_some() && info.checksums_url.is_some();
+    let can_install = info.files.is_some();
 
     ui.allocate_ui_with_layout(vec2(card_w, 0.), Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = Space::SM;
@@ -46,11 +46,11 @@ fn release_card(
                 Tone::Info,
                 &format!("{} · v{}", s.update_available, info.version),
             );
-            if let Some(dmg) = &info.dmg
-                && dmg.size > 0
+            if let Some(files) = &info.files
+                && files.dmg.size > 0
             {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    c::caption(ui, bytes(dmg.size), true);
+                    c::caption(ui, bytes(files.dmg.size), true);
                 });
             }
         });
@@ -170,15 +170,36 @@ fn update_section(
             c::colored_label(ui, p.subtext, s.update_not_published);
         }
         UpdateStatus::Failed { kind, .. } => {
+            if let crate::updater::UpdateFailureKind::Limited(until) = kind {
+                let left = until.saturating_sub(chrono::Utc::now().timestamp());
+                if left <= 0 {
+                    return;
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(left.unsigned_abs()));
+            }
             let (clicked, _) = c::banner(
                 ui,
                 Tone::Warning,
-                kind.message(s),
+                &kind.message(s),
                 kind.has_log().then_some(s.view_log),
                 false,
             );
             if clicked {
                 edits.push(Edit::RevealLog);
+            }
+            ui.add_space(Space::XS);
+            let releases = c::button(
+                ui,
+                s.update_manual_download,
+                c::ButtonSpec {
+                    variant: c::Variant::Secondary,
+                    icon: Some(c::Icon::ExternalLink),
+                    ..c::ButtonSpec::default()
+                },
+            );
+            if nav.click_res(ui, &releases, Radius::CONTROL) {
+                edits.push(Edit::OpenUrl(crate::updater::LATEST_PAGE.into()));
             }
         }
         UpdateStatus::Idle
@@ -269,7 +290,7 @@ mod tests {
     use super::show;
     use crate::{
         i18n::Locale,
-        updater::{InstallStage, ReleaseAsset, ReleaseInfo, UpdateStatus},
+        updater::{InstallStage, ReleaseInfo, UpdateStatus},
     };
 
     #[test]
@@ -286,19 +307,23 @@ mod tests {
             notes: crate::updater::parse_release_notes(
                 "- In-app release notes and one-click updater",
             ),
-            dmg: Some(ReleaseAsset {
-                name: "Folira-0.1.2-arm64.dmg".into(),
-                download_url:
-                    "https://github.com/ZackMount/Folira/releases/download/v0.1.2/Folira-0.1.2-arm64.dmg"
-                        .into(),
-                size: 10_048_576,
-            }),
-            checksums_url: Some(
-                "https://github.com/ZackMount/Folira/releases/download/v0.1.2/SHA256SUMS.txt"
-                    .into(),
-            ),
+            files: Some(crate::updater::InstallFiles::sample().into()),
         };
         let states = [
+            UpdateStatus::Failed {
+                kind: crate::updater::UpdateFailureKind::Limited(
+                    chrono::Utc::now().timestamp() + 3600,
+                ),
+                available: None,
+            },
+            UpdateStatus::Failed {
+                kind: crate::updater::UpdateFailureKind::Http(403),
+                available: None,
+            },
+            UpdateStatus::Failed {
+                kind: crate::updater::UpdateFailureKind::Invalid,
+                available: None,
+            },
             UpdateStatus::Available(info.clone()),
             UpdateStatus::Updating {
                 info: info.clone(),
@@ -343,6 +368,68 @@ mod tests {
     }
 
     #[test]
+    fn limited_check_exposes_a_separate_release_link_and_clears_after_reset() {
+        use crate::{
+            preferences::{Edit, nav::PrefsNav},
+            updater::{LATEST_PAGE, UpdateFailureKind},
+        };
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look::default();
+        ui_kit::tokens::apply(&ctx, look, ui_kit::tokens::Palette::new(true, look.accent));
+        let now = chrono::Utc::now().timestamp();
+        let frame = |deadline, events| {
+            let mut nav = PrefsNav::default();
+            let mut edits = vec![];
+            let status = UpdateStatus::Failed {
+                kind: UpdateFailureKind::Limited(deadline),
+                available: None,
+            };
+            let result = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400., 320.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        super::update_section(
+                            ui,
+                            &crate::i18n::EN,
+                            &status,
+                            380.,
+                            &mut nav,
+                            &mut edits,
+                        );
+                    });
+                },
+            );
+            assert_ne!(result.shapes.len(), 0);
+            (nav.slot_rects(), edits)
+        };
+        let (slots, edits) = frame(now + 1800, vec![]);
+        assert!(edits.is_empty());
+        assert_eq!(slots.len(), 2);
+        assert!(!slots[0].intersects(slots[1]));
+        let pos = slots[1].center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, edits) = frame(
+            now + 1800,
+            vec![Event::PointerMoved(pos), click(true), click(false)],
+        );
+        assert!(matches!(edits.as_slice(),[Edit::OpenUrl(url)] if url == LATEST_PAGE));
+        assert_eq!(frame(now - 1, vec![]).0.len(), 1);
+    }
+
+    #[test]
     fn about_height_glides_smoothly_and_reports_adaptive_window_target() {
         let ctx = egui::Context::default();
         let look = ui_kit::tokens::Look::default();
@@ -355,17 +442,7 @@ mod tests {
             notes: crate::updater::parse_release_notes(
                 "- 更新内容第一条，展示版本核心变化\n- 更新内容第二条，支持后台校验与自动重启\n- 更新内容第三条，平滑高度过渡动画\n- 更新内容第四条，加固跨平台集成测试",
             ),
-            dmg: Some(ReleaseAsset {
-                name: "Folira-0.1.2-arm64.dmg".into(),
-                download_url:
-                    "https://github.com/ZackMount/Folira/releases/download/v0.1.2/Folira-0.1.2-arm64.dmg"
-                        .into(),
-                size: 10_048_576,
-            }),
-            checksums_url: Some(
-                "https://github.com/ZackMount/Folira/releases/download/v0.1.2/SHA256SUMS.txt"
-                    .into(),
-            ),
+            files: Some(crate::updater::InstallFiles::sample().into()),
         };
 
         let mut prefs = crate::preferences::Preferences::default();

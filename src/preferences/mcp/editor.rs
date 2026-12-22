@@ -177,9 +177,7 @@ impl Draft {
             }
             nav.text_slot(ui, &name, Radius::CONTROL);
             if !ready {
-                let opacity = ui.opacity();
-                ui.disable();
-                ui.set_opacity(opacity);
+                ui_kit::layers::freeze(ui);
             }
             nav.spot_row(ui, Target::McpFormat, |ui, nav| {
                 choice(

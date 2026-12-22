@@ -2,13 +2,7 @@ use super::{Axis, Node, Tiles};
 use egui::{Pos2, Rect, pos2};
 use std::hash::Hash;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavDir {
-    Up,
-    Down,
-    Left,
-    Right,
-}
+use super::NavDir;
 
 impl<P: Copy + Eq> Node<P> {
     fn layout_rects(&self, bounds: Rect, hidden: &[P], out: &mut Vec<(P, Rect)>) {

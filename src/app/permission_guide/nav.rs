@@ -1,13 +1,7 @@
 use super::PermissionTab;
-use crate::app::navigation::pick_control_neighbor;
 use egui::{Context, Event, Key, Modifiers, Rect, Response, Ui};
+use ui_kit::components::{ControlKey, ControlKind as SlotKind, pick_control_neighbor};
 use ui_kit::{components as c, theme::Radius, tiles::NavDir};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SlotKind {
-    Click,
-    Segmented,
-}
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -88,13 +82,12 @@ impl GuideNav {
             self.sync_active_reg();
             return None;
         }
-        let (close, escape, probe, tab1, tab2) = ctx.input_mut(|i| {
+        let (close, escape, probe, picked) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::W),
                 i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::COMMAND, Key::R),
-                i.consume_key(Modifiers::COMMAND, Key::Num1),
-                i.consume_key(Modifiers::COMMAND, Key::Num2),
+                crate::commands::take_page(i, &[PermissionTab::FullDisk, PermissionTab::Scoped]),
             )
         });
         if close {
@@ -106,12 +99,10 @@ impl GuideNav {
         if probe {
             return Some(GuideNavCommand::Probe);
         }
-        if !granted && !busy && (tab1 || tab2) {
-            let next = if tab1 {
-                PermissionTab::FullDisk
-            } else {
-                PermissionTab::Scoped
-            };
+        if !granted
+            && !busy
+            && let Some(next) = picked
+        {
             if *tab != next {
                 *tab = next;
                 self.on_tab_changed(next);
@@ -195,12 +186,13 @@ impl GuideNav {
         }
         let cur = self.focus_idx.min(count - 1);
         let kind = self.prev_order[cur].kind;
-        let Some(action) = read_key(ctx, kind) else {
+        let Some(action) = c::control_key(ctx, kind) else {
             return;
         };
         c::set_keyboard_focus_visible(ctx, true);
         match action {
-            GuideKey::Tab(reverse) => {
+            ControlKey::Esc => return,
+            ControlKey::Tab(reverse) => {
                 self.focus_idx = if reverse {
                     (cur + count - 1) % count
                 } else {
@@ -208,10 +200,10 @@ impl GuideNav {
                 };
                 self.scroll_to_focused = true;
             }
-            GuideKey::Adjust(adj) => {
+            ControlKey::Adjust(adj) => {
                 self.adjust = adj;
             }
-            GuideKey::Arrow(dir) => {
+            ControlKey::Arrow(dir) => {
                 let rects: Vec<Rect> = self.prev_order.iter().map(|s| s.rect).collect();
                 if let Some(next) = pick_control_neighbor(&rects, cur, dir) {
                     self.focus_idx = next;
@@ -224,7 +216,7 @@ impl GuideNav {
                     self.scroll_to_focused = true;
                 }
             }
-            GuideKey::Activate => {
+            ControlKey::Activate => {
                 self.activate = true;
             }
         }
@@ -305,79 +297,10 @@ impl GuideNav {
         let scope = ui.add_enabled_ui(enabled, |ui| {
             c::segmented_or_menu(ui, "disk-mode", current, options, width)
         });
-        let mut changed = scope.inner;
         let focused = self.register(ui, scope.response.rect, SlotKind::Segmented, 10.);
-        if enabled && focused && !options.is_empty() {
-            let idx = options.iter().position(|(v, _)| v == current).unwrap_or(0);
-            let next = if self.adjust < 0 {
-                Some(idx.saturating_sub(1))
-            } else if self.adjust > 0 {
-                Some((idx + 1).min(options.len() - 1))
-            } else if self.activate {
-                Some((idx + 1) % options.len())
-            } else {
-                None
-            };
-            if let Some(n) = next
-                && options[n].0 != *current
-            {
-                *current = options[n].0;
-                changed = true;
-            }
-        }
-        changed
+        scope.inner
+            || (enabled
+                && focused
+                && c::adjust_segment(current, options, self.adjust, self.activate))
     }
-}
-
-#[derive(Clone, Copy)]
-enum GuideKey {
-    Tab(bool),
-    Adjust(i8),
-    Arrow(NavDir),
-    Activate,
-}
-
-fn read_key(ctx: &Context, kind: SlotKind) -> Option<GuideKey> {
-    ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::SHIFT, Key::Tab) {
-            return Some(GuideKey::Tab(true));
-        }
-        if i.consume_key(Modifiers::NONE, Key::Tab) {
-            return Some(GuideKey::Tab(false));
-        }
-        if kind == SlotKind::Segmented {
-            if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
-                return Some(GuideKey::Adjust(-1));
-            }
-            if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
-                return Some(GuideKey::Adjust(1));
-            }
-        }
-        for (key, dir) in [
-            (Key::ArrowUp, NavDir::Up),
-            (Key::ArrowDown, NavDir::Down),
-            (Key::ArrowLeft, NavDir::Left),
-            (Key::ArrowRight, NavDir::Right),
-        ] {
-            if i.consume_key(Modifiers::NONE, key) {
-                return Some(GuideKey::Arrow(dir));
-            }
-        }
-        if let Some(idx) = i.events.iter().position(|event| {
-            matches!(
-                event,
-                Event::Key {
-                    key: Key::Enter | Key::Space,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                    ..
-                }
-            )
-        }) {
-            i.events.remove(idx);
-            return Some(GuideKey::Activate);
-        }
-        None
-    })
 }

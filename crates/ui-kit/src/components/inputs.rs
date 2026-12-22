@@ -25,6 +25,7 @@ pub struct InputHighlight {
 pub struct TextInputSpec<'a> {
     pub id: Id,
     pub placeholder: &'a str,
+    pub compact_placeholder: Option<&'a str>,
     pub leading_icon: Option<Icon>,
     pub clearable: bool,
     pub password: bool,
@@ -39,6 +40,7 @@ impl TextInputSpec<'_> {
         Self {
             id: Id::new(id),
             placeholder: "",
+            compact_placeholder: None,
             leading_icon: None,
             clearable: false,
             password: false,
@@ -108,6 +110,67 @@ fn layout_highlighted_input(
     job
 }
 
+fn clear_input(
+    inner: &mut Ui,
+    edit: &mut Response,
+    text_value: &mut String,
+    clear: bool,
+    clear_t: f32,
+) {
+    if clear_t > 0.01 {
+        let clicked = inner
+            .scope(|ui| {
+                ui.set_opacity(clear_t);
+                if !clear {
+                    ui.disable();
+                }
+                icon_button(ui, Icon::Close, "", false).clicked()
+            })
+            .inner;
+        if clear && clicked {
+            text_value.clear();
+            edit.mark_changed();
+            edit.request_focus();
+        }
+    }
+}
+fn edit_input(
+    ui: &mut Ui,
+    value: &mut String,
+    build: impl for<'a> FnOnce(&'a mut String) -> egui::TextEdit<'a>,
+    font_id: &egui::FontId,
+    highlights: &[InputHighlight],
+) -> Response {
+    if highlights.is_empty() {
+        return ui.add(build(value));
+    }
+    let p = palette(ui.ctx());
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+        let job = layout_highlighted_input(buf.as_str(), wrap_width, font_id, p, highlights);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    ui.add(build(value).layouter(&mut layouter))
+}
+
+fn finish_input(ui: &Ui, id: Id, rect: Rect, t: f32, tone_fg: Option<egui::Color32>) {
+    let p = palette(ui.ctx());
+    let (stroke_w, stroke_color) = if let Some(accent) = tone_fg {
+        (
+            1.25 + 0.35 * t,
+            mix(mix(p.surface1, accent, 0.7), accent, t),
+        )
+    } else {
+        (1. + 0.5 * t, mix(p.surface1, p.accent[0], t))
+    };
+    ui.painter().rect_stroke(
+        rect,
+        Radius::CONTROL,
+        (stroke_w, stroke_color),
+        StrokeKind::Inside,
+    );
+    record_text_input(ui.ctx(), id, rect);
+}
+
 pub fn text_input(ui: &mut Ui, text_value: &mut String, spec: TextInputSpec<'_>) -> Response {
     let p = palette(ui.ctx());
     let id = ui.make_persistent_id(spec.id);
@@ -141,6 +204,27 @@ pub fn text_input(ui: &mut Ui, text_value: &mut String, spec: TextInputSpec<'_>)
         let active = tone_fg.unwrap_or(p.accent[0]);
         glyph(&mut inner, g, mix(idle, active, t * 0.7));
     }
+    let placeholder = if let Some(short) = spec.compact_placeholder
+        && text_value.is_empty()
+        && text::measure_line(ui.ctx(), spec.placeholder, role, false)
+            .width_pt
+            .ceil()
+            > inner.available_width()
+    {
+        short
+    } else {
+        spec.placeholder
+    };
+    if !spec.password {
+        crate::fonts::request_input_glyphs(
+            ui.ctx(),
+            if text_value.is_empty() {
+                placeholder
+            } else {
+                text_value
+            },
+        );
+    }
     let clear = spec.clearable && !text_value.is_empty();
     let clear_t = ScalarTrack::hover(ui.ctx(), id.with("clear-vis"), clear);
     let clear_reserve = if clear || clear_t > 0.01 {
@@ -162,79 +246,60 @@ pub fn text_input(ui: &mut Ui, text_value: &mut String, spec: TextInputSpec<'_>)
     edit_ui.set_clip_rect(edit_rect.intersect(inner.clip_rect()));
     edit_ui.spacing_mut().interact_size.y = row_h;
 
-    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-        let job = layout_highlighted_input(buf.as_str(), wrap_width, &font_id, p, spec.highlights);
-        ui.fonts_mut(|f| f.layout_job(job))
+    let highlights = if spec.password {
+        &[][..]
+    } else {
+        spec.highlights
     };
-    let mut widget = egui::TextEdit::singleline(text_value)
-        .id(id)
-        .frame(false)
-        .margin(egui::Margin::symmetric(0, 4))
-        .clip_text(true)
-        .font(font_id.clone())
-        .password(spec.password)
-        .hint_text(spec.placeholder)
-        .desired_width(edit_w);
-    if !spec.highlights.is_empty() && !spec.password {
-        widget = widget.layouter(&mut layouter);
-    }
-    let mut edit = edit_ui.add(widget);
+    let mut edit = edit_input(
+        &mut edit_ui,
+        text_value,
+        |value| {
+            egui::TextEdit::singleline(value)
+                .id(id)
+                .frame(false)
+                .margin(egui::Margin::symmetric(0, 4))
+                .clip_text(true)
+                .font(font_id.clone())
+                .password(spec.password)
+                .hint_text(placeholder)
+                .desired_width(edit_w)
+        },
+        &font_id,
+        highlights,
+    );
     inner.advance_cursor_after_rect(edit_rect);
 
-    if clear_t > 0.01 {
-        let clicked = inner
-            .scope(|ui| {
-                ui.set_opacity(clear_t);
-                if !clear {
-                    ui.disable();
-                }
-                icon_button(ui, Icon::Close, "", false).clicked()
-            })
-            .inner;
-        if clear && clicked {
-            text_value.clear();
-            edit.mark_changed();
-            edit.request_focus();
-        }
-    }
-    let (stroke_w, stroke_color) = if let Some(accent) = tone_fg {
-        (
-            1.25 + 0.35 * t,
-            mix(mix(p.surface1, accent, 0.7), accent, t),
-        )
-    } else {
-        (1. + 0.5 * t, mix(p.surface1, p.accent[0], t))
-    };
-    ui.painter().rect_stroke(
-        outer_rect,
-        Radius::CONTROL,
-        (stroke_w, stroke_color),
-        StrokeKind::Inside,
-    );
-    record_text_input(ui.ctx(), id, outer_rect);
+    clear_input(&mut inner, &mut edit, text_value, clear, clear_t);
+    finish_input(ui, id, outer_rect, t, tone_fg);
     edit
 }
 
 #[derive(Clone, Copy)]
-pub struct TextAreaSpec {
+pub struct TextAreaSpec<'a> {
+    pub highlights: &'a [InputHighlight],
+    pub border_tone: Option<Tone>,
     pub id: Id,
     pub monospace: bool,
     pub min_rows: usize,
     pub max_height: f32,
 }
 
-impl TextAreaSpec {
+impl TextAreaSpec<'_> {
     pub fn new(id_salt: impl std::hash::Hash) -> Self {
         Self {
             id: Id::new(id_salt),
             monospace: true,
+            highlights: &[],
+            border_tone: None,
             min_rows: 10,
             max_height: 300.,
         }
     }
 }
 
-pub fn text_area(ui: &mut Ui, text_value: &mut String, spec: TextAreaSpec) -> Response {
+pub fn text_area(ui: &mut Ui, text_value: &mut String, spec: TextAreaSpec<'_>) -> Response {
+    crate::fonts::request_input_glyphs(ui.ctx(), text_value);
     let p = palette(ui.ctx());
     let id = ui.make_persistent_id(spec.id);
     let t = ScalarTrack::hover(ui.ctx(), id.with("focus"), ui.memory(|m| m.has_focus(id)));
@@ -252,28 +317,36 @@ pub fn text_area(ui: &mut Ui, text_value: &mut String, spec: TextAreaSpec) -> Re
             ui.set_width((width - 20.).max(40.));
             egui::ScrollArea::vertical()
                 .id_salt(id.with("scroll"))
+                .min_scrolled_height(spec.max_height.min(64.))
                 .max_height(spec.max_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(text_value)
-                            .id(id)
-                            .frame(false)
-                            .font(role.id(ui.ctx()))
-                            .desired_rows(spec.min_rows)
-                            .desired_width(f32::INFINITY)
-                            .lock_focus(false),
+                    let font = role.id(ui.ctx());
+                    edit_input(
+                        ui,
+                        text_value,
+                        |value| {
+                            egui::TextEdit::multiline(value)
+                                .id(id)
+                                .frame(false)
+                                .font(font.clone())
+                                .desired_rows(spec.min_rows)
+                                .desired_width(f32::INFINITY)
+                                .lock_focus(false)
+                        },
+                        &font,
+                        spec.highlights,
                     )
                 })
                 .inner
         });
-    ui.painter().rect_stroke(
+    finish_input(
+        ui,
+        id,
         frame.response.rect,
-        Radius::CONTROL,
-        (1. + 0.5 * t, mix(p.surface1, p.accent[0], t)),
-        StrokeKind::Inside,
+        t,
+        spec.border_tone.map(|tone| p.tone(tone).fg),
     );
-    record_text_input(ui.ctx(), id, frame.response.rect);
     frame.inner
 }
 
@@ -290,7 +363,7 @@ fn text_input_registry_key(ctx: &egui::Context) -> Id {
     Id::new(("ui-kit-text-input-registry", ctx.viewport_id()))
 }
 
-fn record_text_input(ctx: &egui::Context, id: Id, frame_rect: Rect) {
+pub(super) fn record_text_input(ctx: &egui::Context, id: Id, frame_rect: Rect) {
     let pass = ctx.cumulative_pass_nr();
     let key = text_input_registry_key(ctx);
     ctx.data_mut(|d| {

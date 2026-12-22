@@ -26,24 +26,17 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
-use ui_kit::theme::{Palette, TreemapColorTable};
+use ui_kit::{
+    motion::DurationPreset,
+    theme::{Palette, TreemapColorTable},
+};
 
-/// Ripple spread (seconds from the focus to the farthest cell) for a fresh canvas.
-const STAGGER_ARRIVE: f32 = 0.12;
-/// Ripple spread for cells inflating into a live reflow.
-const STAGGER_REFLOW: f32 = 0.06;
-/// Hold outgoing cells opaque underneath a lateral swap until incoming cells cover them.
-const SWAP_HOLD: f32 = 0.22;
 /// Departing bodies kept alive at once (largest first); tiny ones vanish instantly.
 const MAX_DEPARTING: usize = 900;
 /// Neutral cushion beds kept alive at once (largest first) to bound GPU vertex load.
 const MAX_BEDS: usize = 900;
 /// Minimum bed dimension (pt); sub-4 px specks never flash noticeable gutter voids.
 const MIN_BED_DIM: f32 = 4.;
-/// How long a bed stays solid under a cell that pops in or out, then how long it fades.
-const BED_HOLD: f32 = 0.4;
-const BED_FADE: f32 = 0.2;
-
 /// Neutral cushion laid under a reflow hole (a cell popping out, or the spot a cell pops
 /// into) so the canvas never flashes its bright gutter while neighbours catch up.
 #[derive(Clone, Copy)]
@@ -54,8 +47,7 @@ struct Bed {
 
 impl Bed {
     fn alpha(self, time: f32) -> f32 {
-        let t = time - self.start - BED_HOLD;
-        (1. - t / BED_FADE).clamp(0., 1.)
+        ui_kit::motion::underlay_opacity(time - self.start)
     }
 }
 
@@ -454,7 +446,7 @@ impl TreemapScene {
                 let r = body.rect();
                 changes.push((r.center(), r.area()));
                 if swap {
-                    body.hold_until(now + SWAP_HOLD);
+                    body.hold_until(now + DurationPreset::Normal.unscaled_seconds());
                 } else {
                     body.burst(now);
                 }
@@ -550,17 +542,11 @@ impl TreemapScene {
         stagger: f32,
     ) {
         let now = self.time;
-        let stagger = stagger.clamp(0.0, 2.0);
+        let spread = DurationPreset::Fast.unscaled_seconds() * stagger.clamp(0.0, 2.0);
         let (focus, spread, survivors_ripple) = match plan {
-            Plan::Arrive => (local.center(), STAGGER_ARRIVE * stagger, true),
-            Plan::Swap | Plan::Zoom(_, _) | Plan::Refit => {
-                (local.center(), STAGGER_ARRIVE * 0.6 * stagger, true)
-            }
-            Plan::Reflow => (
-                weighted_focus(changes, local),
-                STAGGER_REFLOW * stagger,
-                false,
-            ),
+            Plan::Arrive => (local.center(), spread, true),
+            Plan::Swap | Plan::Zoom(_, _) | Plan::Refit => (local.center(), spread * 0.6, true),
+            Plan::Reflow => (weighted_focus(changes, local), spread * 0.5, false),
         };
         let reach = [
             local.left_top(),

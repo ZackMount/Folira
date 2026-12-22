@@ -1,6 +1,8 @@
 //! Application contracts shared by search, disk navigation and background consumers.
+pub(crate) mod advanced;
 mod export;
 mod jobs;
+mod wire;
 pub use export::*;
 mod navigation;
 pub use navigation::*;
@@ -30,8 +32,9 @@ pub struct Extension {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(into = "wire::Saved", from = "wire::Saved")]
 pub struct SearchState {
+    pub advanced: String,
     pub text: String,
     pub options: Options,
     pub sort: SearchSort,
@@ -43,6 +46,7 @@ impl Default for SearchState {
     fn default() -> Self {
         Self {
             text: String::new(),
+            advanced: String::new(),
             options: Options::default(),
             sort: SearchSort::Column(SortColumn::AllocSize, SortOrder::Desc),
             scope: Scope::Global,
@@ -51,19 +55,49 @@ impl Default for SearchState {
         }
     }
 }
+fn combine<'a>(base: &'a str, advanced: &'a str) -> std::borrow::Cow<'a, str> {
+    if base == advanced {
+        return base.into();
+    }
+    match (base.is_empty(), advanced.is_empty()) {
+        (_, true) => base.into(),
+        (true, _) => advanced.into(),
+        _ => format!("({base}) ({advanced})").into(),
+    }
+}
+// The predicate can change under the same ID. Cache just its structural
+// type constraint, never a compiled date, a relative time, or a query result.
+thread_local! {
+    static FILTER_KIND: std::cell::RefCell<(String, Option<bool>)> =
+        const { std::cell::RefCell::new((String::new(), None)) };
+}
+
 impl SearchState {
     #[must_use]
-    pub fn expression(&self) -> &str {
-        self.filter.as_ref().map_or("", |f| f.expression.as_str())
+    pub fn expression(&self) -> std::borrow::Cow<'_, str> {
+        combine(
+            self.filter.as_ref().map_or("", |f| f.expression.as_str()),
+            &self.advanced,
+        )
     }
+    #[must_use]
+    pub(crate) fn filter_kind(&self) -> Option<bool> {
+        let filter = self.filter.as_ref()?;
+        FILTER_KIND.with_borrow_mut(|(source, kind)| {
+            if source != &filter.expression {
+                *kind = fs_query::parser::parse(&filter.expression)
+                    .map_or(None, |q| q.required_directory());
+                source.clone_from(&filter.expression);
+            }
+            *kind
+        })
+    }
+
     #[must_use]
     pub fn effective_options(&self) -> Options {
         let mut options = self.options;
-        if options.directories == Some(false)
-            && self
-                .filter
-                .as_ref()
-                .is_some_and(|f| matches!(f.id, FilterId::Applications | FilterId::Folders))
+        if let Some(mode) = options.directories
+            && self.filter_kind().is_some_and(|forced| forced != mode)
         {
             options.directories = None;
         }
@@ -121,6 +155,7 @@ impl Store {
 impl SearchState {
     pub(crate) fn recordable(&self) -> bool {
         !self.text.trim().is_empty()
+            || !self.advanced.is_empty()
             || self.filter.is_some()
             || self.extension.is_some()
             || self.scope != Scope::Global
@@ -132,7 +167,7 @@ impl SearchState {
         fs_query::parser::combined_at(
             &self.text,
             self.effective_options(),
-            self.expression(),
+            &self.expression(),
             self.extension.as_ref().map(|e| e.value.as_slice()),
             &fs_query::time::LocalTimeSource,
         )

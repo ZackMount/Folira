@@ -1,12 +1,11 @@
 use super::{
-    clear_egui_focus, consume_tab, controls::pick_control_neighbor, list::accel_step,
+    clear_egui_focus, consume_tab, list::accel_step, pick_control_neighbor,
     treemap::pick_treemap_neighbor,
 };
 use crate::{
     browser::DiskHistory,
     disk::Object,
     map::Block,
-    panels::keep_row_visible,
     preferences::{MiddleClickFileAction, SearchEnterMode, Settings},
 };
 use egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
@@ -57,9 +56,9 @@ fn disk_history_navigates_back_forward_and_caps_depth() {
 
 #[test]
 fn keep_row_visible_moves_only_when_row_exits_viewport() {
-    assert!((keep_row_visible(100., 200., 5, 24.) - 100.).abs() < 1e-4);
-    assert!((keep_row_visible(100., 200., 2, 24.) - 48.).abs() < 1e-4);
-    assert!((keep_row_visible(100., 200., 13, 24.) - 136.).abs() < 1e-4);
+    assert!((c::keep_row_visible(100., 200., 5, 24.) - 100.).abs() < 1e-4);
+    assert!((c::keep_row_visible(100., 200., 2, 24.) - 48.).abs() < 1e-4);
+    assert!((c::keep_row_visible(100., 200., 13, 24.) - 136.).abs() < 1e-4);
 }
 
 #[test]

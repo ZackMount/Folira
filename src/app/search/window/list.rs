@@ -1,8 +1,8 @@
+use super::RowKey;
 use super::{
     Change, Confirm, Draft, Edit, FilterId, FilterStatus, Focus, Icon, Library, Model, Page,
-    SearchState, Space, Strings, Ui, Window, c, description, filter_name, palette, theme,
+    SearchState, Space, Strings, Ui, Window, c, description, filter_name, theme,
 };
-use super::{RowKey, transitions};
 use crate::{panels, unified::Definition};
 use egui::{Align, Layout, Sense, vec2};
 use ui_kit::theme::TextRole;
@@ -38,7 +38,7 @@ impl Window {
             Page::Bookmarks => {
                 let create = add(ui, s.save_search);
                 if self.control(ui, Focus::Add, &create) {
-                    self.bookmark(&model.filter.state, library, s, false);
+                    self.bookmark(&model.filter.state, library, s);
                 }
                 library.bookmarks().len()
             }
@@ -150,7 +150,7 @@ impl Window {
     ) -> Option<Change> {
         let id = ui.id().with(("library-rows", self.page as usize));
         if total == 0 {
-            self.rows_motion = transitions::Transitions::default();
+            self.rows_motion = c::ReorderRows::default();
             c::forget_list_selection(ui.ctx(), id);
             self.empty(ui, s);
             return None;
@@ -170,14 +170,9 @@ impl Window {
                 })
                 .inner
         });
+        output.store_metrics(ui.ctx(), id.with("metrics"));
         let (change, clicked) = output.inner;
         let chosen = clicked.or_else(|| enter.then_some(self.cursor));
-        panels::ScrollMetrics {
-            offset: output.offset,
-            viewport: output.inner_rect.height(),
-            rect: output.inner_rect,
-        }
-        .store(ui.ctx(), id.with("metrics"));
         if let Some(action) = key_action {
             let i = self.cursor;
             return self
@@ -206,7 +201,7 @@ impl Window {
         let width = ui.available_width();
         let mut frame = self
             .rows_motion
-            .begin(ui, id, library, range.clone(), height);
+            .begin(ui, id, library.revision(), range.clone(), height);
         let selected = self.cursor;
         let active = self.focus == Focus::Content;
         let moving = range.contains(&selected)
@@ -239,16 +234,9 @@ impl Window {
             );
             let data = Row::at(library, self.page, i, s);
             let key = data.key;
-            let (at, opacity) = self.rows_motion.place(ui, &mut frame, key, i, rect);
-            let mut line = ui.new_child(egui::UiBuilder::new().max_rect(at).id_salt(key));
-            line.multiply_opacity(opacity);
+            let mut line = self.rows_motion.place(ui, &mut frame, key, i, rect);
             if moving && selected == i {
-                stroke = c::table_row_focused(&line, at, i, false, true, active);
-            }
-            if (at.top() - rect.top()).abs() > 1. || opacity < 0.8 {
-                let alpha = line.opacity();
-                line.disable();
-                line.set_opacity(alpha);
+                stroke = c::table_row_focused(&line, line.max_rect(), i, false, true, active);
             }
             let confirming = self.confirm == Some(Confirm::Delete(key));
             let (edit, clicked, cell_width) = c::animated_inline(
@@ -257,7 +245,8 @@ impl Window {
                 (confirming, &data.title, &data.detail),
                 |ui| self.row(ui, &data, i, total, s),
             );
-            self.rows_motion.remember(key, data, cell_width);
+            self.rows_motion
+                .remember(key, data.title, data.detail, cell_width);
             if let Some(edit) = edit {
                 change = Some(Change::Edit(edit));
             } else if clicked {
@@ -268,7 +257,8 @@ impl Window {
                 }
             }
         }
-        self.rows_motion.finish(ui, frame, library, top, height);
+        self.rows_motion
+            .finish(ui, frame, top, |key| key.find(library).is_none());
         // The row and its actions share one focus indicator.
         if self.focus == Focus::Content
             && let Some(stroke) = stroke
@@ -301,14 +291,14 @@ impl Window {
             .interact(cell, line.id().with("choose"), Sense::CLICK)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         c::table_row_hover(ui, rect, response.hovered() && i != self.cursor);
-        paint_text(ui, cell, &row.title, &row.detail);
+        c::table_label(ui, cell, &row.title, &row.detail);
         let clicked = if let Some(state) = row.state {
             c::tooltip(
                 response,
                 crate::app::search::saved_details(state, s, true, true),
             )
         } else {
-            c::tooltip(response, &row.filter.expect("filter definition").expression)
+            c::tooltip(response, &row.detail)
         }
         .clicked();
         (edit, clicked, cell.width())
@@ -373,6 +363,13 @@ impl Window {
         }
         None
     }
+    pub(in crate::app::search) fn edit_filter(&mut self, id: FilterId, lib: &Library, s: &Strings) {
+        if id != FilterId::All
+            && let Some(i) = RowKey::Filter(id).find(lib)
+        {
+            self.row_command(&Row::at(lib, Page::Filters, i, s), i, Focus::Edit);
+        }
+    }
     fn row_command(&mut self, row: &Row<'_>, i: usize, slot: Focus) -> Option<Edit> {
         self.cursor = i;
         match slot {
@@ -395,7 +392,6 @@ impl Window {
                     || Draft::Bookmark {
                         id: row.bookmark,
                         state: Box::new(row.state.expect("bookmark").clone()),
-                        quick: false,
                     },
                     |f| Draft::Filter(Some(f.id)),
                 );
@@ -409,19 +405,6 @@ impl Window {
             _ => unreachable!(),
         }
         None
-    }
-}
-
-pub(super) fn paint_text(ui: &Ui, cell: egui::Rect, title: &str, detail: &str) {
-    let p = palette(ui.ctx());
-    if detail.is_empty() {
-        c::table_cell(ui, cell, title, p.text, false);
-    } else {
-        let (first, second) = cell
-            .shrink2(vec2(0., Space::XS))
-            .split_top_bottom_at_y(cell.center().y + 1.);
-        c::table_cell(ui, first, title, p.text, false);
-        c::cell_role(ui, second, detail, p.subtext, false, TextRole::Caption);
     }
 }
 
@@ -460,11 +443,8 @@ impl<'a> Row<'a> {
             let f = &lib.filters()[i];
             row.filter = Some(f);
             row.title = filter_name(f, s).into();
-            row.detail = if let Some(exts) = f.expression.strip_prefix("ext:")
-                && !exts.contains(char::is_whitespace)
-            {
-                let tokens: Vec<_> = exts.split([';', ',']).collect();
-                theme::preview_extension_tokens(&tokens, "")
+            row.detail = if f.expression.is_empty() {
+                s.no_type_constraint.into()
             } else {
                 f.expression.clone()
             };
@@ -476,7 +456,11 @@ impl<'a> Row<'a> {
                 &b.state
             } else {
                 let state = &lib.history()[i];
-                row.title = if state.text.is_empty() {
+                row.title = if state.text.trim().is_empty() && !state.advanced.is_empty() {
+                    crate::app::search::advanced::labels::chips(state, s)
+                        .title
+                        .clone()
+                } else if state.text.trim().is_empty() {
                     description(state, s)
                 } else {
                     state.text.clone()

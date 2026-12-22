@@ -227,7 +227,7 @@ impl Bar<'_> {
             if res.middle_clicked() && can_delete {
                 out.push(Action::Workspace(WorkspaceOp::Delete(i)));
             }
-            res.context_menu(|ui| {
+            ui_kit::layers::context_menu(&res, |ui| {
                 self.workspace_menu(ui, i, &name, can_delete, out);
             });
         }

@@ -6,6 +6,7 @@ use crate::{
 use egui::{Id, Key, Modifiers};
 use fs_index::GlobalEntryId as KeyId;
 use ui_kit::components as c;
+use ui_kit::components::ControlKey;
 
 enum TreeKeyAction {
     Open,
@@ -157,28 +158,8 @@ impl App {
     ) {
         let tree = &c.disk.tree;
         let len = tree.len();
-        let (target, shift, fast_repeat) = match action {
-            ListNav::Up(mv) => {
-                let step = mv.step(page, len);
-                (
-                    current.map_or(0, |r| r.saturating_sub(step)),
-                    mv.shift,
-                    mv.repeat && step > 1,
-                )
-            }
-            ListNav::Down(mv) => {
-                let step = mv.step(page, len);
-                (
-                    current.map_or(0, |r| (r + step).min(len - 1)),
-                    mv.shift,
-                    mv.repeat && step > 1,
-                )
-            }
-            ListNav::PageUp(s) => (current.map_or(0, |r| r.saturating_sub(page)), s, false),
-            ListNav::PageDown(s) => (current.map_or(0, |r| (r + page).min(len - 1)), s, false),
-            ListNav::Home(s) => (0, s, false),
-            ListNav::End(s) => (len - 1, s, false),
-            ListNav::Escape | ListNav::Horiz(_) => return,
+        let Some((target, shift, fast_repeat)) = action.target(current, page, len, 0) else {
+            return;
         };
         let key = KeyId {
             volume: disk_vol,
@@ -188,20 +169,10 @@ impl App {
     }
 
     fn handle_tree_toolbar_keys(&mut self, ctx: &Context) {
-        let (tab, shift_tab, left, right, up, down, activate, esc) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
-                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
-                i.consume_key(Modifiers::NONE, Key::ArrowRight),
-                i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::NONE, Key::Space)
-                    || i.consume_key(Modifiers::NONE, Key::Enter),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-            )
-        });
-        if tab || right {
+        let Some(key) = c::toolbar_key(ctx) else {
+            return;
+        };
+        if key == ControlKey::Tab(false) {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.tree = match self.nav.tree {
                 TreeFocus::Toolbar(0) => TreeFocus::Toolbar(1),
@@ -210,7 +181,7 @@ impl App {
                 TreeFocus::Toolbar(_) | TreeFocus::List => TreeFocus::List,
             };
             ctx.request_repaint();
-        } else if shift_tab || left {
+        } else if key == ControlKey::Tab(true) {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.tree = match self.nav.tree {
                 TreeFocus::Toolbar(3) => TreeFocus::Toolbar(2),
@@ -219,10 +190,15 @@ impl App {
                 TreeFocus::Toolbar(_) | TreeFocus::List => TreeFocus::List,
             };
             ctx.request_repaint();
-        } else if down || up || esc {
+        } else if matches!(
+            key,
+            ControlKey::Arrow(c::NavDir::Down | c::NavDir::Up) | ControlKey::Esc
+        ) {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.tree = TreeFocus::List;
-            if down && self.files.model.selected.primary.is_none() {
+            if key == ControlKey::Arrow(c::NavDir::Down)
+                && self.files.model.selected.primary.is_none()
+            {
                 let catalog = self.files.engine.catalog.clone();
                 if let Ok(c) = catalog.try_read()
                     && let Some(disk) = self.files.model.disk.as_ref()
@@ -237,7 +213,7 @@ impl App {
                 }
             }
             ctx.request_repaint();
-        } else if activate {
+        } else if key == ControlKey::Activate {
             c::set_keyboard_focus_visible(ctx, true);
             self.nav.activate = true;
             ctx.request_repaint();

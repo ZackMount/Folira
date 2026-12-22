@@ -95,7 +95,7 @@ pub fn progress_block(ui: &mut Ui, s: &Strings, status: &UpdateStatus) -> bool {
             let (clicked, _) = c::banner(
                 ui,
                 Tone::Warning,
-                kind.message(s),
+                &kind.message(s),
                 kind.has_log().then_some(s.view_log),
                 false,
             );
@@ -208,10 +208,10 @@ pub fn dialog_body(ui: &mut Ui, s: &Strings, status: &UpdateStatus) -> Option<Up
                     format!("v{CURRENT_VERSION} → v{}", info.version),
                     Tone::Info,
                 );
-                if let Some(dmg) = &info.dmg
-                    && dmg.size > 0
+                if let Some(files) = &info.files
+                    && files.dmg.size > 0
                 {
-                    c::caption(ui, format!("· {}", bytes(dmg.size)), true);
+                    c::caption(ui, format!("· {}", bytes(files.dmg.size)), true);
                 }
             });
         });
@@ -225,7 +225,7 @@ pub fn dialog_body(ui: &mut Ui, s: &Strings, status: &UpdateStatus) -> Option<Up
 
     let updating = matches!(status, UpdateStatus::Updating { .. });
     let failed = matches!(status, UpdateStatus::Failed { .. });
-    let can_install = info.dmg.is_some() && info.checksums_url.is_some();
+    let can_install = info.files.is_some();
     if !updating && !failed {
         if can_install {
             c::wrap_caption(ui, s.update_fda_reauth_note, p.subtext);
@@ -241,7 +241,7 @@ pub fn dialog_body(ui: &mut Ui, s: &Strings, status: &UpdateStatus) -> Option<Up
 #[cfg(test)]
 mod tests {
     use super::{InstallStage, ReleaseInfo, UpdateStatus, dialog_body};
-    use crate::{i18n::Locale, updater::ReleaseAsset};
+    use crate::i18n::Locale;
 
     fn sample_release() -> ReleaseInfo {
         ReleaseInfo {
@@ -250,17 +250,7 @@ mod tests {
             notes: super::super::parse_release_notes(
                 "- 应用内显示版本更新日志，支持一键下载校验并重启更新\n- 加固跨平台字体与实时事件测试，消除 CI 环境波动",
             ),
-            dmg: Some(ReleaseAsset {
-                name: "Folira-0.1.2-arm64.dmg".into(),
-                download_url:
-                    "https://github.com/ZackMount/Folira/releases/download/v0.1.2/Folira-0.1.2-arm64.dmg"
-                        .into(),
-                size: 10_048_576,
-            }),
-            checksums_url: Some(
-                "https://github.com/ZackMount/Folira/releases/download/v0.1.2/SHA256SUMS.txt"
-                    .into(),
-            ),
+            files: Some(crate::updater::InstallFiles::sample().into()),
         }
     }
 

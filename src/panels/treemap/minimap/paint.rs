@@ -3,13 +3,10 @@ use crate::{
     i18n::Strings,
     panels::treemap::{geometry, viewport::CameraView},
 };
-use egui::{
-    Align, Mesh, Rect, Shape, Stroke, StrokeKind, Ui, emath::TSTransform, epaint::Shadow, pos2,
-    vec2,
-};
+use egui::{Align, Mesh, Rect, Shape, Stroke, StrokeKind, Ui, epaint::Shadow, pos2, vec2};
 use std::sync::Arc;
 use ui_kit::{
-    layers::{BlurSpec, TooltipContent, blur_layer_range, offer_tooltip},
+    layers::{TooltipContent, canvas_overlay, offer_tooltip},
     motion::PresenceFrame,
     text,
     theme::{self, Palette, TextRole, palette},
@@ -40,59 +37,43 @@ fn hairline_ink(p: Palette) -> egui::Color32 {
 pub(super) fn paint_minimap_card(ui: &Ui, spec: PaintCard<'_>) {
     let ctx = ui.ctx();
     let p = palette(ctx);
-    let layer = ui.layer_id();
-    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-    let painter = ui.painter().with_clip_rect(spec.bounds);
+    canvas_overlay(ui, spec.bounds, spec.card_rect, spec.presence, || {
+        let painter = ui.painter().with_clip_rect(spec.bounds);
 
-    let card = spec.card_rect;
-    let (shadow_y, shadow_blur, shadow_mul) = if spec.interact.dragging_card {
-        (5, 14, if p.dark { 0.72 } else { 0.42 })
-    } else {
-        (2, 8, if p.dark { 0.50 } else { 0.26 })
-    };
-    painter.add(
-        Shadow {
-            offset: [0, shadow_y],
-            blur: shadow_blur,
-            spread: 0,
-            color: p.scrim.gamma_multiply(shadow_mul),
-        }
-        .as_shape(card, 0.0),
-    );
-
-    if spec.layout.compact {
-        painter.rect_filled(card, 0.0, p.base);
-        paint_zoom_tag(ui, &painter, spec, p);
-    } else {
-        if let Some(preview_rel) = spec.layout.preview_rel {
-            let preview_rect = preview_rel.translate(card.min.to_vec2());
-            paint_preview(&painter, preview_rect, spec, p);
-        }
-        paint_zoom_tag(ui, &painter, spec, p);
-    }
-
-    let border = if spec.interact.dragging_card {
-        p.accent[0]
-    } else {
-        hairline_ink(p).gamma_multiply(if p.dark { 0.70 } else { 0.88 })
-    };
-    painter.rect_stroke(card, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-
-    let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-    let f = spec.presence;
-    if f.opacity < 0.995 || (f.scale - 1.0).abs() > 0.002 || f.blur_radius > 0.1 {
-        let center = card.center();
-        let xform = TSTransform::from_translation(center.to_vec2() + vec2(0.0, f.slide_y))
-            * TSTransform::from_scaling(f.scale)
-            * TSTransform::from_translation(-center.to_vec2());
-        blur_layer_range(
-            ctx,
-            layer,
-            start,
-            end,
-            BlurSpec::new(spec.bounds, f.blur_radius, f.opacity).with_transform(xform),
+        let card = spec.card_rect;
+        let (shadow_y, shadow_blur, shadow_mul) = if spec.interact.dragging_card {
+            (5, 14, if p.dark { 0.72 } else { 0.42 })
+        } else {
+            (2, 8, if p.dark { 0.50 } else { 0.26 })
+        };
+        painter.add(
+            Shadow {
+                offset: [0, shadow_y],
+                blur: shadow_blur,
+                spread: 0,
+                color: p.scrim.gamma_multiply(shadow_mul),
+            }
+            .as_shape(card, 0.0),
         );
-    }
+
+        if spec.layout.compact {
+            painter.rect_filled(card, 0.0, p.base);
+            paint_zoom_tag(ui, &painter, spec, p);
+        } else {
+            if let Some(preview_rel) = spec.layout.preview_rel {
+                let preview_rect = preview_rel.translate(card.min.to_vec2());
+                paint_preview(&painter, preview_rect, spec, p);
+            }
+            paint_zoom_tag(ui, &painter, spec, p);
+        }
+
+        let border = if spec.interact.dragging_card {
+            p.accent[0]
+        } else {
+            hairline_ink(p).gamma_multiply(if p.dark { 0.70 } else { 0.88 })
+        };
+        painter.rect_stroke(card, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    });
 }
 
 fn paint_zoom_tag(ui: &Ui, painter: &egui::Painter, spec: PaintCard<'_>, p: Palette) {

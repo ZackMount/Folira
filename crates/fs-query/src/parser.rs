@@ -1,8 +1,12 @@
 mod combined;
+mod conflict;
 pub use combined::{Input, QueryError, combined_at};
 mod highlights;
+mod syntax;
 mod values;
+pub use syntax::{Syntax, operand, syntax};
 
+pub use crate::glob::has_wildcard as is_glob;
 pub use highlights::Highlights;
 
 use crate::{
@@ -102,6 +106,7 @@ struct Parser<'a, T: TimeSource + ?Sized> {
     now: Option<DateTime<FixedOffset>>,
     time: &'a T,
     time_dep: DateDependency,
+    trace: Option<&'a mut Vec<Syntax>>,
 }
 impl<T: TimeSource + ?Sized> Parser<'_, T> {
     fn error(&self, message: &str) -> ParseError {
@@ -140,6 +145,10 @@ impl<T: TimeSource + ?Sized> Parser<'_, T> {
                 break;
             }
         }
+        if let Some(nodes) = &mut self.trace {
+            let parts = nodes.split_off(nodes.len() - items.len());
+            nodes.push(Syntax::Any(parts));
+        }
         Ok(Expr::Any(items))
     }
     fn and(&mut self, depth: u8) -> Result<Expr, ParseError> {
@@ -151,6 +160,10 @@ impl<T: TimeSource + ?Sized> Parser<'_, T> {
         if items.len() == 1 {
             Ok(items.remove(0))
         } else {
+            if let Some(nodes) = &mut self.trace {
+                let parts = nodes.split_off(nodes.len() - items.len());
+                nodes.push(Syntax::All(parts));
+            }
             Ok(Expr::All(items))
         }
     }
@@ -160,7 +173,12 @@ impl<T: TimeSource + ?Sized> Parser<'_, T> {
         }
         self.space();
         if self.eat('!') {
-            return Ok(Expr::Not(Box::new(self.unary(depth + 1)?)));
+            let expr = self.unary(depth + 1)?;
+            if let Some(nodes) = &mut self.trace {
+                let child = nodes.pop().expect("parsed operand");
+                nodes.push(Syntax::Not(Box::new(child)));
+            }
+            return Ok(Expr::Not(Box::new(expr)));
         }
         if self.eat('(') {
             let e = self.or(depth + 1)?;
@@ -212,6 +230,14 @@ impl<T: TimeSource + ?Sized> Parser<'_, T> {
             offset: start + colon.map_or(0, |i| i + 1),
             message,
         })?;
+        if let Some(nodes) = &mut self.trace {
+            nodes.push(Syntax::Term {
+                raw: self.s[start..self.pos].into(),
+                key: key.into(),
+                value: value.into(),
+                quoted: saw_quote,
+            });
+        }
         self.time_dep.merge(dep);
         Ok(expr)
     }
@@ -234,7 +260,18 @@ fn parse_expr<T: TimeSource + ?Sized>(
     typo: bool,
     source: &T,
 ) -> Result<Query, ParseError> {
+    parse_recording(s, fuzzy, typo, source, None)
+}
+
+fn parse_recording<T: TimeSource + ?Sized>(
+    s: &str,
+    fuzzy: bool,
+    typo: bool,
+    source: &T,
+    trace: Option<&mut Vec<Syntax>>,
+) -> Result<Query, ParseError> {
     let mut p = Parser {
+        trace,
         s,
         pos: 0,
         fuzzy,

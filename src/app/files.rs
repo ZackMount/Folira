@@ -506,25 +506,6 @@ impl Files {
                 self.model.filter.state.options = options;
                 self.query_edited(ctx)?;
             }
-            Op::Preset(text) => {
-                self.model.filter.state = crate::unified::SearchState::default();
-                self.model.filter.state.text = text.into();
-                self.model.filter.state.options =
-                    if text.contains("folder:") || text.contains("DerivedData") {
-                        fs_query::parser::Options {
-                            fuzzy: self.default_fuzzy,
-                            typo: self.default_typo,
-                            ..fs_query::parser::Options::default()
-                        }
-                    } else {
-                        self.default_options()
-                    };
-                self.last_column_sort = (Col::AllocSize, Order::Desc);
-                self.model.filter.state.sort =
-                    fs_query::SearchSort::Column(Col::AllocSize, Order::Desc);
-                self.query_edited(ctx)?;
-                return Ok(Some(Command::FocusSearch));
-            }
             Op::Sort(col) => {
                 let f = &mut self.model.filter.state;
                 let next_order = match f.sort {

@@ -2,6 +2,8 @@ mod autocomplete;
 mod bar;
 mod columns;
 mod rows;
+#[cfg(test)]
+mod tests;
 mod tools;
 pub(crate) use tools::last_filter_slot;
 
@@ -14,10 +16,10 @@ use super::{
     ScrollMetrics, View, cancel_scroll_on_manual_input, chase_row_scroll,
     list_exit::{self, ListExitSync},
     marquee::{self, ListMarqueeSpec},
-    shift_horiz_delta, step_row_scroll,
+    step_row_scroll,
 };
 use crate::{app::navigation::SEARCH_PAGE_ROWS_KEY, browser::Op, engine::Catalog};
-use egui::{Rect, ScrollArea, Ui};
+use egui::{ScrollArea, Ui};
 use std::hash::{Hash, Hasher};
 use ui_kit::{
     components::{self as c, Icon},
@@ -37,12 +39,58 @@ struct SearchRowsLayout {
     key_dx: f32,
 }
 
-pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
-    c::surface(ui, c::SurfaceKind::Canvas, theme::Space::SM, |ui| {
-        ui.spacing_mut().item_spacing.y = theme::Space::XS;
+fn focused(view: &View<'_>, ui: &Ui, res: &egui::Response, slot: u8) -> bool {
+    use crate::{app::navigation::SearchFocus, commands::Panel};
+    #[cfg(test)]
+    tests::capture(ui, slot, res.rect);
+    let focus = view.focus.active_panel == Some(Panel::Search)
+        && view.focus.search == SearchFocus::Filter(slot);
+    let radius = if slot < 4 {
+        res.rect.height() * 0.5
+    } else {
+        theme::Radius::CONTROL
+    };
+    c::paint_focus_ring_if(ui, res.rect, radius, focus);
+    focus && view.focus.activate
+}
+
+fn next_toolbar_row(ui: &mut Ui, height: f32) {
+    ui.end_row();
+    ui.set_row_height(height);
+    // egui moves the cursor before extending the available height. Without
+    // this the first (short) control in a new row is top-aligned for a frame.
+    ui.expand_to_include_y(ui.cursor().bottom());
+}
+
+fn toolbar(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+    // One gutter from the panel header to the first row, between rows,
+    // and from the final visible row to the table. Hidden rows allocate nothing.
+    let gap = theme::Space::SM;
+    let compact = ui.available_width() < 660.;
+    let outer = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.;
+    c::surface(ui, c::SurfaceKind::Canvas, gap, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(theme::Space::XS, gap);
         bar::input(view, ui, out);
         tools::show(view, ui, out);
+        if compact && ui.available_height() > 118. - gap {
+            let summary = view.model.insights.results();
+            c::animated_rows(
+                ui,
+                "compact-summary",
+                summary.iter().map(|_| ()),
+                true,
+                |ui, _| {
+                    tools::footer(ui, view.strings, summary.expect("visible summary"));
+                },
+            );
+        }
     });
+    ui.spacing_mut().item_spacing.y = outer;
+}
+
+pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
+    toolbar(view, ui, out);
     let current = view.catalog.filter(|c| !c.rows_pending);
     if current.is_none()
         && ui.ctx().input(|i| i.pointer.primary_down())
@@ -50,110 +98,41 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     {
         ui.ctx().request_repaint();
     }
-    if view.model.insights.results().is_some()
-        && ui.available_height() > 118.
-        && ui.available_width() < 660.
-    {
-        c::surface(ui, c::SurfaceKind::Canvas, theme::Space::XS, |ui| {
-            tools::footer(view, ui);
-        });
-    }
     let stage = ui.available_rect_before_wrap();
     let v_id = ui.id().with("search-v-scroll");
     let state_key_id = ui.id().with("search-body-last-state");
-    let state_key = if view.access.is_paused() {
-        1_u64
-    } else if let Some(cat) = current {
-        if cat.query_error.is_some() {
-            3
-        } else if cat.rows.is_empty() {
-            if view.scanning_count().is_some() && cat.volumes.is_empty() {
-                2
+    c::animated_list(ui, ui.id().with("search-body-stage"), stage, |ui| {
+        ui_kit::layers::retained(ui, "search-rows", current.is_some(), |ui| {
+            results(view, ui, v_id, out, current);
+        });
+        let state_key = if view.access.is_paused() {
+            1_u64
+        } else if let Some(cat) = current {
+            if cat.query_error.is_some() {
+                3
+            } else if cat.rows.is_empty() {
+                if view.scanning_count().is_some() && cat.volumes.is_empty() {
+                    2
+                } else {
+                    4
+                }
             } else {
-                4
+                100_u64.wrapping_add(list_exit::current_wholesale_epoch(ui.ctx(), v_id))
             }
         } else {
-            100_u64.wrapping_add(list_exit::current_wholesale_epoch(ui.ctx(), v_id))
-        }
-    } else {
+            ui.ctx()
+                .data(|d| d.get_temp::<u64>(state_key_id))
+                .unwrap_or(if view.scanning_count().is_some() {
+                    2
+                } else {
+                    5
+                })
+        };
         ui.ctx()
-            .data(|d| d.get_temp::<u64>(state_key_id))
-            .unwrap_or(if view.scanning_count().is_some() {
-                2
-            } else {
-                5
-            })
-    };
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(state_key_id, state_key));
-    c::animated_content_fade(
-        ui,
-        ui.id().with("search-body-stage"),
-        state_key,
-        stage,
-        |ui| {
-            ui_kit::layers::retained(ui, "search-rows", current.is_some(), |ui| {
-                results(view, ui, v_id, out, current);
-            });
-        },
-    );
+            .data_mut(|d| d.insert_temp(state_key_id, state_key));
+        (state_key, ())
+    });
     view.keep_open_menu(ui.ctx(), crate::commands::Panel::Search, out);
-}
-
-fn prepare_h_scroll(
-    ui: &Ui,
-    h_id: egui::Id,
-    prev_h_rect: Option<Rect>,
-    avail_w: f32,
-    width: f32,
-    key_dx: f32,
-) -> ScrollArea {
-    let h_spring_id = h_id.with("h-spring");
-    let shift_dx = shift_horiz_delta(ui.ctx(), prev_h_rect);
-    if shift_dx.abs() > 0.1
-        || ui
-            .ctx()
-            .input(|i| i.smooth_scroll_delta.x.abs() > 0.5 || i.raw_scroll_delta.x.abs() > 0.5)
-    {
-        ScalarTrack::cancel_scroll_spring(ui.ctx(), h_spring_id);
-    }
-    let h_scroll = width > avail_w + 1.;
-    let mut h_area = ScrollArea::horizontal()
-        .id_salt(h_id)
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(if h_scroll {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        });
-    if !h_scroll {
-        ScalarTrack::cancel_scroll_spring(ui.ctx(), h_spring_id);
-        return h_area.horizontal_scroll_offset(0.);
-    }
-    let max_h_scroll = (width - avail_w).max(0.);
-    if let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(h_id)) {
-        if shift_dx.abs() > 0.1 {
-            h_area =
-                h_area.horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., max_h_scroll));
-        } else if key_dx.abs() > 0.1 {
-            let anchor = ScalarTrack::scroll_spring_target(ui.ctx(), h_spring_id)
-                .unwrap_or(f64::from(st.offset.x));
-            let next = (anchor + f64::from(key_dx)).clamp(0., f64::from(max_h_scroll));
-            ScalarTrack::chase_scroll(
-                ui.ctx(),
-                h_spring_id,
-                f64::from(st.offset.x),
-                next,
-                f64::from((avail_w * 2.).max(320.)),
-            );
-        }
-    }
-    if shift_dx.abs() <= 0.1
-        && let Some(off) = ScalarTrack::step_scroll_spring(ui.ctx(), h_spring_id)
-    {
-        h_area = h_area.horizontal_scroll_offset((off as f32).clamp(0., max_h_scroll));
-    }
-    h_area
 }
 
 fn search_context_hash(filter: &crate::engine::Filter) -> u64 {
@@ -271,13 +250,10 @@ fn results(view: &View, ui: &mut Ui, v_id: egui::Id, out: &mut Vec<Op>, current:
         render_empty_results(view, catalog, ui, v_id, out);
         return;
     }
-    let avail_w = ui.available_width().floor().max(1.);
-    let avail_h = ui.available_height();
-    let width = columns::total_width(view).max(avail_w);
-    let h_scroll = width > avail_w + 1.;
+    let table = c::TableViewport::new(ui, "search-h-scroll", columns::total_width(view));
+    let width = table.width;
+    let v_height = table.body_height;
     let row_h = theme::row_height(ui.ctx());
-    let header_h = theme::header_height(ui.ctx());
-    let v_height = (avail_h - header_h - if h_scroll { 12. } else { 0. }).max(row_h);
     let total = catalog.rows.len();
     // Reserve bottom clearance rows so the final entry always scrolls cleanly above the
     // horizontal scrollbar and f32 offset quantization at multi-million row counts.
@@ -286,21 +262,15 @@ fn results(view: &View, ui: &mut Ui, v_id: egui::Id, out: &mut Vec<Op>, current:
     } else {
         0
     };
-    let h_id = ui.id().with("search-h-scroll");
-    let h_rect_key = h_id.with("rect");
     let v_metrics_key = v_id.with("metrics");
     let range_key = v_id.with("visible-range");
-    let prev_h_rect = ui.ctx().data(|d| d.get_temp::<Rect>(h_rect_key));
     let prev_range = ui
         .ctx()
         .data(|d| d.get_temp::<std::ops::Range<usize>>(range_key))
         .unwrap_or(0..total.min(40));
     let v_metrics = ScrollMetrics::load(ui.ctx(), v_metrics_key, v_height);
     let key_dx = view.model.selected.search_horiz_delta;
-    let h_area = prepare_h_scroll(ui, h_id, prev_h_rect, avail_w, width, key_dx);
-    let h_out = h_area.show(ui, |ui| {
-        ui.set_min_width(width);
-        ui.spacing_mut().item_spacing.y = 0.;
+    table.show(ui, key_dx, true, |ui| {
         columns::header(view, catalog, prev_range, ui, width, out);
         search_rows(
             view,
@@ -319,8 +289,6 @@ fn results(view: &View, ui: &mut Ui, v_id: egui::Id, out: &mut Vec<Op>, current:
             out,
         );
     });
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(h_rect_key, h_out.inner_rect));
 }
 
 fn prepare_v_scroll(
@@ -432,12 +400,7 @@ fn search_rows(
         out,
     );
     let page_rows = ((v_out.inner_rect.height() / row_h).floor() as usize).max(1);
-    ScrollMetrics {
-        offset: v_out.offset,
-        viewport: v_out.inner_rect.height(),
-        rect: v_out.inner_rect,
-    }
-    .store(ui.ctx(), l.v_metrics_key);
+    v_out.store_metrics(ui.ctx(), l.v_metrics_key);
     ui.ctx().data_mut(|d| {
         d.insert_temp(l.range_key, shown_range);
         d.insert_temp(egui::Id::new(SEARCH_PAGE_ROWS_KEY), page_rows);

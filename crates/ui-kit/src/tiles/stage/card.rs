@@ -180,8 +180,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         );
         if reveal.alive {
             let ctx = ui.ctx().clone();
-            let layer = ui.layer_id();
-            let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+            let paint = crate::layers::PaintRange::begin(ui);
             let shifted = buttons.translate(vec2(reveal.slide_y, 0.));
             let clip = header.intersect(ui.clip_rect());
             let mut controls_ui = child(
@@ -192,9 +191,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             );
             controls_ui.set_clip_rect(clip);
             if !controls {
-                let op = controls_ui.opacity();
-                controls_ui.disable();
-                controls_ui.set_opacity(op);
+                crate::layers::freeze(&mut controls_ui);
             }
             controls_ui.spacing_mut().item_spacing.x = 1.;
             if icon_button_danger(&mut controls_ui, Icon::Close, interaction.labels.close).clicked()
@@ -230,12 +227,8 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                 interaction.actions.push(Intent::Maximize(tile.active));
             }
             if reveal.opacity < 0.999 {
-                let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-                crate::layers::blur_layer_range(
+                paint.apply(
                     &ctx,
-                    layer,
-                    start,
-                    end,
                     crate::layers::BlurSpec::new(clip, reveal.blur_radius, reveal.opacity),
                 );
             }

@@ -45,28 +45,13 @@ pub fn segmented_or_menu<T: Copy + PartialEq>(
             |ui| super::select_button(ui, label, open, width),
         )
         .inner;
-    let mut changed = false;
-    let shown = egui::Popup::menu(&button).id(id).show(|ui| {
-        ui.set_width(204.);
-        for &(value, name) in options {
-            if super::menu_item(
-                ui,
-                name,
-                super::MenuItemSpec {
-                    checked: Some(*current == value),
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                changed = *current != value;
-                *current = value;
-                ui.close();
-            }
-        }
+    let (chosen, _) = super::select_popup(ui, &button, id, false, None, || {
+        options
+            .iter()
+            .map(|&(value, name)| (value, name, Some(*current == value)))
+            .collect()
     });
-    crate::layers::animate_popup(ui.ctx(), id, shown.as_ref());
-    changed
+    chosen.is_some_and(|value| std::mem::replace(current, value) != value)
 }
 
 pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(T, &str)]) -> bool {
@@ -128,8 +113,26 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(
             );
         }
     }
+    selection_thumb(ui, group_id, origin, rects[active_idx].0);
+    for &(r, value, label) in &rects {
+        let selected = *current == value;
+        let on = ScalarTrack::hover(ui.ctx(), group_id.with(("seg", label)), selected);
+        let fg = mix(p.subtext, p.text, on);
+        ink(paint, r, Align::Center, label, TextRole::Body, selected, fg);
+    }
+    changed
+}
+
+pub(super) fn selection_thumb(
+    ui: &Ui,
+    group_id: egui::Id,
+    origin: egui::Pos2,
+    target: egui::Rect,
+) -> egui::Rect {
+    let paint = ui.painter();
+    let p = palette(ui.ctx());
     // Track active thumb in container-local coordinates so outer modal/tile motion never lags it.
-    let target_local = rects[active_idx].0.translate(-origin.to_vec2());
+    let target_local = target.translate(-origin.to_vec2());
     let tracked = RectTrack::spring(
         ui.ctx(),
         group_id.with("thumb"),
@@ -156,11 +159,42 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(
         (1., if p.dark { p.surface2 } else { p.surface0 }),
         StrokeKind::Inside,
     );
-    for &(r, value, label) in &rects {
-        let selected = *current == value;
-        let on = ScalarTrack::hover(ui.ctx(), group_id.with(("seg", label)), selected);
-        let fg = mix(p.subtext, p.text, on);
-        ink(paint, r, Align::Center, label, TextRole::Body, selected, fg);
+    tracked
+}
+
+/// Arrow keys stop at an edge. Activation cycles to the next segment.
+pub fn adjust_segment<T: Copy + PartialEq>(
+    current: &mut T,
+    options: &[(T, &str)],
+    adjust: i8,
+    activate: bool,
+) -> bool {
+    if options.is_empty() || (adjust == 0 && !activate) {
+        return false;
     }
-    changed
+    let idx = options
+        .iter()
+        .position(|(value, _)| value == current)
+        .unwrap_or(0);
+    let next = match adjust.cmp(&0) {
+        std::cmp::Ordering::Less => idx.saturating_sub(1),
+        std::cmp::Ordering::Greater => (idx + 1).min(options.len() - 1),
+        std::cmp::Ordering::Equal => (idx + 1) % options.len(),
+    };
+    let value = options[next].0;
+    std::mem::replace(current, value) != value
+}
+
+#[test]
+fn segment_keyboard_steps_clamp_and_activation_wraps_once() {
+    let mut selected = 0;
+    let values = [(0, "A"), (1, "B")];
+    assert!(!adjust_segment(&mut selected, &[], -1, true));
+    assert!(!adjust_segment(&mut selected, &values, -1, false));
+    assert!(adjust_segment(&mut selected, &values, 1, true));
+    assert_eq!(selected, 1);
+    assert!(!adjust_segment(&mut selected, &values, 1, false));
+    assert!(adjust_segment(&mut selected, &values, 0, true));
+    assert_eq!(selected, 0);
+    assert!(!adjust_segment(&mut selected, &values[..1], 0, true));
 }

@@ -184,92 +184,67 @@ fn fda_tab_body(
             .and_then(|path| c::file_icon_texture(ui.ctx(), path, 48.))
     });
 
-    let footer_h = 34.;
-    let max_body_h = (ui.available_height() - footer_h - Space::SM).max(160.);
-    let mut content_h = 0_f32;
-    let vis = if guide.measured_body_height > GUIDE_MAX_HEIGHT - 110. {
-        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-    } else {
-        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-    };
-    let bleed = ui_kit::theme::FOCUS_RING_BLEED;
-    let inner_w = (ui.available_width() - 2. * bleed).max(200.);
     let reason = guide.reason;
-    egui::ScrollArea::vertical()
-        .id_salt("perm-fda-scroll")
-        .max_height(max_body_h)
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(vis)
-        .show(ui, |ui| {
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::same(bleed as i8))
-                .show(ui, |ui| {
-                    let start_y = ui.cursor().top();
-                    ui.set_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.spacing_mut().item_spacing.y = Space::MD;
-                    fda_reason_callout(ui, reason, s);
-                    c::wrap_label(ui, s.fda_full_detail, p.text);
-                    c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = Space::SM;
-                        ui.horizontal(|ui| {
-                            c::badge(ui, s.fda_step1_title, Tone::Info);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let settings = c::button(
-                                    ui,
-                                    s.settings,
-                                    c::ButtonSpec {
-                                        size: c::Size::Sm,
-                                        ..c::ButtonSpec::variant(c::Variant::Primary)
-                                    },
-                                );
-                                if guide.nav.click_res(ui, &settings, Radius::CONTROL) {
-                                    actions.push(GuideAction::Run(Command::Privacy));
-                                }
-                            });
-                        });
-                        c::wrap_label(ui, s.fda_step1_desc, p.text);
-                    });
-                    c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = Space::SM;
-                        c::badge(ui, s.fda_step2_title, Tone::Info);
-                        c::wrap_label(ui, s.fda_step2_desc, p.text);
-                        let app_name = gctx.bundle.and_then(Path::file_name).map_or_else(
-                            || format!("{}.app", crate::NAME).into(),
-                            |p| p.to_string_lossy(),
+    let height = super::ui::scroll_form(
+        ui,
+        "perm-fda-scroll",
+        guide.measured_body_height,
+        34.,
+        |ui| {
+            fda_reason_callout(ui, reason, s);
+            c::wrap_label(ui, s.fda_full_detail, p.text);
+            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = Space::SM;
+                ui.horizontal(|ui| {
+                    c::badge(ui, s.fda_step1_title, Tone::Info);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let settings = c::button(
+                            ui,
+                            s.settings,
+                            c::ButtonSpec {
+                                size: c::Size::Sm,
+                                ..c::ButtonSpec::variant(c::Variant::Primary)
+                            },
                         );
-                        let drag =
-                            c::drag_app_card(ui, icon_tex.as_ref(), &app_name, s.fda_drag_hint);
-                        let kb_reveal = guide.nav.drag_card_slot(ui, &drag);
-                        if drag.drag_started() {
-                            actions.push(GuideAction::DragApp);
-                        } else if drag.clicked() || kb_reveal {
-                            actions.push(GuideAction::RevealApp);
+                        if guide.nav.click_res(ui, &settings, Radius::CONTROL) {
+                            actions.push(GuideAction::Run(Command::Privacy));
                         }
                     });
-                    c::strong(ui, s.fda_privacy_title);
-                    c::wrap_caption(ui, s.fda_privacy_local, p.subtext);
-                    c::wrap_caption(ui, s.fda_privacy_share, p.subtext);
-                    content_h = (ui.min_rect().max.y - start_y).max(0.) + 2. * bleed;
                 });
-        });
-
-    egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(bleed as i8, 0))
-        .show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let recheck = c::secondary(ui, s.recheck_access);
-                    if guide.nav.click_res(ui, &recheck, Radius::CONTROL) {
-                        actions.push(GuideAction::Run(Command::Probe));
-                    }
-                });
+                c::wrap_label(ui, s.fda_step1_desc, p.text);
             });
+            c::surface(ui, c::SurfaceKind::Inset, Space::MD, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = Space::SM;
+                c::badge(ui, s.fda_step2_title, Tone::Info);
+                c::wrap_label(ui, s.fda_step2_desc, p.text);
+                let app_name = gctx.bundle.and_then(Path::file_name).map_or_else(
+                    || format!("{}.app", crate::NAME).into(),
+                    |p| p.to_string_lossy(),
+                );
+                let drag = c::drag_app_card(ui, icon_tex.as_ref(), &app_name, s.fda_drag_hint);
+                let kb_reveal = guide.nav.drag_card_slot(ui, &drag);
+                if drag.drag_started() {
+                    actions.push(GuideAction::DragApp);
+                } else if drag.clicked() || kb_reveal {
+                    actions.push(GuideAction::RevealApp);
+                }
+            });
+            c::strong(ui, s.fda_privacy_title);
+            c::wrap_caption(ui, s.fda_privacy_local, p.subtext);
+            c::wrap_caption(ui, s.fda_privacy_share, p.subtext);
+        },
+    );
+    super::ui::form_footer(ui, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let recheck = c::secondary(ui, s.recheck_access);
+            if guide.nav.click_res(ui, &recheck, Radius::CONTROL) {
+                actions.push(GuideAction::Run(Command::Probe));
+            }
         });
-    content_h + Space::MD + footer_h
+    });
+    height
 }
 
 pub(super) fn height(

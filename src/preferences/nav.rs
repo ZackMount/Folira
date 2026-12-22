@@ -2,8 +2,8 @@ use super::{
     Page,
     spotlight::{SettingTarget, Spotlight},
 };
-use crate::app::navigation::pick_control_neighbor;
 use egui::{Context, Event, Id, Key, Modifiers, Rect, Response, Ui};
+use ui_kit::components::{ControlKey, ControlKind as SlotKind, pick_control_neighbor};
 use ui_kit::{components as c, tiles::NavDir};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,14 +11,6 @@ pub(super) enum PrefsZone {
     #[default]
     Sidebar,
     Content(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SlotKind {
-    Click,
-    Segmented,
-    Slider,
-    TextInput(Id),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,9 +122,7 @@ impl PrefsNav {
 
         let (cmd_w, picked_page) = ctx.input_mut(|i| {
             let close = i.consume_key(Modifiers::COMMAND, Key::W);
-            let picked = Page::SHORTCUTS
-                .into_iter()
-                .find_map(|(k, target)| i.consume_key(Modifiers::COMMAND, k).then_some(target));
+            let picked = crate::commands::take_page(i, &Page::ALL);
             (close, picked)
         });
         if cmd_w {
@@ -192,8 +182,8 @@ impl PrefsNav {
     fn handle_text_focus_keys(&mut self, ctx: &Context, text_id: Id) {
         let (tab, shift_tab, esc) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                c::take_tab(i, false),
+                c::take_tab(i, true),
                 i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
@@ -265,11 +255,11 @@ impl PrefsNav {
         }
         let cur = idx.min(count - 1);
         let kind = self.prev_slots[cur].kind;
-        let Some(action) = read_content_key(ctx, kind) else {
+        let Some(action) = c::control_key(ctx, kind) else {
             return;
         };
         match action {
-            ContentKey::Esc => {
+            ControlKey::Esc => {
                 c::set_keyboard_focus_visible(ctx, true);
                 if has_open_subpanel {
                     close_subpanel();
@@ -278,7 +268,7 @@ impl PrefsNav {
                 }
                 ctx.request_repaint();
             }
-            ContentKey::Tab(reverse) => {
+            ControlKey::Tab(reverse) => {
                 c::set_keyboard_focus_visible(ctx, true);
                 self.zone = if reverse {
                     if cur > 0 {
@@ -294,12 +284,12 @@ impl PrefsNav {
                 self.scroll_to_focused = true;
                 ctx.request_repaint();
             }
-            ContentKey::Adjust(adj) => {
+            ControlKey::Adjust(adj) => {
                 c::set_keyboard_focus_visible(ctx, true);
                 self.adjust = adj;
                 ctx.request_repaint();
             }
-            ContentKey::Arrow(dir) => {
+            ControlKey::Arrow(dir) => {
                 let rects: Vec<Rect> = self.prev_slots.iter().map(|s| s.rect).collect();
                 c::set_keyboard_focus_visible(ctx, true);
                 if dir == NavDir::Left && !has_same_row_left(&rects, cur) {
@@ -310,7 +300,7 @@ impl PrefsNav {
                 }
                 ctx.request_repaint();
             }
-            ContentKey::Activate => {
+            ControlKey::Activate => {
                 c::set_keyboard_focus_visible(ctx, true);
                 self.activate = true;
                 ctx.request_repaint();
@@ -413,27 +403,8 @@ impl PrefsNav {
         current: &mut T,
         options: &[(T, &str)],
     ) -> bool {
-        let mut changed = scope.inner;
         let focused = self.register(ui, scope.response.rect, SlotKind::Segmented, 10.);
-        if focused && !options.is_empty() {
-            let idx = options.iter().position(|(v, _)| v == current).unwrap_or(0);
-            let next = if self.adjust < 0 {
-                Some(idx.saturating_sub(1))
-            } else if self.adjust > 0 {
-                Some((idx + 1).min(options.len() - 1))
-            } else if self.activate {
-                Some((idx + 1) % options.len())
-            } else {
-                None
-            };
-            if let Some(n) = next
-                && options[n].0 != *current
-            {
-                *current = options[n].0;
-                changed = true;
-            }
-        }
-        changed
+        scope.inner || (focused && c::adjust_segment(current, options, self.adjust, self.activate))
     }
 
     pub(super) fn slider_slot(
@@ -457,65 +428,6 @@ impl PrefsNav {
             res.request_focus();
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum ContentKey {
-    Esc,
-    Tab(bool),
-    Adjust(i8),
-    Arrow(NavDir),
-    Activate,
-}
-
-fn read_content_key(ctx: &Context, kind: SlotKind) -> Option<ContentKey> {
-    ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::NONE, Key::Escape) {
-            return Some(ContentKey::Esc);
-        }
-        if i.consume_key(Modifiers::NONE, Key::Tab) {
-            return Some(ContentKey::Tab(false));
-        }
-        if i.consume_key(Modifiers::SHIFT, Key::Tab) {
-            return Some(ContentKey::Tab(true));
-        }
-        if kind == SlotKind::Slider {
-            for (mods, key, adj) in [
-                (Modifiers::NONE, Key::Home, i8::MIN),
-                (Modifiers::NONE, Key::End, i8::MAX),
-                (Modifiers::SHIFT, Key::ArrowLeft, -5),
-                (Modifiers::SHIFT, Key::ArrowRight, 5),
-                (Modifiers::NONE, Key::ArrowLeft, -1),
-                (Modifiers::NONE, Key::ArrowRight, 1),
-            ] {
-                if i.consume_key(mods, key) {
-                    return Some(ContentKey::Adjust(adj));
-                }
-            }
-        } else if kind == SlotKind::Segmented {
-            if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
-                return Some(ContentKey::Adjust(-1));
-            }
-            if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
-                return Some(ContentKey::Adjust(1));
-            }
-        }
-        for (key, dir) in [
-            (Key::ArrowUp, NavDir::Up),
-            (Key::ArrowDown, NavDir::Down),
-            (Key::ArrowLeft, NavDir::Left),
-            (Key::ArrowRight, NavDir::Right),
-        ] {
-            if i.consume_key(Modifiers::NONE, key) {
-                return Some(ContentKey::Arrow(dir));
-            }
-        }
-        if i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Space)
-        {
-            return Some(ContentKey::Activate);
-        }
-        None
-    })
 }
 
 fn has_same_row_left(rects: &[Rect], cur: usize) -> bool {

@@ -30,6 +30,8 @@
 
 切换文件类型时保留关键词和搜索范围。
 
+打开**高级搜索**（**⌥⌘A**），按名称、类型、大小和日期组合条件。可直接编辑条件或对应的表达式，再应用搜索。将条件保存为过滤器，或用书签一并保存搜索范围和排序。
+
 <p align="center">
   <img src="assets/screenshots/search-light-zh.webp" width="100%" alt="在 Aurora 文件夹中查找大于 1 GB 的视频，并在检查器中查看文件详情和统计" />
 </p>
@@ -177,7 +179,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 - 在「卷与筛选」中点「无权限的事件」，可查看跳过的路径。
 - MCP 客户端默认可查询文件名、路径、大小和时间。读取文件内容需单独授权。客户端可能会将结果发送给模型服务商。
 - 过滤器、书签和搜索历史保存在本机 `~/Library/Application Support/Folira/search.json`，可在偏好设置中关闭历史记录。
-- 索引快照保存在 `~/Library/Caches/Folira/snapshots/`。检查更新时会访问 GitHub Releases API。
+- 索引快照保存在 `~/Library/Caches/Folira/snapshots/`。Folira 优先从 GitHub Releases 读取更新清单，必要时通过 GitHub API 检查版本。
 - 局域网共享使用明文 HTTP，适用于可信网络。计时结束或退出 Folira 后，共享会自动停止。
 
 ---

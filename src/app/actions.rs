@@ -121,7 +121,7 @@ impl App {
             Command::About => self.open_preferences(true),
             Command::CheckUpdates => {
                 self.open_preferences(true);
-                self.updater.check(ctx);
+                self.updater.check(ctx, crate::updater::Trigger::Manual);
             }
             Command::Preferences => self.open_preferences(false),
             Command::Theme => {
@@ -172,7 +172,17 @@ impl App {
     }
     fn hide_key_window(&mut self, ctx: &Context) {
         let s = self.state.locale.strings();
-        if self.search.open && macos::is_key_window(&super::search::Window::title(s)) {
+        if (self.advanced.open
+            || ui_kit::viewport::is_auxiliary_closing(ctx, super::search::ADVANCED_ID))
+            && macos::is_key_window(&super::search::Advanced::title(s))
+        {
+            self.advanced.open = false;
+            return;
+        }
+        if (self.search.open
+            || ui_kit::viewport::is_auxiliary_closing(ctx, super::search::LIBRARY_ID))
+            && macos::is_key_window(&super::search::Window::title(s))
+        {
             self.search.open = false;
             return;
         }
@@ -337,7 +347,6 @@ impl App {
                     op,
                     crate::browser::Op::Sort(_)
                         | crate::browser::Op::SortRelevance
-                        | crate::browser::Op::Preset(_)
                         | crate::browser::Op::JumpFolder(..)
                 );
                 if matches!(op, crate::browser::Op::SelectTree(..)) {
@@ -456,7 +465,7 @@ impl App {
             Edit::Color(op) => self.color_edit(ctx, op),
             Edit::PickExclusionFolder => self.pick_exclusion_folder(ctx),
             Edit::ApplyExclusions => self.apply_exclusions(ctx),
-            Edit::CheckUpdates => self.updater.check(ctx),
+            Edit::CheckUpdates => self.updater.check(ctx, crate::updater::Trigger::Manual),
             Edit::InstallUpdate => {
                 self.updater.start_install(ctx);
             }

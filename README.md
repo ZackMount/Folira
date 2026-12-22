@@ -30,6 +30,8 @@ Search across selected volumes or within a folder, with optional subfolders.
 
 Switch file types while keeping your query and search scope.
 
+Open **Advanced Search** (**⌥⌘A**) to combine rules for names, file types, sizes, and dates. Edit the rules or their expression, then apply the search. Save the conditions as a filter or bookmark the whole search, including its location and sort order.
+
 <p align="center">
   <img src="assets/screenshots/scoped-search.webp" width="100%" alt="Videos larger than 1 GB in the Aurora folder, with file details and totals in Inspector" />
 </p>
@@ -177,7 +179,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 - Click **Denied events** under **Volumes & Filters** to review skipped paths.
 - MCP clients can query file metadata by default. You can grant access to file contents per connection. Clients may send results to their model provider.
 - Filters, bookmarks, and search history are stored locally in `~/Library/Application Support/Folira/search.json`. History recording is optional.
-- Index snapshots are stored in `~/Library/Caches/Folira/snapshots/`. Update checks use the GitHub Releases API.
+- Index snapshots are stored in `~/Library/Caches/Folira/snapshots/`. Folira checks for updates using a small file on GitHub Releases and falls back to the GitHub API when needed.
 - LAN sharing uses unencrypted HTTP. Share only on trusted networks. Sharing stops when the timer expires or Folira quits.
 
 ---

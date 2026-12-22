@@ -27,19 +27,7 @@ fn open_menu_slot(ctx: &Context, panel: Panel) -> Id {
     Id::new(("panel-open-context-menu", ctx.viewport_id(), panel))
 }
 
-pub(super) fn show_context_popup(res: &Response, body: impl FnOnce(&mut Ui)) -> bool {
-    let popup_id = egui::Popup::default_response_id(res);
-    let mut popup = egui::Popup::context_menu(res);
-    if res.secondary_clicked() {
-        // Re-right-clicking the same interactive surface (e.g. another Treemap block) should
-        // re-anchor and keep the menu open rather than letting CloseOnClick toggle it shut.
-        popup = popup.close_behavior(egui::PopupCloseBehavior::IgnoreClicks);
-        ui_kit::layers::animate_popup::<()>(&res.ctx, popup_id, None);
-    }
-    let shown = popup.show(body);
-    ui_kit::layers::animate_popup(&res.ctx, popup_id, shown.as_ref());
-    shown.is_some() && res.context_menu_opened()
-}
+pub(super) use ui_kit::layers::context_menu as show_context_popup;
 
 pub(super) fn record_context_menu(
     panel: Panel,
@@ -78,22 +66,22 @@ fn reopen_context_popup(
     body: impl FnOnce(&mut Ui),
 ) -> bool {
     if !egui::Popup::is_id_open(ctx, popup_id) {
-        ui_kit::layers::animate_popup::<()>(ctx, popup_id, None);
         return false;
     }
-    let shown = egui::Popup::new(
-        popup_id,
-        ctx.clone(),
-        egui::PopupAnchor::PointerFixed,
-        layer_id,
-    )
-    .kind(egui::PopupKind::Menu)
-    .layout(egui::Layout::top_down_justified(egui::Align::Min))
-    .style(egui::containers::menu::menu_style)
-    .gap(0.0)
-    .open_memory(None)
-    .show(body);
-    ui_kit::layers::animate_popup(ctx, popup_id, shown.as_ref());
+    let shown = ui_kit::layers::show_popup(
+        egui::Popup::new(
+            popup_id,
+            ctx.clone(),
+            egui::PopupAnchor::PointerFixed,
+            layer_id,
+        )
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .gap(0.0)
+        .open_memory(None),
+        body,
+    );
     shown.is_some() && egui::Popup::is_id_open(ctx, popup_id)
 }
 

@@ -3,6 +3,15 @@ use crate::motion::{SelectionPresence, SelectionPresenceSample, SingleHandoff, S
 use egui::pos2;
 
 mod cells;
+mod reorder;
+pub use reorder::{ReorderFrame, ReorderRows, table_label};
+mod scroll;
+mod stream;
+pub use scroll::{
+    ScrollMetrics, TableViewport, cancel_scroll_on_manual_input, chase_row_scroll,
+    keep_row_visible, prepare_list_scroll, shift_horiz_delta, step_row_scroll,
+};
+pub use stream::{FollowEdge, FollowResult, RowArrivals};
 
 pub use cells::{
     cell_role, column_edge, column_h_scrollbar, column_pan_edges, compact_cell, heading_cell,
@@ -10,6 +19,97 @@ pub use cells::{
     paint_highlighted_text, paint_spotlight, progress_bar, share_at, share_at_animated, share_bar,
     swatch, table_cell, table_cell_strikethrough, table_cell_untruncated, table_header,
 };
+
+/// Draw one texture batch while preserving the moving parent's opacity.
+/// A stationary list makes no opacity changes, even for very large tables.
+pub fn paint_row_batch<T>(
+    ui: &mut Ui,
+    rows: &[T],
+    alpha: impl Fn(&T) -> f32,
+    mut paint: impl FnMut(&mut Ui, &T),
+) {
+    let base = ui.opacity();
+    for row in rows {
+        let opacity = base * alpha(row);
+        if ui.opacity().to_bits() != opacity.to_bits() {
+            ui.set_opacity(opacity);
+        }
+        paint(ui, row);
+    }
+    if ui.opacity().to_bits() != base.to_bits() {
+        ui.set_opacity(base);
+    }
+}
+
+/// Paint a shrinking slot with the row's original layout, without any
+/// interactive descendants or an offscreen blur pass for every file.
+pub fn departing_row(
+    ui: &mut Ui,
+    slot: Rect,
+    height: f32,
+    frame: crate::motion::RowDeparture,
+    draw: impl FnOnce(&Ui, Rect),
+) {
+    let clip = slot.intersect(ui.clip_rect());
+    if frame.opacity <= 0.01 || !clip.is_positive() {
+        return;
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+    child.set_clip_rect(clip);
+    child.multiply_opacity(frame.opacity);
+    let full = Rect::from_center_size(
+        slot.center() + vec2(frame.shift, 0.),
+        vec2(slot.width(), height),
+    );
+    draw(&child, full);
+}
+
+/// Sortable tables share a single indicator size, label inset, and rotation.
+/// The response and resize handles still use the whole original cell.
+pub fn sort_heading(
+    ui: &Ui,
+    id_salt: impl std::hash::Hash,
+    mut cell: Rect,
+    label: &str,
+    right: bool,
+    ascending: Option<bool>,
+) {
+    let ctx = ui.ctx();
+    let id = ui.make_persistent_id(("sort-indicator", id_salt));
+    let target = f32::from(ascending.is_some());
+    let (phase, _) = ScalarTrack::spring_tracked_if(
+        ctx,
+        id,
+        target,
+        target,
+        Spring::ListSelection,
+        tokens::look(ctx).motion.pages.reveals,
+    );
+    let phase = phase.clamp(0., 1.);
+    if phase > 0.001 {
+        let up = if let Some(up) = ascending {
+            ctx.data_mut(|d| d.insert_temp(id, up));
+            up
+        } else {
+            ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false)
+        };
+        let arrow =
+            Rect::from_center_size(cell.right_center() - vec2(10., 0.), egui::Vec2::splat(13.));
+        super::rotated_icon_on(
+            &ui.painter_at(cell),
+            id.with("angle"),
+            arrow,
+            up,
+            super::Icon::ChevronDown,
+            palette(ctx).accent[0].gamma_multiply(phase),
+            std::f32::consts::PI,
+        );
+        cell.max.x -= 16. * phase;
+    }
+    if cell.is_positive() {
+        heading_cell(ui, cell, label, right);
+    }
+}
 
 fn row_pill_rect(r: Rect) -> Rect {
     Rect::from_min_max(
@@ -340,6 +440,17 @@ pub struct VirtualRowsOutput<R> {
     pub content_size: egui::Vec2,
     pub offset: f64,
     pub state: egui::scroll_area::State,
+}
+
+impl<R> VirtualRowsOutput<R> {
+    pub fn store_metrics(&self, ctx: &egui::Context, key: Id) {
+        ScrollMetrics {
+            offset: self.offset,
+            viewport: self.inner_rect.height(),
+            rect: self.inner_rect,
+        }
+        .store(ctx, key);
+    }
 }
 
 /// Virtualized vertical row renderer backed by `egui::ScrollArea::show_viewport` with `f64`

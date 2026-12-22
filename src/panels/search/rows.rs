@@ -1,7 +1,7 @@
 use super::super::{
     View, cell, entry_presence_key,
     list_exit::{self, ListExitSync, TrackedRow},
-    marquee, row_selection_overlay,
+    marquee,
     tooltip::{EntryTooltip, entry_tooltip},
 };
 use super::columns::{SearchColumnSpec, cells, column_specs};
@@ -92,11 +92,11 @@ fn prepare_search_row(
     let id = key.entry;
     let list_active =
         view.focus.active_panel == Some(Panel::Search) && view.focus.search == SearchFocus::Results;
-    let selection_stroke = row_selection_overlay(
+    let selection_stroke = c::table_row_selection_overlay(
         ui,
         rect,
-        place.selection,
         !place.marquee_active && res.hovered() && !place.is_single_primary,
+        place.selection,
         list_active,
     );
     let (specs, col_count) = column_specs(view);
@@ -288,32 +288,30 @@ fn paint_batched_search_rows(
     batched: &[VisibleSearchRow],
 ) {
     let palette_values = palette(ui.ctx());
-    let base_opacity = ui.opacity();
     // Pass 2: batch all entry icons into one contiguous atlas texture run.
-    for row in batched {
-        if row.enter_alpha < 0.999 {
-            ui.set_opacity(base_opacity * row.enter_alpha);
-        } else if (ui.opacity() - base_opacity).abs() > 1e-4 {
-            ui.set_opacity(base_opacity);
-        }
-        c::paint_entry_icon(
-            ui.painter(),
-            row.icon_rect,
-            &row.full_path,
-            row.dir,
-            row.in_trash,
-        );
-    }
+    c::paint_row_batch(
+        ui,
+        batched,
+        |row| row.enter_alpha,
+        |ui, row| {
+            c::paint_entry_icon(
+                ui.painter(),
+                row.icon_rect,
+                &row.full_path,
+                row.dir,
+                row.in_trash,
+            );
+        },
+    );
     // Pass 3: batch all CoreText labels into one contiguous texture run.
-    for row in batched {
-        if row.enter_alpha < 0.999 {
-            ui.set_opacity(base_opacity * row.enter_alpha);
-        } else if (ui.opacity() - base_opacity).abs() > 1e-4 {
-            ui.set_opacity(base_opacity);
-        }
-        paint_search_row_text(view, ui, catalog, row, palette_values);
-    }
-    ui.set_opacity(base_opacity);
+    c::paint_row_batch(
+        ui,
+        batched,
+        |row| row.enter_alpha,
+        |ui, row| {
+            paint_search_row_text(view, ui, catalog, row, palette_values);
+        },
+    );
 }
 
 pub(super) fn render_visible_search_rows(

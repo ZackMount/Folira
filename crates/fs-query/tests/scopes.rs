@@ -244,3 +244,44 @@ fn combined_terms_use_one_clock_and_earliest_deadline() -> Test {
     assert_eq!(query.initial_refresh_delay(), Some(Duration::from_secs(5)));
     Ok(())
 }
+
+#[test]
+fn empty_toolbar_uses_the_direct_filter_plan_and_keeps_error_offsets() -> Test {
+    use fs_query::parser::{TypoMode, parse_with_at};
+    for directories in [None, Some(false), Some(true)] {
+        let raw_modes = Options {
+            case: true,
+            regex: true,
+            fuzzy: true,
+            typo: TypoMode::Edit1,
+            directories,
+        };
+        let neutral = Options {
+            directories,
+            ..Options::default()
+        };
+        for source in [
+            "ext:mp4;mov;mkv size:>500mb",
+            "foo | bar",
+            "typo:Report",
+            r#"regex:"^IMG_(a|b)" !hidden:"#,
+            "  ",
+            "!folder:",
+        ] {
+            let expected = parse_with_at(source, neutral, &LocalTimeSource)?;
+            assert_eq!(
+                combined_at("", raw_modes, source, None, &LocalTimeSource)?,
+                expected,
+                "{source}"
+            );
+        }
+        let invalid = "文档 size:1..0";
+        let bad = combined_at("", raw_modes, invalid, None, &LocalTimeSource).unwrap_err();
+        assert_eq!(bad.input, Input::Filter);
+        assert_eq!(
+            bad.error,
+            parse_with_at(invalid, neutral, &LocalTimeSource).unwrap_err()
+        );
+    }
+    Ok(())
+}

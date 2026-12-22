@@ -1,14 +1,16 @@
 mod blur;
+mod paint;
 mod popover;
+pub(crate) use paint::{PaintRange, PaintSnapshot, forget_retained};
+pub use paint::{canvas_overlay, retained};
 pub(crate) mod snapshot;
 pub use snapshot::Snapshot;
 mod tooltip;
 pub(crate) use blur::pin_shape_textures;
-pub use blur::{
-    BlurSpec, blur_cached_shapes, blur_layer_range, blur_shapes, install_blur_renderer,
-    resolve_captured_shapes, tick_blur_idle,
-};
-pub use popover::{animate_popup, popover};
+pub(crate) use blur::{BlurSpec, blur_layer_range, blur_shapes, resolve_captured_shapes};
+pub use blur::{install_blur_renderer, tick_blur_idle};
+pub(crate) use popover::clear_popups;
+pub use popover::{context_menu, discard_popover, popover, show_popup};
 pub use tooltip::{TooltipContent, offer_tooltip, show_tooltip, suppress_tooltips};
 pub(crate) use tooltip::{note_keyboard_focus_rect, set_keyboard_focus_active};
 
@@ -39,6 +41,13 @@ impl Z {
         }
     }
 }
+/// Leave all fading and tinting to the compositor when blocking interaction.
+pub fn freeze(ui: &mut Ui) {
+    let opacity = ui.opacity();
+    ui.disable();
+    ui.set_opacity(opacity);
+}
+
 fn area(id: Id, z: Z) -> Area {
     Area::new(id)
         .order(z.order())
@@ -150,7 +159,7 @@ pub fn drag(ctx: &Context, id: Id, stage: Rect, preview: Option<Rect>, body: imp
     ctx.set_sublayer(group(Z::DragOverlay), layer);
 }
 #[must_use]
-pub fn transform(center: egui::Pos2, scale: f32, offset: Vec2) -> TSTransform {
+pub(crate) fn transform(center: egui::Pos2, scale: f32, offset: Vec2) -> TSTransform {
     TSTransform::new(center.to_vec2() * (1. - scale) + offset, scale)
 }
 pub struct OverlayHost<K> {
@@ -257,16 +266,14 @@ impl<K: Copy + Hash> OverlayHost<K> {
         let radius = (l.rounding + 2.).min(16.);
         let card_id = id.with("card");
         let card_layer = egui::LayerId::new(Z::OverlayHost.order(), card_id);
-        let start = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
+        let range = PaintRange::on_layer(ctx, card_layer);
         let card = area(card_id, Z::OverlayHost)
             .pivot(pivot)
             .fixed_pos(point + delta)
             .sense(Sense::click())
             .show(ctx, |ui| {
                 if self.closing {
-                    let opacity = ui.opacity();
-                    ui.disable();
-                    ui.set_opacity(opacity);
+                    freeze(ui);
                 }
                 let inner = egui::Frame::new()
                     .fill(p.base)
@@ -296,16 +303,8 @@ impl<K: Copy + Hash> OverlayHost<K> {
                     );
                 }
             });
-        let end = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
-        let xform = transform(card.response.rect.center(), frame.scale, Vec2::ZERO);
-        blur_layer_range(
-            ctx,
-            card.response.layer_id,
-            start,
-            end,
-            BlurSpec::new(screen, frame.blur_radius, frame.opacity).with_transform(xform),
-        );
-        ctx.set_transform_layer(card.response.layer_id, TSTransform::IDENTITY);
+        range.area(ctx, screen, frame, card.response.rect);
+
         card.response.layer_id
     }
 }
@@ -343,93 +342,31 @@ impl ToastStack {
         &mut self,
         ctx: &Context,
         live_visible: bool,
-        mut live_body: impl FnMut(&mut Ui) -> bool,
+        live_body: impl FnOnce(&mut Ui) -> bool,
         mut body: impl FnMut(&mut Ui, u64) -> bool,
     ) -> bool {
         let l = look(ctx);
         let mut top = l.bar_height() + 2. * l.margin;
         let mut live_dismissed = false;
 
-        let screen = ctx.content_rect();
-        let live_id = Id::new("toast-live-slot");
-        let live_frame = Presence::overlay(ctx, live_id, live_visible, Spring::Smooth, -8.);
-        if live_frame.alive {
-            let point = screen.right_top()
-                + vec2(
-                    -l.margin + live_frame.offset(44. * l.motion.overlays.slide_distance),
-                    top + live_frame.slide_y,
-                );
-            let card_id = live_id.with("card");
-            let card_layer = egui::LayerId::new(Z::ToastStack.order(), card_id);
-            let start = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
-            let card = area(card_id, Z::ToastStack)
-                .pivot(egui::Align2::RIGHT_TOP)
-                .fixed_pos(point)
-                .show(ctx, |ui| {
-                    if !live_visible {
-                        let opacity = ui.opacity();
-                        ui.disable();
-                        ui.set_opacity(opacity);
-                    }
-                    live_body(ui)
-                });
-            let end = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
-            let xform = transform(card.response.rect.center(), live_frame.scale, Vec2::ZERO);
-            blur_layer_range(
-                ctx,
-                card.response.layer_id,
-                start,
-                end,
-                BlurSpec::new(screen, live_frame.blur_radius, live_frame.opacity)
-                    .with_transform(xform),
-            );
-            ctx.set_sublayer(group(Z::ToastStack), card.response.layer_id);
-            ctx.set_transform_layer(card.response.layer_id, TSTransform::IDENTITY);
-            live_dismissed = card.inner;
+        if let Some(card) = toast_card(
+            ctx,
+            Id::new("toast-live-slot"),
+            top,
+            live_visible,
+            live_body,
+        ) {
+            live_dismissed = live_visible && card.inner;
             if live_visible {
                 top += card.response.rect.height() + l.gap;
             }
         }
-
         self.entries.retain_mut(|e| {
             e.closing = e.closing || Presence::expired(ctx, e.until);
             let id = Id::new(("toast", e.key));
-            let frame = Presence::overlay(ctx, id, !e.closing, Spring::Smooth, -8.);
-            if !frame.alive {
-                ScalarTrack::forget(ctx, id.with("slot"));
+            let Some(card) = toast_card(ctx, id, top, !e.closing, |ui| body(ui, e.key)) else {
                 return false;
-            }
-            let y = ScalarTrack::sample(ctx, id.with("slot"), top, D::Smooth, Easing::EaseOutCubic);
-            let point = screen.right_top()
-                + vec2(
-                    -l.margin + frame.offset(48. * l.motion.overlays.slide_distance),
-                    y + frame.slide_y,
-                );
-            let card_id = id.with("card");
-            let card_layer = egui::LayerId::new(Z::ToastStack.order(), card_id);
-            let start = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
-            let card = area(card_id, Z::ToastStack)
-                .pivot(egui::Align2::RIGHT_TOP)
-                .fixed_pos(point)
-                .show(ctx, |ui| {
-                    if e.closing {
-                        let opacity = ui.opacity();
-                        ui.disable();
-                        ui.set_opacity(opacity);
-                    }
-                    body(ui, e.key)
-                });
-            let end = ctx.graphics_mut(|g| g.entry(card_layer).next_idx());
-            let xform = transform(card.response.rect.center(), frame.scale, Vec2::ZERO);
-            blur_layer_range(
-                ctx,
-                card.response.layer_id,
-                start,
-                end,
-                BlurSpec::new(screen, frame.blur_radius, frame.opacity).with_transform(xform),
-            );
-            ctx.set_sublayer(group(Z::ToastStack), card.response.layer_id);
-            ctx.set_transform_layer(card.response.layer_id, TSTransform::IDENTITY);
+            };
             if card.inner {
                 e.closing = true;
                 ctx.request_repaint();
@@ -442,6 +379,46 @@ impl ToastStack {
         live_dismissed
     }
 }
+
+fn toast_card(
+    ctx: &Context,
+    id: Id,
+    top: f32,
+    visible: bool,
+    body: impl FnOnce(&mut Ui) -> bool,
+) -> Option<egui::InnerResponse<bool>> {
+    let l = look(ctx);
+    let screen = ctx.content_rect();
+    let frame = Presence::overlay(ctx, id, visible, Spring::Smooth, -8.);
+    if !frame.alive {
+        ScalarTrack::forget(ctx, id.with("slot"));
+        return None;
+    }
+    let y = ScalarTrack::sample(ctx, id.with("slot"), top, D::Smooth, Easing::EaseOutCubic);
+    let point = screen.right_top()
+        + vec2(
+            -l.margin + frame.offset(48. * l.motion.overlays.slide_distance),
+            y + frame.slide_y,
+        );
+    let card_id = id.with("card");
+    let card_layer = egui::LayerId::new(Z::ToastStack.order(), card_id);
+    let range = PaintRange::on_layer(ctx, card_layer);
+    let card = area(card_id, Z::ToastStack)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .fixed_pos(point)
+        .interactable(visible)
+        .show(ctx, |ui| {
+            if !visible {
+                freeze(ui);
+            }
+            body(ui)
+        });
+    range.area(ctx, screen, frame, card.response.rect);
+    ctx.set_sublayer(group(Z::ToastStack), card.response.layer_id);
+
+    Some(card)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,105 +597,4 @@ mod interaction {
         }
         assert!(!drag_preview_alive(&ctx, id));
     }
-}
-
-// A busy producer must not force a blocking read or dispatch input against stale IDs.
-// Only visible paint commands survive contention. Mesh and text payloads stay shared.
-#[derive(Clone)]
-struct LastPaint {
-    origin: egui::Pos2,
-    dark: bool,
-    scale_bits: u32,
-    atlas_epoch: u64,
-    shapes: std::sync::Arc<[egui::epaint::ClippedShape]>,
-    _textures: std::sync::Arc<[egui::TextureHandle]>,
-}
-pub fn retained(ui: &mut Ui, key: impl Hash, ready: bool, draw: impl FnOnce(&mut Ui)) {
-    let ctx = ui.ctx().clone();
-    let key = Id::new(("last-visible", ctx.viewport_id(), key));
-    let origin = ui.available_rect_before_wrap().min;
-    let dark = palette(&ctx).dark;
-    let scale_bits = ctx.pixels_per_point().max(1.0).to_bits();
-    if !ready {
-        if let Some(last) = ctx.data(|d| d.get_temp::<LastPaint>(key)).filter(|saved| {
-            saved.dark == dark
-                && saved.scale_bits == scale_bits
-                && crate::text::atlas_epoch_live(&ctx, saved.atlas_epoch)
-        }) {
-            let shift = TSTransform::from_translation(origin - last.origin);
-            let clip = ui.clip_rect();
-            let opacity = ui.opacity();
-            for saved in last.shapes.iter() {
-                let mut item = saved.clone();
-                item.transform(shift);
-                if opacity < 1. {
-                    egui::epaint::shape_transform::adjust_colors(&mut item.shape, move |color| {
-                        if *color != egui::Color32::PLACEHOLDER {
-                            *color = color.gamma_multiply(opacity);
-                        }
-                    });
-                }
-                let rect = item.clip_rect.intersect(clip);
-                if rect.is_positive() {
-                    ui.painter_at(rect).add(item.shape);
-                }
-            }
-            ui.allocate_space(ui.available_size());
-            return;
-        }
-        draw(ui);
-        return;
-    }
-    let opacity = ui.opacity();
-    if opacity < 1.
-        && ctx
-            .data(|d| d.get_temp::<LastPaint>(key))
-            .is_some_and(|saved| {
-                saved.dark == dark
-                    && saved.scale_bits == scale_bits
-                    && crate::text::atlas_epoch_live(&ctx, saved.atlas_epoch)
-            })
-    {
-        // Do not replace a complete picture with the clipped edge of a sliding card.
-        draw(ui);
-        return;
-    }
-    let layer = ui.layer_id();
-    let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
-    // On the first animated frame capture at full ink strength, then composite once.
-    ui.set_opacity(1.);
-    draw(ui);
-    ui.set_opacity(opacity);
-    let raw_shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| {
-        let list = g.entry(layer);
-        let shapes = list.all_entries().skip(start).cloned().collect();
-        if opacity < 1. {
-            for i in start..list.next_idx().0 {
-                list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
-                    egui::epaint::shape_transform::adjust_colors(&mut item.shape, move |color| {
-                        if *color != egui::Color32::PLACEHOLDER {
-                            *color = color.gamma_multiply(opacity);
-                        }
-                    });
-                });
-            }
-        }
-        shapes
-    });
-    let shapes = resolve_captured_shapes(&ctx, raw_shapes);
-    let textures = pin_shape_textures(&ctx, &shapes);
-    let atlas_epoch = crate::text::atlas_epoch(&ctx);
-    ctx.data_mut(|d| {
-        d.insert_temp(
-            key,
-            LastPaint {
-                origin,
-                dark,
-                scale_bits,
-                atlas_epoch,
-                shapes,
-                _textures: textures,
-            },
-        );
-    });
 }

@@ -12,11 +12,11 @@ mod keyboard;
 pub(super) use keyboard::Focus;
 mod list;
 mod transitions;
-use transitions::{RowKey, Transitions};
+use transitions::RowKey;
 use ui_kit::{
     components::{self as c, Icon},
     theme::{self, Space, palette},
-    viewport::{AuxiliarySpec, auxiliary_window},
+    viewport::{self, AuxiliarySpec, fading_auxiliary_window},
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl Page {
     const ALL: [Self; 4] = [Self::Filters, Self::History, Self::Bookmarks, Self::Export];
     fn item(self, s: &Strings) -> (Self, Icon, &str) {
         match self {
-            Self::Filters => (self, Icon::Filter, s.filter_library),
+            Self::Filters => (self, Icon::Filter, s.presets),
             Self::History => (self, Icon::History, s.recent_searches),
             Self::Bookmarks => (self, Icon::Bookmark, s.bookmarks),
             Self::Export => (self, Icon::Export, s.export_list.trim_end_matches('…')),
@@ -40,12 +40,17 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditOrigin {
+    Library,
+    Shortcut,
+    Advanced,
+}
 enum Draft {
     Filter(Option<FilterId>),
     Bookmark {
         id: Option<u64>,
         state: Box<SearchState>,
-        quick: bool,
     },
 }
 enum Change {
@@ -68,6 +73,8 @@ pub(crate) struct Window {
     pub recursive: bool,
     draft: Option<Draft>,
     draft_id: u64,
+    visual: Option<super::advanced::Request>,
+    origin: EditOrigin,
     name: String,
     expr: String,
     pub(super) focus: Focus,
@@ -75,7 +82,7 @@ pub(crate) struct Window {
     cursor: usize,
     selected: Option<(RowKey, u64)>,
     reveal_cursor: bool,
-    rows_motion: Transitions,
+    rows_motion: c::ReorderRows<RowKey>,
     content_height: f32,
     confirm: Option<Confirm>,
     pub(super) folder: Option<Location>,
@@ -92,6 +99,8 @@ impl Default for Window {
             recursive: true,
             draft: None,
             draft_id: 0,
+            visual: None,
+            origin: EditOrigin::Library,
             name: String::new(),
             expr: String::new(),
             focus: Focus::Content,
@@ -99,7 +108,7 @@ impl Default for Window {
             cursor: 0,
             selected: None,
             reveal_cursor: false,
-            rows_motion: Transitions::default(),
+            rows_motion: c::ReorderRows::default(),
             content_height: 0.,
             confirm: None,
             folder: None,
@@ -121,23 +130,36 @@ impl Window {
             Tool::Export => Page::Export,
             _ => unreachable!(),
         });
+        if tool == Tool::Filters
+            && let Some(active) = model
+                .filter
+                .state
+                .filter
+                .as_ref()
+                .or_else(|| lib.selected(&model.filter.state))
+            && let Some(row) = RowKey::Filter(active.id).find(lib)
+        {
+            self.cursor = row;
+        }
         if tool == Tool::Save {
-            self.bookmark(&model.filter.state, lib, s, true);
+            self.bookmark(&model.filter.state, lib, s);
+            self.origin = EditOrigin::Shortcut;
         }
     }
     fn switch(&mut self, page: Page) {
         self.reset_keys();
         self.content_height = 0.;
         self.page = page;
+        self.origin = EditOrigin::Library;
         self.cursor = 0;
         self.selected = None;
         self.reveal_cursor = true;
-        self.rows_motion = Transitions::default();
+        self.rows_motion = c::ReorderRows::default();
         self.draft = None;
         self.confirm = None;
         self.error = None;
     }
-    fn bookmark(&mut self, state: &SearchState, lib: &Library, s: &Strings, quick: bool) {
+    fn bookmark(&mut self, state: &SearchState, lib: &Library, s: &Strings) {
         if let Some(i) = lib.saved_search(state) {
             let saved = &lib.bookmarks()[i];
             self.cursor = i;
@@ -145,7 +167,6 @@ impl Window {
                 Draft::Bookmark {
                     id: Some(saved.id),
                     state: Box::new(saved.state.clone()),
-                    quick,
                 },
                 saved.name.clone(),
                 String::new(),
@@ -171,13 +192,13 @@ impl Window {
             Draft::Bookmark {
                 id: None,
                 state: Box::new(state.clone()),
-                quick,
             },
             name,
             String::new(),
         );
     }
     fn start(&mut self, draft: Draft, name: String, expr: String) {
+        self.origin = EditOrigin::Library;
         self.start_editor();
         self.reveal_cursor = true;
         self.draft_id = self.draft_id.wrapping_add(1);
@@ -238,7 +259,7 @@ impl Window {
                 ui,
                 ui.id().with("library-pages"),
                 body_size,
-                page as usize,
+                Some(page as usize),
                 icon,
                 title,
                 |ui| {
@@ -300,26 +321,24 @@ impl Window {
                     });
                 self.content_height = Self::list_height(ui.ctx(), ui.cursor().top() - top, total);
                 let stage = ui.available_rect_before_wrap();
-                c::animated_content_fade(
-                    ui,
-                    ui.id().with("list-state"),
-                    u64::from(total == 0),
-                    stage,
-                    |ui| self.rows(ui, library, model, s, total),
-                )
+                c::animated_list(ui, ui.id().with("list-state"), stage, |ui| {
+                    (
+                        u64::from(total == 0),
+                        self.rows(ui, library, model, s, total),
+                    )
+                })
                 .or(change)
             })
             .inner;
+        }
+        if self.draft.is_some() {
+            return self.editor(ui, library, model, s).map(Change::Edit);
         }
         c::page_scroll(ui, |ui| {
             ui.spacing_mut().item_spacing.y = Space::MD;
             let top = ui.cursor().top();
             self.error_label(ui);
-            let change = if self.draft.is_some() {
-                self.editor(ui, library, model, s).map(Change::Edit)
-            } else {
-                self.export_options(ui, model, s).then_some(Change::Export)
-            };
+            let change = self.export_options(ui, model, s).then_some(Change::Export);
             self.content_height = (ui.min_rect().max.y - top).max(0.);
             change
         })
@@ -332,9 +351,8 @@ impl Window {
 }
 impl App {
     pub(in crate::app) fn show_search_window(&mut self, ctx: &Context) {
-        if ui_kit::macos::is_hidden()
-            || (!self.search.open && !ui_kit::viewport::is_auxiliary_closing(ctx, "search-library"))
-        {
+        let hosted = viewport::is_auxiliary_closing(ctx, super::LIBRARY_ID);
+        if ui_kit::macos::is_hidden() || (!self.search.open && !hosted) {
             return;
         }
         let s = self.state.locale.strings();
@@ -346,10 +364,10 @@ impl App {
         let target_height = self.search.target_height(ctx, self.files.searches.data());
         let mut open = self.search.open;
         let mut action = None;
-        auxiliary_window(
+        fading_auxiliary_window(
             ctx,
             AuxiliarySpec {
-                id_salt: "search-library",
+                id_salt: super::LIBRARY_ID,
                 title: s.search_library,
                 window_title: &title,
                 icon: Icon::Bookmark,
@@ -371,13 +389,18 @@ impl App {
             ctx.request_repaint();
         }
         self.search.open = open;
+        if let Some(request) = self.search.visual.take()
+            && open
+        {
+            self.open_advanced(ctx, request);
+        }
         match action {
             Some(Change::Apply(state)) => {
                 self.search.open = false;
                 self.apply_search(ctx, state);
             }
             Some(Change::Edit(edit)) => {
-                let close = matches!(self.search.draft, Some(Draft::Bookmark { quick: true, .. }));
+                let close = self.search.origin == EditOrigin::Shortcut;
                 let created = matches!(
                     edit,
                     Edit::CreateFilter { .. } | Edit::CreateBookmark { .. }
@@ -396,19 +419,42 @@ impl App {
             None => {}
         }
         if !self.search.open {
-            if !ui_kit::viewport::is_auxiliary_closing(ctx, "search-library") {
+            if !viewport::is_auxiliary_closing(ctx, super::LIBRARY_ID) {
                 ui_kit::macos::sync_after_auxiliary_close();
             }
-            ctx.request_repaint();
+            if open {
+                ctx.request_repaint();
+            }
         }
     }
     pub(in crate::app) fn edit_search(&mut self, ctx: &Context, edit: Edit) -> bool {
+        match self.persist_library_edit(ctx, edit) {
+            Ok(()) => true,
+            Err(text) => {
+                if self.search.open {
+                    self.search.error = Some(text);
+                } else {
+                    self.search_error(ctx, text);
+                }
+                false
+            }
+        }
+    }
+    pub(super) fn persist_library_edit(
+        &mut self,
+        ctx: &Context,
+        edit: Edit,
+    ) -> Result<(), &'static str> {
         let s = self.state.locale.strings();
         let history = matches!(
             edit,
             Edit::History { .. } | Edit::ClearHistory | Edit::DeleteHistory(_)
         );
-        if let Err(error) = self.files.searches.apply(edit) {
+        let result = self
+            .files
+            .searches
+            .apply_linked(edit, &mut self.files.model.filter.state);
+        if let Err(error) = result {
             let text = match error {
                 EditError::InvalidExpression(_) | EditError::Lint(_) => s.query_syntax_error_title,
                 EditError::InvalidName => s.err_invalid_input,
@@ -417,19 +463,22 @@ impl App {
                 EditError::DuplicateBookmark => s.library_bookmark_exists,
                 _ => s.library_error,
             };
-            if self.search.open {
-                self.search.error = Some(text);
+            return Err(text);
+        }
+        if matches!(result, Ok(true)) {
+            self.files.discard_pending_history();
+            if let Err(error) = self.files.query() {
+                self.error(ctx, &error);
             } else {
-                self.search_error(ctx, text);
+                self.files.history_edited(ctx);
             }
-            return false;
         }
         if history {
             self.files.discard_pending_history();
             crate::panels::search::autocomplete_dismiss(ctx);
         }
         ctx.request_repaint();
-        true
+        Ok(())
     }
 }
 
