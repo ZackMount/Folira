@@ -1,4 +1,8 @@
-use crate::engine::{Catalog, Filter, Loaded};
+use crate::{
+    browser::{Selection, chain},
+    disk::Request,
+    engine::{Catalog, Filter, Loaded},
+};
 use fs_index::{EntryFlags, EntryId as Id, GlobalEntryId as Key, VolumeId, VolumeIndex};
 use fs_macos::coordinator::State;
 use fs_query::executor::Domain;
@@ -85,6 +89,10 @@ impl Location {
             linked: v.flags(id).contains(EntryFlags::MULTILINK),
         }
     }
+    pub(crate) fn folder_for(v: &VolumeIndex, id: Id) -> Self {
+        let folder = if v.is_dir(id) { id } else { v.parent(id) };
+        Self::at(v, folder)
+    }
     #[must_use]
     pub fn display_path(&self) -> &Path {
         Path::new(OsStr::from_bytes(&self.path))
@@ -163,6 +171,20 @@ pub enum Scope {
     Volumes(Vec<Root>),
     Folder(Location, Depth),
     Exact(Location),
+}
+
+impl Scope {
+    pub(crate) fn from_disk_selection(c: &Catalog, disk: &Request, selected: &Selection) -> Self {
+        let v = c.volumes[&disk.volume].index();
+        // A shared selection can outlive a change of volume or tree root.
+        let entry = selected
+            .primary_current(c)
+            .filter(|key| key.volume == disk.volume)
+            .map(|key| key.entry)
+            .filter(|&id| disk.root.id == Id::ROOT || chain(v, id).contains(&disk.root.id))
+            .unwrap_or(disk.root.id);
+        Self::Folder(Location::folder_for(v, entry), Depth::Recursive)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

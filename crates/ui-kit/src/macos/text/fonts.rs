@@ -3,7 +3,8 @@ use super::ffi::{
     CGColorSpaceCreateDeviceRGB, CGColorSpaceRef, CGColorSpaceRelease, CTFontCopyAttribute,
     CTFontCopyPostScriptName, CTFontCreateWithName, CTFontGetAscent, CTFontGetCapHeight,
     CTFontGetDescent, CTFontGetLeading, CTFontGetXHeight, CTFontRef, CTParagraphStyleRef, CfRef,
-    POSIX_PATH_STYLE, cf_string, from_cf_string, kCTFontURLAttribute, make_attrs, make_paragraph,
+    POSIX_PATH_STYLE, cf_string, create_line, from_cf_string, kCTFontURLAttribute, make_attrs,
+    make_paragraph,
 };
 use super::raster::measure_ink_mid_above_baseline;
 use objc2::{ClassType, msg_send, rc::Retained};
@@ -156,7 +157,7 @@ pub(super) struct Cache {
     pub(super) lang_zh: CfRef,
     pub(super) gray: CGColorSpaceRef,
     pub(super) rgb: CGColorSpaceRef,
-    pub(super) ellipsis: CfRef,
+    ellipsis: FxHashMap<CFDictionaryRef, CfRef>,
 }
 
 impl Drop for Cache {
@@ -196,8 +197,15 @@ impl Cache {
             lang_zh: cf_string("zh-Hans"),
             gray,
             rgb,
-            ellipsis: cf_string("…"),
+            ellipsis: FxHashMap::default(),
         }
+    }
+
+    pub(super) fn ellipsis(&mut self, attrs: CFDictionaryRef) -> &CfRef {
+        // Each dictionary is retained by a CachedFont for this thread's lifetime.
+        self.ellipsis
+            .entry(attrs)
+            .or_insert_with(|| create_line("…", attrs))
     }
 
     pub(super) fn paragraph(&self, align: AlignX) -> CTParagraphStyleRef {

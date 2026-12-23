@@ -66,17 +66,26 @@ impl App {
         let demand =
             super::search::Demand::new(&self.files.model, &self.search, &presented, hidden);
         let events = presented(Panel::Events);
-        if let Err(e) =
-            self.files
-                .engine
-                .panels(demand.search(), demand.disk(), presented(Panel::Volumes))
-        {
+        let inspector = active_app && presented(Panel::Inspector);
+        if let Err(e) = self.files.engine.panels(
+            demand.search(),
+            demand.disk() || self.inspection.preparing(),
+            presented(Panel::Volumes),
+        ) {
             self.error(ctx, &e);
         }
         self.files
             .engine
             .timeline
             .set_ui_listening(active_app && events);
+        // MCP can wake a hidden app. Defer the one startup check until
+        // there's a visible window in which to present the result.
+        if root
+            && self.state.general.auto_check_updates
+            && matches!(self.updater.status(), crate::updater::UpdateStatus::Idle)
+        {
+            self.updater.check(ctx, crate::updater::Trigger::Automatic);
+        }
         self.poll_updater(ctx);
         self.poll_dialogs(ctx);
         self.poll_owner(ctx);
@@ -112,6 +121,7 @@ impl App {
             }
             Err(e) => self.error_with(ctx, "engine", &e),
         }
+        self.poll_inspection(ctx, inspector, hidden);
         self.poll_search(ctx, demand);
         let scan = self.scan_activity();
         if self.notices.track_scan(scan.as_ref())

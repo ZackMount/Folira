@@ -87,14 +87,13 @@ impl<P: Copy + Eq + Hash> Node<P> {
 
     fn place(
         &mut self,
-        ui: &Ui,
+        gap: f32,
         r: Rect,
         hidden: &[P],
         id: Id,
         out: &mut Vec<Placed<P>>,
         dividers: &Dividers,
     ) {
-        let gap = look(ui.ctx()).gap;
         match self {
             Self::Tabs {
                 id: tile_id,
@@ -125,11 +124,11 @@ impl<P: Copy + Eq + Hash> Node<P> {
                 second,
             } => {
                 if first.visible(hidden).is_none() {
-                    second.place(ui, r, hidden, id.with(true), out, dividers);
+                    second.place(gap, r, hidden, id.with(true), out, dividers);
                     return;
                 }
                 if second.visible(hidden).is_none() {
-                    first.place(ui, r, hidden, id.with(false), out, dividers);
+                    first.place(gap, r, hidden, id.with(false), out, dividers);
                     return;
                 }
                 let dim = usize::from(*axis == Axis::Down);
@@ -140,8 +139,8 @@ impl<P: Copy + Eq + Hash> Node<P> {
                     *ratio = (center - r.min[dim] - gap * 0.5).clamp(low, high) / room;
                 }
                 let (a, _, b) = cut(r, *axis, (room * *ratio).clamp(low, high), gap);
-                first.place(ui, a, hidden, id.with(false), out, dividers);
-                second.place(ui, b, hidden, id.with(true), out, dividers);
+                first.place(gap, a, hidden, id.with(false), out, dividers);
+                second.place(gap, b, hidden, id.with(true), out, dividers);
             }
         }
     }
@@ -197,10 +196,17 @@ pub(super) fn child(ui: &mut Ui, id: Id, r: Rect, layout: Layout) -> Ui {
 }
 
 impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
-    fn place_visible(&mut self, ui: &Ui, r: Rect, key: Id, dividers: &Dividers) -> Vec<Placed<P>> {
+    fn place_visible(
+        &mut self,
+        index: usize,
+        gap: f32,
+        r: Rect,
+        key: Id,
+        dividers: &Dividers,
+    ) -> Vec<Placed<P>> {
         let hidden: Vec<_> = self.windows.iter().map(|w| w.panel).collect();
         let mut placed = vec![];
-        let space = &mut self.spaces[self.current];
+        let space = &mut self.spaces[index];
         if let Some(root) = &mut space.root
             && let Some(active) = space.focus
         {
@@ -212,7 +218,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                     tabs: vec![active],
                     active,
                 });
-            } else if (r.size() - root.minimum(&hidden, look(ui.ctx()).gap)).min_elem() < 0. {
+            } else if (r.size() - root.minimum(&hidden, gap)).min_elem() < 0. {
                 let mut tabs = vec![];
                 root.collect(&mut tabs);
                 tabs.retain(|x| !hidden.contains(x));
@@ -223,10 +229,29 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                     active,
                 });
             } else {
-                root.place(ui, r, &hidden, key, &mut placed, dividers);
+                root.place(gap, r, &hidden, key, &mut placed, dividers);
             }
         }
         placed
+    }
+
+    /// Lay out an offscreen workspace using the same split constraints as the next paint.
+    pub fn content_size_in(
+        &mut self,
+        ctx: &Context,
+        bounds: Rect,
+        workspace: usize,
+        panel: P,
+        padding: TilePadding,
+    ) -> Option<Vec2> {
+        let style = look(ctx);
+        let tile = self
+            .place_visible(workspace, style.gap, bounds, Id::NULL, &Dividers::default())
+            .into_iter()
+            .find(|t| t.active == panel)?;
+        let (_, _, content) = card::regions(tile.rect, style);
+        let body = card::body_rect(content, padding);
+        body.is_positive().then(|| body.size())
     }
 
     pub fn show(
@@ -243,7 +268,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
         let p = palette(&ctx);
         let key = ui.id().with(("space", self.current_key()));
         let dividers = Dividers::begin(ui, key);
-        let mut placed = self.place_visible(ui, r, key, &dividers);
+        let mut placed = self.place_visible(self.current, look(&ctx).gap, r, key, &dividers);
         let drag_id = key.with("drag");
         let dragging = ctx.data(|d| d.get_temp::<(P, Pos2)>(drag_id));
 

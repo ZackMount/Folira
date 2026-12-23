@@ -9,6 +9,19 @@ use crate::{
 use egui::{Align, Id, Layout, Pos2, Rect, Sense, Ui, Vec2, vec2};
 use std::hash::Hash;
 
+pub(super) fn regions(rect: Rect, style: theme::Look) -> (Rect, Rect, Rect) {
+    let inner = rect.shrink(style.border + 1.);
+    let (header, content) = inner.split_top_bottom_at_y(inner.top() + style.header_height());
+    (inner, header, content)
+}
+
+pub(super) fn body_rect(content: Rect, padding: TilePadding) -> Rect {
+    content.shrink(match padding {
+        TilePadding::Panel => theme::PAD,
+        TilePadding::Flush => 0.,
+    })
+}
+
 /// Mask the tiny exterior corner spandrels outside a flush tile's bottom rounded arcs so
 /// full-bleed panels reach the bottom border cleanly without poking past the outer corners.
 fn mask_bottom_outer_corners(painter: &egui::Painter, rect: Rect, radius: f32, bg: egui::Color32) {
@@ -105,9 +118,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             std::f32::consts::FRAC_PI_4
         };
         let idle_edge = theme::mix(p.surface1, p.surface2, tile_hover * 0.65);
-        let inner = rect.shrink(l.border + 1.);
-        let header_h = l.header_height();
-        let (header, content) = inner.split_top_bottom_at_y(inner.top() + header_h);
+        let (inner, header, content) = regions(rect, l);
         if focus > 0.001 {
             let wash = p.accent[0].gamma_multiply(if p.dark { 0.10 } else { 0.055 } * focus);
             let top_r = (l.rounding - l.border - 1.).max(0.).round() as u8;
@@ -127,10 +138,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             [header.left_bottom(), header.right_bottom()],
             (theme::LINE, p.surface0),
         );
-        let body_rect = content.shrink(match padding {
-            TilePadding::Panel => theme::PAD,
-            TilePadding::Flush => 0.,
-        });
+        let body_rect = body_rect(content, padding);
         let mut sub = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(id.with("body"))

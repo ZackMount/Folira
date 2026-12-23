@@ -33,7 +33,7 @@ use std::{
 pub(super) const CLOSE_DOCK_HIDE_DELAY: Duration = Duration::from_millis(450);
 
 /// Delay before promoting `Accessory -> Regular` after summoning the window so `LaunchServices`
-/// never contends with first-press hotkey activation or the window entrance animation.
+/// never contends with first-press hotkey activation or initial window focus.
 pub(super) const REOPEN_DOCK_SHOW_DELAY: Duration = Duration::from_millis(220);
 
 /// Hard minimum interval between any two OS `NSApplication::setActivationPolicy` calls.
@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_after_accessory_defers_regular_past_entrance_and_respects_cooldown() {
+    fn reopen_after_accessory_defers_regular_past_activation_and_respects_cooldown() {
         let mut sched = DockScheduler::default();
         let t0 = Instant::now();
         // Close window -> debounced hide scheduled at +450 ms.
@@ -329,7 +329,7 @@ mod tests {
             PlanAction::Schedule(expected_wait)
         );
         // Reopening long after cooldown still defers by `REOPEN_DOCK_SHOW_DELAY` so the window
-        // activates and finishes its entrance animation before `LaunchServices` switches policy.
+        // activates and receives focus before `LaunchServices` switches policy.
         let mut idle_sched = DockScheduler::default();
         assert_eq!(
             idle_sched.plan(t0, false, true, PolicyTiming::Debounced),

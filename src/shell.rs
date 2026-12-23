@@ -34,6 +34,26 @@ pub struct View<'a> {
     pub split_path_bar: bool,
 }
 
+fn regions(client: egui::Rect, style: theme::Look) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let bounds = client.shrink(style.margin);
+    let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + style.bar_height());
+    let (middle, bottom) = rest.split_top_bottom_at_y(bounds.bottom() - style.status_height());
+    (top, middle.shrink2(vec2(0., style.gap)), bottom)
+}
+
+pub(crate) fn analysis_map_size(ctx: &Context, tiles: &mut Tiles<Panel>) -> Option<egui::Vec2> {
+    if tiles.is_detached(Panel::Tree) || tiles.is_detached(Panel::Map) {
+        return None;
+    }
+    let workspace = if tiles.is_open(Panel::Tree) {
+        tiles.current()
+    } else {
+        tiles.space_containing(Panel::Tree)?
+    };
+    let (_, stage, _) = regions(ctx.content_rect(), look(ctx));
+    tiles.content_size_in(ctx, stage, workspace, Panel::Map, theme::TilePadding::Flush)
+}
+
 impl View<'_> {
     fn status(&self, ui: &mut Ui, tiles: &Tiles<Panel>, out: &mut Vec<Action>) {
         let s = self.s;
@@ -253,14 +273,7 @@ impl View<'_> {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 ui_kit::layers::backdrop(ui);
-                let bounds = ui.max_rect().shrink(l.margin);
-                if !bounds.is_positive() {
-                    return;
-                }
-                let (top, rest) = bounds.split_top_bottom_at_y(bounds.top() + l.bar_height());
-                let (middle, bottom) =
-                    rest.split_top_bottom_at_y(bounds.bottom() - l.status_height());
-                let r = middle.shrink2(vec2(0., l.gap));
+                let (top, r, bottom) = regions(ui.max_rect(), l);
                 if !r.is_positive() {
                     return;
                 }
@@ -335,8 +348,28 @@ impl View<'_> {
                     });
                 }
             });
+        if state.tiles.len() > 1 && !self.modal_open {
+            prepare_navigation(ctx, s);
+        }
         out
     }
+}
+
+fn prepare_navigation(ctx: &Context, s: &Strings) {
+    let icons = [Icon::ChevronLeft, Icon::ChevronRight]
+        .into_iter()
+        .chain(Panel::ALL.into_iter().map(|panel| panel.describe(s).1));
+    let captions = [
+        (s.tree, true),
+        (s.extensions, true),
+        (s.map, true),
+        (s.allocated, true),
+        (s.logical, false),
+        (s.source_volume, true),
+        (s.source_folder, false),
+        (s.source_results, false),
+    ];
+    c::prepare_navigation(ctx, icons, captions.into_iter());
 }
 
 #[cfg(test)]

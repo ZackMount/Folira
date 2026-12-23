@@ -143,7 +143,18 @@ fn paint_search_row_text(
     {
         match spec.col {
             Col::Name => highlighted(ui, catalog, rect, &name(index, id), false, row.in_trash),
-            Col::Path => highlighted(ui, catalog, rect, &path_text, true, false),
+            Col::Path => {
+                let mut path = rect;
+                if let Some(issue) = view.model.issue_for(row.key) {
+                    let label = crate::app::inspection::issue_label(issue, view.strings);
+                    let space = c::badge_size(ui.ctx(), label).x + theme::Space::SM;
+                    c::badge_compact_at(ui, rect, label, theme::Tone::Warning);
+                    path.min.x += space;
+                }
+                if path.is_positive() {
+                    highlighted(ui, catalog, path, &path_text, true, false);
+                }
+            }
             Col::LogicalSize => cell(
                 ui,
                 rect,
@@ -302,6 +313,23 @@ fn paint_batched_search_rows(
                 row.in_trash,
             );
         },
+    );
+    c::prepare_table_labels(
+        ui.ctx(),
+        batched.iter().flat_map(|row| {
+            let idx = catalog.volumes[&row.key.volume].index();
+            let title = match name(idx, row.key.entry) {
+                std::borrow::Cow::Borrowed(s) if !row.in_trash => Some(s),
+                _ => None,
+            };
+            [(title, row.cols[0]), (row.full_path.to_str(), row.cols[1])]
+                .into_iter()
+                .filter_map(|(label, rect)| {
+                    label
+                        .filter(|_| ui.is_rect_visible(rect))
+                        .map(|s| (s, Some(rect)))
+                })
+        }),
     );
     // Pass 3: batch all CoreText labels into one contiguous texture run.
     c::paint_row_batch(

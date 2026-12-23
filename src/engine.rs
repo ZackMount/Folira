@@ -1,4 +1,5 @@
 mod diag;
+mod inspection;
 mod loader;
 mod schedule;
 mod sync;
@@ -6,6 +7,7 @@ mod trash_store;
 mod types;
 mod worker;
 
+pub(crate) use inspection::IndexedItem;
 pub use types::{Catalog, Filter, IndexTarget, Loaded, Notice, VolumeFailure};
 
 use crate::disk::{Ordering, Projection, Request};
@@ -60,6 +62,7 @@ enum Task {
     MarkTrashed(Vec<(VolumeId, TrashedItem)>),
     RestoreTrashed(Vec<(VolumeId, PathBuf, PathBuf)>),
     RemoveTrashed(Vec<(VolumeId, PathBuf)>),
+    ReconcileItem(IndexedItem, Option<Sender<()>>),
     Query(Box<Filter>, u64),
     Disk(Option<Request>),
     Wake,

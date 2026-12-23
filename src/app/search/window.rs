@@ -8,6 +8,7 @@ use crate::{
 };
 use egui::Ui;
 mod editor;
+mod expression;
 mod keyboard;
 pub(super) use keyboard::Focus;
 mod list;
@@ -73,6 +74,7 @@ pub(crate) struct Window {
     pub recursive: bool,
     draft: Option<Draft>,
     draft_id: u64,
+    painted_draft: Option<u64>,
     visual: Option<super::advanced::Request>,
     origin: EditOrigin,
     name: String,
@@ -99,6 +101,7 @@ impl Default for Window {
             recursive: true,
             draft: None,
             draft_id: 0,
+            painted_draft: None,
             visual: None,
             origin: EditOrigin::Library,
             name: String::new(),
@@ -254,6 +257,7 @@ impl Window {
                 self.focus = Focus::Sidebar;
             }
             let (_, icon, title) = page.item(s);
+            let (icon, title) = self.editor_heading(s).unwrap_or((icon, title));
             let body_size = egui::vec2((size.x - width - gap).max(1.), size.y);
             c::page_card(
                 ui,

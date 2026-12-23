@@ -1,39 +1,37 @@
 use super::{
     Definition, Draft, Edit, Focus, Icon, Model, Strings, Ui, Window, c, description, palette,
 };
-use crate::{panels::search_lint, unified};
-use fs_query::complete::{apply_completion, complete};
-fn save_field_label(ui: &mut Ui, label: &str, warning: Option<&str>) -> egui::Response {
-    let role = ui_kit::theme::TextRole::Caption;
-    let height = ui_kit::text::line_height(ui.ctx(), role, false).max(18.);
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            let res = c::small(ui, label);
-            c::animated_inline(ui, "validation", warning, |ui| {
-                if let Some(message) = warning {
-                    let clipped = ui_kit::text::measure_line(ui.ctx(), message, role, false)
-                        .width_pt
-                        > ui.available_width();
-                    let note = ui_kit::text::truncate_label_role(
-                        ui,
-                        message,
-                        role,
-                        false,
-                        palette(ui.ctx()).red,
-                    );
-                    if clipped {
-                        c::tooltip(note, message);
-                    }
-                }
-            });
-            res
+use crate::unified;
+use egui::{Align, Layout, UiBuilder, vec2};
+use ui_kit::theme::{Space, TextRole};
+
+pub(super) fn field_warning(ui: &mut Ui, warning: Option<&str>, animate: bool) {
+    c::animated_rows(
+        ui,
+        "field-note",
+        warning.into_iter().map(|_| ()),
+        animate,
+        |ui, _| {
+            if let Some(message) = warning {
+                c::wrap_caption(ui, message, palette(ui.ctx()).red);
+            }
         },
-    )
-    .inner
+    );
 }
+
 impl Window {
+    pub(super) fn editor_heading(&self, s: &Strings) -> Option<(Icon, &'static str)> {
+        Some(match self.draft.as_ref()? {
+            Draft::Bookmark { id: Some(_), .. } => (Icon::Bookmark, s.edit_bookmark),
+            Draft::Bookmark { id: None, .. } => (Icon::Bookmark, s.save_search),
+            Draft::Filter(Some(_)) => (Icon::Filter, s.edit_filter),
+            Draft::Filter(None) if self.origin == super::EditOrigin::Advanced => {
+                (Icon::Filter, s.adv_save_filter)
+            }
+            Draft::Filter(None) => (Icon::Filter, s.new_filter),
+        })
+    }
+
     pub(super) fn editor(
         &mut self,
         ui: &mut Ui,
@@ -41,44 +39,104 @@ impl Window {
         model: &Model,
         s: &Strings,
     ) -> Option<Edit> {
-        let room = ui.available_height();
-        c::page_scroll(ui, |ui| {
-            let space = ui_kit::theme::Space::LG;
-            ui.spacing_mut().item_spacing.y = space;
-            let row = c::ButtonSpec::default().height(ui.ctx());
-            let needed = if self.page == super::Page::Filters {
-                row * 8. + space * 6.
-            } else {
-                row * 7. + space * 5.
-            };
-            ui.add_space(((room - needed) * 0.42).max(0.));
-            ui.horizontal_top(|ui| {
-                let margin = ((ui.available_width() - 580.) * 0.5).max(0.);
-                ui.add_space(margin);
-                let form = ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - margin).max(1.));
-                    let valid = self.fields(ui, library, s);
-                    self.editor_buttons(ui, library, model, s, valid)
-                });
-                self.content_height = form.response.rect.height();
-                form.inner
-            })
-            .inner
-        })
+        let area = ui.available_rect_before_wrap();
+        let margin = ((area.width() - 640.) * 0.5).max(Space::XL);
+        let button = c::ButtonSpec::default();
+        let buttons = button.width(ui.ctx(), s.cancel)
+            + c::ButtonSpec::variant(c::Variant::Primary).width(ui.ctx(), s.save_item);
+        let replace = matches!(self.draft, Some(Draft::Bookmark { id: Some(_), .. }));
+        let wrap = replace
+            && buttons + button.width(ui.ctx(), s.replace_search) + Space::MD * 2.
+                > area.width() - 2. * margin;
+        let row = button
+            .height(ui.ctx())
+            .max(c::ButtonSpec::variant(c::Variant::Primary).height(ui.ctx()));
+        let footer_height = 1. + Space::MD * 2. + row + if wrap { row + Space::SM } else { 0. };
+        let (body, footer) =
+            area.split_top_bottom_at_y((area.bottom() - footer_height).max(area.top()));
+        // Keep actions visible while the editor scrolls. A draft inherits the
+        // current window height instead of driving a second resize from its own fill.
+        let mut form = ui.new_child(
+            UiBuilder::new()
+                .id_salt("library-form")
+                .max_rect(body.shrink2(vec2(margin - Space::XL, 0.)))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        form.set_clip_rect(body.intersect(ui.clip_rect()));
+        let valid = c::form_scroll(&mut form, self.painted_draft != Some(self.draft_id), |ui| {
+            ui.spacing_mut().item_spacing.y = Space::SM;
+            ui.add_space(Space::MD);
+            self.fields(ui, library, s, body.bottom() - Space::LG)
+        });
+        let mut actions = ui.new_child(
+            UiBuilder::new()
+                .id_salt("editor-actions")
+                .max_rect(footer.shrink2(vec2(margin, 0.)))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        actions.set_clip_rect(footer.intersect(ui.clip_rect()));
+        actions.spacing_mut().item_spacing = vec2(Space::MD, Space::MD);
+        c::setup::divider(&mut actions);
+        actions.spacing_mut().item_spacing.y = Space::SM;
+        self.painted_draft = Some(self.draft_id);
+        let change = self.editor_buttons(&mut actions, library, model, s, valid);
+        ui.advance_cursor_after_rect(area);
+        change
     }
-    fn fields(&mut self, ui: &mut Ui, library: &super::Library, s: &Strings) -> bool {
+
+    pub(super) fn field_header(&mut self, ui: &mut Ui, title: &str, s: &Strings) -> egui::Response {
+        let spec = c::ButtonSpec {
+            icon: Some(Icon::Sliders),
+            size: c::Size::Sm,
+            ..Default::default()
+        };
+        let width = ui.available_width();
+        let h = spec.height(ui.ctx());
+        let caption = ui_kit::text::measure_line(ui.ctx(), title, TextRole::Body, true)
+            .width_pt
+            .ceil();
+        let button = spec.width(ui.ctx(), s.adv_edit);
+        let tight = width < caption + button + Space::MD;
+        let w = if tight { ui_kit::theme::BUTTON } else { button };
+        ui.allocate_ui_with_layout(vec2(width, h), Layout::left_to_right(Align::Center), |ui| {
+            let label = ui
+                .allocate_ui_with_layout(
+                    vec2((width - w - Space::MD).max(1.), h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui_kit::text::truncate_label_role(
+                            ui,
+                            title,
+                            TextRole::Body,
+                            true,
+                            palette(ui.ctx()).text,
+                        )
+                    },
+                )
+                .inner;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let res = if tight {
+                    c::icon_button(ui, Icon::Sliders, s.adv_edit, false)
+                } else {
+                    c::button(ui, s.adv_edit, spec)
+                };
+                if self.control(ui, Focus::Visual, &res) {
+                    self.visual = self.visual_request();
+                }
+            });
+            label
+        })
+        .inner
+    }
+
+    fn fields(&mut self, ui: &mut Ui, library: &super::Library, s: &Strings, bottom: f32) -> bool {
         let filter = matches!(self.draft, Some(Draft::Filter(_)));
-        if self.origin != super::EditOrigin::Advanced
-            && matches!(self.draft, Some(Draft::Bookmark { id: Some(_), .. }))
-        {
-            c::strong(ui, s.edit_bookmark);
-        }
-        save_field_label(ui, s.name, self.error);
+        c::strong(ui, s.name);
         let name = c::text_input(
             ui,
             &mut self.name,
             c::TextInputSpec {
-                leading_icon: Some(if filter { Icon::Filter } else { Icon::Bookmark }),
+                placeholder: if filter { s.new_filter } else { s.save_search },
                 ..c::TextInputSpec::new(("definition-name", self.draft_id))
             },
         );
@@ -99,12 +157,19 @@ impl Window {
                 )));
             state.store(ui.ctx(), name.id);
         }
+        ui.push_id("name-note", |ui| {
+            field_warning(ui, self.error, self.painted_draft == Some(self.draft_id));
+        });
+        ui.add_space(Space::SM);
         let mut valid = !self.name.trim().is_empty();
         if filter {
-            valid &= self.expression(ui, s, library);
+            valid &= self.expression(ui, s, library, bottom);
             self.show_original(ui, library, s);
-        } else if let Some(Draft::Bookmark { id, state, .. }) = &self.draft {
-            c::small(ui, s.search);
+        } else {
+            self.field_header(ui, s.search, s);
+            let Some(Draft::Bookmark { id, state, .. }) = &self.draft else {
+                return false;
+            };
             let (details, rules) = super::super::bookmark_summary(state, s);
             let card = c::surface(ui, c::SurfaceKind::Inset, ui_kit::theme::Space::LG, |ui| {
                 ui.set_width(ui.available_width());
@@ -134,20 +199,8 @@ impl Window {
         s: &Strings,
         valid: bool,
     ) -> Option<Edit> {
-        let visual = c::button(
-            ui,
-            s.adv_edit,
-            c::ButtonSpec {
-                icon: Some(Icon::Sliders),
-                ..Default::default()
-            },
-        );
-        if self.control(ui, Focus::Visual, &visual) {
-            self.visual = self.visual_request();
-        }
         let mut replace = false;
         let mut cancel = false;
-        c::setup::divider(ui);
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         let save = ui
             .allocate_ui_with_layout(
@@ -267,114 +320,6 @@ impl Window {
             },
         })
     }
-    pub(super) fn original(&self, lib: &super::Library) -> Option<&'static str> {
-        let Draft::Filter(Some(id)) = self.draft.as_ref()? else {
-            return None;
-        };
-        lib.definition(*id)?.original_expression()
-    }
-
-    fn show_original(&mut self, ui: &mut Ui, lib: &super::Library, s: &Strings) {
-        let original = self.original(lib).filter(|&v| v != self.expr);
-        let mut restore = false;
-        c::animated_rows(
-            ui,
-            "default-expression",
-            original.into_iter(),
-            true,
-            |ui, _| {
-                let source = original.expect("changed built-in");
-                c::surface(ui, c::SurfaceKind::Inset, ui_kit::theme::Space::SM, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = ui_kit::theme::Space::XS;
-                    ui.horizontal_wrapped(|ui| {
-                        c::small(ui, s.original_expression);
-                        let reset = c::secondary(ui, s.restore_expression);
-                        if ui.is_enabled() && self.control(ui, Focus::RestoreExpression, &reset) {
-                            restore = true;
-                        }
-                    });
-                    ui_kit::text::wrap_label_role(
-                        ui,
-                        source,
-                        ui_kit::theme::TextRole::MonoSmall,
-                        false,
-                        palette(ui.ctx()).subtext,
-                    );
-                });
-            },
-        );
-        if restore && let Some(expr) = original {
-            expr.clone_into(&mut self.expr);
-            self.error = None;
-            self.move_focus(ui.ctx(), Focus::Expression);
-        }
-    }
-    fn expression(&mut self, ui: &mut Ui, s: &Strings, library: &super::Library) -> bool {
-        let mut report = unified::diagnose(&self.expr);
-        let warning = report
-            .diagnostics
-            .first()
-            .map(|d| search_lint::format_diagnostic_message(&d.kind, s));
-        let title = if self.original(library) == Some(self.expr.as_str()) {
-            s.original_expression
-        } else {
-            s.query_expression
-        };
-        let label = save_field_label(ui, title, warning.as_deref());
-        c::tooltip(
-            label,
-            format!(
-                "{}\n{}\n{}\n{}",
-                s.help_ext_k, s.help_logic_k, s.help_size_k, s.help_path_k
-            ),
-        );
-        let row =
-            ui_kit::text::line_height(ui.ctx(), ui_kit::theme::TextRole::Mono, false).ceil() + 2.;
-        let edit = c::text_area(
-            ui,
-            &mut self.expr,
-            c::TextAreaSpec {
-                max_height: row * 4.,
-                min_rows: 3,
-                highlights: &search_lint::input_highlights(&report),
-                border_tone: search_lint::border_tone(&report),
-                ..c::TextAreaSpec::new(("definition-query", self.draft_id))
-            },
-        );
-        if edit.changed() {
-            report = unified::diagnose(&self.expr);
-            self.error = None;
-        }
-        self.field(&edit, Focus::Expression);
-        if edit.has_focus()
-            && let Some(menu) = complete(
-                &self.expr,
-                egui::TextEdit::load_state(ui.ctx(), edit.id)
-                    .and_then(|state| state.cursor.char_range())
-                    .and_then(|range| {
-                        self.expr
-                            .char_indices()
-                            .nth(range.primary.index)
-                            .map(|(i, _)| i)
-                    })
-                    .unwrap_or(self.expr.len()),
-                fs_query::parser::Options::default(),
-                &["pdf", "heic", "dmg", "zip", "mp4"],
-            )
-        {
-            ui.horizontal_wrapped(|ui| {
-                for item in menu.items.iter().take(5) {
-                    if c::pill(ui, &item.label, false).clicked() {
-                        self.expr =
-                            apply_completion(&self.expr, menu.replace_range.clone(), item).0;
-                        edit.request_focus();
-                    }
-                }
-            });
-        }
-        !self.expr.trim().is_empty() && !report.has_errors()
-    }
 }
 
 impl Window {
@@ -465,12 +410,8 @@ impl Window {
         use super::super::advanced::pages::Action;
         let mut open = true;
         self.handle_keys(ui, library, &mut open);
-        let (icon, title) = match self.draft {
-            Some(Draft::Bookmark { id: Some(_), .. }) => (Icon::Bookmark, s.edit_bookmark),
-            Some(Draft::Bookmark { id: None, .. }) => (Icon::Bookmark, s.save_search),
-            Some(Draft::Filter(Some(_))) => (Icon::Filter, s.edit_item),
-            Some(Draft::Filter(None)) => (Icon::Filter, s.adv_save_filter),
-            None => return Some(Action::Back),
+        let Some((icon, title)) = self.editor_heading(s) else {
+            return Some(Action::Back);
         };
         let edit = c::page_card(
             ui,

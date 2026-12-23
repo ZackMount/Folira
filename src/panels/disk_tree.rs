@@ -86,10 +86,57 @@ fn tree_request_matches(catalog: &Catalog, disk: &Request) -> bool {
         r.volume == disk.volume
             && r.instance == disk.instance
             && r.root == disk.root
+            && r.reveal == disk.reveal
             && r.expanded == disk.expanded
             && r.tree_sort == disk.tree_sort
             && r.tree_order == disk.tree_order
     })
+}
+
+#[derive(Clone)]
+struct RowLookup {
+    tree: std::sync::Weak<Vec<(Object, u32)>>,
+    object: Object,
+    row: Option<usize>,
+}
+
+fn selected_row(ui: &Ui, view: &View<'_>, catalog: &Catalog, disk: &Request) -> Option<usize> {
+    let selected = &view.model.selected;
+    let key = selected
+        .primary_current(catalog)
+        .filter(|key| key.volume == disk.volume)?;
+    let projection = &catalog.disk;
+    let object = Object::new(catalog.volumes[&key.volume].index(), key.entry);
+    if disk.reveal == Some(object) {
+        return projection
+            .request
+            .as_ref()
+            .filter(|p| p.reveal == Some(object))
+            .and(projection.reveal_row);
+    }
+    if let Some((row, _)) = selected.tree_anchor
+        && projection.tree.get(row).is_some_and(|r| r.0 == object)
+    {
+        return Some(row);
+    }
+    let id = ui.id().with("selected-tree-row");
+    let tree = std::sync::Arc::downgrade(&projection.tree);
+    if let Some(cached) = ui.ctx().data(|data| data.get_temp::<RowLookup>(id))
+        && cached.object == object
+        && cached.tree.ptr_eq(&tree)
+    {
+        return cached.row;
+    }
+    let row = projection.tree.iter().position(|r| r.0 == object);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(id, RowLookup { tree, object, row }));
+    row
+}
+
+#[derive(Clone, Copy)]
+struct TreeRows {
+    count: usize,
+    selected: Option<usize>,
 }
 
 fn update_tree_scroll(
@@ -98,7 +145,7 @@ fn update_tree_scroll(
     catalog: &Catalog,
     scroll_id: egui::Id,
     metrics: ScrollMetrics,
-    total_with_pad: usize,
+    rows: TreeRows,
     out: &mut Vec<Op>,
 ) {
     let spring_id = scroll_id.with("scroll-spring");
@@ -113,10 +160,8 @@ fn update_tree_scroll(
     let row_h = theme::row_height(ui.ctx());
     if model.selected.scroll_tree {
         let tree_ready = tree_request_matches(catalog, disk);
-        if let Some(k) = model.selected.primary.filter(|k| k.volume == disk.volume)
-            && let Some(row_idx) = catalog.disk.tree.iter().position(|x| x.0.id == k.entry)
-        {
-            let content_h = total_with_pad as f64 * f64::from(row_h);
+        if tree_ready && let Some(row_idx) = rows.selected {
+            let content_h = rows.count as f64 * f64::from(row_h);
             let max_scroll = (content_h - f64::from(metrics.viewport)).max(0.);
             let target_y = (row_idx as f64 * f64::from(row_h) - f64::from(metrics.viewport) / 3.)
                 .clamp(0., max_scroll);
@@ -146,7 +191,7 @@ fn prepare_tree_scroll(
     pan_id: egui::Id,
     v_height: f32,
     out: &mut Vec<Op>,
-) -> (ScrollArea, Option<f64>) {
+) -> (ScrollArea, Option<f64>, Option<usize>) {
     let disk = view.model.disk.as_ref().expect("published request");
     let spring_id = scroll_id.with("scroll-spring");
     let metrics_id = scroll_id.with("metrics");
@@ -165,13 +210,17 @@ fn prepare_tree_scroll(
     let metrics = ScrollMetrics::load(ui.ctx(), metrics_id, v_height.max(row_h * 6.));
     let total_rows = catalog.disk.tree.len();
     let pad_rows = usize::from((total_rows as f32 * row_h) > v_height - row_h);
+    let selected = selected_row(ui, view, catalog, disk);
     update_tree_scroll(
         ui,
         view,
         catalog,
         scroll_id,
         metrics,
-        total_rows + pad_rows,
+        TreeRows {
+            count: total_rows + pad_rows,
+            selected,
+        },
         out,
     );
     let scroll = ScrollArea::vertical()
@@ -184,13 +233,7 @@ fn prepare_tree_scroll(
         .auto_shrink([false, false]);
     let max_scroll =
         ((total_rows + pad_rows) as f64 * f64::from(row_h) - f64::from(metrics.viewport)).max(0.);
-    let primary_row = view.model.selected.scroll_tree_row.or_else(|| {
-        view.model
-            .selected
-            .primary
-            .filter(|k| k.volume == disk.volume)
-            .and_then(|k| catalog.disk.tree.iter().position(|x| x.0.id == k.entry))
-    });
+    let primary_row = view.model.selected.scroll_tree_row.or(selected);
     let explicit_offset = marquee::list_auto_scroll_offset(
         ui.ctx(),
         scroll_id,
@@ -210,7 +253,7 @@ fn prepare_tree_scroll(
             max_scroll,
         )
     });
-    (scroll, explicit_offset)
+    (scroll, explicit_offset, selected)
 }
 
 fn tree_rows(
@@ -228,13 +271,8 @@ fn tree_rows(
     let row_h = theme::row_height(ui.ctx());
     let total_rows = catalog.disk.tree.len();
     let pad_rows = usize::from((total_rows as f32 * row_h) > v_height - row_h);
-    let (scroll, explicit_offset) =
+    let (scroll, explicit_offset, selected_idx) =
         prepare_tree_scroll(ui, view, catalog, scroll_id, pan_id, v_height, out);
-    let selected_idx = model
-        .selected
-        .primary
-        .filter(|k| k.volume == disk.volume)
-        .and_then(|k| catalog.disk.tree.iter().position(|x| x.0.id == k.entry));
     let list_active =
         view.focus.active_panel == Some(Panel::Tree) && view.focus.tree == TreeFocus::List;
     let marquee_active = marquee::is_list_marquee_active(ui.ctx(), scroll_id);

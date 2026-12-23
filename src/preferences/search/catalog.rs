@@ -295,7 +295,7 @@ fn push_motion_core(out: &mut Vec<SearchEntry>, state: &Settings) {
                 SettingTarget::MotionWindows,
                 s.motion_window_transitions,
                 s.motion_windows_overlays,
-                "window open close transition 窗口 动画 过渡",
+                "window close fade 窗口 关闭 淡出 动画",
             ),
             (
                 SettingTarget::MotionOverlays,

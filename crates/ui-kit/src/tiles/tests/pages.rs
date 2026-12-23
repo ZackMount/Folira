@@ -146,6 +146,34 @@ fn reversing_mid_slide_preserves_both_pictures_and_coalesces_shortcuts() {
 }
 
 #[test]
+fn returning_before_settle_uses_the_normal_arrival_curve() {
+    for speed in [0.5, 1., 2.] {
+        let look = Look {
+            motion_speed: speed,
+            ..Look::default()
+        };
+        for (start, next) in [(0, 1), (1, 0)] {
+            let mut pair = Pair::new(look);
+            let home = pair.draw(0., start);
+            let span = f64::from(crate::motion::DurationPreset::Normal.seconds(look));
+            let elapsed = 0.8 * span;
+            pair.draw(1., next);
+            let at = 1. + elapsed;
+            let mid = pair.draw(at, next);
+            compare(pair.draw(at, start), mid);
+            let (x, alpha) = pair.draw(at + elapsed * 0.5, start)[start].expect("returning page");
+            let (before, initial) = mid[start].unwrap();
+            let coverage = f32::from(alpha - initial) / f32::from(255 - initial);
+            assert!(
+                (coverage - 0.75).abs() < 0.02 && x.abs() < before.abs() * 0.1,
+                "speed={speed} returning to {start}: {initial}->{alpha} at halfway, offset {before}->{x}"
+            );
+            compare(pair.draw(at + elapsed + 0.001, start), home);
+        }
+    }
+}
+
+#[test]
 fn resize_cancels_without_losing_next_switch_and_settings_apply_to_both_hosts() {
     for instant in [true, false] {
         let mut look = Look {
@@ -176,7 +204,7 @@ fn page_speed_disable_and_live_display_changes_never_replay_obsolete_frames() {
         let mut pair = Pair::new(look);
         let home = pair.draw(0., 0);
         pair.draw(1., 1);
-        let midway = pair.draw(1. + 0.17 / f64::from(speed), 1);
+        let midway = pair.draw(1. + 0.11 / f64::from(speed), 1);
         let (_, alpha) = midway[1].expect("live destination at half the duration");
         assert!((190..=192).contains(&alpha));
         look.motion.pages.page_transitions = false;

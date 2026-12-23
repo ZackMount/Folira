@@ -302,6 +302,11 @@ fn publisher_keeps_legacy_names_urls_and_notes_for_both_architectures() -> anyho
     }
     assert!(!make("v0.2.0")?.status.success());
     assert!(!make("v0.2.1-rc.1")?.status.success());
+    for missing in ["## v0.2.10\n- Other", "## v0.2.1\n\n## v0.2.0\n- Older"] {
+        fs::write(&changelog, missing)?;
+        assert!(!make("v0.2.1")?.status.success());
+    }
+    fs::write(&changelog, "## v0.2.1\n- Updated")?;
     let intel = dir.join("Folira-0.2.1-x86_64.dmg");
     fs::write(&intel, "modified after signing")?;
     assert!(!make("v0.2.1")?.status.success());

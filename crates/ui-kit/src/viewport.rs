@@ -139,11 +139,8 @@ fn render_aux_viewport(
     let bar_h = l.bar_height();
     let inset = configure_chrome(spec, setup, l);
     if !close_requested {
-        geo.presented_window =
-            macos::present_named_animated(spec.window_title, geo.presented_window);
-        // Never resize an auxiliary window while its entrance transition is in flight: let Frame 1
-        // render and the fade settle before engaging adaptive height adjustments.
-        if geo.presented_window.is_some() && !macos::is_named_presenting(spec.window_title) {
+        geo.presented_window = macos::present_named(spec.window_title, geo.presented_window);
+        if geo.presented_window.is_some() {
             step_adaptive_height(ctx, spec, geo);
         }
     }
@@ -438,8 +435,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                 let inset = macos::align_named(&name, l.margin + bar_h / 2., l.margin + theme::PAD)
                     .unwrap_or(76.);
                 if !docked {
-                    seed.presented_window =
-                        macos::present_named_animated(&name, seed.presented_window);
+                    seed.presented_window = macos::present_named(&name, seed.presented_window);
                 }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)

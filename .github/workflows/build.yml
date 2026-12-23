@@ -35,6 +35,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
+        # Keep the wall-clock search and render checks isolated from other test fixtures.
+        env:
+          RUST_TEST_THREADS: "1"
         run: cargo test --workspace
 
   dmg:

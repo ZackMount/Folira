@@ -319,6 +319,19 @@ pub(super) fn measure_visible_name_span(
     if min_depth == u32::MAX {
         return (0, 0.);
     }
+    c::prepare_table_labels(
+        ctx,
+        visible.clone().filter_map(|i| {
+            let obj = tree[i].0;
+            if !obj.current(index) {
+                return None;
+            }
+            match name(index, obj.id) {
+                std::borrow::Cow::Borrowed(s) => Some((s, None)),
+                std::borrow::Cow::Owned(_) => None,
+            }
+        }),
+    );
     let step = indent_step(name_col_w);
     let mut content_w = 0.0_f32;
     for i in visible.clone() {

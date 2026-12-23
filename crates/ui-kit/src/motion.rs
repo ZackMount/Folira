@@ -225,14 +225,22 @@ impl Feedback {
 #[derive(Clone, Copy)]
 pub(crate) struct Crossfade {
     phase: Phase,
-    reversed: bool,
+    turn: Option<PageTurn>,
+}
+
+#[derive(Clone, Copy)]
+struct PageTurn {
+    arrival: PresenceFrame,
+    departure: PresenceFrame,
 }
 
 impl Crossfade {
+    const PAGE_DURATION: DurationPreset = DurationPreset::Normal;
+
     pub(crate) fn new(ctx: &Context, duration: DurationPreset) -> Self {
         Self {
             phase: Phase::start(now(ctx), duration, crate::tokens::look(ctx)),
-            reversed: false,
+            turn: None,
         }
     }
 
@@ -250,28 +258,48 @@ impl Crossfade {
 
     pub(crate) fn enter(self, ctx: &Context, travel: f32) -> PresenceFrame {
         let u = self.progress(ctx);
-        if self.reversed {
-            Presence::depart_at(ctx, 1. - u, 1., travel)
-        } else {
-            Presence::enter_at(u, travel)
+        let mut frame = Presence::enter_at(u, travel);
+        if let Some(turn) = self.turn {
+            frame.slide_y *= turn.arrival.slide_y;
+            if crate::tokens::look(ctx).motion.blur.enabled {
+                // Clear the inherited exit blur before the two surfaces
+                // trade dominance. The destination stays sharp thereafter.
+                frame.blur_radius =
+                    turn.arrival.blur_radius * (1. - Easing::EaseOutQuint.at((2. * u).min(1.)));
+            }
+            frame.opacity = egui::lerp(turn.arrival.opacity..=1., frame.opacity);
         }
+        frame
     }
 
     pub(crate) fn depart(self, ctx: &Context, scale: f32, travel: f32) -> PresenceFrame {
         let u = self.progress(ctx);
-        if self.reversed {
-            Presence::enter_at(1. - u, travel)
-        } else {
-            Presence::depart_at(ctx, u, scale, travel)
+        let mut frame = Presence::depart_at(ctx, u, scale, travel);
+        if let Some(turn) = self.turn {
+            frame.slide_y += (travel - frame.slide_y) * turn.departure.slide_y;
+            if crate::tokens::look(ctx).motion.blur.enabled {
+                frame.blur_radius = frame
+                    .blur_radius
+                    .max(turn.departure.blur_radius * frame.opacity);
+            }
+            frame.opacity *= turn.departure.opacity;
+            frame.alive &= frame.opacity > 0.001;
         }
+        frame
     }
 
-    // Retrace both curves at their current positions. Reversing an
-    // entrance must not turn its barely-visible content fully opaque.
+    // Swap the current poses, not the curves. Playing the exit backwards
+    // makes the returning page accelerate from rest and stay blurred.
     pub(crate) fn reverse(self, ctx: &Context) -> Self {
+        let arrival = self.depart(ctx, 1., 1.);
+        let departure = self.enter(ctx, 1.);
+        let mut phase = Phase::start(now(ctx), Self::PAGE_DURATION, crate::tokens::look(ctx));
+        // Invert the outgoing opacity (1 - t)^2 so a partial trip back
+        // doesn't spend a whole transition crossing a few points.
+        phase.span *= 1. - f64::from(arrival.opacity).sqrt();
         Self {
-            phase: self.phase.reversed(now(ctx)),
-            reversed: !self.reversed,
+            phase,
+            turn: Some(PageTurn { arrival, departure }),
         }
     }
 }
@@ -333,59 +361,25 @@ pub(crate) fn popup_frame(
     }
 }
 
-/// Pure-math timing & scale descriptor consumed by native macOS window transitions.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct WindowTransition {
+pub(crate) struct WindowDismissal {
     pub duration_secs: f64,
-    pub scale_from: f32,
-    pub bezier: [f32; 4],
-    easing: Easing,
 }
-
-impl WindowTransition {
-    /// Evaluate eased scalar opacity from `from` to `to` at `elapsed_secs` along this transition's
-    /// curve. Returns `(value, done)` and guarantees exact landing on `to` once finished.
-    #[must_use]
-    pub(crate) fn sample_alpha(self, from: f64, to: f64, elapsed_secs: f64) -> (f64, bool) {
-        if !elapsed_secs.is_finite()
-            || self.duration_secs <= 0.0
-            || elapsed_secs >= self.duration_secs
-        {
-            return (to, true);
+impl WindowDismissal {
+    pub(crate) fn sample_alpha(self, from: f64, elapsed: f64) -> (f64, bool) {
+        if !elapsed.is_finite() || elapsed >= self.duration_secs {
+            return (0., true);
         }
-        let raw = (elapsed_secs.max(0.0) / self.duration_secs).clamp(0.0, 1.0);
-        let eased = f64::from(self.easing.at(raw as f32));
-        (from + (to - from) * eased, false)
+        let u = (elapsed.max(0.) / self.duration_secs) as f32;
+        (from * (1. - f64::from(Easing::EaseInOut.at(u))), false)
     }
 }
-
-#[must_use]
-pub(crate) fn window_transition(l: Look, opening: bool) -> Option<WindowTransition> {
+pub(crate) fn window_dismissal(l: Look) -> Option<WindowDismissal> {
     if l.reduce_motion || !l.motion.overlays.windows {
         return None;
     }
-    let preset = if opening {
-        DurationPreset::Normal
-    } else {
-        DurationPreset::Fast
-    };
-    let duration_secs = f64::from(preset.seconds(l));
-    if duration_secs <= 0.001 {
-        return None;
-    }
-    let easing = if opening {
-        Easing::EaseOutQuint
-    } else {
-        Easing::EaseInOut
-    };
-    Some(WindowTransition {
-        duration_secs,
-        scale_from: l.enter_scale.clamp(
-            *crate::tokens::ENTER_SCALE.start(),
-            *crate::tokens::ENTER_SCALE.end(),
-        ),
-        bezier: easing.control_points(),
-        easing,
+    Some(WindowDismissal {
+        duration_secs: f64::from(DurationPreset::Fast.seconds(l)),
     })
 }
 
@@ -413,7 +407,7 @@ impl Crossfade {
     pub(crate) fn page(ctx: &Context, change: PageChange, span: egui::Vec2) -> (Self, egui::Vec2) {
         let travel =
             span * (0.18 * change.direction * crate::tokens::look(ctx).motion.pages.page_travel);
-        (Self::new(ctx, DurationPreset::Smooth), travel)
+        (Self::new(ctx, Self::PAGE_DURATION), travel)
     }
 
     pub(crate) fn content(ctx: &Context) -> (Self, egui::Vec2) {

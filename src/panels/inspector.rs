@@ -167,8 +167,7 @@ fn show_inner(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                             height_id: meta_id,
                         },
                     );
-                    let trash_state = view.menu_trash_state(key);
-                    actions(view, ui, strings, panel_w, trash_state, &mut slots, out);
+                    action_section(view, ui, key, panel_w, animate, &mut slots, out);
                     summaries(view, ui, out);
                 });
         });
@@ -330,6 +329,25 @@ fn header_block(
             if in_trash {
                 c::badge(ui, strings.trashed, Tone::Danger);
             }
+            if view
+                .model
+                .refreshing_item
+                .is_some_and(|key| key.entry == id && key.volume == index.volume.id)
+            {
+                c::badge(ui, strings.updating, Tone::Neutral);
+            }
+            if let Some(issue) = view
+                .model
+                .selected
+                .primary
+                .and_then(|key| view.model.issue_for(key))
+            {
+                c::badge(
+                    ui,
+                    crate::app::inspection::issue_label(issue, strings),
+                    Tone::Warning,
+                );
+            }
         });
     });
 }
@@ -412,6 +430,9 @@ fn render_action(
     out: &mut Vec<Op>,
 ) {
     let mut res = c::action_button_fill(ui, spec.icon, spec.label, spec.variant, width);
+    if !ui.is_enabled() {
+        return;
+    }
     if let Some(tip_text) = spec.tip {
         res = c::tooltip(res, tip_text);
     }
@@ -426,6 +447,26 @@ fn render_action(
     {
         out.push(Op::Run(spec.cmd));
     }
+}
+
+fn action_section(
+    view: &View<'_>,
+    ui: &mut Ui,
+    key: fs_index::GlobalEntryId,
+    panel_w: f32,
+    animate: bool,
+    slots: &mut ControlSlots,
+    out: &mut Vec<Op>,
+) {
+    use crate::unified::Unavailable;
+    let available = !matches!(
+        view.model.issue_for(key),
+        Some(Unavailable::Missing | Unavailable::Replaced)
+    );
+    c::animated_section(ui, "inspector-actions", available, animate, |ui| {
+        let trash_state = view.menu_trash_state(key);
+        actions(view, ui, view.strings, panel_w, trash_state, slots, out);
+    });
 }
 
 fn actions(

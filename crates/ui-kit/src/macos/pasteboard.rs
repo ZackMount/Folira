@@ -218,22 +218,74 @@ pub fn clear_if_unchanged(revision: isize) {
 }
 
 #[cfg(test)]
+pub(super) struct TestBoard(Retained<NSPasteboard>);
+
+#[cfg(test)]
+impl TestBoard {
+    pub(super) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Concurrent calls to pasteboardWithUniqueName returned the same
+        // board on macOS 27.3. Distinguish both test processes and calls.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("com.folira.desktop.tests.{}.{id}", std::process::id());
+        Self(NSPasteboard::pasteboardWithName(&NSString::from_str(&name)))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestBoard {
+    type Target = NSPasteboard;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBoard {
+    fn drop(&mut self) {
+        // SAFETY: This retained board has a private test-only name. AppKit
+        // declares releaseGlobally as a parameterless oneway void method.
+        unsafe { objc2::msg_send![&*self.0, releaseGlobally] }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         FILENAMES_PBOARD_TYPE, board_has_files, clear_revision, read_files_from_board,
         write_files_to_board,
     };
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString};
+    use objc2_app_kit::{NSPasteboardTypeFileURL, NSPasteboardTypeString};
     use objc2_foundation::NSString;
     use std::{fs, io};
 
     const MARKER: &str = "test.files.cut";
 
     #[test]
+    fn private_boards_are_distinct_and_keep_their_own_contents() -> io::Result<()> {
+        let a = super::TestBoard::new();
+        let b = super::TestBoard::new();
+        assert_ne!(a.name(), b.name());
+        super::sensitive_text_to(&a, "first")?;
+        super::sensitive_text_to(&b, "second")?;
+        drop(b);
+        // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
+        let text = unsafe { NSPasteboardTypeString };
+        assert_eq!(
+            a.stringForType(text).expect("first board").to_string(),
+            "first"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn private_clipboard_preserves_the_text_and_concealed_marker() -> io::Result<()> {
-        let board = NSPasteboard::pasteboardWithUniqueName();
+        let board = super::TestBoard::new();
         super::sensitive_text_to(&board, "config\nsecond line")?;
-        let item = board.pasteboardItems().expect("items").objectAtIndex(0);
+        let items = board.pasteboardItems().expect("items");
+        assert_eq!(items.count(), 1);
+        let item = items.firstObject().expect("private text item");
         // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
         let plain = unsafe { NSPasteboardTypeString };
         assert_eq!(
@@ -257,7 +309,7 @@ mod tests {
         fs::write(&a, b"pdf")?;
         fs::write(&b, b"zip")?;
 
-        let board = NSPasteboard::pasteboardWithUniqueName();
+        let board = super::TestBoard::new();
         board.clearContents();
         assert!(!board_has_files(&board));
 

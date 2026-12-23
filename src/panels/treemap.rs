@@ -47,6 +47,7 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     let index = catalog.volumes[&disk.volume].index();
     let base_blocks = visible(ui, &catalog.disk, index, rect.size());
     let animate = highlights::canvas_size_stable(ui, rect);
+    let waiting = frame_target(view, ui, index, disk, &base_blocks, rect, out);
     if base_blocks.is_empty() {
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new(TREEMAP_BLOCKS_KEY), base_blocks));
@@ -59,13 +60,12 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     let marquee_active = marquee::is_treemap_marquee_active(ui.ctx(), res.id);
     let mini_peek = minimap::peek_state(ui, rect);
     let cam_blocks = lod::latest_for_base(ui, &base_blocks);
-    frame_target(view, ui, index, disk, &cam_blocks, out);
     let cam_input = CameraInput {
         index,
         bounds: rect,
         disk,
         blocks: &cam_blocks,
-        selected: model.selected.primary,
+        selected: model.selected.primary.filter(|_| !waiting),
         animate,
         any_popup_open,
         marquee_active,
@@ -73,7 +73,7 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
     };
     let cam_step = viewport::step_camera(ui, &cam_input);
     let cam = cam_step.view;
-    let lod_frame = resolve_lod_frame(ui, index, disk, &base_blocks, cam, animate);
+    let lod_frame = resolve_lod_frame(ui, index, disk, &base_blocks, cam_step, animate);
     let blocks = &lod_frame.flat_blocks;
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(TREEMAP_BLOCKS_KEY), blocks.clone()));
@@ -97,6 +97,8 @@ fn canvas(view: &View, ui: &mut Ui, out: &mut Vec<Op>) {
         layout_size: catalog.disk.request.as_ref().map_or(disk.size, |r| r.size),
         bounds: rect,
         camera: cam,
+        framing: cam_step.framing,
+        frame_windows: cam_step.frame_windows,
         prev_camera: cam_step.drill_handoff,
         hovered: (!suppress_hover).then_some(hit).flatten(),
         panel_focused: view.focus.active_panel == Some(Panel::Map),
@@ -136,12 +138,13 @@ fn frame_target(
     ui: &Ui,
     index: &Index,
     disk: &crate::disk::Request,
-    blocks: &[map::LodBlock],
+    blocks: &[Block],
+    bounds: Rect,
     out: &mut Vec<Op>,
-) {
+) -> bool {
     let model = view.model;
     let Some((instance, target)) = model.insights.frame_target else {
-        return;
+        return false;
     };
     if instance != disk.instance
         || !target.current(index)
@@ -151,37 +154,37 @@ fn frame_target(
             .is_none_or(|k| k.entry != target.id || k.volume != disk.volume)
     {
         out.push(crate::app::search::Action::Framed.op());
-        return;
+        return false;
     }
-    if view
-        .catalog
-        .is_none_or(|c| c.disk.revision != Some(index.revision()))
-    {
-        return;
+    let projection = &view.catalog.expect("published map").disk;
+    // Never commit a camera flight against the stretched, pre-resize layout.
+    if projection.request.as_ref().is_none_or(|r| {
+        r.reveal != disk.reveal
+            || r.size != disk.size
+            || (r.size - bounds.size()).length_sq() > 0.25
+    }) {
+        return true;
     }
-    let direct = blocks
-        .iter()
-        .rev()
-        .find(|tile| !tile.block.aggregate && tile.block.id == target.id);
-    let tile = direct.or_else(|| {
-        blocks
-            .iter()
-            .rev()
-            .find(|tile| tile.block.aggregate && tile.block.id == index.parent(target.id))
-    });
-    if let Some(tile) = tile {
-        let bounds = ui.min_rect();
-        let r = tile.rect64.to_rect();
-        if bounds.is_positive() && r.is_positive() {
-            let center = egui::pos2(
-                r.center().x / bounds.width(),
-                r.center().y / bounds.height(),
-            );
-            let zoom = ((bounds.area() / r.area()).sqrt() * 0.34).clamp(1., 4096.);
-            viewport::push_camera_command(ui.ctx(), viewport::CameraCommand::Frame(center, zoom));
-        }
+    // Use the published base layout, never transient zoom detail or the siblings'
+    // aggregate. Zero-byte files have a tree row but no rectangle of their own.
+    let tile = blocks.iter().find(|b| !b.aggregate && b.id == target.id);
+    if tile.is_none() && projection.revision != Some(index.revision()) {
+        return true;
+    }
+    if !blocks.is_empty() && bounds.is_positive() {
+        let r = tile.map_or_else(
+            || Rect::from_min_size(egui::Pos2::ZERO, bounds.size()),
+            |b| b.rect,
+        );
+        let center = egui::pos2(
+            r.center().x / bounds.width(),
+            r.center().y / bounds.height(),
+        );
+        let zoom = ((bounds.area() / r.area()).sqrt() * 0.34).clamp(1., 4096.);
+        viewport::push_camera_command(ui.ctx(), viewport::CameraCommand::Frame(center, zoom));
     }
     out.push(crate::app::search::Action::Framed.op());
+    false
 }
 
 fn resolve_lod_frame(
@@ -189,7 +192,7 @@ fn resolve_lod_frame(
     index: &Index,
     disk: &crate::disk::Request,
     base_blocks: &Arc<Vec<Block>>,
-    cam: CameraView,
+    step: viewport::CameraStep,
     animate: bool,
 ) -> lod::LodFrame {
     let root = lod::LodRoot {
@@ -197,7 +200,20 @@ fn resolve_lod_frame(
         instance: disk.instance,
         root: disk.root.id,
     };
-    lod::resolve(ui, index, root, disk.metric, base_blocks, cam, animate)
+    // A focused item already has a base tile. Subdivide near the destination
+    // instead of sorting and refining every aggregate that flies past the camera.
+    let cam = step.view;
+    let detail = if let Some([from, to]) = step.frame_windows
+        && from.width() >= 1.
+        && !to
+            .expand2(to.size() * 0.35)
+            .contains_rect(cam.view_rect_norm())
+    {
+        CameraView::identity(cam.bounds)
+    } else {
+        cam
+    };
+    lod::resolve(ui, index, root, disk.metric, base_blocks, detail, animate)
 }
 
 #[derive(Clone, Copy)]
@@ -380,6 +396,7 @@ fn handle_hit(
 #[derive(Clone)]
 struct Visible {
     source: Arc<Vec<Block>>,
+    reveal: Option<crate::disk::Object>,
     revision: (u64, u64),
     size: Vec2,
     blocks: Arc<Vec<Block>>,
@@ -388,8 +405,10 @@ struct Visible {
 fn visible(ui: &Ui, disk: &crate::disk::Projection, index: &Index, size: Vec2) -> Arc<Vec<Block>> {
     let key = ui.id().with("visible-blocks");
     let revision = index.revision();
+    let reveal = disk.request.as_ref().and_then(|d| d.reveal);
     if let Some(hit) = ui.ctx().data(|d| d.get_temp::<Visible>(key))
         && Arc::ptr_eq(&hit.source, &disk.blocks)
+        && hit.reveal == reveal
         && hit.size == size
     {
         if hit.revision == revision {
@@ -403,11 +422,13 @@ fn visible(ui: &Ui, disk: &crate::disk::Projection, index: &Index, size: Vec2) -
         }
     }
     let blocks = disk.visible_blocks(index, size);
+    lod::prepare_order(ui, disk);
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             key,
             Visible {
                 source: disk.blocks.clone(),
+                reveal,
                 revision,
                 size,
                 blocks: blocks.clone(),
@@ -419,6 +440,8 @@ fn visible(ui: &Ui, disk: &crate::disk::Projection, index: &Index, size: Vec2) -
 
 #[derive(Clone, Copy)]
 pub(crate) struct DrawTarget<'a> {
+    pub(crate) framing: bool,
+    pub(crate) frame_windows: Option<[Rect; 2]>,
     pub(crate) base_blocks: &'a Arc<Vec<Block>>,
     pub(crate) lod: &'a lod::LodFrame,
     pub(crate) layout_size: Vec2,
@@ -509,7 +532,9 @@ pub(crate) fn draw_blocks(
             ext_blend,
             bounds,
             bottom_radius,
-            animate,
+            // The frame flight owns the transform, including the first and last sample.
+            // A simultaneous drill/refit paints the same blocks in a second coordinate space.
+            animate: animate && !target.framing,
             camera,
             prev_camera: target.prev_camera,
         },
@@ -553,6 +578,7 @@ pub(crate) fn draw_blocks(
             base_blocks,
             lod,
             cam: camera,
+            frame_windows: target.frame_windows,
             animated: scene.labels,
             color_table: &color_table,
             ext_blend,

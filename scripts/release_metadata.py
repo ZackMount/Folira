@@ -21,6 +21,8 @@ def release_notes(changelog, tag):
             body.append(line)
         if heading.match(line):
             found = True
+    if not body:
+        raise ValueError(f"No release notes for {tag} in {changelog.name}")
     return "\n".join(body)
 
 
@@ -43,6 +45,7 @@ def prepare(tag, assets, changelog, notes_file):
     component = r"(?:0|[1-9][0-9]*)"
     if not re.fullmatch(rf"v{component}\.{component}\.{component}", tag):
         raise ValueError(f"Expected a stable release tag, got {tag!r}")
+    notes = release_notes(changelog, tag)
     names = [f"Folira-{tag[1:]}-{arch}.dmg" for arch in ARCHS]
     if sorted(path.name for path in assets.glob("*.dmg")) != names:
         raise ValueError(f"Expected exactly the two installers for {tag}")
@@ -59,7 +62,6 @@ def prepare(tag, assets, changelog, notes_file):
     # Old clients fetch this exact asset by name, even when update.json exists.
     checksums = assets / "SHA256SUMS.txt"
     checksums.write_text("\n".join(sums) + "\n", encoding="utf-8")
-    notes = release_notes(changelog, tag)
     feed = {
         "schema_version": 1,
         "tag_name": tag,

@@ -174,7 +174,7 @@ impl PermissionGuideState {
             return ui::restart_height(ctx, s, self).max(GUIDE_MIN_HEIGHT);
         }
         // Never seed an entrance or a return with the previous page's height.
-        // The first correction would otherwise arrive after the opening fade.
+        // AppKit uses this size for the first visible frame.
         let showing_home = matches!(
             self.view,
             Some((PermissionTab::FullDisk,Stage::Overview | Stage::Settings,previous,_)) if previous == granted

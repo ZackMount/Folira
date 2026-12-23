@@ -1,16 +1,15 @@
 use super::ffi::{
     BITMAP_RGBA_PREMUL, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef,
-    CFAttributedStringCreate, CFDictionaryRef, CFRange, CFStringRef, CGBitmapContextCreate,
-    CGColorSpaceRef, CGContextRef, CGContextRelease, CGContextScaleCTM,
-    CGContextSetAllowsAntialiasing, CGContextSetAllowsFontSmoothing,
-    CGContextSetAllowsFontSubpixelPositioning, CGContextSetGrayFillColor, CGContextSetRGBFillColor,
-    CGContextSetShouldAntialias, CGContextSetShouldSmoothFonts,
-    CGContextSetShouldSubpixelPositionFonts, CGContextSetTextMatrix, CGContextSetTextPosition,
-    CGPathCreateWithRect, CGPathRelease, CGPoint, CGRect, CGSize, CTFrameDraw, CTFrameGetLines,
-    CTFramesetterCreateFrame, CTFramesetterCreateWithAttributedString,
-    CTFramesetterSuggestFrameSizeWithConstraints, CTLineCreateTruncatedLine,
-    CTLineCreateWithAttributedString, CTLineDraw, CTLineGetTrailingWhitespaceWidth, CfRef,
-    IDENTITY, TRUNCATE_END, cf_string, create_line, line_bounds, make_attrs,
+    CFAttributedStringCreate, CFDictionaryRef, CFRange, CGBitmapContextCreate, CGColorSpaceRef,
+    CGContextRef, CGContextRelease, CGContextScaleCTM, CGContextSetAllowsAntialiasing,
+    CGContextSetAllowsFontSmoothing, CGContextSetAllowsFontSubpixelPositioning,
+    CGContextSetGrayFillColor, CGContextSetRGBFillColor, CGContextSetShouldAntialias,
+    CGContextSetShouldSmoothFonts, CGContextSetShouldSubpixelPositionFonts, CGContextSetTextMatrix,
+    CGContextSetTextPosition, CGPathCreateWithRect, CGPathRelease, CGPoint, CGRect, CGSize,
+    CTFrameDraw, CTFrameGetLines, CTFramesetterCreateFrame,
+    CTFramesetterCreateWithAttributedString, CTFramesetterSuggestFrameSizeWithConstraints,
+    CTLineCreateTruncatedLine, CTLineDraw, CTLineGetTrailingWhitespaceWidth, CfRef, IDENTITY,
+    TRUNCATE_END, cf_string, create_line, line_bounds, make_attrs,
 };
 use super::fonts::{AlignX, CACHE, FontMetrics, FontStyle, Pixels, Rasterized, WrapSpec};
 use std::ptr;
@@ -178,18 +177,9 @@ pub(super) fn render_bitmap(
     Pixels::Gray(coverage)
 }
 
-pub(super) fn truncate_line(
-    raw_line: &CfRef,
-    limit: f32,
-    attrs: CFDictionaryRef,
-    ellipsis: CFStringRef,
-) -> Option<CfRef> {
-    // SAFETY: `ellipsis`, `attrs`, and `raw_line` are valid CoreFoundation/CoreText refs.
+pub(super) fn truncate_line(raw_line: &CfRef, limit: f32, token: &CfRef) -> Option<CfRef> {
+    // SAFETY: both CTLine references are retained through the truncation call.
     unsafe {
-        let tok_astr = CfRef::own(CFAttributedStringCreate(ptr::null(), ellipsis, attrs))
-            .expect("ellipsis attributed string");
-        let token =
-            CfRef::own(CTLineCreateWithAttributedString(tok_astr.as_ptr())).expect("ellipsis line");
         CfRef::own(CTLineCreateTruncatedLine(
             raw_line.as_ptr(),
             f64::from(limit),
@@ -234,7 +224,7 @@ pub fn rasterize_line(
                 empty.truncated = true;
                 return empty;
             }
-            let Some(line) = truncate_line(&raw_line, limit, attrs, cache.ellipsis.as_ptr()) else {
+            let Some(line) = truncate_line(&raw_line, limit, cache.ellipsis(attrs)) else {
                 let mut empty = empty_rasterized(metrics);
                 empty.truncated = true;
                 return empty;

@@ -78,6 +78,7 @@ pub struct Request {
     pub instance: u64,
     pub root: Object,
     pub expanded: HashSet<Object>,
+    pub reveal: Option<Object>,
     pub metric: Metric,
     pub tree_sort: TreeSort,
     pub tree_order: SortOrder,
@@ -92,6 +93,7 @@ impl Request {
             instance: v.revision().0,
             root: Object::new(v, Id::ROOT),
             expanded: HashSet::new(),
+            reveal: None,
             metric: Metric::Allocated,
             tree_sort: TreeSort::Allocated,
             tree_order: SortOrder::Desc,
@@ -104,6 +106,8 @@ impl Request {
 #[derive(Default)]
 pub struct Ordering {
     lists: HashMap<(Id, Metric), Ranked>,
+    instance: Option<u64>,
+    prepared: Option<PreparedOrder>,
     used: std::collections::BTreeSet<(u64, u32, bool)>,
     clock: u64,
     cached_ids: usize,
@@ -113,33 +117,75 @@ struct Ranked {
     touched: u64,
     revision: u64,
     minimum: u64,
-    ids: Vec<Id>,
+    ids: Arc<Vec<Id>>,
+}
+
+#[derive(Clone)]
+struct PreparedOrder {
+    key: (Id, Metric),
+    revision: u64,
+    ids: Arc<Vec<Id>>,
 }
 impl Ordering {
+    fn bind(&mut self, instance: u64) {
+        if self.instance != Some(instance) {
+            *self = Self {
+                instance: Some(instance),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn prepared_root(&self, v: &Index, parent: Id, metric: Metric) -> Option<PreparedOrder> {
+        let key = (parent, metric);
+        let sorted = self.lists.get(&key)?;
+        (self.instance == Some(v.revision().0)
+            && sorted.minimum == 0
+            && sorted.revision == v.directory_revision(parent))
+        .then(|| PreparedOrder {
+            key,
+            revision: sorted.revision,
+            ids: Arc::clone(&sorted.ids),
+        })
+    }
+
     pub fn children(&mut self, v: &Index, parent: Id, metric: Metric, minimum: u64) -> &[Id] {
+        self.bind(v.revision().0);
+        let revision = v.directory_revision(parent);
+        let key = (parent, metric);
+        if let Some(sorted) = &self.prepared
+            && sorted.key == key
+            && sorted.revision == revision
+        {
+            return &sorted.ids;
+        }
         if let Some(id) = v.sole_large_child(parent, metric == Metric::Allocated, minimum) {
             self.singleton = Some(id);
             return self.singleton.as_slice();
         }
-        let revision = v.directory_revision(parent);
         let order_key = |clock, parent: Id, metric| (clock, parent.0, metric == Metric::Allocated);
-        let key = (parent, metric);
         let mut list = self.lists.remove(&key).unwrap_or_else(|| Ranked {
             touched: 0,
             revision: u64::MAX,
             minimum: 0,
-            ids: vec![],
+            ids: Arc::default(),
         });
         self.used.remove(&order_key(list.touched, parent, metric));
         self.cached_ids -= list.ids.capacity();
         if list.revision != revision || list.minimum > minimum {
-            list.ids.clear();
-            list.ids.extend(
+            // A published order can still be in use by a zooming viewport.
+            // Don't copy a potentially million-entry list just to clear it.
+            if Arc::strong_count(&list.ids) > 1 {
+                list.ids = Arc::default();
+            }
+            let ids = Arc::make_mut(&mut list.ids);
+            ids.clear();
+            ids.extend(
                 v.children(parent)
                     .filter(|&id| metric.bytes(v, id) >= minimum),
             );
-            v.sort_ids(&mut list.ids, metric.column());
-            list.ids.reverse();
+            v.sort_ids(ids, metric.column());
+            ids.reverse();
             list.revision = revision;
             list.minimum = minimum;
         }
@@ -171,6 +217,8 @@ impl Ordering {
 #[derive(Default, Clone)]
 pub struct Projection {
     pub tree: Arc<Vec<(Object, u32)>>,
+    pub reveal_row: Option<usize>,
+    root_order: Option<PreparedOrder>,
     pub extensions: Arc<Vec<u16>>,
     pub blocks: Arc<Vec<Block>>,
     block_objects: Arc<Vec<Object>>,
@@ -178,6 +226,13 @@ pub struct Projection {
     pub request: Option<Request>,
 }
 impl Projection {
+    pub fn prepare_detail_order(&self, order: &mut Ordering) {
+        if let Some((instance, _)) = self.revision {
+            order.bind(instance);
+            order.prepared.clone_from(&self.root_order);
+        }
+    }
+
     pub fn matches(&self, index: &Index, d: &Request) -> bool {
         self.request.as_ref().is_some_and(|r| {
             r.volume == d.volume
@@ -218,15 +273,9 @@ impl Projection {
         )
     }
 
-    pub fn build(&mut self, v: &Index, request: &Request, order: &mut Ordering) {
-        let revision = v.revision();
+    fn build_tree(&mut self, v: &Index, request: &Request, order: &mut Ordering, changed: bool) {
         let root = request.root.id;
         let metric = request.metric;
-        let changed = self.revision != Some(revision)
-            || self
-                .request
-                .as_ref()
-                .is_none_or(|r| r.root != request.root || r.metric != metric);
         let tree_sort_changed = self.request.as_ref().is_none_or(|r| {
             r.expanded != request.expanded
                 || r.tree_sort != request.tree_sort
@@ -234,10 +283,15 @@ impl Projection {
         });
         if changed || tree_sort_changed {
             let mut tree = vec![];
+            self.reveal_row = None;
             let mut stack = vec![(root, 0)];
             while let Some((id, depth)) = stack.pop() {
-                tree.push((Object::new(v, id), depth));
-                if v.is_dir(id) && (id == root || request.expanded.contains(&Object::new(v, id))) {
+                let object = Object::new(v, id);
+                if request.reveal == Some(object) {
+                    self.reveal_row = Some(tree.len());
+                }
+                tree.push((object, depth));
+                if v.is_dir(id) && (id == root || request.expanded.contains(&object)) {
                     let default_size = matches!(
                         (request.tree_sort, metric, request.tree_order),
                         (TreeSort::Allocated, Metric::Allocated, SortOrder::Desc)
@@ -259,14 +313,51 @@ impl Projection {
                 }
             }
             self.tree = Arc::new(tree);
+        } else if self.request.as_ref().and_then(|r| r.reveal) != request.reveal {
+            // Resolve once on the projection worker, even when the tree itself is reused.
+            self.reveal_row = request
+                .reveal
+                .and_then(|object| self.tree.iter().position(|row| row.0 == object));
         }
-        if changed || self.request.as_ref().is_none_or(|r| r.size != request.size) {
-            self.blocks = map::layout(
+    }
+
+    pub fn build(&mut self, v: &Index, request: &Request, order: &mut Ordering) {
+        let revision = v.revision();
+        let root = request.root.id;
+        let metric = request.metric;
+        let changed = self.revision != Some(revision)
+            || self
+                .request
+                .as_ref()
+                .is_none_or(|r| r.root != request.root || r.metric != metric);
+        self.build_tree(v, request, order, changed);
+        let reveal = request.reveal.filter(|obj| {
+            obj.id != root
+                && obj.current(v)
+                && v.parent(obj.id) == root
+                && metric.bytes(v, obj.id) > 0
+        });
+        // With a name/date sort the tree does not already own the size order.
+        // Prepare it here, before nested layouts can evict it from the worker cache.
+        if reveal.is_some() && order.prepared_root(v, root, metric).is_none() {
+            order.children(v, root, metric, 0);
+        }
+        self.root_order = order.prepared_root(v, root, metric);
+        let needs_block = reveal.is_some_and(|target| {
+            self.request.as_ref().and_then(|r| r.reveal) != reveal
+                && !self
+                    .blocks
+                    .iter()
+                    .any(|b| !b.aggregate && b.id == target.id)
+        });
+        if changed || needs_block || self.request.as_ref().is_none_or(|r| r.size != request.size) {
+            self.blocks = map::layout_for(
                 v,
                 root,
                 metric,
                 Rect::from_min_size(egui::Pos2::ZERO, request.size),
                 order,
+                reveal.map(|object| object.id),
             )
             .into();
             self.block_objects =

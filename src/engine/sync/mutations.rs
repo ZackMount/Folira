@@ -4,6 +4,41 @@ use fs_index::VolumeId;
 use std::{path::PathBuf, time::Instant};
 
 impl Worker {
+    pub(in crate::engine) fn reconcile_item(
+        &mut self,
+        item: super::super::IndexedItem,
+        ready: Option<crossbeam_channel::Sender<()>>,
+    ) {
+        let id = item.key.volume;
+        let Some(volume) = self.activity.volumes.get_mut(&id) else {
+            return;
+        };
+        let c = self.catalog.read().expect("catalog");
+        if !item.current(&c) || item.key.entry == fs_index::EntryId::ROOT {
+            return;
+        }
+        let coordinator = &c.volumes[&id].coordinator;
+        if let Some(ready) = ready {
+            volume.inspection = Some((item.target.path.clone(), ready));
+            if !item.needs_listing(&c)
+                || volume
+                    .active
+                    .as_ref()
+                    .is_some_and(|job| item.target.path.starts_with(&job.path))
+            {
+                return;
+            }
+        }
+        // The repair re-reads the path after any intervening journal edits. Never
+        // prune a whole parent or replace an in-place Trash mapping with a scan.
+        if !coordinator.index.is_trashed(item.key.entry) {
+            volume.queue.enqueue(
+                coordinator.repair(item.target.path, "inspection"),
+                Instant::now(),
+            );
+        }
+    }
+
     pub(in crate::engine) fn persist_trash_state(&self) {
         let items: Vec<fs_macos::actions::TrashedItem> = {
             let c = self.catalog.read().expect("catalog");

@@ -254,6 +254,7 @@ impl Worker {
                     cycle.set(Cycle::QUERY | Cycle::DISK);
                 }
             }
+            Task::ReconcileItem(item, ready) => self.reconcile_item(item, ready),
             Task::Load(_, progress, _) if progress.cancelled.load(Atomic::Relaxed) => (),
             Task::Load(id, _, Err(e)) => {
                 self.notify(Notice::Failed(id, super::VolumeFailure::from_error(&e)));

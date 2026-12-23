@@ -281,6 +281,7 @@ pub struct TextAreaSpec<'a> {
     pub border_tone: Option<Tone>,
     pub id: Id,
     pub monospace: bool,
+    pub placeholder: &'a str,
     pub min_rows: usize,
     pub max_height: f32,
 }
@@ -292,6 +293,7 @@ impl TextAreaSpec<'_> {
             monospace: true,
             highlights: &[],
             border_tone: None,
+            placeholder: "",
             min_rows: 10,
             max_height: 300.,
         }
@@ -330,6 +332,8 @@ pub fn text_area(ui: &mut Ui, text_value: &mut String, spec: TextAreaSpec<'_>) -
                                 .id(id)
                                 .frame(false)
                                 .font(font.clone())
+                                .hint_text(spec.placeholder)
+                                .min_size(egui::vec2(0., spec.max_height))
                                 .desired_rows(spec.min_rows)
                                 .desired_width(f32::INFINITY)
                                 .lock_focus(false)

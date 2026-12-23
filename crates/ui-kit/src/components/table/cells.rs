@@ -73,6 +73,8 @@ pub fn table_header(ui: &Ui, r: Rect) {
         .line_segment([r.left_bottom(), r.right_bottom()], (1., p.surface0));
 }
 
+pub(super) const PADDING: f32 = 6.;
+
 pub fn table_cell(ui: &Ui, r: Rect, text_str: impl std::fmt::Display, color: Color32, right: bool) {
     cell_role(
         ui,
@@ -100,7 +102,7 @@ pub fn table_cell_strikethrough(
         r,
         &text_str.to_string(),
         CellStyle {
-            padding: 6.,
+            padding: PADDING,
             color,
             right,
             role: if right {
@@ -126,7 +128,7 @@ pub fn cell_role(
         r,
         &text_str.to_string(),
         CellStyle {
-            padding: 6.,
+            padding: PADDING,
             color,
             right,
             role,
@@ -161,7 +163,7 @@ struct CellStyle {
 
 fn fitted(ui: &Ui, cell: Rect, text_str: &str, style: CellStyle) {
     let r = cell.shrink2(vec2(style.padding, 0.));
-    if !r.is_positive() {
+    if !r.is_positive() || !ui.is_rect_visible(r) {
         return;
     }
     let paint = ui.painter();
@@ -210,7 +212,10 @@ pub fn highlighted_cell_styled(
 ) {
     let p = palette(ui.ctx());
     let paint = ui.painter();
-    let inner = r.shrink2(vec2(6., 0.));
+    let inner = r.shrink2(vec2(PADDING, 0.));
+    if !ui.is_rect_visible(inner) {
+        return;
+    }
     let metrics = text::measure_line(ui.ctx(), text_str, TextRole::Body, false);
     let pill_h = (metrics.cap_height_pt + 6.).min(r.height() - 4.);
     let (pill_bg, pill_border) = highlight_pill_colors(p);

@@ -1,5 +1,5 @@
 //! Shared sidebar, page header and scroll layout for native auxiliary windows.
-use super::{Icon, PageAxis, animated_page_switch, glyph, strong};
+use super::{Icon, PageAxis, animated_inline, animated_page_switch, glyph, strong};
 use crate::{
     text,
     tokens::{self, Look, Space, TextRole, palette},
@@ -155,7 +155,7 @@ pub fn page_card<R>(
             Layout::left_to_right(Align::Center),
             |ui| {
                 glyph(ui, icon, p.accent[0]);
-                strong(ui, title);
+                animated_inline(ui, "card-heading", title, |ui| strong(ui, title));
             },
         );
     });
@@ -166,13 +166,22 @@ pub fn page_card<R>(
 }
 
 pub fn page_scroll<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    scroll_body(ui, Space::MD, false, body)
+}
+
+/// Match the inset on both sides of a form and its fixed footer.
+pub fn form_scroll<R>(ui: &mut Ui, reset: bool, body: impl FnOnce(&mut Ui) -> R) -> R {
+    scroll_body(ui, Space::XL, reset, body)
+}
+
+fn scroll_body<R>(ui: &mut Ui, margin: f32, reset: bool, body: impl FnOnce(&mut Ui) -> R) -> R {
     let area = ui.available_rect_before_wrap();
     let bleed = tokens::FOCUS_RING_BLEED;
     let inset = Space::MD - bleed;
     // The floating scrollbar hugs the right edge. Leave room for it and the focus ring.
-    let gutter = 18.;
+    let gutter = Space::XL - 2.;
     let rect = Rect::from_min_max(
-        pos2(area.left() + inset, area.top() + inset),
+        pos2(area.left() + margin - bleed, area.top() + inset),
         pos2(area.right() - 2., area.bottom() - inset),
     );
     let mut scroll = ui.new_child(
@@ -182,9 +191,13 @@ pub fn page_scroll<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
             .layout(Layout::top_down(Align::Min)),
     );
     scroll.set_clip_rect(area.intersect(ui.clip_rect()));
-    egui::ScrollArea::vertical()
+    let mut viewport = egui::ScrollArea::vertical()
         .id_salt("page-scroll")
-        .auto_shrink([false, false])
+        .auto_shrink([false, false]);
+    if reset {
+        viewport = viewport.vertical_scroll_offset(0.);
+    }
+    viewport
         .show(&mut scroll, |ui| {
             egui::Frame::NONE
                 .inner_margin(egui::Margin {

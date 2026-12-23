@@ -207,7 +207,9 @@ impl<T: TimeSource + ?Sized> Parser<'_, T> {
                 continue;
             }
             if !quoted && c == ':' && colon.is_none() {
-                colon = Some(token.len());
+                // Quotes and escapes disappear from the decoded token. Error
+                // offsets must still address the original UTF-8 input.
+                colon = Some((token.len(), self.pos));
             }
             token.push(c);
         }
@@ -217,7 +219,9 @@ impl<T: TimeSource + ?Sized> Parser<'_, T> {
         if token.is_empty() {
             return Err(self.error("expected term"));
         }
-        let (key, value) = colon.map_or(("", token.as_str()), |i| (&token[..i], &token[i + 1..]));
+        let (key, value) = colon.map_or(("", token.as_str()), |(i, _)| {
+            (&token[..i], &token[i + 1..])
+        });
         let (expr, dep) = term(
             key,
             value,
@@ -227,7 +231,7 @@ impl<T: TimeSource + ?Sized> Parser<'_, T> {
             self.time,
         )
         .map_err(|message| ParseError {
-            offset: start + colon.map_or(0, |i| i + 1),
+            offset: colon.map_or(start, |(_, pos)| pos),
             message,
         })?;
         if let Some(nodes) = &mut self.trace {

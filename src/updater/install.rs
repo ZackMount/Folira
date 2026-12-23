@@ -11,6 +11,8 @@ use std::{
 
 const EXPECTED_BUNDLE_ID: &str = "com.folira.desktop";
 const APP_NAME: &str = "Folira.app";
+// Older releases list hashes but no Content-Length in SHA256SUMS.txt.
+const MAX_UNKNOWN_SIZE: u64 = 512 * 1024 * 1024;
 
 const SWAP_SCRIPT: &str = r#"
 pid="$1"
@@ -134,9 +136,7 @@ fn download(
     }
     check_cancelled(cancel)?;
     let mut command = http::curl();
-    if limit != 0 {
-        command.arg("--max-filesize").arg(limit.to_string());
-    }
+    command.arg("--max-filesize").arg(limit.to_string());
     let mut child = command
         .args([
             "--fail",
@@ -163,7 +163,7 @@ fn download(
                 return Err(InstallError::Failed(format!("Download failed ({status})")));
             }
             let size = fs::metadata(dest)?.len();
-            if size == 0 || (limit != 0 && size > limit) {
+            if size == 0 || size > limit {
                 return Err(InstallError::Failed("Unexpected download size".into()));
             }
             progress(size);
@@ -289,7 +289,12 @@ fn prepare(
     verify_checksum_file(checksums, &sums, size)?;
     let hash = expected_checksum(dmg, &fs::read_to_string(sums)?)?;
     let path = work.path().join("update.dmg");
-    let bytes = download(&dmg.download_url, &path, dmg.size, 300, cancel, |done| {
+    let limit = if dmg.size == 0 {
+        MAX_UNKNOWN_SIZE
+    } else {
+        dmg.size
+    };
+    let bytes = download(&dmg.download_url, &path, limit, 300, cancel, |done| {
         progress(InstallStage::Downloading, done, dmg.size);
     })?;
     check_cancelled(cancel)?;

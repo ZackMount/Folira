@@ -62,7 +62,7 @@ pub(super) fn paint_minimap_card(ui: &Ui, spec: PaintCard<'_>) {
         } else {
             if let Some(preview_rel) = spec.layout.preview_rel {
                 let preview_rect = preview_rel.translate(card.min.to_vec2());
-                paint_preview(&painter, preview_rect, spec, p);
+                paint_preview(ui, &painter, preview_rect, spec, p);
             }
             paint_zoom_tag(ui, &painter, spec, p);
         }
@@ -125,13 +125,52 @@ fn paint_zoom_tag(ui: &Ui, painter: &egui::Painter, spec: PaintCard<'_>, p: Pale
     }
 }
 
-fn paint_preview(painter: &egui::Painter, preview_rect: Rect, spec: PaintCard<'_>, p: Palette) {
+#[derive(Clone)]
+struct Preview {
+    source: std::sync::Weak<Mesh>,
+    bounds: Rect,
+    rect: Rect,
+    mesh: Arc<Mesh>,
+}
+
+fn preview_mesh(ui: &Ui, src: &Arc<Mesh>, bounds: Rect, rect: Rect) -> Arc<Mesh> {
+    let key = ui.id().with("map-preview-mesh");
+    let source = Arc::downgrade(src);
+    if let Some(hit) = ui.ctx().data(|data| data.get_temp::<Preview>(key))
+        && hit.source.ptr_eq(&source)
+        && hit.bounds == bounds
+        && hit.rect == rect
+    {
+        return hit.mesh;
+    }
+    let mesh = Arc::new(geometry::remap_mesh_rect(src, bounds, rect));
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            key,
+            Preview {
+                source,
+                bounds,
+                rect,
+                mesh: mesh.clone(),
+            },
+        );
+    });
+    mesh
+}
+
+fn paint_preview(
+    ui: &Ui,
+    painter: &egui::Painter,
+    preview_rect: Rect,
+    spec: PaintCard<'_>,
+    p: Palette,
+) {
     let preview_painter = painter.with_clip_rect(preview_rect.intersect(spec.bounds));
     preview_painter.rect_filled(preview_rect, 0.0, p.gutter());
 
-    let mini_mesh = geometry::remap_mesh_rect(spec.static_mesh, spec.bounds, preview_rect);
+    let mini_mesh = preview_mesh(ui, spec.static_mesh, spec.bounds, preview_rect);
     if !mini_mesh.vertices.is_empty() {
-        preview_painter.add(Shape::Mesh(Arc::new(mini_mesh)));
+        preview_painter.add(Shape::Mesh(mini_mesh));
     }
 
     let v = spec.cam.view_rect_norm();

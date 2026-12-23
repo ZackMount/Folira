@@ -229,6 +229,9 @@ impl Worker {
                     more |= volume.inbox.pending() || !volume.replay.is_empty();
                 }
             }
+            if volume.finish_inspection() {
+                self.ctx.request_repaint();
+            }
             if delta.changed > 0 {
                 let replacement = self.catalog.read().expect("catalog").volumes[&id]
                     .index()

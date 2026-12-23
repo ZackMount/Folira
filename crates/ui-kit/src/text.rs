@@ -22,7 +22,9 @@ pub use paint::{
     paint_line_strikethrough, paint_on_baseline, paint_truncated, paint_truncated_strikethrough,
     paint_wrapped, paint_wrapped_strikethrough,
 };
-pub(crate) use paint::{TextLayoutKind, TextQuadMeta, begin_text_record, record_label};
+pub(crate) use paint::{
+    TextLayoutKind, TextQuadMeta, begin_text_record, prepare_navigation_label, record_label,
+};
 
 pub(super) const CAPTURE_ID: &str = "folira-coretext-capture";
 const EPOCH_ID: &str = "folira-coretext-atlas-epoch";

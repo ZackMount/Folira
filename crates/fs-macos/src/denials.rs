@@ -138,13 +138,33 @@ impl DeniedEntry {
 #[derive(Debug, Clone, Default)]
 pub struct DenialLedger {
     entries: Vec<DeniedEntry>,
-    index_by_path: HashMap<PathBuf, usize>,
+    index_by_path: HashMap<PathBuf, DenialSlot>,
     total_events: u64,
     revision: u64,
     last_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DenialSlot {
+    index: usize,
+    enumerated: bool,
+}
+
 impl DenialLedger {
+    /// A readable directory can still contain a gap from an earlier refusal.
+    #[must_use]
+    pub fn needs_enumeration(&self, path: &Path) -> bool {
+        self.index_by_path.get(path).is_some_and(|s| !s.enumerated)
+    }
+
+    // Keep the event and its diagnosis. A successful listing only tells us
+    // we can skip repeating the same repair in this live index.
+    pub(crate) fn enumerated(&mut self, path: &Path) {
+        if let Some(slot) = self.index_by_path.get_mut(path) {
+            slot.enumerated = true;
+        }
+    }
+
     /// Record a `PermissionDenied` error at its boundary, classifying once on first sight.
     pub fn record(
         &mut self,
@@ -158,8 +178,9 @@ impl DenialLedger {
         self.revision += 1;
         self.last_path = Some(path.clone());
 
-        if let Some(&idx) = self.index_by_path.get(&path) {
-            let entry = &mut self.entries[idx];
+        if let Some(slot) = self.index_by_path.get_mut(&path) {
+            slot.enumerated = false;
+            let entry = &mut self.entries[slot.index];
             entry.occurrences += 1;
             entry.last_seen_us = now;
             entry.source = source;
@@ -178,8 +199,9 @@ impl DenialLedger {
         self.total_events += entry.occurrences.max(1);
         self.revision += 1;
         self.last_path = Some(entry.path.clone());
-        if let Some(&idx) = self.index_by_path.get(&entry.path) {
-            let existing = &mut self.entries[idx];
+        if let Some(slot) = self.index_by_path.get_mut(&entry.path) {
+            slot.enumerated = false;
+            let existing = &mut self.entries[slot.index];
             existing.occurrences += entry.occurrences.max(1);
             existing.last_seen_us = existing.last_seen_us.max(entry.last_seen_us);
             existing.source = entry.source;
@@ -189,8 +211,13 @@ impl DenialLedger {
     }
 
     fn insert_entry(&mut self, entry: DeniedEntry) {
-        let idx = self.entries.len();
-        self.index_by_path.insert(entry.path.clone(), idx);
+        self.index_by_path.insert(
+            entry.path.clone(),
+            DenialSlot {
+                index: self.entries.len(),
+                enumerated: false,
+            },
+        );
         self.entries.push(entry);
     }
 

@@ -1,113 +1,147 @@
-# Use Folira with an AI client
+# Connect to Folira with MCP
 
-English · [简体中文](MCP.zh-CN.md)
+**English** · [简体中文](MCP.zh-CN.md) · [Folira](README.md) · [Tool reference](#tool-reference)
 
-Ask a local MCP client to find files, analyze disk usage or inspect what you selected in Folira.
+Use Codex or Claude Desktop to find files and check disk usage on your Mac. Clients share Folira’s local index, each with its own scope. If Folira is closed, it starts in the background when a client connects.
 
-## Connect to the desktop app
+## Create a connection
 
-1. Put Folira in its usual location. Launch it and wait for the folders you want to search to finish indexing.
-2. In **Preferences → MCP**, choose **Enable & add**. If the service is already on, choose **New connection**.
-3. Optionally name the connection. Choose **Standard JSON** or **Codex (TOML)** and select an indexed folder or **All enabled locations**. By default, clients can search by name, path, size and date. Expand **Access permissions** to allow more.
-4. Select **Create & copy config** and confirm with Touch ID, Apple Watch, or your Mac login password. For JSON, merge the `folira` entry into your client’s `mcpServers` object. For Codex, paste the copied tables into your [Codex configuration](https://developers.openai.com/codex/mcp/).
-5. Reload the client’s MCP configuration. Authorized clients connect to Folira’s live index. If the app is closed, the first connection starts it in the background with its main window hidden.
+1. Open Folira and check that you can find files in your project.
+2. In **Preferences > MCP**, click **Enable & add**. If the service is on, click **New connection**.
+3. Choose **Codex (TOML)** for Codex or **Standard JSON** for Claude Desktop.
+4. Under **Search scope**, select **Folder**, then click **Choose Folder…** and select your project. You can also choose **All enabled locations**.
+5. Click **Create & copy config** and confirm with Touch ID, Apple Watch, or your Mac login password. Folira turns on the service when you create your first connection.
 
-Try asking **“Use Folira to list the folders I’ve shared with you, then find the ten largest videos modified in the last seven days.”**
+<p align="center">
+  <img src="assets/screenshots/mcp-setup.webp" width="810" alt="A new Codex connection with metadata access to /Users/alex/Developer/Folira." />
+</p>
 
-In **Authorized connections**, click the copy icon to copy the configuration again. Click the pencil to edit the name, format, search scope or permissions. A permission change disconnects the affected client until it reconnects. After moving Folira or changing formats, copy the configuration again and update the client.
+Folira saves the key in this Mac’s Keychain. The configuration also contains the key. Keep it in the client’s local configuration file.
 
-Folira saves new keys in this Mac’s Keychain. For older connections or missing keys, confirm **Replace key & copy** to generate a new configuration. The previous configuration stops working once you replace the key.
+## Add Folira to your client
 
-macOS also verifies your identity when you copy a configuration again, replace a key, expand permissions, or switch to a folder outside the current scope. Authorized clients can reconnect and search in the background automatically.
+### Codex
 
-Click the trash icon and confirm to revoke a connection immediately. Turning MCP off disconnects clients and keeps their grants. Turning it back on with saved grants requires one verification for all of them.
+1. Open the [Codex configuration file](https://developers.openai.com/codex/mcp/) at `~/.codex/config.toml`. Paste the configuration at the end. If Folira is already configured, replace both `[mcp_servers.folira]` and `[mcp_servers.folira.env]`.
+2. Save the file and restart Codex. Enter `/mcp` to check the connection.
 
-### Optional permissions
+### Claude Desktop
+
+1. From the menu bar, choose **Claude > Settings…**. Under **Developer**, click **Edit Config**. The [configuration file](https://modelcontextprotocol.io/docs/develop/connect-local-servers) is at `~/Library/Application Support/Claude/claude_desktop_config.json`.
+2. If the file is empty, paste the complete JSON. Otherwise, keep your existing settings and add the `folira` entry to `mcpServers`. Create that object if needed.
+3. Save the file, quit Claude Desktop with ⌘Q, and reopen it.
+
+Other local clients that support stdio and `mcpServers` can use Standard JSON.
+
+## Check the connection
+
+> Use Folira to list the folders you can access. Show up to 10 Rust source files modified in the last seven days, newest first.
+
+The authorized paths should include your project, such as `/Users/alex/Developer/Folira`. In `folira_status`, `ready: true` means you can search. `incomplete: true` indicates pending changes or gaps in coverage.
+
+The default **Metadata only** permission also covers disk usage.
+
+> Which five subfolders use the most disk space? Show both logical and allocated size.
+
+> How much space do Cargo debug builds take up in this project?
+
+## Manage access
+
+In **Preferences > MCP**, find the client under **Authorized connections**. Click the pencil to edit or the copy icon to get the configuration. Reconnect after changing permissions.
+
+<p align="center">
+  <img src="assets/screenshots/mcp.webp" width="810" alt="Codex can search the Folira project and Claude Desktop can search Notes. Both connections have metadata access only." />
+</p>
+
+By default, clients can query names, paths, sizes, and dates. Expand **Access permissions** to allow more.
 
 | Permission | What it allows |
 | --- | --- |
-| Read file contents | Read chunks of text or binary files, compute hashes and compare bytes |
-| Read file events | Inspect recent changes in scope, including process-level I/O already captured by Folira |
-| Read selection, searches, bookmarks and history | Read the current desktop context, custom filters and saved searches. Available with all enabled locations |
-| Add search bookmarks | Save queries in Search Library. Repeated saves return the existing bookmark |
-| Show searches in Folira | Bring Folira forward and change the query in the Search panel |
+| Read file contents | Read local files in the index, compute hashes, and compare files byte by byte |
+| Read file events | View recent changes and process I/O already recorded by Folira |
+| Show searches in Folira | Bring Folira forward and display a query |
+| Read selection, searches, bookmarks and history | View the selection, searches, and custom filters in Folira. Requires **All enabled locations** |
+| Add search bookmarks | Requires read access to Search Library. Saving the same query returns its existing bookmark |
 
-Folira uses local [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio). Your client may send results to its model provider. File access is read-only. Exports are returned to the client.
+MCP file access is read-only. Your client may send search results and any file contents it can read to its model provider.
 
-## Shared desktop index
+- To pause all connections, turn off **Local MCP service**. Verify your identity once to resume all saved connections.
+- To revoke one connection, click its trash icon and confirm. Its configuration stops working immediately.
 
-Clients share the desktop index and follow its enabled locations, exclusions and connection grants. Folira keeps processing file events when the client disconnects. Quitting Folira closes active sessions. The next authorized connection starts it again.
+macOS also verifies your identity when you copy a configuration again, replace a key, or expand access.
 
-If your configuration uses `--mcp --root`, `--exclude` or `--allow-content`, select a scope and permissions in **Preferences → MCP** and replace the old entry with the copied configuration. It contains `--mcp` and a dedicated key.
+## Connection and index status
 
-Check `folira_status` for the current state. Compare `desktop_pid` and each root’s `index_instance` across clients to verify that they share the same process and index.
+| What you see | What to check |
+| --- | --- |
+| You moved Folira or changed formats | Copy the configuration again and replace the old entry. This also applies to legacy configurations with `--root`, `--exclude`, or `--allow-content` |
+| The original key is missing from Keychain | Choose **Replace key & copy** and update the client. The old key stops working immediately |
+| `index_state` is `discovering` or `scanning` | Folira is preparing the index. Check again when indexing finishes |
+| `paused` | Select folders in Folira or grant Full Disk Access to the current copy of the app. Reopen it if macOS asks |
+| `unavailable` | Check that the disk is connected and the location is enabled. If the folder moved or was replaced, select it again in the connection |
+| Missing results | Review exclusions and `folira_denied_paths`. If `coverage_known` is `false`, press ⌘R in Folira to rescan the current volume |
 
-With access to all enabled locations, `folira_status` and `folira://index/status` read volume capacity and available space from macOS on every request, including in the background. If a volume is unavailable, its `capacity_bytes` and `available_bytes` are `null` and `volume.error` gives the reason. Folder-only connections omit volume information.
+## Tool reference
 
-- `discovering` and `scanning` mean Folira is preparing the index. Queries wait for an available index.
-- `paused` means indexing has stopped. Select folders in Folira or grant the current copy of Folira Full Disk Access in macOS. Check status or search again to have Folira recheck access in the background.
-- `unavailable` indicates an unavailable grant. A moved or replaced folder requires a new selection.
-- `ready` means data is available. Check `incomplete` for missing or pending data. The `excluded_standard_folders` field lists standard locations omitted by policy and `permission_denials` counts denied paths.
-- `coverage_known: false` means the saved index lacks a scan coverage record. Searches still work. To verify coverage or filter inactive development folders, rescan once in Folira with ⌘R. Subsequent snapshots retain denied paths.
+Use `tools/list` for the tools and parameters available to this connection. When a path is required, use an absolute path from `folira_status` or a search result.
 
-## Disk and project reports
+| Task | Tools |
+| --- | --- |
+| Check the index and access | `folira_status`, `folira_denied_paths` |
+| Look up syntax, validate expressions, and list filters | `folira_query_help`, `folira_validate_query`, `folira_filters` |
+| Search, browse folders, and inspect up to 100 paths | `folira_search`, `folira_list_directory`, `folira_inspect` |
+| Calculate disk usage and group files by extension | `folira_space`, `folira_extensions` |
+| Find large folders and development artifacts | `folira_largest_folders`, `folira_development_artifacts` |
+| Return CSV or a list of paths | `folira_export` |
+| Read, hash, and compare files | `folira_read_file`, `folira_hash_file`, `folira_compare_files` |
+| Review file activity | `folira_events` |
+| Read the selection and Search Library | `folira_selection`, `folira_current_search`, `folira_bookmarks`, `folira_history` |
+| Show a search or save a bookmark | `folira_show_search`, `folira_save_bookmark` |
 
-Ask **“Which ten folders use the most space, without counting parent and child folders twice?”** The `folira_largest_folders` tool splits containers dominated by subfolders, keeping projects, application bundles and virtual machines together. Use `folder` to drill down or `max_depth: 1` for direct children. Results default to allocated bytes, largest first.
+### Find Rust source files
 
-For **“Which projects have the largest Rust debug builds?”**, call `folira_development_artifacts` with these arguments.
+`folira_search` uses the same [search expressions](README.md#search-syntax) as Folira. Omit `folder` to search all locations available to this connection.
+
+```json
+{
+  "query": "file: ext:rs dm:last7d",
+  "sort": "modified",
+  "order": "desc",
+  "limit": 10
+}
+```
+
+With Search Library access, pass `bookmark_id`, `history_id`, or `current: true` in place of search criteria to reuse the original scope and options.
+
+### Group builds by project
+
+Pass these arguments to `folira_development_artifacts` to see the allocated size of Cargo debug builds by project. To compare projects, grant access to their common parent folder.
 
 ```json
 {
   "toolchain": "cargo",
   "profile": "debug",
   "group_by": "project",
+  "metric": "allocated",
   "limit": 10
 }
 ```
 
-Group by `folder`, `project` or `category`. Categories cover build outputs, dependencies, environments and caches. Folira uses indexed manifest names, tool markers and directory structures, including custom output locations. Folder results include the evidence. Unknown project ownership appears as `project: null`.
+- `group_by` also accepts `folder` or `category`. Folder results include the evidence for each match. An unknown project appears as `project: null`.
+- `inactive_days` checks modification dates for artifacts and project inputs in UTC. It skips projects with missing dates or incomplete coverage. It can’t tell you when a project last ran.
 
-The `inactive_days` filter checks the latest change in the artifact tree and the latest indexed project input, using UTC day boundaries. It excludes unknown dates and known gaps. Modification times cannot establish when a project last ran.
+`folira_largest_folders` ranks folders without counting nested paths twice. Set `max_depth: 1` for direct subfolders. Both tools accept `min_bytes` and `metric`. Choose `allocated` (default) for disk usage or `logical` for file length.
 
-Both tools accept `min_bytes` and an `allocated` or `logical` metric. The `summary.covered` total spans all matching folders. The `summary.other` total accounts for the remaining indexed bytes. Review structural estimates before cleanup. Shared blocks and snapshots affect reclaimable space.
+### Read the results
 
-## Tools
-
-Use `tools/list` for the available tools and their input schemas. For paths, use an exact absolute path from `folira_status` or a search result.
-
-| Tool | Purpose |
+| Field or operation | Details |
 | --- | --- |
-| `folira_status` | Check authorized roots, index status, capacity and permissions |
-| `folira_query_help`, `folira_validate_query` | Get syntax examples, diagnostics, fixes and completions |
-| `folira_filters`, `folira_search` | Discover named filters and search by name, path, type, size, dates and flags |
-| `folira_list_directory`, `folira_inspect` | Browse direct children or inspect up to 100 paths with non-overlapping totals |
-| `folira_space`, `folira_extensions` | Analyze matches and group files by extension |
-| `folira_export` | Return paged CSV or an array of paths |
-| `folira_denied_paths`, `folira_events` | Review permission gaps and filter activity by path, event type or process |
-| `folira_read_file`, `folira_hash_file`, `folira_compare_files` | Read local files, compute BLAKE3 digests and verify equal content |
-| `folira_bookmarks`, `folira_history`, `folira_current_search` | Inspect saved, recent and current searches |
-| `folira_selection` | Page through selected entries and identify the primary item |
-| `folira_show_search`, `folira_save_bookmark` | Display a search in Folira or save a bookmark |
-| `folira_largest_folders` | Rank non-overlapping folders by size |
-| `folira_development_artifacts` | Analyze development storage by folder, project or category |
+| Shared index | `roots` lists authorized locations. Compare `desktop_pid` and `index_instance` across clients to check that they share an index |
+| Volume capacity | With **All enabled locations**, `folira_status` gets `capacity_bytes` and `available_bytes` from macOS on each request. If a volume is unavailable, both values are `null` and `volume.error` gives the reason. Folder connections omit volume details |
+| Disk usage | In `folira_space`, `direct` counts matching files. `covered` includes the contents of matching folders and counts nested paths once. Hard links, APFS clones, and snapshots affect how much space you can reclaim |
+| Folder reports | `summary.covered` totals all matching folders. `summary.other` accounts for the remaining indexed space |
+| Pages | The default page size is 25, with a maximum of 200. Pass `next_offset` as the next `offset`. Where supported, include the previous `snapshot` to detect changes. Start over if it expires |
+| File events | Pass `next_before` as `before` to see older events, or use `after` for newer events |
+| File contents | Read up to 64 KiB at a time from local, indexed regular files. Continue at the byte offset in `next_offset`. Use `format: "base64"` for binary data. BLAKE3 hashing and byte comparisons support files up to 4 GiB each |
 
-### Example
-
-Call `folira_search` with these arguments to find videos over 1 GiB modified in the last seven days. Substitute an authorized folder.
-
-```json
-{
-  "folder": "/Users/me/Projects",
-  "query": "file: ext:mov;mp4;m4v dm:last7d size:>1gb",
-  "sort": "size",
-  "order": "desc",
-  "limit": 10
-}
-```
-
-- **Pages** default to 25 entries and allow up to 200. Pass `next_offset` as the next `offset`. Include the previous `snapshot` to detect a changed query or index. Restart at the first page if it expires. Event pages use `next_before` and `after`.
-- **Replay** a query with `bookmark_id`, `history_id` or `current: true` in place of search criteria. Desktop context requires its own permission.
-- **File reads** take a byte `offset` and `max_bytes` up to 64 KiB. Continue using `next_offset`. Use `format: "base64"` for binary data. Hashing and comparison read up to 4 GiB per file. Only indexed, locally available regular files are eligible.
-- **Space** results report matched files under `direct`. The `covered` totals also include matched folders and count nested paths once. Hard links, APFS clones and snapshots affect reclaimable space. Equal names or sizes only identify potential duplicates.
-
-MCP resources include `folira://reference/search`, `folira://reference/metadata` and `folira://index/status`. Prompt templates cover file search, disk usage, potential duplicates and recent changes.
+MCP resources include `folira://index/status`, `folira://reference/search`, and `folira://reference/metadata`. Use `prompts/list` to find templates for search, disk usage, duplicate checks, and recent changes.

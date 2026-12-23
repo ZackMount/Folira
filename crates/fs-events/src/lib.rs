@@ -59,6 +59,7 @@ impl EventKind {
     }
 }
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ProcessInfo {
     pub name: String,
     pub thread_id: u64,
@@ -71,6 +72,7 @@ pub struct ProcessInfo {
     pub waited: bool,
 }
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum Origin {
     Journal {
         volume: u16,
@@ -84,6 +86,7 @@ pub enum Origin {
     Deep(ProcessInfo),
 }
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct LiveEvent {
     pub timestamp_us: i64,
     pub kind: EventKind,

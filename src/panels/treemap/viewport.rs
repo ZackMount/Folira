@@ -278,6 +278,7 @@ pub(super) struct ViewportState {
     pub(super) motion: ViewportMotion,
     last_root: Option<RootId>,
     last_selected: Option<Key>,
+    last_frame: Option<u64>,
     pub(super) direct_source: Option<DirectSource>,
     pub(super) last_direct_time: f64,
     pub(super) trackpad: TrackpadMomentum,
@@ -292,6 +293,7 @@ impl Default for ViewportState {
             motion: ViewportMotion::new(HARD_ZOOM_LIMIT),
             last_root: None,
             last_selected: None,
+            last_frame: None,
             direct_source: None,
             last_direct_time: -10.0,
             trackpad: TrackpadMomentum::default(),
@@ -313,6 +315,8 @@ pub(crate) enum PanPhase {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CameraStep {
     pub view: CameraView,
+    pub framing: bool,
+    pub frame_windows: Option<[Rect; 2]>,
     /// Zoomed view snapshot from the previous folder root, handed into `TreemapScene` so
     /// Drill-In / Drill-Out flies seamlessly from the exact zoomed pixels without flashing to `1x`.
     pub drill_handoff: Option<CameraView>,
@@ -404,32 +408,30 @@ pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
     let dt = SoftClock::tick(ctx, ui.id().with("treemap-camera-clock")).unwrap_or(0.0);
 
     let mut state = take_state(ui);
-    let root = RootId::from_disk(input_ctx.disk);
-    let mut drill_handoff = None;
-    if state.last_root.is_some_and(|prev| prev != root) {
-        if !state.motion.is_identity() {
-            drill_handoff = Some(CameraView::from_motion(input_ctx.bounds, &state.motion));
+    let cmds = take_camera_commands(ctx);
+    let requested = cmds
+        .iter()
+        .any(|cmd| matches!(cmd, CameraCommand::Frame(..)));
+    let drill_handoff = state.begin_view(input_ctx, ctx.cumulative_frame_nr(), requested);
+    let framing = state.motion.is_framing() || requested;
+    // A leaf passing under the camera mid-flight is not the destination.
+    let zoom_limit = |view| {
+        if framing {
+            HARD_ZOOM_LIMIT
+        } else {
+            input_ctx.zoom_limit(view)
         }
-        state.motion.snap_identity();
-        state.motion.set_max_zoom(HARD_ZOOM_LIMIT);
-        state.direct_source = None;
-        state.trackpad = TrackpadMomentum::default();
-        state.pan_drag = None;
-        state.key_pan_hold = 0.0;
-        state.key_pan_vel = Vec2::ZERO;
-    }
-    state.last_root = Some(root);
-
+    };
     let pre_view = CameraView::from_motion(input_ctx.bounds, &state.motion);
-    let pre_max = input_ctx.zoom_limit(pre_view);
+    let pre_max = zoom_limit(pre_view);
     state.motion.set_max_zoom(pre_max);
 
-    let cmds = take_camera_commands(ctx);
     apply_keyboard_commands(&mut state, &cmds, input_ctx, animate);
 
     if state.last_selected != input_ctx.selected {
         state.last_selected = input_ctx.selected;
-        if state.motion.is_zoomed()
+        if !framing
+            && state.motion.is_zoomed()
             && let Some(key) = input_ctx.selected
             && key.volume == input_ctx.disk.volume
         {
@@ -452,13 +454,15 @@ pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
     let mid_max = if mid_view == pre_view {
         pre_max
     } else {
-        input_ctx.zoom_limit(mid_view)
+        zoom_limit(mid_view)
     };
     state.motion.set_max_zoom(mid_max);
     settle_idle_direct_gesture(ctx, &mut state, now, animate);
 
     let stepped = if animate {
-        state.motion.step(dt, look)
+        // A newly requested flight starts at the displayed position. The time
+        // spent on another workspace predates this request.
+        state.motion.step(if requested { 0. } else { dt }, look)
     } else {
         if state.motion.is_animating() {
             state.motion.settle_direct(PINCH_SNAP_TO_ONE, false);
@@ -473,7 +477,7 @@ pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
     let post_max = if view == mid_view {
         mid_max
     } else {
-        input_ctx.zoom_limit(view)
+        zoom_limit(view)
     };
     state.motion.set_max_zoom(post_max);
 
@@ -491,9 +495,12 @@ pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
         || f64::from(state.motion.target_zoom()) > 1.02
         || input_ctx.minimap.captured;
 
+    let frame_windows = state.motion.frame_windows();
     store_state(ui, state);
     CameraStep {
         view,
+        framing,
+        frame_windows,
         drill_handoff,
         pan,
         navigating,
@@ -511,14 +518,11 @@ fn apply_keyboard_commands(
         match cmd {
             CameraCommand::Frame(center, zoom) => {
                 state.direct_source = None;
+                state.pan_drag = None;
                 state.trackpad = TrackpadMomentum::default();
-                state.motion.set_max_zoom(HARD_ZOOM_LIMIT);
-                state.motion.zoom_by_anchored(
-                    zoom / state.motion.target_zoom(),
-                    pos2(0.5, 0.5),
-                    animate,
-                );
-                state.motion.fly_to_center(center, animate);
+                state.key_pan_hold = 0.;
+                state.key_pan_vel = Vec2::ZERO;
+                state.motion.frame(center, zoom, animate);
             }
             CameraCommand::ZoomStep(sign) => {
                 let factor = if sign > 0. {

@@ -38,6 +38,7 @@ pub(super) struct Volume {
     pub inbox: Inbox,
     pub queue: Schedule,
     pub active: Option<Active>,
+    pub inspection: Option<(PathBuf, crossbeam_channel::Sender<()>)>,
     pub replay: VecDeque<RawFsEvent>,
     pub cursor: u64,
     pub changes: u64,
@@ -48,6 +49,24 @@ pub(super) struct Volume {
 }
 
 impl Volume {
+    pub(super) fn finish_inspection(&mut self) -> bool {
+        let Some((path, _)) = &self.inspection else {
+            return false;
+        };
+        // A wider journal repair can absorb the selected directory. Never wait
+        // for unrelated writes or other pending directories on the volume.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|job| path.starts_with(&job.path))
+            || self.queue.covers(path)
+        {
+            return false;
+        }
+        let (_, done) = self.inspection.take().expect("pending inspection");
+        done.send(()).is_ok()
+    }
+
     pub(super) fn settled(&self) -> bool {
         self.active.is_none()
             && self.queue.empty()
@@ -73,6 +92,7 @@ impl Activity {
                 inbox: loaded.coordinator.inbox(),
                 queue: Schedule::default(),
                 active: None,
+                inspection: None,
                 replay: VecDeque::new(),
                 cursor: loaded.index().last_fsevent_id,
                 changes: 0,

@@ -93,6 +93,8 @@ impl Frame {
                             bounds,
                             camera: crate::panels::treemap::viewport::CameraView::identity(bounds),
                             prev_camera: None,
+                            framing: false,
+                            frame_windows: None,
                             hovered: None,
                             panel_focused: false,
                             animate: false,

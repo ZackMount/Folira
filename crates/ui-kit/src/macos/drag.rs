@@ -214,8 +214,7 @@ mod tests {
     use crate::macos::pasteboard::standardized_file_url_string;
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
-        NSDragOperation, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
-        NSPasteboardWriting,
+        NSDragOperation, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardWriting,
     };
     use objc2_foundation::{NSArray, NSString};
 
@@ -264,7 +263,7 @@ mod tests {
             );
         }
 
-        let board = NSPasteboard::pasteboardWithUniqueName();
+        let board = crate::macos::pasteboard::TestBoard::new();
         board.clearContents();
         let writers: Vec<_> = paths
             .iter()

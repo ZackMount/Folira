@@ -141,6 +141,10 @@ impl App {
         Ok(())
     }
     fn run_file_command(&mut self, ctx: &Context, cmd: Command) -> Result<()> {
+        if cmd == Command::Analyze {
+            self.request_analysis(ctx);
+            return Ok(());
+        }
         if cmd == Command::PasteFiles {
             return self.start_paste_files(ctx);
         }
@@ -149,9 +153,6 @@ impl App {
         }
         if let Some(notice) = self.files.command(ctx, cmd, self.state.locale.strings())? {
             self.notices.push(ctx, notice);
-        }
-        if cmd == Command::Analyze {
-            self.focus_panel(Panel::Tree);
         }
         Ok(())
     }

@@ -302,3 +302,62 @@ fn escape_after_arrow_selection_keeps_the_query_caret_and_does_not_reopen() {
     }
     assert_eq!(h.model.filter.state.text, "20");
 }
+#[test]
+fn extension_ranking_tracks_names_and_mounts_but_reuses_metadata_only_updates() -> anyhow::Result<()>
+{
+    use fs_index::{EntryId, Metadata, Volume, VolumeId, VolumeIndex};
+    let volume = || Volume {
+        id: VolumeId(1),
+        name: "Synthetic".into(),
+        mount: "/Example".into(),
+        uuid: "001".into(),
+    };
+    let mut idx = VolumeIndex::new(volume(), Metadata::default())?;
+    let mut original = Vec::new();
+    for id in 1..=128 {
+        original.push(idx.insert(
+            EntryId::ROOT,
+            format!("report.{id}").as_bytes(),
+            Metadata {
+                inode: id,
+                ..Metadata::default()
+            },
+        )?);
+    }
+    let mut cache = None;
+    let count = extensions(&mut cache, [&idx].into_iter()).count();
+    assert_eq!(count, 12);
+    let previous = cache.clone().unwrap();
+    let mut metadata = idx.metadata(original[0]);
+    metadata.modified += 1;
+    idx.update(original[0], metadata);
+    assert_eq!(extensions(&mut cache, [&idx].into_iter()).count(), count);
+    assert!(Arc::ptr_eq(cache.as_ref().unwrap(), &previous));
+    let mut ids = Vec::new();
+    for id in 129..=131 {
+        ids.push(idx.insert(
+            EntryId::ROOT,
+            format!("{id}.PDF").as_bytes(),
+            Metadata {
+                inode: id,
+                ..Metadata::default()
+            },
+        )?);
+    }
+    assert_eq!(
+        extensions(&mut cache, [&idx].into_iter()).next(),
+        Some("pdf")
+    );
+    for id in ids {
+        idx.remove(id);
+    }
+    assert!(!extensions(&mut cache, [&idx].into_iter()).any(|s| s == "pdf"));
+    let other = VolumeIndex::new(volume(), Metadata::default())?;
+    assert_eq!(extensions(&mut cache, [&other].into_iter()).count(), 0);
+    assert_eq!(
+        extensions(&mut cache, [&idx, &other].into_iter()).count(),
+        12
+    );
+    assert_eq!(extensions(&mut cache, std::iter::empty()).count(), 0);
+    Ok(())
+}

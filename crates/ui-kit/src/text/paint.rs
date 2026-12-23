@@ -473,21 +473,39 @@ pub(crate) fn record_label(paint: &Painter, text: &str) {
     }
 }
 
+fn atlas_key(
+    text: &str,
+    style: FontStyle,
+    size: f32,
+    system: bool,
+    mode: WrapMode,
+    color_rgb: Option<[u8; 3]>,
+) -> Key {
+    Key {
+        text: text.to_owned(),
+        style,
+        size_tenths: (size.clamp(4.0, 200.0) * 10.0).round() as u16,
+        system,
+        mode,
+        color_rgb,
+    }
+}
+
+pub(crate) fn prepare_navigation_label(ctx: &egui::Context, label: &str, strong: bool) {
+    let (style, size, system) = resolve_role(ctx, TextRole::Body, strong);
+    let key = atlas_key(label, style, size, system, WrapMode::Line, None);
+    with_atlas(ctx, |atlas, scale| {
+        atlas.get_or_insert(ctx, key, size, scale);
+    });
+}
+
 fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
-    let size_tenths = (req.size.clamp(4.0, 200.0) * 10.0).round() as u16;
     let color_rgb = native::may_contain_color_emoji(req.text).then(|| {
         let [r, g, b, _] = req.color.to_srgba_unmultiplied();
         [r, g, b]
     });
     let mode = canonical_wrap_mode(paint.ctx(), &req);
-    let key = Key {
-        text: req.text.to_owned(),
-        style: req.style,
-        size_tenths,
-        system: req.system,
-        mode,
-        color_rgb,
-    };
+    let key = atlas_key(req.text, req.style, req.size, req.system, mode, color_rgb);
     let (found, scale) = with_atlas(paint.ctx(), |atlas, scale| {
         (
             atlas.get_or_insert(paint.ctx(), key, req.size, scale),

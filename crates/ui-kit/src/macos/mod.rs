@@ -61,8 +61,7 @@ pub use presentation::{
     Presentation, ensure_reopen_handler, observe_system, presentation, presented_windows,
 };
 pub(crate) use transition::{
-    dismiss_named_animated, is_dismissing, is_named_presenting, prepare_named_close,
-    present_named_animated, set_window_motion,
+    dismiss_named_animated, is_dismissing, prepare_named_close, present_named, set_window_motion,
 };
 
 fn set_hidden_state(hidden: bool) {
@@ -418,7 +417,7 @@ fn schedule_reopen_confirm(epoch: u64, title: String) {
     }
 }
 
-/// Bring the main window to the front on the active Space with a GPU fade + scale entrance.
+/// Bring the main window to the front on the active Space.
 pub fn summon_open(title: &str) {
     summon_with_focus(title, title);
 }
@@ -427,34 +426,17 @@ pub fn summon_open(title: &str) {
 /// window was opened during that paint. Confirm focus on the intended window.
 pub fn summon_with_focus(title: &str, focus: &str) {
     set_main_window_title(title);
-    let was_hidden = is_hidden();
     let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let app = app();
-    let app_was_hidden = app.isHidden();
-    // Suppress `DidUnhide` / `DidBecomeActive` auto-reopen before unhiding so AppKit never
-    // re-enters `summon_open` mid-presentation and corrupts `OPEN_EPOCH` or double-starts fade-in.
-    suppress_auto_reopen_for_turn();
     MAIN_DISMISSING.store(false, Ordering::Release);
     SUMMON_CONFIRMED_ACTIVE.store(false, Ordering::Release);
     set_hidden_state(false);
-    if app_was_hidden {
-        app.unhideWithoutActivation();
-    }
-    if let Some(w) = titled(title) {
-        transition::present_animated(&app, &w, was_hidden || app_was_hidden);
-    } else {
-        activate_immediately(&app);
-    }
-    // Defer `Accessory -> Regular` Dock promotion until after the window entrance settles so
-    // `LaunchServices` never contends with first-press global hotkey activation.
+    bring_window_front_now(&app, title);
     restore_dock_if_enabled(&app, dock::PolicyTiming::Debounced);
-    publish_presentation();
-    presentation::request_root_repaint();
     schedule_reopen_confirm(epoch, focus.to_owned());
 }
 
-/// Toggle the main window smoothly: fades/scales out if visible and active, otherwise teleports
-/// onto the active Space with a GPU fade + scale entrance. Returns `true` when summoned open.
+/// Toggle the main window on the active Space. Returns `true` when summoned open.
 #[must_use]
 pub fn summon(title: &str) -> bool {
     set_main_window_title(title);

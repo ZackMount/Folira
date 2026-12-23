@@ -1,5 +1,5 @@
 use crate::{
-    LiveEvent, Origin,
+    EventKind, LiveEvent,
     packed::{BLOCK, Block},
 };
 use regex::bytes::{Regex, RegexBuilder};
@@ -61,29 +61,32 @@ impl Filter {
     }
     #[must_use]
     pub fn matches(&self, event: &LiveEvent) -> bool {
-        if self.mask != 0 && self.mask & event.kind.bit() == 0 {
-            return false;
+        let process = event.process();
+        self.accepts(event.kind, process.is_some())
+            && process.is_none_or(|p| self.process_matches(|| (p.name.as_bytes(), p.pid)))
+            && self.path_matches(|| event.path.as_os_str().as_encoded_bytes())
+    }
+
+    pub(super) fn accepts(&self, kind: EventKind, deep: bool) -> bool {
+        let source = if deep {
+            self.source != Source::Journal
+        } else {
+            self.source != Source::Deep && self.process.is_none()
+        };
+        source && (self.mask == 0 || self.mask & kind.bit() != 0)
+    }
+    pub(super) fn process_matches<'a>(
+        &self,
+        process: impl FnOnce() -> (&'a [u8], Option<u32>),
+    ) -> bool {
+        match &self.process {
+            None => true,
+            Some(ProcessFilter::Pid(id)) => process().1 == Some(*id),
+            Some(ProcessFilter::Name(re)) => re.is_match(process().0),
         }
-        match (&event.origin, self.source) {
-            (Origin::Journal { .. }, Source::Deep) | (Origin::Deep(_), Source::Journal) => {
-                return false;
-            }
-            _ => (),
-        }
-        if let Some(re) = &self.process {
-            let Some(p) = event.process() else {
-                return false;
-            };
-            if !match re {
-                ProcessFilter::Pid(id) => p.pid == Some(*id),
-                ProcessFilter::Name(re) => re.is_match(p.name.as_bytes()),
-            } {
-                return false;
-            }
-        }
-        self.path
-            .as_ref()
-            .is_none_or(|re| re.is_match(event.path.as_os_str().as_encoded_bytes()))
+    }
+    pub(super) fn path_matches<'a>(&self, path: impl FnOnce() -> &'a [u8]) -> bool {
+        self.path.as_ref().is_none_or(|re| re.is_match(path()))
     }
 }
 pub struct EventStore {
@@ -204,9 +207,24 @@ impl EventStore {
     }
     pub fn set_filter(&mut self, filter: Filter) {
         self.visible.clear();
-        for i in 0..self.count {
-            if filter.matches(&self.decode(i)) {
-                self.visible.push_back(self.first + i as u64);
+        if filter.mask == 0
+            && filter.source == Source::Both
+            && filter.process.is_none()
+            && filter.path.is_none()
+        {
+            self.visible.extend(self.retained());
+        } else {
+            let mut scratch = Vec::new();
+            let mut seq = self.first;
+            let mut skip = self.skipped;
+            for block in &self.blocks {
+                for i in skip..block.len() {
+                    if block.matches(i, &filter, &mut scratch) {
+                        self.visible.push_back(seq);
+                    }
+                    seq += 1;
+                }
+                skip = 0;
             }
         }
         self.filter = filter;
@@ -291,7 +309,7 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EventKind as Kind, Format, ProcessInfo, write};
+    use crate::{EventKind as Kind, Format, Origin, ProcessInfo, write};
     fn journal(id: u64) -> LiveEvent {
         LiveEvent {
             timestamp_us: 123,
@@ -326,6 +344,62 @@ mod tests {
             }),
         }
     }
+    #[test]
+    fn packed_filters_match_live_events_after_partial_eviction_pause_and_resume()
+    -> Result<(), regex::Error> {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let mut store = EventStore::default();
+        let mut events = Vec::new();
+        for id in 0..1200 {
+            if id == 1092 {
+                store.pause(true);
+            }
+            let mut event = if id % 3 == 0 { deep() } else { journal(id) };
+            if let Origin::Deep(p) = &mut event.origin {
+                p.pid = (id % 2 != 0).then_some(123);
+                p.thread_id = u64::MAX;
+                p.elapsed_us = 1 << 30;
+                p.descriptor = Some(-1);
+            }
+            if id % 5 == 0 {
+                event.path = OsString::from_vec(vec![b'/', 0xff, b'/', b'x']).into();
+            }
+            store.push(event.clone());
+            events.push(event);
+        }
+        for _ in 0..BLOCK + 19 {
+            store.evict_oldest();
+        }
+        for paused in [true, false] {
+            if !paused {
+                store.pause(false);
+            }
+            for (source, mask, path, proc) in [
+                (Source::Both, 0, "", ""),
+                (Source::Journal, 0, "^/tmp/中文", ""),
+                (Source::Deep, 0, "", "123"),
+                (Source::Both, Kind::IoRead.bit(), "txt$", "process"),
+                (Source::Journal, Kind::Removed.bit(), "", "123"),
+                (Source::Both, 0, r"(?-u:\xFF)/x$", ""),
+                (Source::Both, Kind::Removed.bit(), "", ""),
+                (Source::Both, 0, "中文", "Test"),
+            ] {
+                let filter = Filter::new(source, mask, path, true, proc)?;
+                let expected: Vec<_> = store
+                    .retained()
+                    .filter(|&id| (!paused || id < 1092) && filter.matches(&events[id as usize]))
+                    .collect();
+                store.set_filter(filter);
+                let got: Vec<_> = (0..store.len()).map(|i| store.sequence(i)).collect();
+                assert_eq!(got, expected, "{source:?} {mask} {path} {proc}");
+                for (pos, seq) in expected.into_iter().enumerate() {
+                    assert_eq!(store.row(pos).1, events[seq as usize]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn pause_eviction_resume_and_clear() {
         let mut s = EventStore::with_max_bytes(4096);

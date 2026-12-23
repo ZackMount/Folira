@@ -1087,6 +1087,40 @@ fn treemap_lod_animates_enter_exit_and_zooms_past_512x_until_single_file_fills()
 }
 
 #[test]
+fn explicit_focus_is_interruptible_and_never_reapplies_the_previous_zoom() {
+    use super::viewport::{CameraCommand, push_camera_command};
+    let mut rig = ZoomRig::new();
+    let selected = Some(Key {
+        volume: rig.disk.volume,
+        entry: rig.blocks[2].id,
+    });
+    let step = 1. / 160.;
+    let target = egui::pos2(0.61, 0.62);
+    push_camera_command(&rig.ctx, CameraCommand::Frame(target, 9.));
+    let first = rig.frame(step, vec![], selected).0;
+    assert!(first.framing && first.view.is_identity());
+    let mut live = first.view;
+    for _ in 0..14 {
+        live = rig.frame(step, vec![], selected).0.view;
+    }
+    assert!(live.zoom > 1. && live.zoom < 9.);
+    let interrupted = rig.frame(step, vec![], None).0;
+    assert!(!interrupted.framing && !interrupted.navigating);
+    assert_eq!(interrupted.view, live);
+    push_camera_command(&rig.ctx, CameraCommand::Frame(target, 4.));
+    assert_eq!(rig.frame(step, vec![], selected).0.view, live);
+    let mut landing = live;
+    for _ in 0..240 {
+        let next = rig.frame(step, vec![], selected).0;
+        assert!(next.view.zoom >= landing.zoom && next.view.zoom <= 4.);
+        landing = next.view;
+    }
+    assert_eq!(landing.zoom, 4.);
+    assert_eq!(landing.center, target);
+    assert_eq!(rig.frame(step, vec![], selected).0.view, landing);
+}
+
+#[test]
 fn treemap_keyboard_camera_commands_and_drill_handoff_work_cleanly() {
     use super::viewport::{CameraCommand, push_camera_command};
 

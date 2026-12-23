@@ -375,6 +375,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quoted_modifier_keeps_the_original_utf8_value_and_error_offset() {
+        let bad = r#"文档 ""项目:报告"#;
+        let error = crate::parser::parse(bad).unwrap_err();
+        assert_eq!(error.offset, bad.find('报').unwrap());
+        assert_eq!(crate::parser::syntax(bad).unwrap_err(), error);
+        for raw in [r#""file":"项目 报告""#, r#"fi"le":"项目 报告""#] {
+            let report = lint(raw, Options::default());
+            let fix = report.diagnostics[0].fix.as_ref().unwrap();
+            let patched = apply_text_fix(raw, fix).unwrap();
+            assert_eq!(patched, r#"file: "项目 报告""#);
+            assert!(!lint(&patched, Options::default()).has_errors());
+        }
+        let raw = r#"ext:"a b;;x|y""#;
+        let report = lint(raw, Options::default());
+        let patched = apply_text_fix(raw, report.diagnostics[0].fix.as_ref().unwrap()).unwrap();
+        assert_eq!(patched, r#"ext:"a b;x|y""#);
+    }
+
+    #[test]
     fn reports_multiple_errors_and_typo_suggestion_for_broken_query() {
         let report = lint("1file: size:>mb", Options::default());
         assert!(report.has_errors());

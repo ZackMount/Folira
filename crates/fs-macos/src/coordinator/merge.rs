@@ -270,7 +270,7 @@ impl Merge {
                     Ok(true)
                 });
             }
-            Part::End => {
+            Part::End(path) => {
                 if !self.pruning {
                     self.prune = c
                         .index
@@ -301,6 +301,9 @@ impl Merge {
                     }
                 });
                 self.pruning = self.prune.is_some();
+                if !self.pruning && !c.denials.is_empty() {
+                    c.denials.enumerated(path);
+                }
                 return Ok(!self.pruning);
             }
             Part::Vanished(count) => c.vanished += *count,

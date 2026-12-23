@@ -6,7 +6,7 @@ use std::{fs, io, os::unix::fs::MetadataExt, path::PathBuf, sync::atomic::Orderi
 pub(crate) enum Part {
     Begin(PathBuf, Metadata),
     Rows(Chunk),
-    End,
+    End(PathBuf),
     Vanished(u64),
     Missing(PathBuf),
     Failed(Option<(PathBuf, io::Error)>),
@@ -90,14 +90,14 @@ pub(crate) fn walk(
                 emit(Part::Missing(path))?;
                 continue;
             }
-            issues.errors.push((path, e));
+            issues.errors.push((path.clone(), e));
         }
         if issues.vanished > 0 {
             emit(Part::Vanished(issues.vanished))?;
         }
         // Only complete enumeration can prove that unseen children disappeared.
         if issues.errors.is_empty() {
-            emit(Part::End)?;
+            emit(Part::End(path))?;
         } else {
             for issue in issues.errors {
                 emit(Part::Failed(Some(issue)))?;

@@ -11,10 +11,9 @@ use super::{
     raster::{optical_midpoint, render_bitmap, truncate_line},
 };
 use std::{
-    cell::RefCell,
     ptr,
-    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
 };
 
 struct Face {
@@ -22,35 +21,41 @@ struct Face {
     font: CfRef,
 }
 
+// SAFETY: Face owns a retained, immutable CTFont. CoreText permits concurrent
+// font access. No CTLine, CTRun or drawing context leaves the shaping thread.
+unsafe impl Send for Face {}
+// SAFETY: Shared use only passes this immutable CTFont to CoreText. Bitmap
+// contexts and layout objects are local to each operation.
+unsafe impl Sync for Face {}
+
 // Font fallback (e.g. Latin + Han) is decided separately per run. A
 // pointer alone is not a key: CoreText can recycle it after a line drops.
-fn face(font: CTFontRef) -> Rc<Face> {
-    thread_local! {static FACES:RefCell<Vec<Rc<Face>>> = const { RefCell::new(Vec::new()) };}
+fn face(font: CTFontRef) -> Arc<Face> {
+    static FACES: Mutex<Vec<Arc<Face>>> = Mutex::new(Vec::new());
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    FACES.with_borrow_mut(|faces| {
-        for f in faces.iter() {
-            // SAFETY: the line owns the run font and Face retains its CTFont.
-            if f.font.as_ptr() == font || unsafe { CFEqual(f.font.as_ptr(), font) != 0 } {
-                return Rc::clone(f);
-            }
+    let mut faces = FACES.lock().expect("shaping fonts");
+    for f in faces.iter() {
+        // SAFETY: the line owns the run font and Face retains its CTFont.
+        if f.font.as_ptr() == font || unsafe { CFEqual(f.font.as_ptr(), font) != 0 } {
+            return Arc::clone(f);
         }
-        // SAFETY: font is non-null and borrowed from a live CTRun.
-        // The retained reference is released once by CfRef.
-        let font = CfRef::own(unsafe { CFRetain(font) }).expect("retained run font");
-        let entry = Rc::new(Face {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            font,
-        });
-        if faces.len() >= 64 {
-            faces.remove(0);
-        }
-        faces.push(Rc::clone(&entry));
-        entry
-    })
+    }
+    // SAFETY: font is non-null and borrowed from a live CTRun.
+    // The retained reference is released once by CfRef.
+    let font = CfRef::own(unsafe { CFRetain(font) }).expect("retained run font");
+    let entry = Arc::new(Face {
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        font,
+    });
+    if faces.len() >= 64 {
+        faces.remove(0);
+    }
+    faces.push(Arc::clone(&entry));
+    entry
 }
 
 pub(crate) struct Run {
-    face: Rc<Face>,
+    face: Arc<Face>,
     ids: Vec<u16>,
     positions: Vec<CGPoint>,
 }
@@ -131,7 +136,7 @@ pub(crate) fn shape(
         let line = if let Some(width) = limit
             && line_bounds(original.as_ptr()).0 > f64::from(width) + 0.5
         {
-            truncate_line(&original, width, attrs, cache.ellipsis.as_ptr())?
+            truncate_line(&original, width, cache.ellipsis(attrs))?
         } else {
             original
         };
@@ -176,4 +181,39 @@ pub(crate) fn shape(
         above_baseline: optical_midpoint(text, metrics),
         runs,
     })
+}
+
+// Keep indexing and UI work on separate pools. A queue of large sorts must
+// never block a frame that only needs a handful of visible labels.
+pub(crate) fn shape_batch<T>(
+    items: &[T],
+    shape_one: fn(&T) -> Option<Line>,
+) -> Option<Vec<Option<Line>>>
+where
+    T: Sync + std::panic::RefUnwindSafe,
+{
+    use rayon::prelude::*;
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let pool = POOL
+        .get_or_init(|| {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .thread_name(|i| format!("Folira text {i}"))
+                .build()
+            {
+                Ok(pool) => Some(pool),
+                Err(error) => {
+                    eprintln!("Falling back to serial text layout: {error}");
+                    None
+                }
+            }
+        })
+        .as_ref()?;
+    Some(pool.install(|| {
+        items
+            .par_iter()
+            .with_min_len(4)
+            .map(|key| objc2::rc::autoreleasepool(|_| shape_one(key)))
+            .collect()
+    }))
 }

@@ -153,19 +153,14 @@ fn appear_defaults_to_ninety_five_percent_and_respects_custom_enter_scale() {
     let custom_first = Presence::appear(&custom, id, true, Spring::Smooth, 4.);
     assert!((custom_first.scale - 0.88).abs() < 0.01);
 
-    let open = window_transition(l, true).expect("open transition");
-    let close = window_transition(l, false).expect("close transition");
-    assert!((open.scale_from - 0.88).abs() < 1e-4);
-    assert!(open.duration_secs > close.duration_secs);
-    assert_eq!(
-        window_transition(
-            Look {
-                reduce_motion: true,
-                ..l
-            },
-            true
-        ),
-        None
+    let close = window_dismissal(l).expect("window close");
+    assert!(close.duration_secs > 0.);
+    assert!(
+        window_dismissal(Look {
+            reduce_motion: true,
+            ..l
+        })
+        .is_none()
     );
 }
 
@@ -520,11 +515,11 @@ fn fade_blur_curve_and_per_category_motion_switches_behave_accurately() {
     l.reduce_motion = true;
     assert_eq!(fade_blur_radius(l, 0.5), 0.0);
 
-    // Window transition switch gates Core Animation transitions independently.
+    // The close transition is independent of menus and tooltips.
     let mut win_look = Look::default();
-    assert!(window_transition(win_look, true).is_some());
+    assert!(window_dismissal(win_look).is_some());
     win_look.motion.overlays.windows = false;
-    assert!(window_transition(win_look, true).is_none());
+    assert!(window_dismissal(win_look).is_none());
 
     // Spring stiffness & bounce modulate omega/zeta while preserving critically damped springs.
     let def = Look::default();
@@ -846,5 +841,51 @@ fn list_overlay_blurs_both_directions_and_reversals_preserve_the_sample() {
         let sharp = popup_frame(&ctx, id, true, true);
         assert_eq!(sharp.blur_radius.to_bits(), 0f32.to_bits());
         assert!(sharp.opacity > back.opacity && sharp.opacity < 1.);
+    }
+}
+
+#[test]
+fn page_reversals_preserve_pose_then_clear_blur_and_decelerate() {
+    let ctx = context(false);
+    for hz in [60, 120, 160, 300] {
+        time(&ctx, 1.);
+        let (mut clock, _) = Crossfade::page(
+            &ctx,
+            PageChange::between(0, 1).unwrap(),
+            egui::vec2(640., 0.),
+        );
+        let mut now = 1.;
+        for gap in [0.155, 0.045, 0.067, 0.075, 0.033] {
+            now += gap;
+            time(&ctx, now);
+            let out = clock.depart(&ctx, 1., 1.);
+            let inside = clock.enter(&ctx, 1.);
+            clock = clock.reverse(&ctx);
+            let same = |a: PresenceFrame, b: PresenceFrame| {
+                assert!((a.opacity - b.opacity).abs() < 0.0001);
+                assert!((a.slide_y - b.slide_y).abs() < 0.0001);
+                assert!((a.blur_radius - b.blur_radius).abs() < 0.0001);
+            };
+            same(clock.enter(&ctx, 1.), out);
+            same(clock.depart(&ctx, 1., 1.), inside);
+            let mut last = clock.enter(&ctx, 1.);
+            let until = clock.phase.end().min(now + 0.032);
+            let mut t = now + 1. / f64::from(hz);
+            while t < until {
+                time(&ctx, t);
+                let sample = clock.enter(&ctx, 1.);
+                assert!(sample.opacity >= last.opacity && sample.slide_y <= last.slide_y);
+                assert!(sample.blur_radius <= last.blur_radius);
+                assert!((sample.opacity + clock.depart(&ctx, 1., 1.).opacity - 1.).abs() < 0.0001);
+                last = sample;
+                t += 1. / f64::from(hz);
+            }
+        }
+        time(&ctx, now + clock.phase.span * 0.51);
+        let mid = clock.enter(&ctx, 1.);
+        assert!(mid.opacity >= 0.75 && mid.slide_y < 0.1 && mid.blur_radius.abs() < 0.01);
+        time(&ctx, now + 0.221);
+        let end = clock.enter(&ctx, 1.);
+        assert_eq!((end.opacity, end.slide_y, end.blur_radius), (1., 0., 0.));
     }
 }

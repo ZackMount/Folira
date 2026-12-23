@@ -17,6 +17,12 @@ impl Location {
     /// Returns the identity or coverage failure if the target is no longer accessible.
     pub fn disk_target(&self, c: &Catalog, current: Option<&Request>) -> Outcome<DiskTarget> {
         let key = self.resolve(c)?;
+        Ok(DiskTarget::for_current(c, key, current))
+    }
+}
+
+impl DiskTarget {
+    pub(crate) fn for_current(c: &Catalog, key: Key, current: Option<&Request>) -> Self {
         let v = c.volumes[&key.volume].index();
         let mut ancestors = chain(v, key.entry);
         ancestors.pop();
@@ -42,12 +48,12 @@ impl Location {
         request
             .expanded
             .extend(ancestors[start..].iter().map(|&id| Object::new(v, id)));
-        Ok(DiskTarget {
+        Self {
             key,
             ancestors,
             navigate: current != Some(&request),
             request,
-        })
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

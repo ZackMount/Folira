@@ -207,25 +207,30 @@ const CURATED_EXTS: &[&str] = &[
     "json", "md", "txt", "app", "pkg", "gguf", "iso", "tar", "gz", "7z", "mp3", "flac",
 ];
 
-fn is_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'|' | b'!')
-}
-
-fn inside_quotes(input: &str, cursor_byte: usize) -> bool {
+// A completion replaces one unquoted operand. Use the same escape rule
+// as the parser and never replace half of a quoted value after a cursor move.
+fn token_at(input: &str, cursor: usize) -> Option<Range<usize>> {
+    let mut start = 0;
     let mut quoted = false;
-    let mut escaped = false;
-    for b in input[..cursor_byte].bytes() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quoted && b == b'\\' {
-            escaped = true;
-        } else if b == b'"' {
+    let mut saw_quote = false;
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '"' {
             quoted = !quoted;
+            saw_quote = true;
+        } else if quoted && c == '\\' {
+            chars.next_if(|&(_, next)| next == '"');
+        } else if !quoted
+            && (c.is_whitespace() || matches!(c, '(' | ')' | '|') || (c == '!' && i == start))
+        {
+            if i >= cursor {
+                return (!saw_quote).then_some(start..i);
+            }
+            start = i + c.len_utf8();
+            saw_quote = false;
         }
     }
-    quoted
+    (!saw_quote).then_some(start..input.len())
 }
 
 fn value_item(text: impl Into<String>, desc: DescKey, append_space: bool) -> CompletionItem {
@@ -348,12 +353,12 @@ fn complete_sizes(val_prefix: &str, replace_range: Range<usize>) -> Option<Compl
     })
 }
 
-fn complete_extensions(
+fn complete_extensions<'a>(
     input: &str,
     val_start: usize,
     cursor_byte: usize,
     tok_end: usize,
-    top_extensions: &[&str],
+    top_extensions: impl Iterator<Item = &'a str>,
 ) -> Option<CompletionMenu> {
     let val_before = &input[val_start..cursor_byte];
     let seg_offset = val_before.rfind([';', ',']).map_or(0, |i| i + 1);
@@ -366,20 +371,29 @@ fn complete_extensions(
         .to_ascii_lowercase();
     let already: Vec<String> = input[val_start..seg_start]
         .split([';', ','])
+        .chain(input[seg_end..tok_end].split([';', ',']))
         .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
     let mut items = Vec::new();
-    for ext in top_extensions.iter().chain(CURATED_EXTS.iter()) {
+    for ext in top_extensions.chain(CURATED_EXTS.iter().copied()) {
         let lower = ext.trim_start_matches('.').to_ascii_lowercase();
         if lower.is_empty()
+            || lower.contains([',', ';', '/'])
             || already.contains(&lower)
             || (!seg_prefix.is_empty() && !lower.starts_with(&seg_prefix))
-            || items.iter().any(|i: &CompletionItem| i.insert == lower)
+            || items.iter().any(|i: &CompletionItem| i.label == lower)
         {
             continue;
         }
-        items.push(value_item(lower, DescKey::Extension, false));
+        let insert = crate::parser::operand(&lower, false);
+        items.push(CompletionItem {
+            insert,
+            label: lower,
+            desc: DescKey::Extension,
+            kind: CompletionKind::Value,
+            append_space: false,
+        });
         if items.len() == MAX_ITEMS {
             break;
         }
@@ -428,25 +442,27 @@ pub fn complete(
     options: Options,
     top_extensions: &[&str],
 ) -> Option<CompletionMenu> {
+    complete_with(input, cursor_byte, options, || {
+        top_extensions.iter().copied()
+    })
+}
+
+/// Read indexed extensions only when the caret is editing an extension value.
+#[must_use]
+pub fn complete_with<'a, I: Iterator<Item = &'a str>>(
+    input: &str,
+    cursor_byte: usize,
+    options: Options,
+    top_extensions: impl FnOnce() -> I,
+) -> Option<CompletionMenu> {
     if options.regex || options.case || input.is_empty() {
         return None;
     }
-    let mut cursor = cursor_byte.min(input.len());
-    while cursor > 0 && !input.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    if inside_quotes(input, cursor) {
-        return None;
-    }
-    let bytes = input.as_bytes();
-    let mut tok_start = cursor;
-    while tok_start > 0 && !is_delim(bytes[tok_start - 1]) {
-        tok_start -= 1;
-    }
-    let mut tok_end = cursor;
-    while tok_end < bytes.len() && !is_delim(bytes[tok_end]) {
-        tok_end += 1;
-    }
+    let cursor = input.floor_char_boundary(cursor_byte);
+    let Range {
+        start: tok_start,
+        end: tok_end,
+    } = token_at(input, cursor)?;
     let prefix = &input[tok_start..cursor];
     if prefix.is_empty() {
         return None;
@@ -462,7 +478,7 @@ pub fn complete(
             "dc" | "created" | "birthtime" => complete_dates(val_prefix, val_range, true),
             "size" | "alloc" | "disk" => complete_sizes(val_prefix, val_range),
             "ext" | "type" => {
-                complete_extensions(input, val_start, cursor, tok_end, top_extensions)
+                complete_extensions(input, val_start, cursor, tok_end, top_extensions())
             }
             "dup" => {
                 let lower = val_prefix.to_ascii_lowercase();
@@ -572,5 +588,59 @@ mod tests {
         // Plain non-modifier words stay quiet.
         assert!(complete("report", 6, opts, &[]).is_none());
         assert!(complete("a", 1, opts, &[]).is_none());
+    }
+
+    #[test]
+    fn values_around_the_caret_and_quoted_text_are_left_intact() {
+        let opts = Options::default();
+        let q = "文档　!ext:zip;p;PDF size:>1mb";
+        let cursor = q.find(";PDF").unwrap();
+        let menu = complete(q, cursor, opts, &["pdf", "png", "zip"]).unwrap();
+        assert_eq!(menu.items[0].insert, "png");
+        assert!(!menu.items.iter().any(|i| i.insert == "pdf"));
+        let (text, at) = apply_completion(q, menu.replace_range, &menu.items[0]);
+        assert_eq!(text, "文档　!ext:zip;png;PDF size:>1mb");
+        assert_eq!(&text[at..], ";PDF size:>1mb");
+        let quoted = r#"ext:"a b" size:>10mb"#;
+        assert!(complete(quoted, 4, opts, &[]).is_none());
+        let menu = complete("ext:", 4, opts, &["a|b", "a b", "a;b", "q\"x"]).unwrap();
+        for item in menu.items.iter().take(3) {
+            let (text, _) = apply_completion("ext:", menu.replace_range.clone(), item);
+            let crate::parser::Syntax::Term { key, value, .. } =
+                crate::parser::syntax(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            assert_eq!(key, "ext");
+            assert_eq!(value, item.label);
+        }
+    }
+
+    #[test]
+    fn extension_provider_is_lazy_and_cursor_offsets_are_utf8_safe() {
+        for q in [
+            "",
+            "报告",
+            "ext:zip dm:today",
+            r#"path:"ext:*.txt""#,
+            "next:p",
+            "文件!ex",
+        ] {
+            let menu = complete_with(
+                q,
+                q.len(),
+                Options::default(),
+                || -> std::iter::Empty<&str> { panic!("unexpected index read for {q}") },
+            );
+            if q == "文件!ex" {
+                assert!(menu.is_none());
+            }
+        }
+        let q = "项目 (ext:图片|size:>12mb)";
+        for offset in 0..=q.len() + 1 {
+            if let Some(menu) = complete(q, offset, Options::default(), &["图片"]) {
+                assert!(q.get(menu.replace_range).is_some());
+            }
+        }
     }
 }

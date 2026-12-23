@@ -1,4 +1,4 @@
-use super::{CURRENT_VERSION, RELEASES_API_URL, release::Source};
+use super::{CURRENT_VERSION, DOWNLOAD_PREFIX, LATEST_PAGE, RELEASES_API_URL};
 use anyhow::{Context, Result, ensure};
 use std::{
     io::Read,
@@ -11,6 +11,14 @@ pub(super) const MANIFEST_URL: &str =
 pub(super) const MAX_BYTES: u64 = 512 * 1024;
 pub(super) const MAX_COOLDOWN: i64 = 24 * 60 * 60;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Request<'a> {
+    Latest,
+    Manifest(Option<&'a str>),
+    Checksums(&'a str),
+    Api,
+}
+
 #[derive(Default)]
 pub(super) struct Reply {
     pub status: u16,
@@ -19,6 +27,7 @@ pub(super) struct Reply {
     pub reset: Option<i64>,
     pub retry_after: Option<String>,
     pub date: Option<i64>,
+    pub redirect: Option<String>,
 }
 
 fn http_time(raw: &str) -> Option<i64> {
@@ -39,8 +48,8 @@ fn header_number<T: FromStr>(line: Option<&str>) -> Option<T> {
 }
 
 impl Reply {
-    // curl reports the last response only, including when the asset was
-    // redirected through GitHub's CDN. Never persist signed redirect URLs.
+    // Only the release page stops at the first redirect. Asset requests
+    // follow the CDN without recording intermediate signed URLs.
     fn parse(headers: &[u8], body: Vec<u8>) -> Result<Self> {
         let mut lines = std::str::from_utf8(headers)?.lines();
         let status = lines.next().context("missing HTTP status")?.parse()?;
@@ -48,6 +57,7 @@ impl Reply {
         let reset = header_number(lines.next());
         let retry_after = lines.next().filter(|s| !s.is_empty()).map(str::to_owned);
         let date = lines.next().and_then(http_time);
+        let redirect = lines.next().filter(|v| !v.is_empty()).map(str::to_owned);
         Ok(Self {
             status,
             body,
@@ -55,6 +65,7 @@ impl Reply {
             reset,
             retry_after,
             date,
+            redirect,
         })
     }
 
@@ -113,17 +124,36 @@ pub(super) fn curl() -> Command {
     cmd
 }
 
-pub(super) fn fetch(source: Source) -> Result<Reply> {
+pub(super) fn fetch(request: Request<'_>) -> Result<Reply> {
     const HEADERS: &str = concat!(
         "%{http_code}\n%header{x-ratelimit-remaining}\n",
-        "%header{x-ratelimit-reset}\n%header{retry-after}\n%header{date}\n"
+        "%header{x-ratelimit-reset}\n%header{retry-after}\n%header{date}\n%{redirect_url}\n"
     );
-    let (url, accept) = match source {
-        Source::Manifest => (MANIFEST_URL, "Accept: application/json"),
-        Source::Api => (RELEASES_API_URL, "Accept: application/vnd.github+json"),
+    let mut cmd = curl();
+    let (url, accept) = match request {
+        Request::Latest => {
+            cmd.args(["--no-location", "--output", "/dev/null"]);
+            (LATEST_PAGE.to_owned(), "text/html")
+        }
+        Request::Manifest(None) => (MANIFEST_URL.to_owned(), "application/json"),
+        Request::Manifest(Some(tag)) => (
+            format!("{DOWNLOAD_PREFIX}{tag}/update.json"),
+            "application/json",
+        ),
+        Request::Checksums(tag) => (
+            format!("{DOWNLOAD_PREFIX}{tag}/SHA256SUMS.txt"),
+            "text/plain",
+        ),
+        Request::Api => (RELEASES_API_URL.to_owned(), "application/vnd.github+json"),
     };
-    let file = tempfile::NamedTempFile::new()?;
-    let result = curl()
+    let file = if request == Request::Latest {
+        None
+    } else {
+        let file = tempfile::NamedTempFile::new()?;
+        cmd.arg("--output").arg(file.path());
+        Some(file)
+    };
+    let result = cmd
         .args([
             "--connect-timeout",
             "5",
@@ -132,17 +162,17 @@ pub(super) fn fetch(source: Source) -> Result<Reply> {
             "--max-filesize",
             &MAX_BYTES.to_string(),
             "-H",
-            accept,
+            &format!("Accept: {accept}"),
             "--write-out",
             HEADERS,
-            "--output",
         ])
-        .arg(file.path())
         .arg(url)
         .output()?;
     ensure!(result.status.success(), "curl {}", result.status);
     let mut body = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut body)?;
+    if let Some(file) = file {
+        file.take(MAX_BYTES + 1).read_to_end(&mut body)?;
+    }
     ensure!(body.len() as u64 <= MAX_BYTES, "oversized release metadata");
     Reply::parse(&result.stdout, body)
 }

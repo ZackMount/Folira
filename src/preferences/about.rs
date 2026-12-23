@@ -89,7 +89,7 @@ fn release_card(
                     edits.push(Edit::CancelUpdate);
                 }
             } else {
-                let label = if failed {
+                let label = if !can_install || failed {
                     s.update_retry
                 } else {
                     s.update_install_now
@@ -100,12 +100,15 @@ fn release_card(
                     c::ButtonSpec {
                         variant: c::Variant::Primary,
                         icon: Some(c::Icon::Refresh),
-                        enabled: can_install,
                         ..c::ButtonSpec::default()
                     },
                 );
-                if can_install && nav.click_res(ui, &install_btn, Radius::CONTROL) {
-                    edits.push(Edit::InstallUpdate);
+                if nav.click_res(ui, &install_btn, Radius::CONTROL) {
+                    edits.push(if can_install {
+                        Edit::InstallUpdate
+                    } else {
+                        Edit::CheckUpdates
+                    });
                 }
                 let open_btn = c::button(
                     ui,
@@ -325,6 +328,11 @@ mod tests {
                 available: None,
             },
             UpdateStatus::Available(info.clone()),
+            UpdateStatus::Available(ReleaseInfo {
+                files: None,
+                notes: Vec::new(),
+                ..info.clone()
+            }),
             UpdateStatus::Updating {
                 info: info.clone(),
                 stage: InstallStage::Downloading,
@@ -427,6 +435,56 @@ mod tests {
         );
         assert!(matches!(edits.as_slice(),[Edit::OpenUrl(url)] if url == LATEST_PAGE));
         assert_eq!(frame(now - 1, vec![]).0.len(), 1);
+    }
+
+    #[test]
+    fn retry_checks_metadata_instead_of_installing_an_incomplete_release() {
+        use crate::preferences::{Edit, nav::PrefsNav};
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let look = ui_kit::tokens::Look::default();
+        ui_kit::tokens::apply(&ctx, look, ui_kit::tokens::Palette::new(true, look.accent));
+        let status = UpdateStatus::Available(ReleaseInfo {
+            version: "8.0.0".into(),
+            html_url: crate::updater::LATEST_PAGE.into(),
+            notes: Vec::new(),
+            files: None,
+        });
+        let frame = |events| {
+            let mut nav = PrefsNav::default();
+            let mut edits = Vec::new();
+            drop(ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        super::update_section(
+                            ui,
+                            &crate::i18n::EN,
+                            &status,
+                            420.,
+                            &mut nav,
+                            &mut edits,
+                        );
+                    });
+                },
+            ));
+            (nav.slot_rects(), edits)
+        };
+        let (slots, edits) = frame(Vec::new());
+        assert_eq!(slots.len(), 2);
+        assert!(edits.is_empty());
+        let pos = slots[0].center();
+        let event = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, edits) = frame(vec![Event::PointerMoved(pos), event(true), event(false)]);
+        assert!(matches!(edits.as_slice(), [Edit::CheckUpdates]));
     }
 
     #[test]

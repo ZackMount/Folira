@@ -307,7 +307,89 @@ impl Ord for Pending {
     }
 }
 
+// The selection can be far below the normal cutoff. Take its real weight out
+// of the aggregate, keeping both the block budget and the parent total intact.
+fn reveal_child(list: &mut Vec<Item>, limit: usize, id: Id, weight: u64) {
+    if list.iter().any(|item| item.id == id) {
+        return;
+    }
+    let Some(group) = list.iter().position(|item| item.aggregate) else {
+        return;
+    };
+    // A full layout already has a drawable slot at the cutoff. Reuse its footprint
+    // so selecting two tiny siblings never reshuffles the entire chart.
+    if list.len() == limit
+        && let Some(slot) = list.iter().rposition(|it| !it.aggregate)
+    {
+        list[group].weight = list[group].weight - weight + list[slot].weight;
+        list[slot].id = id;
+        list[slot].weight = weight;
+        return;
+    }
+    let mut tail = list.remove(group);
+    tail.weight -= weight;
+    tail.layout_weight = tail.weight as f64;
+    for item in [
+        tail,
+        Item {
+            id,
+            weight,
+            layout_weight: weight as f64,
+            aggregate: false,
+        },
+    ] {
+        if item.weight != 0 {
+            let i = list.partition_point(|other| other.weight >= item.weight);
+            list.insert(i, item);
+        }
+    }
+}
+
+// A final strip can fall below MIN even after its area passed the cutoff.
+// Keep the existing geometry. Exchange at most two drawable slots so the
+// target and the remaining tail still account for the entire directory.
+fn retain_clipped_target(blocks: &mut [Block], parent: Id, total: u64, target: Id, weight: u64) {
+    if blocks.len() < 2 {
+        return;
+    }
+    if !blocks.iter().any(|b| b.id == target && !b.aggregate) {
+        let slot = blocks
+            .iter_mut()
+            .rev()
+            .find(|b| !b.aggregate)
+            .expect("only one aggregate per directory");
+        slot.id = target;
+        slot.weight = weight;
+    }
+    let tail = blocks
+        .iter()
+        .position(|b| b.aggregate)
+        .or_else(|| blocks.iter().rposition(|b| b.id != target))
+        .expect("at least one sibling");
+    let others = blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != tail)
+        .map(|(_, b)| b.weight)
+        .sum::<u64>();
+    blocks[tail].id = parent;
+    blocks[tail].weight = total - others;
+    blocks[tail].aggregate = true;
+}
+
+#[cfg(test)]
 pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Ordering) -> Vec<Block> {
+    layout_for(v, root, metric, rect, order, None)
+}
+
+pub fn layout_for(
+    v: &Index,
+    root: Id,
+    metric: Metric,
+    rect: Rect,
+    order: &mut Ordering,
+    reveal: Option<Id>,
+) -> Vec<Block> {
     let total = metric.bytes(v, root);
     if !drawable(rect) || total == 0 {
         return vec![];
@@ -347,13 +429,14 @@ pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Order
             0.
         };
         let mut inner = b.rect.shrink(inset);
+        let is_root = b.id == root;
         if !drawable(inner)
-            || f64::from(inner.area()) * metric.upper(v, b.id) as f64 / (b.weight as f64)
-                < f64::from(MIN * MIN)
+            || ((!is_root || reveal.is_none())
+                && f64::from(inner.area()) * metric.upper(v, b.id) as f64 / (b.weight as f64)
+                    < f64::from(MIN * MIN))
         {
             continue;
         }
-        let is_root = b.id == root;
         let mut list = items(
             v,
             b.id,
@@ -368,6 +451,9 @@ pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Order
             LIMIT - blocks.len(),
             is_root,
         );
+        if is_root && let Some(id) = reveal {
+            reveal_child(&mut list, LIMIT - blocks.len(), id, metric.bytes(v, id));
+        }
         // A single directory occupying the entire parent needs no second gutter.
         let skipped = list.len() == 1 && !list[0].aggregate && v.is_dir(list[0].id);
         if skipped {
@@ -381,6 +467,12 @@ pub fn layout(v: &Index, root: Id, metric: Metric, rect: Rect, order: &mut Order
         let layout_total = apply_visual_floor(&mut list, inner, is_root);
         let before = blocks.len();
         squarify(inner, layout_total, &list, &mut blocks);
+        if is_root
+            && blocks.len() - before < list.len()
+            && let Some(id) = reveal
+        {
+            retain_clipped_target(&mut blocks[before..], root, total, id, metric.bytes(v, id));
+        }
         if blocks.len() > before {
             blocks[top.index].expanded = true;
             for (idx, child) in blocks.iter().enumerate().skip(before) {

@@ -911,3 +911,44 @@ fn trash_parent_dirs_converges_across_scan_snapshot_rename_move_and_rebuild() ->
     verify_plan_matches_per_entry(&loaded, "permanent_delete");
     Ok(())
 }
+
+#[test]
+fn large_name_sort_checks_unsampled_prefixes_non_utf8_ties_and_cancellation() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let mut ids = Vec::new();
+    let prefix = "重复文件名".repeat(7);
+    let mut parent = Id::ROOT;
+    for n in 0..70_001u64 {
+        let mut name = format!("{prefix}-{:07}", n % 18_001).into_bytes();
+        match n {
+            14_517 => name = prefix.as_bytes().to_vec(),
+            23_107 => name = vec![0xf8, 0xfe],
+            51_159 => name = b"A".to_vec(),
+            63_501 => name[0] = b'a',
+            _ => {}
+        }
+        let group = n / 18_001;
+        if n.is_multiple_of(18_001) {
+            parent = v.insert(
+                Id::ROOT,
+                format!("parent-{group}").as_bytes(),
+                item(100_001 + group, F::IS_DIR),
+            )?;
+        }
+        ids.push(v.insert(parent, &name, item(n + 2, F::empty()))?);
+    }
+    ids.reverse();
+    let mut expected = ids.clone();
+    let calls = AtomicUsize::new(0);
+    assert!(
+        v.try_sort_ids(&mut ids, Col::Name, &|| calls
+            .fetch_add(1, Ordering::Relaxed)
+            >= 4)
+            .is_err()
+    );
+    expected.sort_unstable_by(|&a, &b| v.compare_key(Col::Name, a, b));
+    v.sort_ids(&mut ids, Col::Name);
+    assert_eq!(ids, expected);
+    Ok(())
+}

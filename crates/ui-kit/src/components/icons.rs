@@ -317,6 +317,53 @@ pub fn icon_fitted_ink(
     paint_fitted(p, center, target_ink_h, which, color, |m| m.center.y);
 }
 
+fn icon_bitmap(
+    ctx: &Context,
+    which: Icon,
+    box_side: f32,
+) -> Option<(egui::TextureId, Rect, Metrics)> {
+    let point_size = (box_side * 0.82).clamp(8., 32.);
+    let key = symbol_key(ctx, which, point_size);
+    let mut rendered = symbol(ctx, key);
+    // Use the same raster size throughout a rotation, including its final frame.
+    if let Some((_, _, entry)) = rendered {
+        let max_dim = entry.size.max_elem().max(1.);
+        if max_dim > box_side {
+            let shrunk_pt = (point_size * (box_side / max_dim)).clamp(8., 32.);
+            let shrunk_key = Key {
+                pt_q: (shrunk_pt * 4.).floor() as u16,
+                ..key
+            };
+            if shrunk_key != key {
+                rendered = symbol(ctx, shrunk_key);
+            }
+        }
+    }
+    rendered
+}
+
+/// Reuse the first natural repaints for navigation symbols and captions. Never request
+/// an extra frame, and never add work to the initial window paint.
+pub fn prepare_navigation<'a>(
+    ctx: &Context,
+    mut icons: impl Iterator<Item = Icon>,
+    mut labels: impl Iterator<Item = (&'a str, bool)>,
+) {
+    let Some(slot) = ctx.cumulative_pass_nr().checked_sub(1) else {
+        return;
+    };
+    if icons.size_hint().1.is_none_or(|n| slot < n as u64)
+        && let Some(icon) = icons.nth(slot as usize)
+    {
+        icon_bitmap(ctx, icon, crate::tokens::ICON);
+    }
+    if labels.size_hint().1.is_none_or(|n| slot < n as u64)
+        && let Some((label, strong)) = labels.nth(slot as usize)
+    {
+        crate::text::prepare_navigation_label(ctx, label, strong);
+    }
+}
+
 pub fn icon(p: &Painter, r: Rect, which: Icon, color: Color32) {
     icon_transformed(p, r, which, color, 1., 0.);
 }
@@ -335,24 +382,8 @@ pub fn icon_transformed(
     }
     let ctx = p.ctx();
     let box_side = r.width().min(r.height()).max(8.);
-    let point_size = (box_side * 0.82).clamp(8., 32.);
     let scale = ctx.pixels_per_point().max(1.);
-    let key = symbol_key(ctx, which, point_size);
-    let mut rendered = symbol(ctx, key);
-    // Use the same raster size throughout a rotation, including its final frame.
-    if let Some((_, _, entry)) = rendered {
-        let max_dim = entry.size.max_elem().max(1.);
-        if max_dim > box_side {
-            let shrunk_pt = (point_size * (box_side / max_dim)).clamp(8., 32.);
-            let shrunk_key = Key {
-                pt_q: (shrunk_pt * 4.).floor() as u16,
-                ..key
-            };
-            if shrunk_key != key {
-                rendered = symbol(ctx, shrunk_key);
-            }
-        }
-    }
+    let rendered = icon_bitmap(ctx, which, box_side);
     if let Some((tex_id, uv, entry)) = rendered {
         let max_dim = entry.size.max_elem().max(1.);
         // Never upscale a rasterized SF Symbol past 1:1 texel resolution; bilinear upscaling
@@ -376,9 +407,24 @@ pub fn icon_transformed(
 
 #[derive(Clone, Default)]
 struct Icons {
-    recent: std::collections::VecDeque<(Id, TextureHandle)>,
+    recent: std::collections::VecDeque<((Id, u16, u16), TextureHandle)>,
     retired: Vec<TextureHandle>,
     pass: u64,
+}
+
+/// Drop all cached sizes of a path after its identity or native badge changes.
+pub fn invalidate_file_icon(ctx: &Context, path: &Path) {
+    let path_id = Id::new(path);
+    ctx.data_mut(|d| {
+        let icons = d.get_temp_mut_or_default::<Icons>(Id::new("native-file-icon-lru"));
+        icons.recent.retain(|((id, _, _), handle)| {
+            if *id == path_id {
+                icons.retired.push(handle.clone());
+                return false;
+            }
+            true
+        });
+    });
 }
 
 /// # Panics
@@ -388,12 +434,7 @@ struct Icons {
 #[must_use]
 pub fn file_icon_texture(ctx: &Context, path: &Path, size_pt: f32) -> Option<TextureHandle> {
     let scale = ctx.pixels_per_point().max(1.);
-    let key = Id::new((
-        "native-file-icon",
-        path,
-        (size_pt * 4.) as u16,
-        (scale * 100.) as u16,
-    ));
+    let key = (Id::new(path), (size_pt * 4.) as u16, (scale * 100.) as u16);
     let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
     let cache = Id::new("native-file-icon-lru");
     if let Some(existing) = ctx.data_mut(|d| {
@@ -459,6 +500,45 @@ pub fn image_bytes_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_symbols_use_existing_passes_without_restarting_idle_paint() {
+        let ctx = Context::default();
+        let look = crate::tokens::Look::default();
+        crate::tokens::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let mut visits = Vec::new();
+        for pass in 0..6 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                prepare_navigation(
+                    ctx,
+                    [Icon::Grid, Icon::Folder].into_iter().inspect(|&which| {
+                        visits.push(which);
+                    }),
+                    [("Disk", true), ("文件夹", false)].into_iter(),
+                );
+                if pass >= 3 {
+                    crate::text::prepare_navigation_label(ctx, "Disk", true);
+                    crate::text::prepare_navigation_label(ctx, "文件夹", false);
+                    for which in [Icon::Grid, Icon::Folder] {
+                        assert!(icon_bitmap(ctx, which, crate::tokens::ICON).is_some());
+                    }
+                }
+            });
+            match pass {
+                1 => assert_eq!(visits.last(), Some(&Icon::Grid)),
+                2 => assert_eq!(visits.last(), Some(&Icon::Folder)),
+                _ => assert_eq!(visits.len(), 0),
+            }
+            visits.clear();
+            if pass >= 3 {
+                assert_eq!(output.textures_delta.set.len(), 0);
+                assert_eq!(
+                    output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    std::time::Duration::MAX
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_icon_resolves_to_native_sf_symbol_bitmap() {

@@ -4,6 +4,8 @@ use fs_index::GlobalEntryId as Key;
 use fs_query::SearchSort;
 use std::{path::PathBuf, sync::Arc};
 
+mod inspection;
+
 const A: VolumeId = VolumeId(3);
 const B: VolumeId = VolumeId(7);
 

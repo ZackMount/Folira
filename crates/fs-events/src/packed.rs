@@ -1,4 +1,4 @@
-use crate::{EventKind, LiveEvent, Origin, ProcessInfo};
+use crate::{EventKind, Filter, LiveEvent, Origin, ProcessInfo};
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 pub(super) const BLOCK: usize = 256;
 
@@ -147,6 +147,29 @@ impl Block {
         }
         added
     }
+    // The path prefix is stored once per block. Borrow unshared paths and
+    // rejoin split paths only when an actual path predicate needs them.
+    pub fn matches(&self, i: usize, filter: &Filter, scratch: &mut Vec<u8>) -> bool {
+        let row = self.rows[i];
+        if !filter.accepts(row.kind, row.tag & 1 != 0) {
+            return false;
+        }
+        let mut input = &self.bytes[row.offset as usize..];
+        let path = take_bytes(&mut input);
+        filter.process_matches(|| {
+            let meta = process_header(&mut input, row.tag);
+            (meta.name, meta.pid)
+        }) && filter.path_matches(|| {
+            if row.tag & 2 == 0 || self.prefix.is_empty() {
+                return path;
+            }
+            scratch.clear();
+            scratch.extend_from_slice(&self.prefix);
+            scratch.extend_from_slice(path);
+            scratch
+        })
+    }
+
     pub fn get(&self, i: usize) -> LiveEvent {
         let row = self.rows[i];
         let mut input = &self.bytes[row.offset as usize..];
@@ -170,16 +193,14 @@ impl Block {
                 after: (row.tag & 16 != 0).then(|| get(&mut input)),
             }
         } else {
-            let name = String::from_utf8(take_bytes(&mut input).to_vec()).expect("encoded string");
-            let syscall =
-                String::from_utf8(take_bytes(&mut input).to_vec()).expect("encoded string");
+            let meta = process_header(&mut input, row.tag);
             Origin::Deep(ProcessInfo {
-                name,
-                syscall,
-                thread_id: get(&mut input),
-                elapsed_us: get(&mut input),
+                name: String::from_utf8(meta.name.to_vec()).expect("encoded string"),
+                syscall: String::from_utf8(meta.syscall.to_vec()).expect("encoded string"),
+                thread_id: meta.thread_id,
+                elapsed_us: meta.elapsed_us,
                 waited: row.tag & 4 != 0,
-                pid: (row.tag & 8 != 0).then(|| get(&mut input) as u32),
+                pid: meta.pid,
                 descriptor: (row.tag & 16 != 0).then(|| (get(&mut input) as u32).cast_signed()),
                 io_bytes: (row.tag & 32 != 0).then(|| get(&mut input)),
                 errno: (row.tag & 64 != 0).then(|| (get(&mut input) as u32).cast_signed()),
@@ -191,5 +212,23 @@ impl Block {
             path: OsString::from_vec(path).into(),
             origin,
         }
+    }
+}
+
+struct ProcessHeader<'a> {
+    name: &'a [u8],
+    syscall: &'a [u8],
+    thread_id: u64,
+    elapsed_us: u64,
+    pid: Option<u32>,
+}
+
+fn process_header<'a>(data: &mut &'a [u8], tag: u8) -> ProcessHeader<'a> {
+    ProcessHeader {
+        name: take_bytes(data),
+        syscall: take_bytes(data),
+        thread_id: get(data),
+        elapsed_us: get(data),
+        pid: (tag & 8 != 0).then(|| get(data) as u32),
     }
 }

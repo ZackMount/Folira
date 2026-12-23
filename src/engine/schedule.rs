@@ -31,6 +31,9 @@ impl Schedule {
     pub fn empty(&self) -> bool {
         self.waiting.is_empty()
     }
+    pub fn covers(&self, path: &Path) -> bool {
+        path.ancestors().any(|p| self.waiting.contains_key(p))
+    }
     pub fn delay(&self, now: Instant) -> Option<Duration> {
         self.waiting
             .values()

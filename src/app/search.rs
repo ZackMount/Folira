@@ -320,12 +320,11 @@ impl App {
                     return;
                 };
                 let v = c.volumes[&key.volume].index();
-                let id = if matches!(tool, Tool::Inside | Tool::Browse) && !v.is_dir(key.entry) {
-                    v.parent(key.entry)
+                let location = if matches!(tool, Tool::Inside | Tool::Browse) {
+                    Location::folder_for(v, key.entry)
                 } else {
-                    key.entry
+                    Location::at(v, key.entry)
                 };
-                let location = Location::at(v, id);
                 drop(c);
                 match tool {
                     Tool::Inside => self.search_action(

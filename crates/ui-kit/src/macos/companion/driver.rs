@@ -421,7 +421,7 @@ impl Scene {
             self.handoff = Handoff::Returning;
         }
         let now = CACurrentMediaTime().max(self.last_time);
-        let animate = look.motion.overlays.windows && !look.reduce_motion && origin.can_animate();
+        let animate = look.motion.overlays.overlays && !look.reduce_motion && origin.can_animate();
         let snap = !animate && now < self.deadline();
         let current = self.content.as_mut().expect("initial scene built");
         let target = if returning {

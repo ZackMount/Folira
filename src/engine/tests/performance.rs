@@ -8,7 +8,7 @@ fn repair_allows_readers_and_checkpoints_after_merge() -> Result<()> {
     let home = tmp.path().canonicalize()?;
     let root = home.join("scope");
     fs::create_dir(&root)?;
-    for i in 0..4096 {
+    for i in 0..4095 {
         fs::write(root.join(i.to_string()), [])?;
     }
     let id = VolumeId(1);
@@ -19,6 +19,15 @@ fn repair_allows_readers_and_checkpoints_after_merge() -> Result<()> {
         c.volumes
             .get(&id)
             .is_some_and(|v| v.coordinator.state == fs_macos::coordinator::State::Live)
+    })?;
+    // HistoryDone can precede delayed creation events from fixture setup. Observe
+    // a fresh journal edit before holding the reader across repair dispatch.
+    fs::write(root.join("ready"), b"ready")?;
+    until(&engine, |c| {
+        c.index(id).is_some_and(|v| {
+            v.child(Id::ROOT, b"ready")
+                .is_some_and(|entry| v.logical(entry) == 5)
+        })
     })?;
     drop(registration);
     let metrics = &engine.metrics;
@@ -64,6 +73,10 @@ fn repair_allows_readers_and_checkpoints_after_merge() -> Result<()> {
     let restored = VolumeIndex::load(volume, &cache)?;
     assert_eq!(restored.last_fsevent_id, cursor);
     assert_eq!(restored.count(), 4097);
+    assert_eq!(
+        restored.logical(restored.child(Id::ROOT, b"ready").unwrap()),
+        5
+    );
     println!(
         "reads={reads} longest={longest:?} largest repair commit={}us",
         metrics.max_slice_us.load(Relaxed)

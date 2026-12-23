@@ -1,10 +1,12 @@
 mod clipboard;
 mod ds_store;
+mod presence;
 mod transfer;
 mod trash;
 
 pub use clipboard::{PasteSource, paste_files_into_dir, paste_sources_into_dir};
 pub use ds_store::ds_store_put_back_path;
+pub use presence::Presence;
 pub use trash::{
     TrashedItem, delete_permanently, delete_permanently_batch, is_trash_dir_path,
     is_trash_entry_path, restore_from_trash, restore_from_trash_verified, trash_items,
@@ -311,14 +313,17 @@ pub fn top_level_targets(targets: &[Target]) -> (Vec<&Target>, Vec<PathBuf>) {
 }
 
 impl Target {
+    fn matches(&self, m: &fs::Metadata) -> bool {
+        m.ino() == self.inode
+            && m.dev() == self.device
+            && crate::apfs::normalize_birthtime(m.st_birthtime()) == self.created
+    }
+
     /// # Errors
     /// Rejects paths that no longer refer to the indexed object.
     pub fn verify(&self) -> io::Result<fs::Metadata> {
         let m = fs::symlink_metadata(&self.path)?;
-        if m.ino() != self.inode
-            || m.dev() != self.device
-            || crate::apfs::normalize_birthtime(m.st_birthtime()) != self.created
-        {
+        if !self.matches(&m) {
             return Err(io::Error::other(format!(
                 "File changed: {}",
                 self.path.display()

@@ -1,6 +1,8 @@
 use super::{SoftScalar, Spring, spring::oscillate};
 use crate::tokens::Look;
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
+mod frame;
+use frame::Framing;
 
 /// Exponential friction rate (s^-1) for inertial panning after mouse drag, trackpad momentum
 /// handoff, or keyboard pan release. Tuned near macOS scroll deceleration for fluid, long glides.
@@ -151,10 +153,13 @@ enum CameraMode {
     Direct,
     /// Post-drag momentum coasting with independent per-axis friction and symmetric elastic
     /// boundary springs (`Spring::Boundary`), plus optional zoom settle if over-zoomed.
-    Coast { target_log_zoom: f64 },
+    Coast {
+        target_log_zoom: f64,
+    },
     /// Velocity-preserving spring flight toward a target `(center, log_zoom)`, optionally pinning
     /// a fixed `canvas_anchor` beneath normalized `screen_anchor` throughout the zoom curve.
     Flight(FlightTarget),
+    Frame(Framing),
 }
 
 /// Pure-math 2D zoom/pan camera physics in normalized `[0..1]^2` canvas space.
@@ -225,6 +230,7 @@ impl ViewportMotion {
     pub fn target_zoom(&self) -> f32 {
         match self.mode {
             CameraMode::Flight(target) => target.log_zoom.exp() as f32,
+            CameraMode::Frame(target) => target.log_zoom.exp() as f32,
             CameraMode::Coast { target_log_zoom } => target_log_zoom.exp() as f32,
             _ => self.zoom(),
         }
@@ -280,7 +286,7 @@ impl ViewportMotion {
     pub fn is_animating(&self) -> bool {
         matches!(
             self.mode,
-            CameraMode::Coast { .. } | CameraMode::Flight { .. }
+            CameraMode::Coast { .. } | CameraMode::Flight { .. } | CameraMode::Frame(_)
         )
     }
 
@@ -391,6 +397,10 @@ impl ViewportMotion {
     /// cleanly back to `1.0x`, and rebound any rubber-band over-zoom or overscroll with
     /// [`Spring::Boundary`] so returning speed matches the outgoing elastic curve.
     pub fn settle_direct(&mut self, snap_to_one_threshold: f32, animate: bool) {
+        if !animate && let CameraMode::Frame(target) = self.mode {
+            self.land_frame(target);
+            return;
+        }
         let raw_z = self.zoom_f64();
         let target_log = if raw_z < f64::from(snap_to_one_threshold) {
             0.0
@@ -539,6 +549,7 @@ impl ViewportMotion {
     pub fn fly_to_center(&mut self, target_center: Pos2, animate: bool) {
         let target_log = match self.mode {
             CameraMode::Flight(target) => target.log_zoom,
+            CameraMode::Frame(target) => target.log_zoom,
             CameraMode::Coast { target_log_zoom } => target_log_zoom,
             _ => self
                 .log_zoom
@@ -588,6 +599,7 @@ impl ViewportMotion {
             CameraMode::Idle | CameraMode::Direct => false,
             CameraMode::Coast { target_log_zoom } => self.step_coast(dt, look, target_log_zoom),
             CameraMode::Flight(target) => self.step_flight(dt, look, target),
+            CameraMode::Frame(target) => self.step_frame(dt, look, target),
         }
     }
 

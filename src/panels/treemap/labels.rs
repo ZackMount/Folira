@@ -25,6 +25,7 @@ pub(super) struct LabelPass<'a> {
     pub base_blocks: &'a [Block],
     pub lod: &'a super::lod::LodFrame,
     pub cam: CameraView,
+    pub frame_windows: Option<[Rect; 2]>,
     pub animated: Option<Vec<motion::AnimatedLabel>>,
     pub color_table: &'a TreemapColorTable,
     pub ext_blend: ExtBlend,
@@ -36,6 +37,7 @@ pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
         base_blocks,
         lod,
         cam,
+        frame_windows,
         animated,
         color_table,
         ext_blend,
@@ -66,6 +68,14 @@ pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
         }
     } else {
         let zoomed = !cam.is_identity();
+        let windows = frame_windows.map(|windows| {
+            windows.map(|window| {
+                Rect::from_min_max(
+                    (window.min.to_vec2() * bounds.size()).to_pos2(),
+                    (window.max.to_vec2() * bounds.size()).to_pos2(),
+                )
+            })
+        });
         for lb in lod.blocks.iter() {
             let b = lb.block;
             if b.expanded {
@@ -79,6 +89,17 @@ pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
             // slice of the viewport so the user can still read what block they are inspecting.
             let vis = if zoomed { rect.intersect(bounds) } else { rect };
             if vis.width() < 34. || vis.height() < 14. {
+                continue;
+            }
+            // Don't shape and rasterize hundreds of transient filenames for tiles
+            // that are too small or offscreen in both the starting and final views.
+            if let Some(views) = &windows
+                && !views.iter().any(|window| {
+                    let visible = b.rect.intersect(*window);
+                    visible.width() * bounds.width() >= 34. * window.width()
+                        && visible.height() * bounds.height() >= 14. * window.height()
+                })
+            {
                 continue;
             }
             let lod_alpha = lod.alpha_for(lb.lod_group);
@@ -175,7 +196,6 @@ fn leaf_label(paint: &egui::Painter, name_str: &str, spec: LeafLabelSpec) {
     } else {
         base_ink
     };
-    let amount = bytes(weight);
     let two_lines = layout_rect.width() >= 52. && layout_rect.height() >= 28.;
     if !two_lines {
         let inner = rect.shrink2(egui::vec2(4.5, 2.));
@@ -185,10 +205,12 @@ fn leaf_label(paint: &egui::Painter, name_str: &str, spec: LeafLabelSpec) {
             .size
             .min((layout_inner.height() - 1.).max(8.5))
             .clamp(8.5, 11.5);
+        let with_size;
         let text_line = if !in_trash && layout_inner.width() >= 112. {
-            format!("{name_str} · {amount}")
+            with_size = format!("{name_str} · {}", bytes(weight));
+            &with_size
         } else {
-            name_str.to_owned()
+            name_str
         };
         let line_box = egui::Rect::from_min_size(
             inner.min,
@@ -200,7 +222,7 @@ fn leaf_label(paint: &egui::Painter, name_str: &str, spec: LeafLabelSpec) {
             strong: true,
             truncate_width: Some(line_box.width()),
         };
-        paint_label_line(paint, line_box, &text_line, sized, name_ink, in_trash);
+        paint_label_line(paint, line_box, text_line, sized, name_ink, in_trash);
         return;
     }
     let height = (layout_rect.height() - 6.).min(32.);
@@ -222,7 +244,7 @@ fn leaf_label(paint: &egui::Painter, name_str: &str, spec: LeafLabelSpec) {
         paint,
         second,
         egui::Align::Min,
-        &amount,
+        &bytes(weight),
         text::SizedSpec {
             size: mono_size,
             mono: true,

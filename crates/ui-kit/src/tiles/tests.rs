@@ -124,6 +124,17 @@ fn add_duplicate_rename_and_delete_any_workspace_round_trips() {
     assert_eq!(t.len(), 1);
 }
 fn frame(ctx: &Context, t: &mut Tiles<u8>, width: f32, events: Vec<Event>) -> Vec<u8> {
+    frame_sizes(ctx, t, width, events)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+fn frame_sizes(
+    ctx: &Context,
+    t: &mut Tiles<u8>,
+    width: f32,
+    events: Vec<Event>,
+) -> Vec<(u8, egui::Vec2)> {
     let mut visible = vec![];
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.))),
@@ -148,13 +159,49 @@ fn frame(ctx: &Context, t: &mut Tiles<u8>, width: f32, events: Vec<Event>) -> Ve
                     labels,
                     |_| ("title", Icon::Grid),
                     |_| crate::tokens::TilePadding::Flush,
-                    |p, _ui| visible.push(p),
+                    |p, ui| visible.push((p, ui.available_size())),
                 );
                 assert_eq!(intents, Vec::new());
             });
     });
     assert!(output.shapes.len() > 1);
     visible
+}
+
+#[test]
+fn offscreen_measurement_matches_first_paint_without_mutating_the_workspace() {
+    use crate::tokens::TilePadding;
+    let ctx = context();
+    for width in [305., 859., 1345.5, 1920.] {
+        let mut tiles = Tiles::new([
+            (Node::tile(1), 1),
+            (
+                Node::split(
+                    Axis::Down,
+                    0.47,
+                    Node::split(Axis::Across, 0.59, Node::tile(2), Node::tile(3)),
+                    Node::tile(4),
+                ),
+                2,
+            ),
+        ]);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, 420.));
+        let initial = tiles.clone();
+        let predicted = tiles.content_size_in(&ctx, bounds, 1, 4, TilePadding::Flush);
+        assert_eq!(tiles, initial);
+        tiles.switch(1);
+        let painted = frame_sizes(&ctx, &mut tiles, width, vec![])
+            .into_iter()
+            .find(|(id, _)| *id == 4)
+            .map(|(_, size)| size);
+        assert_eq!(predicted, painted, "width {width}");
+        tiles.detach(4);
+        assert!(
+            tiles
+                .content_size_in(&ctx, bounds, 1, 4, TilePadding::Flush)
+                .is_none()
+        );
+    }
 }
 fn context() -> Context {
     let ctx = Context::default();

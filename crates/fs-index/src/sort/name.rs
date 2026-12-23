@@ -1,7 +1,7 @@
 //! Low-memory parallel MSD radix sort for [`SortColumn::Name`].
 //!
-//! Large partitions (`> 65_536` entries) skip shared prefixes 8 bytes at a time via `u64` XOR
-//! masks and scatter raw `EntryId`s (`4 B/entry`, matching numeric radix sort's transient RSS).
+//! Large partitions (`> 65_536` entries) verify a shared prefix before scattering only
+//! nonempty buckets of `EntryId`s (`4 B/entry`, matching numeric radix sort's transient RSS).
 //! Once partitions shrink to `<= 65_536` (`<= 1 MiB`), we pack 8-byte big-endian slices into
 //! transient `(u64, EntryId)` pairs and finish in cache with `radsort`.
 
@@ -37,6 +37,11 @@ pub(super) fn sort_names(
     msd_ids(v, ids, 0, cancel)
 }
 
+#[inline]
+fn common_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
 fn msd_ids(
     v: &VolumeIndex,
     ids: &mut [EntryId],
@@ -55,35 +60,35 @@ fn msd_ids(
         return sort_l2_leaf(v, ids, offset, cancel);
     }
 
-    // Fast-skip shared prefixes 8 bytes at a time with zero heap allocation.
-    loop {
-        let (min_k, max_k) = ids
-            .par_chunks(16_384)
+    // A differing byte in the sample rules out a longer prefix. A match
+    // proves nothing until every chunk has checked that upper bound.
+    let first = &v.lower(ids[0])[offset..];
+    let sample = ids
+        .iter()
+        .step_by(ids.len() / 32)
+        .try_fold(first.len(), |len, &id| {
+            let common = common_len(&first[..len], &v.lower(id)[offset..]);
+            (common > 0).then_some(common)
+        });
+    if let Some(bound) = sample {
+        let prefix = ids
+            .par_chunks(CHUNK_LEN)
             .map(|chunk| {
                 check(cancel)?;
-                let mut lo = u64::MAX;
-                let mut hi = 0u64;
+                let mut limit = bound;
                 for &id in chunk {
-                    let k = chunk_at(v.lower(id), offset);
-                    lo = lo.min(k);
-                    hi = hi.max(k);
+                    let tail = &v.lower(id)[offset..];
+                    if !tail.starts_with(&first[..limit]) {
+                        limit = common_len(&first[..limit], tail);
+                        if limit == 0 {
+                            break;
+                        }
+                    }
                 }
-                Ok((lo, hi))
+                Ok(limit)
             })
-            .try_reduce(|| (u64::MAX, 0), |(a, b), (c, d)| Ok((a.min(c), b.max(d))))?;
-        let diff = min_k ^ max_k;
-        if diff == 0 {
-            if max_k.trailing_zeros() >= 8 {
-                // Every entry ended within this 8-byte window with identical bytes.
-                radsort::sort_by_key(ids, |id| id.0);
-                return check(cancel);
-            }
-            offset += 8;
-        } else {
-            let shared_bytes = (diff.leading_zeros() / 8) as usize;
-            offset += shared_bytes;
-            break;
-        }
+            .try_reduce(|| bound, |a, b| Ok(a.min(b)))?;
+        offset += prefix;
     }
 
     // Parallel 1-byte MSD scatter using only 4 B/entry (`Vec<EntryId>`) plus L1 stack digits.
@@ -118,26 +123,25 @@ fn msd_ids(
         let len = chunks.iter().map(|(o, _)| o[i + 1] - o[i]).sum();
         let (bucket, tail) = rest.split_at_mut(len);
         rest = tail;
-        buckets.push(bucket);
+        if !bucket.is_empty() {
+            buckets.push((i, bucket));
+        }
     }
-    buckets
-        .par_iter_mut()
-        .enumerate()
-        .try_for_each(|(i, out)| {
-            check(cancel)?;
-            let mut start = 0;
-            for (offsets, packed) in &chunks {
-                let part = &packed[offsets[i]..offsets[i + 1]];
-                out[start..start + part.len()].copy_from_slice(part);
-                start += part.len();
-            }
-            Ok(())
-        })?;
+    buckets.par_iter_mut().try_for_each(|(i, out)| {
+        let i = *i;
+        check(cancel)?;
+        let mut start = 0;
+        for (offsets, packed) in &chunks {
+            let part = &packed[offsets[i]..offsets[i + 1]];
+            out[start..start + part.len()].copy_from_slice(part);
+            start += part.len();
+        }
+        Ok(())
+    })?;
     drop(chunks);
 
     buckets
         .into_par_iter()
-        .enumerate()
         .filter(|(_, b)| b.len() > 1)
         .try_for_each(|(byte, part)| {
             if byte == 0 {

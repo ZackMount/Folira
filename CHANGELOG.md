@@ -1,19 +1,30 @@
 # Changelog
 
-## v0.2.1 - Unreleased
+## v0.2.1 - 2026-12-23
 
 ### New
 
-- Open Advanced Search with ⌥⌘A to group conditions, exclude matches, and edit the search expression directly.
-- Save conditions as a filter or bookmark the whole search. Edit both visually in the search library.
+- Build grouped searches in Advanced Search (⌥⌘A) or edit the expression directly.
+- Save conditions as a filter or bookmark the whole search. Edit both visually in Search Library.
+- View, copy, or edit filter expressions from the sidebar.
 
 ### Improved
 
-- Folira checks for updates directly from GitHub Releases and reuses recent results at startup.
+- Large lists scroll more smoothly, and sorting by name is faster.
+- Disk analysis zooms directly to the selected item, including small files in crowded folders.
+- New installations use high-contrast colors in both light and dark mode.
+- Save and Cancel stay visible while you edit filters and bookmarks.
+- The Events panel filters large logs faster and skips routine writes to Folira’s settings, logs, and snapshots.
+- Update checks use the public GitHub Releases page and reuse recent results at startup.
 
 ### Fixed
 
-- Update checks now show when to retry after GitHub rate limits a request, with a link to download manually.
+- Opening a window no longer plays two animations at once.
+- Searching from Disk Tree now uses the selected folder.
+- Search results distinguish missing or replaced files from permission errors. After access is restored, disk analysis refreshes the folder’s size.
+- Search suggestions preserve quoted text and avoid duplicate extensions.
+- Panel dividers respond during layout changes. Adding or removing a workspace no longer makes the buttons jump.
+- When GitHub limits update checks, Folira shows a retry time and a manual download link.
 - Updates stop safely if Folira is still running or the app has changed during the download.
 
 ## v0.2.0 - 2026-12-19

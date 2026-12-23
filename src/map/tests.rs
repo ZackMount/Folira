@@ -92,6 +92,143 @@ fn tree_expansion_reuses_layout_and_updates_invalidate_it() {
     cache.build(&v, &request, &mut order);
     assert_eq!(cache.blocks[0].weight, 6000);
 }
+
+#[test]
+fn analysis_keeps_small_targets_distinct_and_conserves_the_aggregate() {
+    let mut v = index();
+    for i in 1..=14_000_u64 {
+        let bytes = (i * 719_971 % 10_000 + 10) * 4096;
+        v.insert(Id::ROOT, i.to_string().as_bytes(), meta(i, bytes))
+            .unwrap();
+    }
+    let first = v.insert(Id::ROOT, b"first", meta(14_001, 4096)).unwrap();
+    let second = v.insert(Id::ROOT, b"second", meta(14_002, 8192)).unwrap();
+    let mut request = Request::new(&v);
+    let mut projection = Projection::default();
+    let mut order = Ordering::default();
+    for size in [vec2(1335., 346.), vec2(900., 425.), vec2(540., 235.)] {
+        request.size = size;
+        for id in [first, second] {
+            request.reveal = Some(Object::new(&v, id));
+            projection.build(&v, &request, &mut order);
+            let blocks = &projection.blocks;
+            let tile = blocks
+                .iter()
+                .find(|b| !b.aggregate && b.id == id)
+                .expect("selected tile");
+            assert_eq!(tile.weight, v.allocated(id));
+            assert!(super::drawable(tile.rect));
+            assert_eq!(hit(blocks, tile.rect.center()).unwrap().id, id);
+            assert!(blocks.len() <= super::LIMIT);
+            assert_eq!(projection.tree[projection.reveal_row.unwrap()].0.id, id);
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter(|b| !b.expanded)
+                    .map(|b| b.weight)
+                    .sum::<u64>(),
+                v.allocated(Id::ROOT)
+            );
+        }
+    }
+}
+
+#[test]
+fn the_last_strip_cannot_clip_the_selected_file_out_of_a_dense_grid() {
+    let mut v = index();
+    for i in 1..=1_500 {
+        v.insert(Id::ROOT, i.to_string().as_bytes(), meta(i, 3200 * 4096))
+            .unwrap();
+    }
+    let target = v.insert(Id::ROOT, b"needle", meta(1501, 4096)).unwrap();
+    let mut request = Request::new(&v);
+    let mut order = Ordering::default();
+    let mut projection = Projection::default();
+    request.reveal = Some(Object::new(&v, target));
+    for size in [
+        vec2(406., 210.),
+        vec2(140., 120.),
+        vec2(320., 101.),
+        vec2(1530., 416.),
+    ] {
+        request.size = size;
+        projection.build(&v, &request, &mut order);
+        let children = &projection.blocks[1..];
+        let selected = children.iter().find(|b| b.id == target).unwrap();
+        assert!(!selected.aggregate);
+        assert_eq!(selected.weight, 4096);
+        assert_eq!(hit(children, selected.rect.center()).unwrap().id, target);
+        assert_eq!(
+            children.iter().map(|b| b.weight).sum::<u64>(),
+            v.allocated(Id::ROOT)
+        );
+        assert!(children.iter().filter(|b| b.aggregate).count() <= 1);
+    }
+}
+
+#[test]
+fn analysis_shares_size_order_even_when_the_tree_is_sorted_by_name() {
+    let mut v = index();
+    let big = v
+        .insert(Id::ROOT, b"alpha", meta(41, 8_000_000_000))
+        .unwrap();
+    let small = v.insert(Id::ROOT, b"beta", meta(42, 4096)).unwrap();
+    let zero = v.insert(Id::ROOT, b"empty", meta(43, 0)).unwrap();
+    let mut request = Request::new(&v);
+    request.size = vec2(699., 362.);
+    request.tree_sort = crate::disk::TreeSort::Name;
+    let mut worker = Ordering::default();
+    let mut projection = Projection::default();
+    projection.build(&v, &request, &mut worker);
+    request.reveal = Some(Object::new(&v, small));
+    projection.build(&v, &request, &mut worker);
+    let mut viewport = Ordering::default();
+    projection.prepare_detail_order(&mut viewport);
+    let detail = viewport.children(&v, Id::ROOT, Metric::Allocated, 1);
+    assert_eq!(detail, [big, small, zero]);
+    assert_eq!(
+        detail.as_ptr(),
+        worker.children(&v, Id::ROOT, Metric::Allocated, 0).as_ptr()
+    );
+    request.reveal = Some(Object::new(&v, zero));
+    projection.build(&v, &request, &mut worker);
+    assert_eq!(projection.tree[projection.reveal_row.unwrap()].0.id, zero);
+    assert!(projection.blocks.iter().all(|b| b.id != zero));
+}
+
+#[test]
+fn zoom_reuses_only_the_current_directory_order() {
+    let mut v = index();
+    let a = v.insert(Id::ROOT, b"a", meta(101, 100)).unwrap();
+    let b = v.insert(Id::ROOT, b"b", meta(102, 200)).unwrap();
+    let mut request = Request::new(&v);
+    request.size = vec2(730., 430.);
+    request.reveal = Some(Object::new(&v, b));
+    let mut projection = Projection::default();
+    let mut worker = Ordering::default();
+    let mut viewport = Ordering::default();
+    projection.build(&v, &request, &mut worker);
+    projection.prepare_detail_order(&mut viewport);
+    let original = worker.children(&v, Id::ROOT, Metric::Allocated, 0);
+    let shared = viewport.children(&v, Id::ROOT, Metric::Allocated, 1);
+    assert_eq!(original.as_ptr(), shared.as_ptr());
+    assert_eq!(shared, [b, a]);
+
+    v.update(a, meta(101, 300));
+    assert_eq!(
+        viewport.children(&v, Id::ROOT, Metric::Allocated, 0),
+        [a, b]
+    );
+    projection.build(&v, &request, &mut worker);
+    assert_eq!(projection.tree[projection.reveal_row.unwrap()].0.id, b);
+    let mut other = index();
+    let first = other.insert(Id::ROOT, b"x", meta(201, 50)).unwrap();
+    let second = other.insert(Id::ROOT, b"y", meta(202, 25)).unwrap();
+    assert_eq!(
+        viewport.children(&other, Id::ROOT, Metric::Allocated, 0),
+        [first, second]
+    );
+}
 #[cfg(not(debug_assertions))]
 #[path = "metal.rs"]
 mod metal;

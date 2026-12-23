@@ -103,6 +103,8 @@ pub struct Model {
     pub history: DiskHistory,
     pub extension: Option<u16>,
     pub selected: Selection,
+    pub(crate) item_issue: Option<(u64, Key, crate::unified::Unavailable)>,
+    pub(crate) refreshing_item: Option<Key>,
 
     pub input_focus: InputFocus,
     pub auto_select_pending: bool,
@@ -110,6 +112,11 @@ pub struct Model {
     pub reset_scroll: bool,
 }
 impl Model {
+    pub(crate) fn issue_for(&self, key: Key) -> Option<crate::unified::Unavailable> {
+        let (selection, item, issue) = self.item_issue?;
+        (item == key && selection == self.selected.revision()).then_some(issue)
+    }
+
     pub fn request_for(&self, index: &Index) -> Request {
         let mut request = Request::new(index);
         if let Some(previous) = &self.disk {

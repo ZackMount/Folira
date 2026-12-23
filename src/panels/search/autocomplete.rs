@@ -5,7 +5,7 @@ use crate::{
     unified::{Library, SearchState},
 };
 use egui::{Context, Id, Key, Modifiers, Rect, Ui};
-use fs_query::complete::{CompletionItem, apply_completion, complete};
+use fs_query::complete::{CompletionItem, apply_completion, complete_with};
 use std::{ops::Range, sync::Arc};
 use ui_kit::{components as c, layers};
 mod row;
@@ -23,6 +23,7 @@ struct AutocompleteState {
     last_query: String,
     last_menu: Option<Arc<[Suggestion]>>,
     history: Option<HistoryMatches>,
+    extensions: Option<Arc<Extensions>>,
     recent: bool,
     composing: Option<Id>,
     pointer: Option<egui::Pos2>,
@@ -64,39 +65,70 @@ fn byte_to_char(text_str: &str, byte_idx: usize) -> usize {
     text_str[..clamped].chars().count()
 }
 
-fn collect_top_extensions(view: &View<'_>, text_str: &str) -> Vec<String> {
-    let lower = text_str.to_ascii_lowercase();
-    if !lower.contains("ext:") && !lower.contains("type:") {
-        return Vec::new();
+struct Extensions {
+    versions: Vec<(u64, u64)>,
+    labels: Vec<String>,
+}
+
+impl Extensions {
+    fn version(index: &fs_index::VolumeIndex) -> (u64, u64) {
+        (index.revision().0, index.changes().entries)
     }
-    let Some(catalog) = view.catalog else {
-        return Vec::new();
-    };
-    let mut ranked: Vec<(u32, String)> = Vec::new();
-    for loaded in catalog.volumes.values() {
-        let index = loaded.index();
-        for (id, totals) in index.extension_stats().iter().enumerate().skip(1) {
-            if totals.files == 0 {
-                continue;
-            }
-            if let Ok(ext) = std::str::from_utf8(index.extension(id as u16))
-                && !ext.is_empty()
-            {
-                ranked.push((totals.files, ext.to_owned()));
+    fn ranked<'a>(indices: impl Iterator<Item = &'a fs_index::VolumeIndex>) -> Self {
+        const LIMIT: usize = 12;
+        let mut top: Vec<(u32, &str)> = Vec::with_capacity(LIMIT + 1);
+        let mut versions = Vec::new();
+        for index in indices {
+            versions.push(Self::version(index));
+            for (id, totals) in index.extension_stats().iter().enumerate().skip(1) {
+                let files = totals.files;
+                if files == 0 || (top.len() == LIMIT && files <= top[LIMIT - 1].0) {
+                    continue;
+                }
+                let Ok(ext) = std::str::from_utf8(index.extension(id as u16)) else {
+                    continue;
+                };
+                if ext.is_empty() || ext.contains([',', ';', '/']) {
+                    continue;
+                }
+                if let Some(pos) = top.iter().position(|e| e.1 == ext) {
+                    if top[pos].0 >= files {
+                        continue;
+                    }
+                    top.remove(pos);
+                }
+                let at = top.partition_point(|e| e.0 >= files);
+                top.insert(at, (files, ext));
+                top.truncate(LIMIT);
             }
         }
-    }
-    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let mut out = Vec::with_capacity(12);
-    for (_, ext) in ranked {
-        if !out.contains(&ext) {
-            out.push(ext);
-            if out.len() == 12 {
-                break;
-            }
+        Self {
+            versions,
+            labels: top.into_iter().map(|(_, ext)| ext.to_owned()).collect(),
         }
     }
-    out
+}
+
+fn extensions<'a>(
+    cache: &mut Option<Arc<Extensions>>,
+    indices: impl Iterator<Item = &'a fs_index::VolumeIndex> + Clone,
+) -> impl Iterator<Item = &str> {
+    // Counts change with membership or names. Metadata-only writes leave
+    // the ranking intact. An index replacement has its own identity.
+    if cache.as_ref().is_none_or(|old| {
+        !old.versions
+            .iter()
+            .copied()
+            .eq(indices.clone().map(Extensions::version))
+    }) {
+        *cache = Some(Arc::new(Extensions::ranked(indices)));
+    }
+    cache
+        .as_ref()
+        .expect("extension ranking")
+        .labels
+        .iter()
+        .map(String::as_str)
 }
 
 fn set_edit_cursor(ctx: &Context, edit_id: Id, char_pos: usize) {
@@ -195,11 +227,16 @@ impl AutocompleteState {
         &self.history.as_ref().expect("ranked").indices
     }
     fn suggestions(&mut self, view: &View<'_>, text: &str, cursor: usize) -> Vec<Suggestion> {
-        let exts = collect_top_extensions(view, text);
-        let refs: Vec<_> = exts.iter().map(String::as_str).collect();
         let active = &view.model.filter.state;
         let mut items = vec![];
-        if let Some(menu) = complete(text, cursor, active.options, &refs) {
+        if let Some(menu) = complete_with(text, cursor, active.options, || {
+            let indices = view
+                .catalog
+                .into_iter()
+                .flat_map(|c| c.volumes.values())
+                .map(crate::engine::Loaded::index);
+            extensions(&mut self.extensions, indices)
+        }) {
             items.extend(
                 menu.items
                     .into_iter()

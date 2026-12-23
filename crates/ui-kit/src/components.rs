@@ -41,8 +41,8 @@ pub use navigation::{
 mod notice;
 mod pages;
 pub use pages::{
-    SidebarAction, page_card, page_scroll, page_window_height, sidebar_keys, sidebar_ui,
-    sidebar_width,
+    SidebarAction, form_scroll, page_card, page_scroll, page_window_height, sidebar_keys,
+    sidebar_ui, sidebar_width,
 };
 mod reveal;
 pub(crate) use reveal::{PageFrame, PageTransition, release_transitions};
@@ -84,7 +84,7 @@ pub use icon_button::{
 };
 pub use icons::{
     Icon, file_icon_texture, icon, icon_fitted_ink, icon_fitted_width, icon_on_baseline,
-    icon_transformed, image_bytes_texture,
+    icon_transformed, image_bytes_texture, invalidate_file_icon, prepare_navigation,
 };
 pub use inputs::{
     InputHighlight, InputSpanKind, TextAreaSpec, TextInputSpec, focus_ring, is_text_input_focused,

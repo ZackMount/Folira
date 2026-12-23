@@ -6,6 +6,7 @@ use crate::{
 };
 use egui::{Context, Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
 use ui_kit::theme::{self, Accent, Look, Palette};
+mod form;
 
 fn key(key: Key) -> Event {
     Event::Key {
@@ -31,6 +32,7 @@ struct Harness {
     library: Library,
     win: Window,
     width: f32,
+    height: f32,
 }
 
 impl Harness {
@@ -45,6 +47,7 @@ impl Harness {
             library: Library::default(),
             win: Window::default(),
             width: 468.,
+            height: 436.,
         }
     }
     fn frame(&mut self, s: &Strings, events: Vec<Event>) -> Option<Change> {
@@ -62,7 +65,7 @@ impl Harness {
         let width = self.width;
         let output = self.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 436.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, self.height))),
                 events,
                 time,
                 ..Default::default()

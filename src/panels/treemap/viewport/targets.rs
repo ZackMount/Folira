@@ -100,3 +100,37 @@ pub(super) fn follow_block_into_view(
     state.trackpad.rebounding = false;
     state.motion.fly_to_center(center, animate);
 }
+
+impl ViewportState {
+    pub(super) fn begin_view(
+        &mut self,
+        input: &CameraInput<'_>,
+        frame: u64,
+        requested: bool,
+    ) -> Option<CameraView> {
+        let root = super::RootId::from_disk(input.disk);
+        let changed = self
+            .last_root
+            .replace(root)
+            .is_some_and(|prev| prev != root);
+        let resumed = self
+            .last_frame
+            .replace(frame)
+            .is_some_and(|n| frame.saturating_sub(n) > 1);
+        if self.last_selected != input.selected && !requested {
+            self.motion.cancel_frame();
+        }
+        let handoff = (changed && !requested && !self.motion.is_identity())
+            .then(|| CameraView::from_motion(input.bounds, &self.motion));
+        if changed || (resumed && requested && self.last_selected != input.selected) {
+            self.motion.snap_identity();
+            self.motion.set_max_zoom(HARD_ZOOM_LIMIT);
+            self.direct_source = None;
+            self.trackpad = super::TrackpadMomentum::default();
+            self.pan_drag = None;
+            self.key_pan_hold = 0.;
+            self.key_pan_vel = egui::Vec2::ZERO;
+        }
+        handoff
+    }
+}

@@ -46,6 +46,7 @@ pub enum Message {
     Trashed(usize),
     Restored(usize),
     DeletedPermanently(usize),
+    ItemStatus(String),
     BatchPartial {
         summary: String,
         has_log: bool,
@@ -98,7 +99,7 @@ impl Message {
                 grouped(*n),
                 s.items
             ),
-            Self::BatchPartial { summary, .. } => summary.clone(),
+            Self::BatchPartial { summary, .. } | Self::ItemStatus(summary) => summary.clone(),
             Self::ShareExpired => s.share_expired.into(),
             Self::Reset => s.reset_done.into(),
             Self::VolumeFailed { volume, failure } => format!(
@@ -113,6 +114,7 @@ impl Message {
         match self {
             Self::Error { .. } | Self::VolumeFailed { .. } => Tone::Danger,
             Self::AccessDenied
+            | Self::ItemStatus(_)
             | Self::Cancelled
             | Self::ExportCancelled
             | Self::BatchPartial { .. } => Tone::Warning,
@@ -125,9 +127,11 @@ impl Message {
             Self::VolumeFailed { .. } | Self::Error { .. } | Self::BatchPartial { .. } => {
                 c::Icon::AlertTriangle
             }
-            Self::AccessDenied | Self::Cancelled | Self::ExportCancelled | Self::ShareExpired => {
-                c::Icon::Info
-            }
+            Self::AccessDenied
+            | Self::ItemStatus(_)
+            | Self::Cancelled
+            | Self::ExportCancelled
+            | Self::ShareExpired => c::Icon::Info,
             Self::AccessGranted => c::Icon::Shield,
             Self::UpdateAvailable { .. } => c::Icon::Refresh,
             _ => c::Icon::Check,

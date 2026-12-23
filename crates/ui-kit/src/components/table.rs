@@ -4,7 +4,7 @@ use egui::pos2;
 
 mod cells;
 mod glyphs;
-pub use glyphs::table_name_width;
+pub use glyphs::{prepare_table_labels, table_name_width};
 mod reorder;
 pub use reorder::{ReorderFrame, ReorderRows, table_label};
 mod scroll;

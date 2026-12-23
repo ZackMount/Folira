@@ -126,9 +126,7 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     let strings = view.strings;
     let model = view.model;
     let mut text = model.filter.state.text.clone();
-    let report = search_lint::cached_lint(ui.ctx(), &text, model.filter.state.options);
-    let highlights = search_lint::input_highlights(&report);
-    let border_tone = search_lint::border_tone(&report);
+    let lint = search_lint::cached_lint(ui, &text, model.filter.state.options);
     let h = [theme::TextRole::Body, theme::TextRole::Mono]
         .into_iter()
         .map(|role| ui_kit::text::line_height(ui.ctx(), role, true).ceil() + 8.)
@@ -147,8 +145,8 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
                 compact_placeholder: Some(strings.search),
                 leading_icon: Some(Icon::Search),
                 clearable: true,
-                border_tone,
-                highlights: &highlights,
+                border_tone: lint.border,
+                highlights: &lint.highlights,
                 ..c::TextInputSpec::new("query")
             },
         );
@@ -181,14 +179,7 @@ pub(super) fn input(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         });
         focused(view, ui, &help, 4);
     });
-    search_lint::diagnostic_strip(
-        ui,
-        &model.filter.state.text,
-        model.filter.state.options,
-        &report,
-        strings,
-        out,
-    );
+    search_lint::diagnostic_strip(ui, &lint, strings, out);
 }
 
 fn filter_pills(view: &View<'_>, ui: &mut Ui, layout: &BarLayout, out: &mut Vec<Op>) {

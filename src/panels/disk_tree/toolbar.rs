@@ -5,9 +5,13 @@ use crate::{
     commands::Panel,
     disk::{Metric, Request},
     engine::Catalog,
+    unified::Scope,
 };
 use egui::{Rect, Ui, vec2};
 use ui_kit::{components as c, theme};
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn toolbar(
     ui: &mut Ui,
@@ -89,7 +93,7 @@ pub(super) fn toolbar(
                 out.push(Op::Metric(toggled));
             }
 
-            search_actions(ui, view, index, disk, out);
+            search_actions(ui, view, catalog, disk, out);
             let path = index.volume.mount.display().to_string();
             let volume_name = index
                 .volume
@@ -178,21 +182,15 @@ fn toolbar_volume_picker(
 fn search_actions(
     ui: &mut Ui,
     view: &View<'_>,
-    index: &fs_index::VolumeIndex,
+    catalog: &Catalog,
     disk: &Request,
     out: &mut Vec<Op>,
 ) {
     let strings = view.strings;
     if ui.available_width() > 188. {
         if c::icon_button(ui, c::Icon::Search, strings.search_inside, false).clicked() {
-            let dir = crate::unified::Location::at(index, disk.root.id);
-            out.push(
-                crate::app::search::Action::Scope(crate::unified::Scope::Folder(
-                    dir,
-                    crate::unified::Depth::Recursive,
-                ))
-                .op(),
-            );
+            let scope = Scope::from_disk_selection(catalog, disk, &view.model.selected);
+            out.push(crate::app::search::Action::Scope(scope).op());
         }
         if c::icon_button(ui, c::Icon::Export, strings.export_list, false).clicked() {
             out.push(

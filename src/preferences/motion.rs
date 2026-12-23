@@ -206,8 +206,7 @@ fn overlays_and_pages_sections(
             nav,
             ST::MotionOverlays,
         );
-        let show_overlay_params =
-            state.look.motion.overlays.windows || state.look.motion.overlays.overlays;
+        let show_overlay_params = state.look.motion.overlays.overlays;
         c::animated_reveal(ui, "motion-overlay-params", show_overlay_params, |ui| {
             ui.spacing_mut().item_spacing.y = Space::XS;
             slider(

@@ -74,6 +74,19 @@ fn order_key(ui: &Ui) -> egui::Id {
     ui.id().with("treemap-lod-ordering")
 }
 
+fn ordering(ui: &Ui) -> Arc<Mutex<Ordering>> {
+    ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_insert_with(order_key(ui), || Arc::new(Mutex::new(Ordering::default())))
+            .clone()
+    })
+}
+
+pub(super) fn prepare_order(ui: &Ui, projection: &crate::disk::Projection) {
+    // Reuse the worker's sorted root instead of sorting its children again
+    // on the UI thread at every progressively finer zoom tier.
+    projection.prepare_detail_order(&mut ordering(ui).lock().expect("treemap lod ordering lock"));
+}
+
 fn anim_key(ui: &Ui) -> egui::Id {
     ui.id().with("treemap-lod-transitions")
 }
@@ -147,10 +160,7 @@ fn resolve_cached(
         .exp2()
         .clamp(zoom, HARD_ZOOM_LIMIT);
 
-    let ordering = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_insert_with(order_key(ui), || Arc::new(Mutex::new(Ordering::default())))
-            .clone()
-    });
+    let ordering = ordering(ui);
     let refined = {
         let mut guard = ordering.lock().expect("treemap lod ordering lock");
         Arc::new(map::refine_for_viewport(

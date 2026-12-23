@@ -4,6 +4,7 @@ mod dialogs;
 pub(crate) mod events;
 pub(crate) mod files;
 mod frame;
+pub(crate) mod inspection;
 mod lifecycle;
 mod mcp;
 pub(crate) mod navigation;
@@ -79,6 +80,7 @@ pub struct App {
     mcp: Option<crate::mcp::Host>,
     monitor: events::Monitor,
     files: files::Files,
+    inspection: inspection::Inspection,
     search: search::Window,
     advanced: search::Advanced,
     last_probe: Instant,
@@ -186,10 +188,7 @@ impl App {
         let (cli_roots, access, files, overlays) =
             init_files_and_access(ctx, &home, &mut state, &mut notices, start_hidden)?;
         let save_at = Some(Instant::now());
-        let mut updater = crate::updater::Updater::new(&home);
-        if state.general.auto_check_updates {
-            updater.check(ctx, crate::updater::Trigger::Automatic);
-        }
+        let updater = crate::updater::Updater::new(&home);
         let launch_at_login = crate::autostart::is_enabled(&home);
         let mcp = Self::start_mcp(ctx, &home, &files, &mut state, &mut notices);
         Ok(Self {
@@ -209,6 +208,7 @@ impl App {
             mcp,
             monitor: events::Monitor::default(),
             files,
+            inspection: inspection::Inspection::default(),
             search: search::Window::default(),
             advanced: search::Advanced::default(),
             last_probe: Instant::now(),

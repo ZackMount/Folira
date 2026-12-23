@@ -17,7 +17,7 @@ impl Linter<'_> {
         let lower = raw_key.to_ascii_lowercase();
         let k = lower.as_str();
         if ZERO_ARG_MODIFIERS.contains(&k) {
-            self.validate_zero_arg(full_span, k, value);
+            self.validate_zero_arg(full_span, val_span, k, value);
             return;
         }
         if !VALUE_MODIFIERS.contains(&k) {
@@ -61,9 +61,15 @@ impl Linter<'_> {
         self.validate_value_modifier(full_span, val_span, k, value);
     }
 
-    fn validate_zero_arg(&mut self, full_span: Range<usize>, k: &str, value: &str) {
+    fn validate_zero_arg(
+        &mut self,
+        full_span: Range<usize>,
+        val_span: Range<usize>,
+        k: &str,
+        value: &str,
+    ) {
         if !value.is_empty() {
-            let raw_val = &self.input[full_span.start + k.len() + 1..full_span.end];
+            let raw_val = &self.input[val_span];
             self.diagnostics.push(Diagnostic {
                 severity: Severity::Error,
                 span: full_span.clone(),
@@ -112,7 +118,10 @@ impl Linter<'_> {
                     let cleaned: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
                     let fix = (!cleaned.is_empty()).then(|| QuickFix::ReplaceText {
                         span: full_span,
-                        replacement: format!("{k}:{}", cleaned.join(";")),
+                        replacement: format!(
+                            "{k}:{}",
+                            crate::parser::operand(&cleaned.join(";"), false)
+                        ),
                     });
                     self.diagnostics.push(Diagnostic {
                         severity: Severity::Error,

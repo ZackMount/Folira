@@ -1,9 +1,10 @@
 use crate::{browser::Op, i18n::Strings};
-use egui::{Align, Context, Id, Layout, Ui, vec2};
+use egui::{Align, Layout, Ui, vec2};
 use fs_query::{
     lint::{Diagnostic, DiagnosticKind, LintReport, QuickFix, Severity, TokenKind, apply_text_fix},
     parser::Options,
 };
+use std::sync::Arc;
 use ui_kit::{
     components as c,
     theme::{Space, TextRole, Tone, palette},
@@ -11,46 +12,44 @@ use ui_kit::{
 
 const MAX_SHOWN_DIAGNOSTICS: usize = 3;
 
-#[derive(Clone)]
-struct CachedLint {
+pub(crate) struct CachedLint {
     text: String,
     options: Options,
-    report: LintReport,
+    pub report: LintReport,
+    pub highlights: Vec<c::InputHighlight>,
+    pub border: Option<Tone>,
+    checked: std::time::Instant,
 }
 
-#[derive(Clone)]
-struct LastShownStrip {
-    text: String,
-    options: Options,
-    report: LintReport,
-}
-
-/// Cached query lint report for `(text, options)` so idle hover frames avoid re-linting.
-pub(crate) fn cached_lint(ctx: &Context, text: &str, options: Options) -> LintReport {
-    let key = Id::new("folira-search-lint-cache");
-    if let Some(entry) = ctx.data(|d| d.get_temp::<CachedLint>(key))
+pub(crate) fn cached_lint(ui: &Ui, text: &str, options: Options) -> Arc<CachedLint> {
+    // Each input owns its report so an open filter editor never evicts
+    // the toolbar's regex or highlight spans. Relative date ranges can
+    // change order while the editor stays open.
+    let key = ui.id().with("search-lint");
+    if let Some(entry) = ui.ctx().data(|d| d.get_temp::<Arc<CachedLint>>(key))
         && entry.text == text
         && entry.options == options
+        && (!text.contains("..") || entry.checked.elapsed().as_secs() == 0)
     {
-        return entry.report;
+        return entry;
     }
     let report = fs_query::lint::lint(text, options);
-    ctx.data_mut(|d| {
-        d.insert_temp(
-            key,
-            CachedLint {
-                text: text.to_owned(),
-                options,
-                report: report.clone(),
-            },
-        );
+    let entry = Arc::new(CachedLint {
+        text: text.to_owned(),
+        options,
+        highlights: input_highlights(&report),
+        border: border_tone(&report),
+        report,
+        checked: std::time::Instant::now(),
     });
-    report
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(key, Arc::clone(&entry)));
+    entry
 }
 
 /// Convert `fs_query::lint` highlight spans into `ui_kit::components::InputHighlight` spans.
 #[must_use]
-pub(crate) fn input_highlights(report: &LintReport) -> Vec<c::InputHighlight> {
+fn input_highlights(report: &LintReport) -> Vec<c::InputHighlight> {
     report
         .tokens
         .iter()
@@ -69,7 +68,7 @@ pub(crate) fn input_highlights(report: &LintReport) -> Vec<c::InputHighlight> {
 
 /// Border tint tone for the search box when diagnostics are active.
 #[must_use]
-pub(crate) fn border_tone(report: &LintReport) -> Option<Tone> {
+fn border_tone(report: &LintReport) -> Option<Tone> {
     if report.has_errors() {
         Some(Tone::Danger)
     } else if report.has_warnings() {
@@ -257,34 +256,18 @@ fn diagnostic_row(
 /// syntax errors or semantic warnings are present.
 pub(crate) fn diagnostic_strip(
     ui: &mut Ui,
-    input: &str,
-    options: Options,
-    report: &LintReport,
+    entry: &Arc<CachedLint>,
     s: &Strings,
     out: &mut Vec<Op>,
 ) {
-    let visible = !report.diagnostics.is_empty();
+    let visible = !entry.report.diagnostics.is_empty();
     let cache_key = ui.id().with("last-lint-strip");
-    if visible {
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                cache_key,
-                LastShownStrip {
-                    text: input.to_owned(),
-                    options,
-                    report: report.clone(),
-                },
-            );
-        });
-    }
     let shown = if visible {
-        Some(LastShownStrip {
-            text: input.to_owned(),
-            options,
-            report: report.clone(),
-        })
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(cache_key, Arc::clone(entry)));
+        Some(Arc::clone(entry))
     } else {
-        ui.ctx().data(|d| d.get_temp::<LastShownStrip>(cache_key))
+        ui.ctx().data(|d| d.get_temp::<Arc<CachedLint>>(cache_key))
     };
 
     c::animated_reveal(ui, "search-lint-strip", visible, |ui| {
@@ -300,9 +283,16 @@ pub(crate) fn diagnostic_strip(
             c::surface(ui, c::SurfaceKind::Tinted(tone), Space::SM, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = Space::XS;
-                let mut ordered: Vec<&Diagnostic> = snap.report.diagnostics.iter().collect();
-                ordered.sort_by_key(|d| usize::from(d.severity != Severity::Error));
-                for diag in ordered.into_iter().take(MAX_SHOWN_DIAGNOSTICS) {
+                let ordered =
+                    [Severity::Error, Severity::Warning]
+                        .into_iter()
+                        .flat_map(|severity| {
+                            snap.report
+                                .diagnostics
+                                .iter()
+                                .filter(move |d| d.severity == severity)
+                        });
+                for diag in ordered.take(MAX_SHOWN_DIAGNOSTICS) {
                     diagnostic_row(ui, &snap.text, snap.options, diag, s, out);
                 }
             });
@@ -314,6 +304,33 @@ pub(crate) fn diagnostic_strip(
 mod tests {
     use super::*;
     use crate::i18n::Locale;
+
+    #[test]
+    fn reports_follow_each_editor_and_change_with_its_matching_options() {
+        let ctx = egui::Context::default();
+        drop(ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let query = "ext:pdf dm:last7d";
+                let first = cached_lint(ui, query, Options::default());
+                ui.push_id("filter", |ui| {
+                    let other = cached_lint(ui, "size:>bad", Options::default());
+                    assert!(other.report.has_errors());
+                });
+                let same = cached_lint(ui, query, Options::default());
+                assert!(Arc::ptr_eq(&first, &same));
+                let literal = cached_lint(
+                    ui,
+                    query,
+                    Options {
+                        case: true,
+                        ..Options::default()
+                    },
+                );
+                assert!(!Arc::ptr_eq(&literal, &first));
+                assert!(literal.report.has_warnings());
+            });
+        }));
+    }
 
     #[test]
     fn diagnostic_strip_renders_cleanly_in_all_locales_without_raw_parser_strings() {
@@ -342,7 +359,8 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        diagnostic_strip(ui, query, Options::default(), &report, s, &mut ops);
+                        let entry = cached_lint(ui, query, Options::default());
+                        diagnostic_strip(ui, &entry, s, &mut ops);
                     });
                 },
             );

@@ -115,14 +115,18 @@ impl Files {
         Ok(paths)
     }
 
-    fn analyze(&mut self, c: &Catalog, primary: Key, s: &Strings) -> Result<()> {
-        ensure!(self.model.selected.primary_current(c).is_some(), s.changed);
+    pub(in crate::app) fn plan_analysis(
+        &self,
+        c: &Catalog,
+        primary: Key,
+        map_size: Option<egui::Vec2>,
+    ) -> crate::disk::Request {
         let v = c.volumes[&primary.volume].index();
-        let location = crate::unified::Location::at(v, primary.entry);
-        let target = location
-            .disk_target(c, self.model.disk.as_ref())
-            .map_err(|e| anyhow::anyhow!(crate::app::search::error_text(&e, s)))?;
+        let target = crate::unified::DiskTarget::for_current(c, primary, self.model.disk.as_ref());
         let mut next = target.request;
+        if let Some(size) = map_size {
+            next.size = size;
+        }
         let visible = c.disk.matches(v, &next)
             && c.disk.revision == Some(v.revision())
             && c.disk
@@ -133,18 +137,22 @@ impl Files {
             next.root = Object::new(v, v.parent(primary.entry));
             next.expanded.clear();
         }
+        next.reveal = Some(Object::new(v, primary.entry));
+        next
+    }
+
+    pub(in crate::app) fn show_analysis(&mut self, next: crate::disk::Request) {
         if let Some(prev) = &self.model.disk
             && (prev.volume != next.volume || prev.root != next.root)
         {
             self.model.history.push((prev.volume, prev.root));
         }
-        self.model.insights.frame_target = Some((next.instance, Object::new(v, primary.entry)));
+        self.model.insights.frame_target = next.reveal.map(|object| (next.instance, object));
         self.model.disk = Some(next);
         self.model.insights.reset_pick();
         self.model.extension = None;
         self.model.selected.scroll_tree = true;
-        self.engine.disk(self.model.disk.clone())?;
-        Ok(())
+        self.model.selected.scroll_tree_row = None;
     }
     pub fn command(
         &mut self,
@@ -167,11 +175,7 @@ impl Files {
         let c = catalog
             .try_read()
             .map_err(|_| anyhow::anyhow!(s.updating))?;
-        let primary = self.model.selected.primary.context(s.selection)?;
-        if cmd == Command::Analyze {
-            self.analyze(&c, primary, s)?;
-            return Ok(None);
-        }
+        self.model.selected.primary.context(s.selection)?;
         if cmd == Command::QuickLook {
             ensure!(self.model.selected.primary_current(&c).is_some(), s.changed);
             let paths = self.collect_quick_look_paths(&c);
