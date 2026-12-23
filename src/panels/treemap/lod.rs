@@ -197,50 +197,45 @@ pub(super) fn resolve(
         std::mem::take(d.get_temp_mut_or_default::<LodTransitionState>(anim_key(ui)))
     });
 
+    // The immutable block set only changes across a layout or LOD boundary.
+    // Keep advancing the springs even when no groups entered or departed.
     if state.root != Some(root) || !allow_anim {
         state.root = Some(root);
-        state.prev_live = blocks.iter().filter_map(|b| b.own_group).collect();
-        state.last_blocks = blocks.clone();
-        state.groups.clear();
-        ctx.data_mut(|d| d.insert_temp(anim_key(ui), state));
-        return LodFrame {
-            blocks,
-            flat_blocks,
-            group_alphas: HashMap::new(),
-            departing: Vec::new(),
-        };
-    }
-
-    let live_groups: HashSet<LodGroupKey> = blocks.iter().filter_map(|b| b.own_group).collect();
-
-    // 1. Entering or reversing groups.
-    for &g in &live_groups {
-        if let Some(anim) = state.groups.get_mut(&g) {
-            anim.target = 1.0;
-            anim.departing.clear();
-        } else if !state.prev_live.contains(&g) {
-            state.groups.insert(
-                g,
-                GroupAnim {
-                    alpha: SoftScalar::at(0.0),
-                    target: 1.0,
-                    departing: Vec::new(),
-                },
-            );
+        if !Arc::ptr_eq(&state.last_blocks, &blocks) {
+            state.prev_live = blocks.iter().filter_map(|b| b.own_group).collect();
         }
+        state.groups.clear();
+    } else if !Arc::ptr_eq(&state.last_blocks, &blocks) {
+        let live_groups: HashSet<LodGroupKey> = blocks.iter().filter_map(|b| b.own_group).collect();
+
+        // Entering or reversing groups.
+        for &g in &live_groups {
+            if let Some(anim) = state.groups.get_mut(&g) {
+                anim.target = 1.0;
+                anim.departing.clear();
+            } else if !state.prev_live.contains(&g) {
+                state.groups.insert(
+                    g,
+                    GroupAnim {
+                        alpha: SoftScalar::at(0.0),
+                        target: 1.0,
+                        departing: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // Keep folded leaves visible while they dissolve into their parent.
+        capture_departing_groups(&mut state, &live_groups, cam.visible_canvas_rect64());
+
+        state.prev_live = live_groups;
     }
 
-    // 2. Departing groups that folded back (e.g. zooming out): keep their visible leaf blocks
-    //    alive so they dissolve smoothly back into their collapsed parent cushion.
-    capture_departing_groups(&mut state, &live_groups, cam.visible_canvas_rect64());
-
-    // 3. Step all active enter/exit group springs via `ui-kit` motion primitives.
     let (group_alphas, departing, animating) = step_group_springs(&mut state, dt, look);
 
     if animating {
         request_repaint_if_visible(ctx);
     }
-    state.prev_live = live_groups;
     state.last_blocks = blocks.clone();
     ctx.data_mut(|d| d.insert_temp(anim_key(ui), state));
 

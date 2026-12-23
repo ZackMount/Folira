@@ -3733,6 +3733,7 @@ name = "ui-kit"
 version = "0.2.1"
 dependencies = [
  "block2 0.6.2",
+ "bytemuck",
  "chrono",
  "dispatch2",
  "eframe",

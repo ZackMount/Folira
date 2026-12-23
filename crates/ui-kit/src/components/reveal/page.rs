@@ -119,14 +119,7 @@ impl PageFrame {
         let ctx = ui.ctx();
         let layer = ui.layer_id();
         let (end, paint) = if self.capture {
-            // Tiles lay out in moving coordinates. Mark the same logical
-            // origin as a stationary form when these roles reverse.
-            let origin = if local.is_some() {
-                stage.min + self.offset
-            } else {
-                stage.min
-            };
-            let (end, paint) = PaintSnapshot::capture(ctx, layer, start, origin, self.clip);
+            let (end, paint) = PaintSnapshot::capture(ctx, layer, start, stage.min, self.clip);
             (end, Some(paint))
         } else {
             (ctx.graphics_mut(|g| g.entry(layer).next_idx()), None)
@@ -138,20 +131,17 @@ impl PageFrame {
         {
             return paint;
         }
-        let mut spec = BlurSpec::new(self.clip, self.blur, self.opacity);
+        let mut spec = BlurSpec::new(self.clip, self.blur, self.opacity)
+            .with_transform(egui::emath::TSTransform::from_translation(self.offset));
         if let Some((bounds, entry)) = local {
             spec.opacity *= entry.opacity;
             if entry.scale < 0.999 {
                 spec = spec.with_transform(layers::transform(
                     bounds.center(),
                     entry.scale,
-                    Vec2::ZERO,
+                    self.offset,
                 ));
             }
-        } else {
-            // Tiled layouts already follow the moving geometry. Forms keep
-            // their measured bounds and keyboard focus in destination space.
-            spec = spec.with_transform(egui::emath::TSTransform::from_translation(self.offset));
         }
         if let Some(picture) = &paint {
             picture.apply(ctx, layer, start, end, spec);
@@ -195,7 +185,14 @@ pub(super) fn slide<R>(
         .begin(ui, stage, axis, change, resize, || history.last.take());
     let layer = ui.layer_id();
     let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-    let result = super::page_content(ui, id.with(("page-body", page)), stage, frame.clip, body);
+    let result = super::page_content(
+        ui,
+        id.with(("page-body", page)),
+        stage,
+        frame.clip,
+        change.is_some(),
+        body,
+    );
     history.last = frame.finish(ui, start, stage, None);
     if frame.moving || history.last.is_some() {
         captures::save(&ctx, id, history);

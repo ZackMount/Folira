@@ -26,7 +26,6 @@ mod controls;
 mod disclosure;
 mod file_icons;
 mod forms;
-mod icon_atlas;
 mod icon_button;
 mod icons;
 mod inputs;
@@ -34,6 +33,7 @@ mod keycaps;
 mod layout;
 mod markdown;
 mod navigation;
+mod sprites;
 pub use navigation::{
     ARROWS, ControlKey, ControlKind, NavDir, control_key, pick_control_neighbor, take_activation,
     take_tab, toolbar_key,
@@ -49,6 +49,8 @@ pub(crate) use reveal::{PageFrame, PageTransition, release_transitions};
 mod segmented;
 pub mod setup;
 mod slots;
+mod workspaces;
+pub use workspaces::{workspace_pill, workspace_pill_height, workspace_strip};
 mod suggestion;
 pub use suggestion::suggestion_row;
 mod table;
@@ -71,7 +73,7 @@ pub use color_picker::{
 };
 pub use controls::{
     CheckState, accent_pill, checkbox, checkbox_tristate, cycle_pill, cycle_pill_width, mono_pill,
-    pill, pill_width, switch, workspace_pill, workspace_pill_height,
+    pill, pill_width, switch,
 };
 pub use disclosure::{DisclosureCaption, disclosure_row};
 pub use file_icons::{paint_entry_hero_icon, paint_entry_icon, paint_vector_entry_icon};

@@ -1,6 +1,6 @@
 use super::{ink, tooltip};
 use crate::{
-    motion::{DurationPreset, Easing, KeyedFade, ScalarTrack, Spring},
+    motion::{KeyedFade, ScalarTrack, Spring},
     text,
     tokens::{self, Space, TextRole, Tone, mix, palette},
 };
@@ -402,74 +402,6 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     if res.clicked() {
         *on = !*on;
         res.mark_changed();
-    }
-    res
-}
-
-#[must_use]
-pub fn workspace_pill_height(ctx: &egui::Context) -> f32 {
-    (text::line_height(ctx, TextRole::Body, true).ceil() + 6.).max(tokens::BUTTON)
-}
-
-pub fn workspace_pill(ui: &mut Ui, index: usize, name: &str, selected: bool) -> Response {
-    let p = palette(ui.ctx());
-    let progress = ScalarTrack::sample(
-        ui.ctx(),
-        ui.id().with(("workspace", index)),
-        f32::from(selected),
-        DurationPreset::Smooth,
-        Easing::EaseOutQuint,
-    );
-    let pill_h = workspace_pill_height(ui.ctx());
-    let num_str = (index + 1).to_string();
-    let num_min = (text::measure_line(ui.ctx(), &num_str, TextRole::Mono, selected)
-        .width_pt
-        .ceil()
-        + 10.)
-        .max(pill_h);
-    let name_w = text::measure_line(ui.ctx(), name, TextRole::Body, true)
-        .width_pt
-        .ceil();
-    let (r, res) = ui.allocate_exact_size(
-        vec2(num_min + progress * (name_w + 10.), pill_h),
-        Sense::click(),
-    );
-    let hover = ScalarTrack::hover(ui.ctx(), res.id.with("hover"), res.hovered());
-    let paint = if progress < 0.995 {
-        ui.painter_at(r)
-    } else {
-        ui.painter().clone()
-    };
-    paint.rect_filled(
-        r,
-        pill_h / 2.,
-        mix(mix(p.surface0, p.surface1, hover), p.accent[0], progress),
-    );
-    let fg = mix(p.subtext, p.on_accent, progress);
-    let num_w = num_min - 4. * progress;
-    let mut number = r;
-    number.set_width(num_w);
-    ink(
-        &paint,
-        number,
-        Align::Center,
-        &num_str,
-        TextRole::Mono,
-        selected,
-        fg,
-    );
-    if progress > 0.01 {
-        let mut label = r;
-        label.min.x += num_w + 2.;
-        ink(
-            &paint,
-            label,
-            Align::Min,
-            name,
-            TextRole::Body,
-            true,
-            fg.gamma_multiply(progress),
-        );
     }
     res
 }

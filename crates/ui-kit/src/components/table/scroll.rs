@@ -249,7 +249,9 @@ impl TableViewport {
             return h_area.horizontal_scroll_offset(0.);
         }
         let max_h_scroll = (self.width - self.available).max(0.);
-        if let Some(st) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(self.id)) {
+        if let Some(st) =
+            egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(Id::new(self.id)))
+        {
             if shift_dx.abs() > 0.1 {
                 h_area = h_area
                     .horizontal_scroll_offset((st.offset.x + shift_dx).clamp(0., max_h_scroll));

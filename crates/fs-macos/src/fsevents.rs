@@ -9,6 +9,9 @@ use core_foundation::{
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use fs_events::RawFsEvent;
+/// Live events can identify the writer. Historical replay has no such bit.
+pub const OWN_EVENT: u32 = 0x0008_0000;
+const MARK_SELF: u32 = 0x20;
 use std::{
     ffi::{CStr, OsStr, c_char, c_void},
     io,
@@ -314,7 +317,8 @@ fn run(path: &str, since: u64, sink: &mut Sink, ready: &Sender<io::Result<CFRunL
     let run_loop = CFRunLoop::get_current();
     // SAFETY: The context borrows `sink` on this thread through invalidation. The
     // create-rule reference is released exactly once on the scheduling thread.
-    // WatchRoot | FileEvents requests the C path-array callback ABI.
+    // WatchRoot | FileEvents uses C path arrays. MarkSelf preserves user
+    // file operations and only tags the writer, unlike IgnoreSelf.
     unsafe {
         let stream = FSEventStreamCreate(
             ptr::null(),
@@ -323,7 +327,7 @@ fn run(path: &str, since: u64, sink: &mut Sink, ready: &Sender<io::Result<CFRunL
             paths.as_concrete_TypeRef(),
             since,
             0.16,
-            0x14,
+            0x14 | MARK_SELF,
         );
         if stream.is_null() {
             ready

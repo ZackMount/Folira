@@ -238,7 +238,7 @@ pub(super) fn reset_pan_and_depth(ctx: &Context, pan_id: Id, scroll_id: Id) {
             active: false,
         },
     );
-    let _ = ScalarTrack::snap(ctx, scroll_id.with("tree-base-depth"), 0.);
+    ScalarTrack::set(ctx, scroll_id.with("tree-base-depth"), 0.);
 }
 
 /// Apply trackpad / Shift+wheel horizontal scrolling to the `Name` column with native scroll
@@ -327,10 +327,7 @@ pub(super) fn measure_visible_name_span(
             continue;
         }
         let rel_indent = (depth.saturating_sub(min_depth) as f32) * step;
-        let text_w =
-            ui_kit::text::measure_line(ctx, &name(index, object.id), theme::TextRole::Body, false)
-                .width_pt
-                .ceil();
+        let text_w = c::table_name_width(ctx, &name(index, object.id)).ceil();
         content_w = content_w.max(TREE_PREFIX_W + rel_indent + text_w + 14.);
     }
     (min_depth, content_w)

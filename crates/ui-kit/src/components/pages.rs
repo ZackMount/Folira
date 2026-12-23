@@ -120,6 +120,7 @@ fn card_part<R>(
             stage,
             ui.clip_rect()
                 .intersect(stage.expand(tokens::FOCUS_RING_BLEED)),
+            false,
             body,
         )
     }

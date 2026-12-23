@@ -283,8 +283,8 @@ impl Worker {
             drop(c);
             drop(old);
         }
-        if cold && let Err(e) = self.checkpoint(id, "initial") {
-            self.failure(id, &e);
+        if cold {
+            self.initial_checkpoint(id);
         }
         self.notify(Notice::Loaded(id, reason));
         cycle.set(Cycle::PUMP | Cycle::QUERY | Cycle::DISK);

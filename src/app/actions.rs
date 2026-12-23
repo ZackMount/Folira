@@ -3,7 +3,7 @@ use crate::{
     commands::{self, Command},
     notifications::Message,
     preferences::{Edit, LayoutEdit},
-    shell::{Action, WorkspaceOp},
+    shell::Action,
 };
 use anyhow::Result;
 use egui::{Context, ViewportCommand};
@@ -210,21 +210,8 @@ impl App {
     }
     fn run_tile_command(&mut self, ctx: &Context, cmd: Command) {
         match cmd {
-            Command::Workspace(i) => {
-                if i < self.state.tiles.len() {
-                    self.state.tiles.switch(i);
-                    self.on_workspace_switched(ctx);
-                }
-            }
-            Command::NewWorkspace => {
-                let s = self.state.locale.strings();
-                let name = format!("{} {}", s.layout_prefix, self.state.tiles.len() + 1);
-                self.state.tiles.add_space(
-                    name,
-                    Some(ui_kit::tiles::Node::tile(Panel::Search)),
-                    Some(Panel::Search),
-                );
-            }
+            Command::Workspace(i) => self.layout_edit(ctx, LayoutEdit::Switch(i)),
+            Command::NewWorkspace => self.layout_edit(ctx, LayoutEdit::Add),
             Command::Open(p) => self.state.tiles.open(p),
             Command::Maximize | Command::Detach | Command::Close => {
                 if let Some(p) = self.state.tiles.focused() {
@@ -239,32 +226,10 @@ impl App {
             Command::DockAll => self.state.tiles.dock_all(),
             Command::Reset => {
                 self.state.tiles.reset(commands::defaults());
+                self.on_workspace_switched(ctx);
                 self.notices.push(ctx, Message::Reset);
             }
             _ => unreachable!("tile command"),
-        }
-    }
-    fn dispatch_workspace(&mut self, op: WorkspaceOp) {
-        let s = self.state.locale.strings();
-        match op {
-            WorkspaceOp::Add => {
-                let name = format!("{} {}", s.layout_prefix, self.state.tiles.len() + 1);
-                self.state.tiles.add_space(
-                    name,
-                    Some(ui_kit::tiles::Node::tile(Panel::Search)),
-                    Some(Panel::Search),
-                );
-            }
-            WorkspaceOp::Duplicate(i) => {
-                let base = commands::workspace_name(&self.state.tiles, i, s);
-                self.state.tiles.duplicate_space(i, format!("{base} 2"));
-            }
-            WorkspaceOp::Delete(i) => {
-                self.state.tiles.remove_space(i);
-            }
-            WorkspaceOp::Rename(i, name) => {
-                self.state.tiles.rename_space(i, &name);
-            }
         }
     }
     fn dispatch_browse(&mut self, ctx: &Context, op: crate::browser::Op) -> Option<Command> {
@@ -390,8 +355,7 @@ impl App {
                 return;
             }
             Action::Workspace(op) => {
-                self.dispatch_workspace(op);
-                ctx.request_repaint();
+                self.layout_edit(ctx, op);
                 return;
             }
             Action::Tile(Intent::Dock(p)) => {
@@ -497,6 +461,8 @@ impl App {
     }
     fn layout_edit(&mut self, ctx: &Context, op: LayoutEdit) {
         let s = self.state.locale.strings();
+        let current = self.state.tiles.current_key();
+        let switch = matches!(op, LayoutEdit::Switch(_));
         match op {
             LayoutEdit::Add => {
                 let name = format!("{} {}", s.layout_prefix, self.state.tiles.len() + 1);
@@ -527,6 +493,10 @@ impl App {
             LayoutEdit::Export(indices) => self.export_layouts_dialog(ctx, indices),
             LayoutEdit::Import { replace } => self.import_layouts_dialog(ctx, replace),
         }
-        ctx.request_repaint();
+        if switch || current != self.state.tiles.current_key() {
+            self.on_workspace_switched(ctx);
+        } else {
+            ctx.request_repaint();
+        }
     }
 }

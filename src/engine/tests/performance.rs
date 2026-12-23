@@ -316,3 +316,60 @@ fn e2e_keystroke_to_visible_rows_separates_engine_and_frame_latency() -> Result<
     assert!(e2e_us.iter().all(|&us| us < 500_000));
     engine.shutdown()
 }
+
+#[test]
+fn clean_restart_reuses_the_checkpoint_and_real_edits_survive_shutdown() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let root = home.join("work");
+    fs::create_dir(&root)?;
+    let id = VolumeId(1);
+    let load = || -> Result<Engine> {
+        let registration = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
+        let mut engine = Engine::new(&egui::Context::default(), &home, vec![root.clone()])?;
+        engine.load(id, fs_macos::volumes::inspect(&root)?, false)?;
+        until(&engine, |c| {
+            c.volumes
+                .get(&id)
+                .is_some_and(|v| v.coordinator.state == fs_macos::coordinator::State::Live)
+        })?;
+        drop(registration);
+        Ok(engine)
+    };
+    let mut first = load()?;
+    let path = first.catalog.read().expect("catalog").volumes[&id]
+        .cache
+        .clone();
+    let initial = fs::metadata(&path)?.ino();
+    first.shutdown()?;
+    assert_eq!(initial, fs::metadata(&path)?.ino());
+    let mut restored = load()?;
+    assert_eq!(restored.metrics.checkpoints.load(Relaxed), 0);
+    restored.shutdown()?;
+    assert_eq!(initial, fs::metadata(&path)?.ino());
+
+    let mut edit = load()?;
+    fs::write(root.join("real.txt"), b"new")?;
+    until(&edit, |c| {
+        c.index(id)
+            .is_some_and(|v| v.child(Id::ROOT, b"real.txt").is_some())
+    })?;
+    edit.shutdown()?;
+    assert_ne!(initial, fs::metadata(&path)?.ino());
+    let mut saved = load()?;
+    assert!(
+        saved
+            .catalog
+            .read()
+            .expect("catalog")
+            .index(id)
+            .unwrap()
+            .child(Id::ROOT, b"real.txt")
+            .is_some()
+    );
+    fs::remove_file(&path)?;
+    saved.shutdown()?;
+    assert!(path.is_file());
+    Ok(())
+}

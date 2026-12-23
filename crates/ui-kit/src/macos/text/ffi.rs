@@ -112,13 +112,15 @@ unsafe extern "C" {
         attributes: CFDictionaryRef,
     ) -> CFAttributedStringRef;
     pub(super) fn CFArrayGetCount(array: CFArrayRef) -> isize;
+    pub(super) fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+    pub(super) fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     pub(super) fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> *const c_void;
     pub(super) fn CFURLCopyFileSystemPath(url: CFURLRef, path_style: isize) -> CFStringRef;
 }
 
 #[link(name = "CoreText", kind = "framework")]
 unsafe extern "C" {
-    static kCTFontAttributeName: CFStringRef;
+    pub(super) static kCTFontAttributeName: CFStringRef;
     static kCTForegroundColorFromContextAttributeName: CFStringRef;
     static kCTLanguageAttributeName: CFStringRef;
     static kCTParagraphStyleAttributeName: CFStringRef;
@@ -141,6 +143,26 @@ unsafe extern "C" {
         count: usize,
     ) -> CTParagraphStyleRef;
     pub(super) fn CTLineCreateWithAttributedString(attr_str: CFAttributedStringRef) -> CTLineRef;
+    pub(super) fn CTLineGetGlyphRuns(line: CTLineRef) -> CFArrayRef;
+    pub(super) fn CTRunGetAttributes(run: CFTypeRef) -> CFDictionaryRef;
+    pub(super) fn CTRunGetStatus(run: CFTypeRef) -> u32;
+    pub(super) fn CTRunGetGlyphCount(run: CFTypeRef) -> isize;
+    pub(super) fn CTRunGetGlyphs(run: CFTypeRef, range: CFRange, glyphs: *mut u16);
+    pub(super) fn CTRunGetPositions(run: CFTypeRef, range: CFRange, points: *mut CGPoint);
+    pub(super) fn CTFontGetBoundingRectsForGlyphs(
+        font: CTFontRef,
+        orientation: u32,
+        glyphs: *const u16,
+        boxes: *mut CGRect,
+        count: isize,
+    ) -> CGRect;
+    pub(super) fn CTFontDrawGlyphs(
+        font: CTFontRef,
+        glyphs: *const u16,
+        points: *const CGPoint,
+        count: usize,
+        context: CGContextRef,
+    );
     pub(super) fn CTLineCreateTruncatedLine(
         line: CTLineRef,
         width: f64,

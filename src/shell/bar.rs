@@ -1,9 +1,9 @@
-use super::{Action, View, WorkspaceOp};
+use super::{Action, LayoutEdit, View};
 use crate::{
     commands::{Command, Panel, Spec, workspace_name},
     i18n::Strings,
 };
-use egui::{Align, Layout, Sense, Ui, vec2};
+use egui::{Align, Layout, Sense, Ui};
 use ui_kit::{
     components::{self as c, Icon, icon_button},
     theme::{self, look, palette},
@@ -114,109 +114,19 @@ impl Bar<'_> {
         tiles: &Tiles<Panel>,
         out: &mut Vec<Action>,
     ) {
-        let s = self.s;
-        let p = palette(ui.ctx());
         ui.add_space(inset);
-
-        let scroll_id = egui::Id::new("workspace-pills-scroll");
-        let strip_rect_key = egui::Id::new("workspace-strip-rect");
-        let selected_span_key = egui::Id::new("workspace-strip-selected-span");
-        let pill_h = c::workspace_pill_height(ui.ctx());
-        let max_slot = egui::Rect::from_min_size(
-            egui::pos2(
-                ui.cursor().left().round(),
-                (ui.max_rect().center().y - pill_h * 0.5).round(),
-            ),
-            vec2(max_w.floor(), pill_h),
-        );
-        let mut slot = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("workspace-pills-slot")
-                .max_rect(max_slot)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        // Zero egui's default 3 pt ScrollArea clip_rect_margin so overflowing pills
-        // clip at the exact edge-fade boundary without leaking past the mask, while
-        // keeping 2 pt of vertical AA headroom inside the top/bottom bar padding.
-        slot.style_mut().visuals.clip_rect_margin = 0.0;
-        slot.set_clip_rect(max_slot.expand2(vec2(0., 2.)).intersect(ui.clip_rect()));
-
-        let mut scroll = egui::ScrollArea::horizontal()
-            .id_salt(scroll_id)
-            .max_width(max_slot.width())
-            .max_height(pill_h)
-            .auto_shrink([true, true])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-        if let Some(target_x) = workspace_strip_offset(
-            &slot,
-            scroll_id,
-            strip_rect_key,
-            selected_span_key,
-            self.workspace,
-            tiles.len(),
-        ) {
-            scroll = scroll.horizontal_scroll_offset(target_x);
-        }
-        let output = scroll.show(&mut slot, |ui| self.pill_row(ui, tiles, out));
-        let strip_w = output.content_size.x.min(max_slot.width()).max(pill_h);
-        let strip_rect = egui::Rect::from_min_size(max_slot.min, vec2(strip_w, max_slot.height()));
-        ui.advance_cursor_after_rect(strip_rect);
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(strip_rect_key, strip_rect);
-            if let Some(span) = output.inner {
-                d.insert_temp(selected_span_key, span);
-            }
-        });
-        let overflow_left = output.state.offset.x > 1.0;
-        let overflow_right =
-            output.state.offset.x + strip_rect.width() < output.content_size.x - 1.0;
-        if overflow_left || overflow_right {
-            c::edge_fade(
-                ui.painter(),
-                strip_rect.expand2(vec2(0., 2.)),
-                overflow_left,
-                overflow_right,
-                p.base,
-            );
-        }
-        if icon_button(ui, Icon::Plus, s.new_workspace, false).clicked() {
-            out.push(Action::Workspace(WorkspaceOp::Add));
-        }
-    }
-
-    fn pill_row(
-        &self,
-        ui: &mut Ui,
-        tiles: &Tiles<Panel>,
-        out: &mut Vec<Action>,
-    ) -> Option<(f32, f32)> {
-        let s = self.s;
         let can_delete = tiles.len() > 1;
-        let content_left = ui.min_rect().left();
-        let mut selected_span = None;
-        let pill_h = c::workspace_pill_height(ui.ctx());
-        ui.set_min_height(pill_h);
-        for i in 0..tiles.len() {
-            let name = workspace_name(tiles, i, s);
-            let selected = self.workspace == i;
-            let res = c::workspace_pill(ui, i, &name, selected);
-            if selected {
-                let name_w = ui_kit::text::measure_line(
-                    ui.ctx(),
-                    &name,
-                    ui_kit::tokens::TextRole::Body,
-                    true,
-                )
-                .width_pt
-                .ceil();
-                let full_w = pill_h + name_w + 10.;
-                let left = res.rect.left() - content_left;
-                selected_span = Some((left, left + full_w.max(res.rect.width())));
-            }
+        let items: Vec<_> = tiles
+            .space_keys()
+            .enumerate()
+            .map(|(i, key)| (key, workspace_name(tiles, i, self.s)))
+            .collect();
+        let rect = c::workspace_strip(ui, max_w, &items, self.workspace, |i, res| {
+            let name = items[i].1.as_str();
             let cmd = Command::Workspace(i);
             let hint = self.hint(cmd);
             let tip = if hint.is_empty() {
-                name.clone()
+                name.to_owned()
             } else {
                 format!("{name}  {hint}")
             };
@@ -225,25 +135,29 @@ impl Bar<'_> {
                 out.push(Action::Run(cmd));
             }
             if res.middle_clicked() && can_delete {
-                out.push(Action::Workspace(WorkspaceOp::Delete(i)));
+                out.push(Action::Workspace(LayoutEdit::Delete(i)));
             }
             ui_kit::layers::context_menu(&res, |ui| {
-                self.workspace_menu(ui, i, &name, can_delete, out);
+                self.workspace_menu(ui, i, items[i].0, name, can_delete, out);
             });
+        });
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("workspace-strip-rect"), rect));
+        if icon_button(ui, Icon::Plus, self.s.new_workspace, false).clicked() {
+            out.push(Action::Workspace(LayoutEdit::Add));
         }
-        selected_span
     }
 
     fn workspace_menu(
         &self,
         ui: &mut Ui,
         i: usize,
+        key: u64,
         name: &str,
         can_delete: bool,
         out: &mut Vec<Action>,
     ) {
         let s = self.s;
-        let draft_id = ui.id().with(("ws-rename-draft", i));
+        let draft_id = ui.id().with(("ws-rename-draft", key));
         let mut draft = ui
             .data_mut(|d| d.get_temp::<(String, String)>(draft_id))
             .filter(|(origin, _)| origin == name)
@@ -280,7 +194,7 @@ impl Bar<'_> {
                 c::TextInputSpec {
                     width: input_w,
                     placeholder: s.rename_workspace,
-                    ..c::TextInputSpec::new(("ws-rename-input", i))
+                    ..c::TextInputSpec::new(("ws-rename-input", key))
                 },
             );
             let enter = edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
@@ -297,7 +211,7 @@ impl Bar<'_> {
                 },
             );
             if (ok.clicked() || enter) && !draft.trim().is_empty() {
-                out.push(Action::Workspace(WorkspaceOp::Rename(
+                out.push(Action::Workspace(LayoutEdit::Rename(
                     i,
                     draft.trim().to_owned(),
                 )));
@@ -318,7 +232,7 @@ impl Bar<'_> {
         )
         .clicked()
         {
-            out.push(Action::Workspace(WorkspaceOp::Duplicate(i)));
+            out.push(Action::Workspace(LayoutEdit::Duplicate(i)));
             ui.close();
         }
         if can_delete
@@ -333,73 +247,10 @@ impl Bar<'_> {
             )
             .clicked()
         {
-            out.push(Action::Workspace(WorkspaceOp::Delete(i)));
+            out.push(Action::Workspace(LayoutEdit::Delete(i)));
             ui.close();
         }
     }
-}
-
-fn workspace_strip_offset(
-    ui: &Ui,
-    scroll_id: egui::Id,
-    strip_rect_key: egui::Id,
-    selected_span_key: egui::Id,
-    workspace: usize,
-    count: usize,
-) -> Option<f32> {
-    let last_ws_key = egui::Id::new("workspace-strip-last-active");
-    let last_count_key = egui::Id::new("workspace-strip-last-count");
-    let reveal_frames_key = egui::Id::new("workspace-strip-reveal-frames");
-    let prev_ws = ui.ctx().data(|d| d.get_temp::<usize>(last_ws_key));
-    let prev_count = ui.ctx().data(|d| d.get_temp::<usize>(last_count_key));
-    let focus_changed = prev_ws != Some(workspace) || prev_count != Some(count);
-    let reveal_frames = if focus_changed {
-        2_u8
-    } else {
-        ui.ctx()
-            .data(|d| d.get_temp::<u8>(reveal_frames_key))
-            .unwrap_or(0)
-    };
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(last_ws_key, workspace);
-        d.insert_temp(last_count_key, count);
-        d.insert_temp(reveal_frames_key, reveal_frames.saturating_sub(1));
-    });
-    let prev_strip = ui.ctx().data(|d| d.get_temp::<egui::Rect>(strip_rect_key));
-    if reveal_frames > 0
-        && let Some((sel_left, sel_right)) = ui
-            .ctx()
-            .data(|d| d.get_temp::<(f32, f32)>(selected_span_key))
-        && let Some(rect) = prev_strip
-    {
-        let cur_off = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(scroll_id))
-            .map_or(0., |st| st.offset.x);
-        let pad = 18.;
-        let target = if sel_left < cur_off + pad {
-            (sel_left - pad).max(0.)
-        } else if sel_right > cur_off + rect.width() - pad {
-            (sel_right - rect.width() + pad).max(0.)
-        } else {
-            cur_off
-        };
-        if (target - cur_off).abs() > 0.5 {
-            return Some(target);
-        }
-    }
-    let wheel_shift = prev_strip.and_then(|rect| {
-        ui.ctx().input(|i| {
-            let hovered = i.pointer.hover_pos().is_some_and(|pos| rect.contains(pos));
-            let dy = i.smooth_scroll_delta.y;
-            (hovered && dy.abs() > 0.1 && i.smooth_scroll_delta.x.abs() <= 0.1).then_some(-dy)
-        })
-    });
-    if let Some(delta) = wheel_shift
-        && let Some(state) =
-            egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(scroll_id))
-    {
-        return Some((state.offset.x + delta).max(0.));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -409,7 +260,7 @@ mod tests {
         commands::{Panel, defaults},
         i18n::Locale,
     };
-    use egui::{Context, Pos2, RawInput, Rect, Shape};
+    use egui::{Context, Pos2, RawInput, Rect, Shape, vec2};
     use ui_kit::{
         theme::{self, Accent, Look, Palette},
         tiles::{Node, Tiles},

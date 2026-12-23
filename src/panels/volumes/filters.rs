@@ -284,4 +284,148 @@ mod tests {
             matches!(edit.as_slice(),[Op::Search(a)] if matches!(a.as_ref(),Action::EditFilter(next) if *next==id))
         );
     }
+    fn panel_at_scale(
+        lib: &crate::unified::Library,
+        scale: f32,
+        width: f32,
+        language: &'static str,
+    ) -> impl FnMut(&Model, f32, Vec<Event>) -> (Vec<Rect>, Vec<Op>) {
+        use crate::app::navigation::panel_control_slots_key;
+        let monitor = Monitor::default();
+        let sharing = Sharing::new();
+        let ctx = Context::default();
+        let look = theme::Look::default();
+        theme::apply(&ctx, look, theme::Palette::new(false, look.accent));
+        ui_kit::install_scroll_input(&ctx);
+
+        let mut time = 0.;
+        move |model: &Model, height: f32, events: Vec<Event>| {
+            time += 1. / 120.;
+            let view = View {
+                library: Some(lib),
+                ..View::for_test(
+                    model,
+                    &sharing,
+                    &monitor,
+                    Locale::by_code(language).unwrap().strings(),
+                )
+            };
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut ops = vec![];
+            drop(ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ops.clear();
+                    super::super::show(&view, ui, &mut ops);
+                });
+            }));
+            let slots = ctx
+                .data(|d| d.get_temp::<ControlSlots>(panel_control_slots_key(Panel::Volumes)))
+                .unwrap()
+                .rects;
+            (slots, ops)
+        }
+    }
+
+    #[test]
+    fn pencil_hit_test_tracks_the_scrolled_card_at_display_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path());
+        store
+            .apply(Edit::CreateFilter {
+                name: "很长的自定义筛选名称 · Video-Projekte".into(),
+                expression: "ext:mp4;mov;mkv size:>500mb dm:last7d".into(),
+            })
+            .unwrap();
+        let lib = store.data();
+        let filter = lib.filters().last().unwrap();
+
+        for (scale, width, language) in [(1., 208., "en"), (1.5, 289., "de"), (2., 305., "zh-CN")] {
+            let mut model = Model::default();
+            let mut draw = panel_at_scale(lib, scale, width, language);
+            let (base, _) = draw(&model, 550., vec![]);
+            model.filter.state.advanced.clone_from(&filter.expression);
+            // The revealed header must respond before the last few pixels of
+            // the expression finish expanding. No invisible click on frame 0.
+            assert_eq!(draw(&model, 550., vec![]).0.len(), base.len());
+            for _ in 0..23 {
+                draw(&model, 550., vec![]);
+            }
+            let (slots, _) = draw(&model, 550., vec![]);
+            assert_eq!(slots.len(), base.len() + 2);
+            let pos = slots.last().unwrap().center();
+            let (_, ops) = draw(
+                &model,
+                550.,
+                vec![
+                    Event::PointerMoved(pos),
+                    pointer(pos, true),
+                    pointer(pos, false),
+                ],
+            );
+            assert!(
+                matches!(ops.as_slice(),[Op::Search(a)] if matches!(a.as_ref(),Action::EditFilter(id) if *id==filter.id))
+            );
+            for _ in 0..42 {
+                draw(&model, 320., vec![]);
+            }
+            let hover = Pos2::new(width * 0.5, 165.);
+            draw(
+                &model,
+                320.,
+                vec![
+                    Event::PointerMoved(hover),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., -800.),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            let (scrolled, _) = draw(&model, 320., vec![]);
+            let edit = *scrolled.last().unwrap();
+            assert!(edit.top() <= slots.last().unwrap().top() + 0.5);
+            assert!(edit.bottom() < 320.);
+            let inside = edit.shrink(2.);
+            for pos in [
+                inside.center(),
+                inside.left_top(),
+                inside.right_top(),
+                inside.right_bottom(),
+                inside.left_bottom(),
+            ] {
+                let pos = ((pos.to_vec2() * scale).round() / scale).to_pos2();
+                for same_pass in [true, false] {
+                    let mut input = vec![Event::PointerMoved(pos), pointer(pos, true)];
+                    if !same_pass {
+                        assert!(draw(&model, 320., input).1.is_empty());
+                        input = vec![Event::PointerMoved(pos)];
+                    }
+                    input.push(pointer(pos, false));
+                    let (_, ops) = draw(&model, 320., input);
+                    assert!(
+                        matches!(ops.as_slice(),[Op::Search(a)] if matches!(a.as_ref(),Action::EditFilter(id) if *id==filter.id)),
+                        "{language} {edit:?} {pos:?} same_pass={same_pass}"
+                    );
+                }
+            }
+            model.filter.state.advanced.clear();
+            let (exiting, _) = draw(&model, 320., vec![]);
+            assert_eq!(exiting.len(), base.len());
+            let (_, ops) = draw(
+                &model,
+                320.,
+                vec![pointer(edit.center(), true), pointer(edit.center(), false)],
+            );
+            assert!(ops.is_empty());
+        }
+    }
 }

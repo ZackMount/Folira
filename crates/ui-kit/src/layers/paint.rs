@@ -183,6 +183,25 @@ impl PaintRange {
         blur::blur_layer_range(ctx, self.layer, self.start, end, spec);
     }
 
+    /// A floating scrollbar resolves its drag after reserving the content
+    /// area. Keep just that small foreground range above the late row paint.
+    pub fn paint_behind<R>(self, ctx: &Context, draw: impl FnOnce() -> R) -> R {
+        let end = ctx.graphics_mut(|g| g.entry(self.layer).next_idx());
+        let result = draw();
+        ctx.graphics_mut(|g| {
+            let list = g.entry(self.layer);
+            for idx in self.start.0..end.0 {
+                let mut front = ClippedShape {
+                    clip_rect: Rect::NOTHING,
+                    shape: egui::Shape::Noop,
+                };
+                list.mutate_shape(ShapeIdx(idx), |s| std::mem::swap(s, &mut front));
+                list.add(front.clip_rect, front.shape);
+            }
+        });
+        result
+    }
+
     pub fn present(
         self,
         ctx: &Context,

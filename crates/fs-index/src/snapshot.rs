@@ -37,6 +37,34 @@ pub struct SnapshotFile {
 }
 
 impl SnapshotFile {
+    /// Match a specific snapshot and the sibling used by its atomic rename.
+    #[must_use]
+    pub fn matches_path(target: &Path, path: &Path) -> bool {
+        if target == path {
+            return true;
+        }
+        if target.parent() != path.parent() {
+            return false;
+        }
+        let Some(suffix) = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|base| {
+                path.file_name()?
+                    .to_str()?
+                    .strip_prefix(base)?
+                    .strip_prefix('.')
+            })
+        else {
+            return false;
+        };
+        let mut parts = suffix.split('.');
+        parts.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && parts.next().is_some_and(|s| s.parse::<u64>().is_ok())
+            && parts.next() == Some("tmp")
+            && parts.next().is_none()
+    }
+
     /// # Errors
     /// Reports failure to create a private temporary snapshot beside the target.
     pub fn create(path: &Path) -> Result<Self> {

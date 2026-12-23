@@ -1,5 +1,5 @@
 //! Small variable-height collections. File tables use the virtual row host.
-use super::{animated_section, captures};
+use super::{captures, flow::measured_section};
 use crate::{
     layers::{BlurSpec, PaintSnapshot},
     tokens::look,
@@ -77,11 +77,12 @@ pub fn animated_rows<K: Hash>(
                 .last
                 .as_ref()
                 .is_some_and(|(paint, _)| paint.compatible(&ctx));
-        animated_section(
+        measured_section(
             ui,
             row.key,
             live,
             animate && !resize && (live || replay),
+            row.last.as_ref().map(|(_, height)| *height),
             |ui| {
                 let origin = ui.cursor().min;
                 if let Some(i) = row.index {

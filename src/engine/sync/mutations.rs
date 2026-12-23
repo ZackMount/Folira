@@ -159,6 +159,7 @@ impl Worker {
                     // A covering repair may be walking an ancestor under the old policy.
                     // Requeue the same root using the updated policy before accepting more pages.
                     if let Some(vol) = self.activity.volumes.get_mut(&id) {
+                        vol.persisted = None;
                         let coordinator = &loaded.coordinator;
                         vol.queue.rebind(coordinator);
                         if let Some(active) = vol.active.take() {

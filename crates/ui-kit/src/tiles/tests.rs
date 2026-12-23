@@ -295,7 +295,13 @@ fn geometry(
                 |_| crate::tokens::TilePadding::Flush,
                 |p, ui| {
                     rects.push((p, ui.max_rect()));
-                    ui.label("content");
+                    // Layout stays stationary during a page slide. Follow a
+                    // unique paint marker so these tests measure what moved.
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(ui.max_rect().min, vec2(5. + f32::from(p), 1.25)),
+                        0.,
+                        egui::Color32::WHITE,
+                    );
                 },
             );
             assert_eq!(intents, Vec::new());
@@ -303,6 +309,14 @@ fn geometry(
     );
     let mut painted = 0;
     for item in output.shapes {
+        if let egui::Shape::Rect(mark) = &item.shape
+            && (mark.rect.height() - 1.25).abs() < 0.01
+            && let Some((_, bounds)) = rects
+                .iter_mut()
+                .find(|(panel, _)| (mark.rect.width() - 5. - f32::from(*panel)).abs() < 0.01)
+        {
+            *bounds = Rect::from_min_size(mark.rect.min, bounds.size());
+        }
         if !matches!(item.shape, egui::Shape::Noop) && item.clip_rect.is_positive() {
             assert!(stage.contains_rect(item.clip_rect), "{:?}", item.clip_rect);
             painted += 1;
@@ -795,4 +809,30 @@ fn maximize_ghosts_pin_coretext_atlas_textures_across_rotations() {
         freed_after_settle,
         "pinned textures must free after Ghost settles"
     );
+}
+
+mod dividers;
+
+#[test]
+fn workspace_identity_follows_an_empty_space_without_changing_saved_layouts() {
+    let mut tiles = pair();
+    let empty = tiles.add_space("Scratch".into(), None, None);
+    let first = tiles.current_key();
+    let duplicate = tiles.duplicate_space(empty, "Scratch".into());
+    let second = tiles.current_key();
+    assert_ne!(first, second);
+    assert!(tiles.move_space(duplicate, 0));
+    assert_eq!(tiles.current_key(), second);
+    let data = serde_json::to_string(&tiles).unwrap();
+    assert!(!data.contains("\"key\""));
+    let restored = serde_json::from_str::<Tiles<u8>>(&data).unwrap();
+    assert_eq!(tiles, restored);
+    let keys = tiles.space_keys().collect::<std::collections::HashSet<_>>();
+    assert_eq!(keys.len(), tiles.len());
+    let saved = tiles.export_bundle(&[0, 1, 2]);
+    assert_eq!(tiles.import_bundle(saved, true).unwrap(), 3);
+    assert!(tiles.space_keys().all(|k| !keys.contains(&k)));
+    let keys = tiles.space_keys().collect::<std::collections::HashSet<_>>();
+    tiles.reset(pair());
+    assert!(!keys.contains(&tiles.current_key()));
 }

@@ -93,19 +93,26 @@ pub fn install_blur_renderer(ctx: &Context, render_state: &RenderState) {
 /// Reclaim offscreen GPU blur scratch textures automatically after sustained idle frames so
 /// resting memory usage stays at 0 bytes when no fade-blur animations are running.
 pub fn tick_blur_idle(ctx: &Context) {
-    let pass = ctx.cumulative_pass_nr();
+    let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
     let active_pass = ctx.data(|d| d.get_temp::<u64>(Id::new(BLUR_ACTIVE_PASS_KEY)));
     if active_pass == Some(pass) || super::popover::popup_departing(ctx) {
         return;
     }
     ctx.data_mut(|d| d.remove::<BlurTessCache>(Id::new(BLUR_TESS_CACHE_KEY)));
+    ctx.data_mut(|d| d.remove::<BlurFallbackMap>(Id::new(BLUR_FALLBACK_MAP_KEY)));
     let Some(handle) = ctx.data(|d| d.get_temp::<RendererHandle>(Id::new(BLUR_RENDERER_KEY)))
     else {
         return;
     };
-    let mut renderer = handle.0.write();
-    if let Some(gpu) = renderer.callback_resources.get_mut::<BlurFadeGpu>() {
-        gpu.tick_idle();
+    let reclaim = handle
+        .0
+        .write()
+        .callback_resources
+        .get_mut::<BlurFadeGpu>()
+        .and_then(BlurFadeGpu::tick_idle);
+    if let Some(delay) = reclaim {
+        // An idle application may not otherwise draw another frame.
+        ctx.request_repaint_after(delay);
     }
 }
 
@@ -176,9 +183,12 @@ fn record_blur_fallback(
     spec: BlurSpec,
 ) {
     let pass = ctx.cumulative_pass_nr();
+    // An immediate settings viewport has its own pass counter, but shares
+    // Metal resources with the parent responsible for idle reclamation.
+    let root_pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
     let cb_key = Arc::as_ptr(&callback.callback).cast::<()>() as usize;
     ctx.data_mut(|d| {
-        d.insert_temp(Id::new(BLUR_ACTIVE_PASS_KEY), pass);
+        d.insert_temp(Id::new(BLUR_ACTIVE_PASS_KEY), root_pass);
         let map = d.get_temp_mut_or_default::<BlurFallbackMap>(Id::new(BLUR_FALLBACK_MAP_KEY));
         if map.pass != pass {
             map.pass = pass;
@@ -464,7 +474,15 @@ fn build_callback(
     }
 
     let screen = ctx.content_rect();
-    let pad_pt = (spec.blur_radius * 2.5).ceil().clamp(2.0, 72.0);
+    // A departing snapshot keeps the same source grid while its blur radius
+    // changes. The Gaussian and the final transform still run on every frame.
+    let extent = if cacheable {
+        spec.blur_radius
+            .max(crate::tokens::look(ctx).motion.blur.radius)
+    } else {
+        spec.blur_radius
+    };
+    let pad_pt = (extent * 2.5).ceil().clamp(2.0, 72.0);
     // Align offscreen ROI to 4-px physical Retina multiples so full-, half-, and quarter-res
     // blur pyramid tiers divide cleanly with zero subpixel drift as blur settles to 0.
     let raw_roi = tess.bounds.expand(pad_pt);
@@ -662,7 +680,7 @@ mod tests {
         gpu: BlurFadeGpu,
         out_tex: wgpu::Texture,
         readback: wgpu::Buffer,
-        captured: Vec<CapturedMesh>,
+        captured: std::sync::Arc<[CapturedMesh]>,
         textures: FxHashMap<TextureId, BoundTexture>,
     }
 
@@ -721,7 +739,7 @@ mod tests {
                 gpu,
                 out_tex,
                 readback,
-                captured,
+                captured: captured.into(),
                 textures,
             })
         }
@@ -812,6 +830,24 @@ mod tests {
             self.readback.unmap();
             (center, outside_halo, sum)
         }
+    }
+
+    #[test]
+    fn metal_replay_switches_sources_and_survives_idle_reclamation() {
+        let Some(mut harness) = MetalBlurHarness::new() else {
+            return;
+        };
+        let reference = harness.run(2.);
+        assert!(reference.0 > 200);
+        assert!(harness.run(8.).1 > reference.1);
+        let square = std::mem::take(&mut harness.captured);
+        assert_eq!(harness.run(2.).0, 0);
+        harness.captured = square;
+        assert_eq!(harness.run(2.).0, reference.0);
+        assert!(harness.gpu.tick_idle().is_some());
+        assert!((0..32).any(|_| harness.gpu.tick_idle().is_none()));
+        assert!(harness.gpu.tick_idle().is_none());
+        assert_eq!(harness.run(2.).0, reference.0);
     }
 
     #[test]

@@ -53,8 +53,12 @@ pub struct LayoutBundle<P> {
     pub layouts: Vec<ExportedLayout<P>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Space<P> {
+    // Stable across edits and reordering, even for an empty workspace.
+    // Its lifetime is the session, not the settings file.
+    #[serde(skip)]
+    key: u64,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -62,6 +66,15 @@ struct Space<P> {
     root: Option<Node<P>>,
     focus: Option<P>,
     max: Option<P>,
+}
+impl<P: PartialEq> PartialEq for Space<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.preset == other.preset
+            && self.root == other.root
+            && self.focus == other.focus
+            && self.max == other.max
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Window<P> {
@@ -142,6 +155,10 @@ impl<P> TryFrom<Saved<P>> for Tiles<P> {
 impl<P> Tiles<P> {
     fn assign(&mut self, reset: bool) {
         for space in &mut self.spaces {
+            if reset || space.key == 0 {
+                space.key = self.next;
+                self.next += 1;
+            }
             if let Some(root) = &mut space.root {
                 root.visit_ids(&mut |id| {
                     if reset || id.0 == 0 {
@@ -318,6 +335,7 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
                 .map(|(idx, (mut root, p))| {
                     root.select(p);
                     Space {
+                        key: 0,
                         name: None,
                         preset: Some(idx as u8),
                         root: Some(root),
@@ -347,6 +365,13 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
     #[must_use]
     pub fn space_name(&self, index: usize) -> Option<&str> {
         self.spaces.get(index)?.name.as_deref()
+    }
+    pub fn space_keys(&self) -> impl ExactSizeIterator<Item = u64> + Clone + '_ {
+        self.spaces.iter().map(|s| s.key)
+    }
+    #[must_use]
+    pub fn current_key(&self) -> u64 {
+        self.spaces[self.current].key
     }
     #[must_use]
     pub fn space_preset(&self, index: usize) -> Option<u8> {

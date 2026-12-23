@@ -1,4 +1,4 @@
-//! File icons and SF Symbols have separate rasterizers and budgets. Their
+//! File icons, SF Symbols and glyphs have separate rasterizers and budgets. Their
 //! packed texture pages have the same allocation and lifetime requirements.
 use egui::{
     Color32, ColorImage, Context, Id, Rect, TextureHandle, TextureId, TextureOptions, ViewportId,
@@ -12,7 +12,7 @@ use std::{
 
 const PAD: usize = 1;
 
-pub(super) struct IconAtlas<K, V, const SIDE: usize> {
+pub(super) struct SpriteAtlas<K, V, const SIDE: usize> {
     name: &'static str,
     texture: TextureHandle,
     entries: FxHashMap<K, Option<(Rect, V)>>,
@@ -24,7 +24,7 @@ pub(super) struct IconAtlas<K, V, const SIDE: usize> {
 }
 
 impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
-    IconAtlas<K, V, SIDE>
+    SpriteAtlas<K, V, SIDE>
 {
     fn blank(ctx: &Context, name: &'static str) -> TextureHandle {
         ctx.load_texture(
@@ -59,6 +59,10 @@ impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
             atlas.retired.clear();
         }
         run(&mut atlas)
+    }
+
+    pub fn texture_id(&self) -> TextureId {
+        self.texture.id()
     }
 
     pub fn lookup(
@@ -121,7 +125,7 @@ mod tests {
     use crate::layers::pin_shape_textures;
     use egui::{Mesh, Shape, epaint::ClippedShape};
 
-    type Tiny = IconAtlas<u8, (), 10>;
+    type Tiny = SpriteAtlas<u8, (), 10>;
 
     fn pixels(color: Color32) -> (ColorImage, ()) {
         (ColorImage::filled([8, 8], color), ())

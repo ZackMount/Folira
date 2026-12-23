@@ -464,6 +464,15 @@ fn canonical_wrap_mode(ctx: &egui::Context, req: &DrawReq<'_>) -> WrapMode {
     }
 }
 
+pub(crate) fn record_label(paint: &Painter, text: &str) {
+    if let Some(buf) = paint
+        .ctx()
+        .data(|d| d.get_temp::<Arc<Mutex<Vec<String>>>>(Id::new(CAPTURE_ID)))
+    {
+        buf.lock().expect("capture lock").push(text.to_owned());
+    }
+}
+
 fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
     let size_tenths = (req.size.clamp(4.0, 200.0) * 10.0).round() as u16;
     let color_rgb = native::may_contain_color_emoji(req.text).then(|| {
@@ -515,12 +524,7 @@ fn paint_internal(paint: &Painter, req: DrawReq<'_>) {
         pos2(snap(x, scale), snap(y, scale)),
         vec2(entry.width_pt, entry.height_pt),
     );
-    if let Some(buf) = paint
-        .ctx()
-        .data(|d| d.get_temp::<Arc<Mutex<Vec<String>>>>(Id::new(CAPTURE_ID)))
-    {
-        buf.lock().expect("capture lock").push(req.text.to_owned());
-    }
+    record_label(paint, req.text);
     let tint = if entry.color_bitmap {
         Color32::from_white_alpha(req.color.a())
     } else {

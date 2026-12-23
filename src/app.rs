@@ -145,6 +145,7 @@ impl App {
         let renderer = format!("{:?} · {}", info.backend, info.name);
         crate::logging::info("boot", &format!("Folira · {renderer}"));
         fonts::request_input_glyphs(ctx, state.locale.resolve().native_name());
+        ui_kit::install_scroll_input(ctx);
         fonts::install(ctx, state.look.system_font)?;
         let initial_palette =
             Palette::from_scheme(resolve(state.look.mode)?, state.look.accent, &state.colors);

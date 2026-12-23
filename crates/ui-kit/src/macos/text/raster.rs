@@ -115,7 +115,7 @@ fn empty_rasterized(metrics: FontMetrics) -> Rasterized {
     }
 }
 
-fn render_bitmap(
+pub(super) fn render_bitmap(
     cols: usize,
     rows: usize,
     scale: f64,
@@ -178,7 +178,7 @@ fn render_bitmap(
     Pixels::Gray(coverage)
 }
 
-fn truncate_line(
+pub(super) fn truncate_line(
     raw_line: &CfRef,
     limit: f32,
     attrs: CFDictionaryRef,
@@ -324,10 +324,14 @@ fn line_optical_mid_from_top(
     {
         return ink_mid;
     }
+    baseline_from_top_pt - optical_midpoint(text, metrics)
+}
+
+pub(super) fn optical_midpoint(text: &str, metrics: FontMetrics) -> f32 {
     let has_han = text.chars().any(is_han);
     let has_kana = text.chars().any(is_kana);
     let has_hangul = text.chars().any(is_hangul);
-    let mid_above_baseline = if has_han {
+    if has_han {
         metrics.cjk_mid
     } else if has_kana {
         metrics.kana_mid
@@ -340,8 +344,7 @@ fn line_optical_mid_from_top(
         f32::midpoint(metrics.cap_height, metrics.x_height) * 0.5
     } else {
         metrics.cap_height * 0.5
-    };
-    baseline_from_top_pt - mid_above_baseline
+    }
 }
 
 /// Inked width of every line in a `CTFrame` line array (trailing whitespace excluded).

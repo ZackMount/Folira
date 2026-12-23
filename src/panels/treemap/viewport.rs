@@ -1,4 +1,6 @@
 mod input;
+mod targets;
+use targets::{follow_block_into_view, selected_anchor_norm};
 
 use super::minimap::MinimapPeek;
 use crate::{
@@ -392,49 +394,6 @@ pub(super) fn apply_minimap_op(ui: &Ui, op: MinimapCameraOp, animate: bool) {
     store_state(ui, state);
 }
 
-/// Compute the dynamic upper zoom bound: unbounded (`HARD_ZOOM_LIMIT`) while multiple blocks or
-/// expandable folders remain visible, locking cleanly at the exact cover zoom once a single
-/// indivisible leaf file fills 100% of the viewport window.
-fn compute_dynamic_max_zoom(index: &Index, blocks: &[LodBlock], view: CameraView) -> f64 {
-    let sx = f64::from(view.bounds.width());
-    let sy = f64::from(view.bounds.height());
-    if sx < 1.0 || sy < 1.0 {
-        return HARD_ZOOM_LIMIT;
-    }
-    let vis = view.visible_canvas_rect64();
-    let center_x = view.center_f64.0 * sx;
-    let center_y = view.center_f64.1 * sy;
-    let Some(hit) = crate::map::hit_lod(blocks, center_x, center_y) else {
-        return HARD_ZOOM_LIMIT;
-    };
-    let b = hit.block;
-    let indivisible = !b.expanded
-        && !b.aggregate
-        && (b.id.0 as usize) < index.slots()
-        && index.live(b.id)
-        && (!index.is_dir(b.id) || index.children(b.id).next().is_none());
-    if !indivisible {
-        return HARD_ZOOM_LIMIT;
-    }
-    let eps = (vis.width().max(vis.height()) * 1e-4).max(1e-9);
-    let padded_block = Rect64 {
-        min_x: hit.rect64.min_x - eps,
-        min_y: hit.rect64.min_y - eps,
-        max_x: hit.rect64.max_x + eps,
-        max_y: hit.rect64.max_y + eps,
-    };
-    if !padded_block.contains_rect(vis) {
-        return HARD_ZOOM_LIMIT;
-    }
-    let dx = (center_x - hit.rect64.min_x).min(hit.rect64.max_x - center_x);
-    let dy = (center_y - hit.rect64.min_y).min(hit.rect64.max_y - center_y);
-    if dx <= 0.0 || dy <= 0.0 {
-        return view.zoom_f64.clamp(1.0, HARD_ZOOM_LIMIT);
-    }
-    let exact_cover = (0.5 * sx / dx).max(0.5 * sy / dy);
-    exact_cover.clamp(1.0, HARD_ZOOM_LIMIT)
-}
-
 /// Step the Treemap zoom/pan camera from trackpad gestures, one-handed mouse input, marquee edge
 /// auto-pan, and pure keyboard navigation commands.
 pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
@@ -462,7 +421,7 @@ pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
     state.last_root = Some(root);
 
     let pre_view = CameraView::from_motion(input_ctx.bounds, &state.motion);
-    let pre_max = compute_dynamic_max_zoom(input_ctx.index, input_ctx.blocks, pre_view);
+    let pre_max = input_ctx.zoom_limit(pre_view);
     state.motion.set_max_zoom(pre_max);
 
     let cmds = take_camera_commands(ctx);
@@ -490,7 +449,11 @@ pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
     }
 
     let mid_view = CameraView::from_motion(input_ctx.bounds, &state.motion);
-    let mid_max = compute_dynamic_max_zoom(input_ctx.index, input_ctx.blocks, mid_view);
+    let mid_max = if mid_view == pre_view {
+        pre_max
+    } else {
+        input_ctx.zoom_limit(mid_view)
+    };
     state.motion.set_max_zoom(mid_max);
     settle_idle_direct_gesture(ctx, &mut state, now, animate);
 
@@ -507,7 +470,11 @@ pub(super) fn step_camera(ui: &Ui, input_ctx: &CameraInput<'_>) -> CameraStep {
     }
 
     let view = CameraView::from_motion(input_ctx.bounds, &state.motion);
-    let post_max = compute_dynamic_max_zoom(input_ctx.index, input_ctx.blocks, view);
+    let post_max = if view == mid_view {
+        mid_max
+    } else {
+        input_ctx.zoom_limit(view)
+    };
     state.motion.set_max_zoom(post_max);
 
     let navigating = pan == PanPhase::Active
@@ -602,55 +569,6 @@ fn apply_keyboard_commands(
             }
         }
     }
-}
-
-fn selected_anchor_norm(state: &ViewportState, input_ctx: &CameraInput<'_>) -> Option<Pos2> {
-    let key = input_ctx
-        .selected
-        .filter(|k| k.volume == input_ctx.disk.volume)?;
-    let block = input_ctx
-        .blocks
-        .iter()
-        .rev()
-        .find(|lb| lb.block.id == key.entry && !(lb.block.aggregate && lb.block.expanded))?;
-    let view = CameraView::from_motion(input_ctx.bounds, &state.motion);
-    let screen = view.rect64_to_screen(block.rect64);
-    input_ctx
-        .bounds
-        .contains(screen.center())
-        .then(|| view.screen_to_norm(screen.center()))
-}
-
-fn follow_block_into_view(
-    state: &mut ViewportState,
-    entry: EntryId,
-    input_ctx: &CameraInput<'_>,
-    animate: bool,
-) {
-    let Some(block) = input_ctx
-        .blocks
-        .iter()
-        .rev()
-        .find(|lb| lb.block.id == entry && !(lb.block.aggregate && lb.block.expanded))
-    else {
-        return;
-    };
-    let sx = f64::from(input_ctx.bounds.width());
-    let sy = f64::from(input_ctx.bounds.height());
-    if sx < 1. || sy < 1. {
-        return;
-    }
-    let cx = (f64::midpoint(block.rect64.min_x, block.rect64.max_x) / sx) as f32;
-    let cy = (f64::midpoint(block.rect64.min_y, block.rect64.max_y) / sy) as f32;
-    let center = pos2(cx, cy);
-    let view = state.motion.view_rect();
-    let safe = view.shrink2(view.size() * 0.14);
-    if safe.is_positive() && safe.contains(center) {
-        return;
-    }
-    state.direct_source = None;
-    state.trackpad.rebounding = false;
-    state.motion.fly_to_center(center, animate);
 }
 
 fn settle_idle_direct_gesture(ctx: &Context, state: &mut ViewportState, now: f64, animate: bool) {

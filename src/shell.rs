@@ -5,7 +5,7 @@ use crate::{
     commands::{Command, Panel, Spec},
     i18n::Strings,
     panels,
-    preferences::Settings,
+    preferences::{LayoutEdit, Settings},
 };
 use egui::{Align, Context, Layout, Ui, vec2};
 use ui_kit::{
@@ -15,18 +15,11 @@ use ui_kit::{
     tokens::Tone,
 };
 
-pub enum WorkspaceOp {
-    Add,
-    Duplicate(usize),
-    Delete(usize),
-    Rename(usize, String),
-}
-
 pub enum Action {
     Browse(Op),
     Run(Command),
     Tile(Intent<Panel>),
-    Workspace(WorkspaceOp),
+    Workspace(LayoutEdit),
     FocusPanel(Panel),
     CopyText(String),
 }

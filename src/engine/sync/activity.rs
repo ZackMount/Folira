@@ -42,6 +42,7 @@ pub(super) struct Volume {
     pub cursor: u64,
     pub changes: u64,
     pub saved: Instant,
+    pub persisted: Option<super::checkpoint::Revision>,
     pub overflows: u64,
     pub failed: bool,
 }
@@ -76,6 +77,8 @@ impl Activity {
                 cursor: loaded.index().last_fsevent_id,
                 changes: 0,
                 saved: Instant::now(),
+                persisted: (!loaded.cold)
+                    .then(|| super::checkpoint::Revision::read(&loaded.coordinator)),
                 overflows: 0,
                 failed: false,
             },
@@ -131,6 +134,8 @@ pub(super) fn joined(job: JoinHandle<io::Result<()>>) -> Result<()> {
 pub(super) struct Delta {
     flags: u8,
     pub changed: u64,
+    pub maintenance: u64,
+    pub checkpointed: bool,
 }
 
 impl Delta {

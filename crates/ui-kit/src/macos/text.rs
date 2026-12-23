@@ -6,6 +6,7 @@
 
 mod ffi;
 mod fonts;
+pub(crate) mod glyphs;
 mod layout;
 mod raster;
 

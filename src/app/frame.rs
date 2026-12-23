@@ -354,8 +354,10 @@ impl App {
             self.error(ctx, &e);
         }
         let workspaces_changed = before.tiles.len() != self.state.tiles.len()
-            || (0..self.state.tiles.len())
-                .any(|i| before.tiles.space_name(i) != self.state.tiles.space_name(i));
+            || (0..self.state.tiles.len()).any(|i| {
+                before.tiles.space_name(i) != self.state.tiles.space_name(i)
+                    || before.tiles.space_preset(i) != self.state.tiles.space_preset(i)
+            });
         let recording_changed = was_recording != self.prefs.is_recording();
         let menu_needs_sync = active != self.monitor.active()
             || selected != self.files.model.selected.primary.is_some()

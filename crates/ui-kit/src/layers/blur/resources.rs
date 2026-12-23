@@ -6,6 +6,45 @@ pub(super) const SCRATCH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba
 pub(super) const UNIFORM_STRIDE: u64 = 256;
 pub(super) const MAX_ATLAS_DIM: u32 = 4096;
 
+// Each viewport shares these surfaces. Only immutable replays keep the
+// same mesh allocation. Weak identity cannot alias a recycled page.
+struct RasterKey {
+    meshes: std::sync::Weak<[super::gpu::CapturedMesh]>,
+    bounds: egui::Rect,
+    scale: u32,
+}
+
+#[derive(Default)]
+pub(super) struct RasterTarget {
+    pub(super) target: Option<RenderTarget>,
+    key: Option<RasterKey>,
+}
+
+impl RasterTarget {
+    pub(super) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        bind: (&wgpu::BindGroupLayout, &wgpu::Sampler),
+        size: (u32, u32),
+        job: &super::gpu::BlurJob<'_>,
+        scale: f32,
+    ) -> bool {
+        let meshes = std::sync::Arc::downgrade(job.meshes);
+        if self.key.as_ref().is_some_and(|old| {
+            old.meshes.ptr_eq(&meshes) && old.bounds == job.roi_pt && old.scale == scale.to_bits()
+        }) {
+            return false;
+        }
+        ensure_target(&mut self.target, device, bind, size, "folira-blur-src");
+        self.key = Some(RasterKey {
+            meshes,
+            bounds: job.roi_pt,
+            scale: scale.to_bits(),
+        });
+        true
+    }
+}
+
 pub(super) struct RenderTarget {
     pub(super) view: wgpu::TextureView,
     pub(super) bind_group: wgpu::BindGroup,

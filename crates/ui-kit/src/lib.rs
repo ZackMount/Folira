@@ -10,6 +10,8 @@ pub use tokens as theme;
 pub mod components;
 pub mod layers;
 pub mod motion;
+mod scroll_input;
+pub use scroll_input::install as install_scroll_input;
 pub mod text;
 pub mod tiles;
 pub mod viewport;

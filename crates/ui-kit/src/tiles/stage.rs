@@ -7,10 +7,12 @@ use crate::{
     text,
     tokens::{self as theme, TextRole, look, palette},
 };
-use egui::{Align, Context, CursorIcon, Id, Layout, Pos2, Rect, Sense, Ui, UiBuilder, Vec2, vec2};
+use egui::{Align, Context, Id, Layout, Pos2, Rect, Sense, Ui, UiBuilder, Vec2, vec2};
 use std::hash::Hash;
 
 mod card;
+mod dividers;
+use dividers::Dividers;
 mod drop;
 mod frames;
 
@@ -83,7 +85,15 @@ impl<P: Copy + Eq + Hash> Node<P> {
         }
     }
 
-    fn place(&mut self, ui: &mut Ui, r: Rect, hidden: &[P], id: Id, out: &mut Vec<Placed<P>>) {
+    fn place(
+        &mut self,
+        ui: &Ui,
+        r: Rect,
+        hidden: &[P],
+        id: Id,
+        out: &mut Vec<Placed<P>>,
+        dividers: &Dividers,
+    ) {
         let gap = look(ui.ctx()).gap;
         match self {
             Self::Tabs {
@@ -115,69 +125,23 @@ impl<P: Copy + Eq + Hash> Node<P> {
                 second,
             } => {
                 if first.visible(hidden).is_none() {
-                    second.place(ui, r, hidden, id.with(true), out);
+                    second.place(ui, r, hidden, id.with(true), out, dividers);
                     return;
                 }
                 if second.visible(hidden).is_none() {
-                    first.place(ui, r, hidden, id.with(false), out);
+                    first.place(ui, r, hidden, id.with(false), out, dividers);
                     return;
                 }
                 let dim = usize::from(*axis == Axis::Down);
                 let room = r.size()[dim] - gap;
                 let low = first.minimum(hidden, gap)[dim];
                 let high = (room - second.minimum(hidden, gap)[dim]).max(low);
-                let size = (room * *ratio).clamp(low, high);
-                let (_, h, _) = cut(r, *axis, size, gap);
-                let res = ui
-                    .interact(h.expand(1.), id, Sense::drag())
-                    .on_hover_cursor(if dim == 0 {
-                        CursorIcon::ResizeHorizontal
-                    } else {
-                        CursorIcon::ResizeVertical
-                    });
-                let ctx = ui.ctx();
-                let capture = id.with("resize");
-                if let Some(pos) = primary(ctx, true)
-                    && h.expand(1.).contains(pos)
-                    && ctx.layer_id_at(pos) == Some(ui.layer_id())
-                {
-                    ctx.data_mut(|d| d.insert_temp(capture, pos[dim] - h.center()[dim]));
+                if let Some(center) = dividers.center(id, dim) {
+                    *ratio = (center - r.min[dim] - gap * 0.5).clamp(low, high) / room;
                 }
-                if let Some(offset) = ctx.data(|d| d.get_temp::<f32>(capture)) {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(Id::new("divider-active"), true));
-                    let release = primary(ctx, false);
-                    if let Some(pos) = release.or_else(|| ctx.pointer_interact_pos()) {
-                        *ratio =
-                            ((pos[dim] - offset - r.min[dim] - gap / 2.).clamp(low, high)) / room;
-                        ctx.request_repaint();
-                    }
-                    if release.is_some() || !ctx.input(|i| i.pointer.primary_down()) {
-                        ctx.data_mut(|d| d.remove::<f32>(capture));
-                    }
-                }
-                let (a, h, b) = cut(r, *axis, (room * *ratio).clamp(low, high), gap);
-                let dragging = ctx.data(|d| d.get_temp::<f32>(capture)).is_some();
-                let active = res.hovered() || res.dragged() || dragging;
-                let handle_hot = ScalarTrack::spring_from(
-                    ui.ctx(),
-                    id.with("divider-hot"),
-                    0.,
-                    f32::from(active),
-                    Spring::Scroll,
-                )
-                .clamp(0., 1.);
-                let drag_hot = ScalarTrack::spring_from(
-                    ui.ctx(),
-                    id.with("divider-drag"),
-                    0.,
-                    f32::from(dragging),
-                    Spring::Snappy,
-                )
-                .clamp(0., 1.);
-                paint_divider(ui, h, *axis, handle_hot, drag_hot);
-                first.place(ui, a, hidden, id.with(false), out);
-                second.place(ui, b, hidden, id.with(true), out);
+                let (a, _, b) = cut(r, *axis, (room * *ratio).clamp(low, high), gap);
+                first.place(ui, a, hidden, id.with(false), out, dividers);
+                second.place(ui, b, hidden, id.with(true), out, dividers);
             }
         }
     }
@@ -187,7 +151,7 @@ fn paint_divider(ui: &Ui, h: Rect, axis: Axis, hot: f32, drag: f32) {
     if hot <= 0.001 {
         return;
     }
-    let full = h.shrink(1.);
+    let full = h.shrink((h.size().min_elem() * 0.25).min(1.));
     if !full.is_positive() {
         return;
     }
@@ -233,22 +197,8 @@ pub(super) fn child(ui: &mut Ui, id: Id, r: Rect, layout: Layout) -> Ui {
 }
 
 impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        labels: Labels<'_>,
-        describe: impl Fn(P) -> (&'static str, Icon),
-        padding: impl Fn(P) -> TilePadding,
-        mut body: impl FnMut(P, &mut Ui),
-    ) -> Vec<Intent<P>> {
-        let ctx = ui.ctx().clone();
-        let r = ui.available_rect_before_wrap();
-        ui.set_clip_rect(r);
-        let l = look(&ctx);
-        let p = palette(&ctx);
+    fn place_visible(&mut self, ui: &Ui, r: Rect, key: Id, dividers: &Dividers) -> Vec<Placed<P>> {
         let hidden: Vec<_> = self.windows.iter().map(|w| w.panel).collect();
-        let actions = vec![];
-        let key = ui.id().with(("space", self.current));
         let mut placed = vec![];
         let space = &mut self.spaces[self.current];
         if let Some(root) = &mut space.root
@@ -262,7 +212,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                     tabs: vec![active],
                     active,
                 });
-            } else if (r.size() - root.minimum(&hidden, l.gap)).min_elem() < 0. {
+            } else if (r.size() - root.minimum(&hidden, look(ui.ctx()).gap)).min_elem() < 0. {
                 let mut tabs = vec![];
                 root.collect(&mut tabs);
                 tabs.retain(|x| !hidden.contains(x));
@@ -273,18 +223,37 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                     active,
                 });
             } else {
-                root.place(ui, r, &hidden, key, &mut placed);
+                root.place(ui, r, &hidden, key, &mut placed, dividers);
             }
         }
+        placed
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        labels: Labels<'_>,
+        describe: impl Fn(P) -> (&'static str, Icon),
+        padding: impl Fn(P) -> TilePadding,
+        mut body: impl FnMut(P, &mut Ui),
+    ) -> Vec<Intent<P>> {
+        let ctx = ui.ctx().clone();
+        let r = ui.available_rect_before_wrap();
+        ui.set_clip_rect(r);
+        let p = palette(&ctx);
+        let key = ui.id().with(("space", self.current_key()));
+        let dividers = Dividers::begin(ui, key);
+        let mut placed = self.place_visible(ui, r, key, &dividers);
         let drag_id = key.with("drag");
         let dragging = ctx.data(|d| d.get_temp::<(P, Pos2)>(drag_id));
 
         let mut interaction = Interaction {
             labels,
             describe: &describe,
-            press: primary(&ctx, true).filter(|&pos| ctx.layer_id_at(pos) == Some(ui.layer_id())),
+            press: primary(&ctx, true)
+                .filter(|&pos| !dividers.dragging() && ctx.layer_id_at(pos) == Some(ui.layer_id())),
             dragging,
-            actions,
+            actions: vec![],
         };
         if let Some(pos) = interaction.press
             && let Some(tile) = placed.iter().rev().find(|t| t.rect.contains(pos))
@@ -303,6 +272,7 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
             std::mem::take(&mut self.layout_animate),
             &placed,
             self.maximized(),
+            dividers.dragging(),
         );
         if placed.is_empty() {
             frames.empty(ui, |area| {
@@ -330,8 +300,10 @@ impl<P: Copy + Eq + Hash + Send + Sync + 'static> Tiles<P> {
                     &mut body,
                 );
             });
+            tile.rect = tile.rect.translate(frames.offset());
         }
         frames.finish(ui);
+        dividers.finish(ui, key, self.spaces[self.current].root.as_ref(), &placed);
         self.drop_target(&ctx, key, r, &placed, &mut interaction);
         self.windows_ui(
             &ctx,

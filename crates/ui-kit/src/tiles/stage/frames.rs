@@ -66,15 +66,13 @@ impl Frames {
         topology: bool,
         placed: &[Placed<P>],
         maximized: bool,
+        dragging: bool,
     ) -> Self {
         let ctx = ui.ctx();
         let style = look(ctx);
         let bounds = ui.clip_rect();
         let key = Self::key(ui);
         let mut state = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<State>(key)));
-        let dragging = ctx
-            .data_mut(|d| d.remove_temp::<bool>(Id::new("divider-active")))
-            .is_some();
         let resize = dragging || state.stage.replace(bounds).is_some_and(|old| old != bounds);
         let animate = !resize && !style.reduce_motion && style.motion.pages.page_transitions;
         let moving = animate && (topology || state.unfinished);
@@ -141,7 +139,9 @@ impl Frames {
             RectTrack::spring(&ctx, id.with("layout"), target, self.moving, Spring::Layout);
         self.state.unfinished |= layout != target;
         let width_animating = (layout.width() - target.width()).abs() > 0.5;
-        let rect = layout.translate(self.page.offset);
+        // Keep mesh caches, hit identities and column widths in the layout's
+        // own coordinates. PageFrame moves the complete paint exactly once.
+        let rect = layout;
         let entry = Presence::arrive(&ctx, id.with("presence"), self.moving && !self.page.moving);
         let layer = ui.layer_id();
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
@@ -159,6 +159,10 @@ impl Frames {
         {
             self.state.pictures.push(Picture { tile, rect, paint });
         }
+    }
+
+    pub fn offset(&self) -> egui::Vec2 {
+        self.page.offset
     }
 
     pub fn finish(mut self, ui: &Ui) {

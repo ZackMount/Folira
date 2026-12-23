@@ -166,6 +166,11 @@ fn fitted(ui: &Ui, cell: Rect, text_str: &str, style: CellStyle) {
     }
     let paint = ui.painter();
     let align = if style.right { Align::Max } else { Align::Min };
+    if !style.strikethrough
+        && super::glyphs::paint(paint, r, align, text_str, style.role, style.color, true)
+    {
+        return;
+    }
     if style.strikethrough {
         text::paint_truncated_strikethrough(
             paint,
@@ -232,6 +237,19 @@ pub fn highlighted_cell_styled(
             p.text
         }
     });
+    if !strikethrough
+        && super::glyphs::paint(
+            paint,
+            inner,
+            Align::Min,
+            text_str,
+            TextRole::Body,
+            ink,
+            true,
+        )
+    {
+        return;
+    }
     if strikethrough {
         text::paint_truncated_strikethrough(
             paint,
@@ -348,6 +366,19 @@ pub fn table_cell_untruncated(
     strikethrough: bool,
 ) {
     let inner = Rect::from_min_max(pos2(r.left() + 6., r.top()), r.max);
+    if !strikethrough
+        && super::glyphs::paint(
+            painter,
+            inner,
+            Align::Min,
+            text_str,
+            TextRole::Body,
+            color,
+            false,
+        )
+    {
+        return;
+    }
     if strikethrough {
         text::paint_line_strikethrough(
             painter,

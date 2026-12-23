@@ -17,6 +17,7 @@ use diff::{FadePartition, FadeSnapshot, diff_fade_shapes, partition_frame_shapes
 use egui::{Id, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx};
 use std::sync::Arc;
 
+const ENTERING_PAGE: &str = "folira-entering-page";
 mod flow;
 #[cfg(test)]
 use crate::motion::ScalarTrack;
@@ -153,7 +154,7 @@ fn fade_stage<R>(
     let clip = page_clip_rect(ui.clip_rect(), stage, None);
     let child_id = page.map_or_else(|| id.with("list-body"), |key| id.with(("page-body", key)));
     fade_content(ui, id, page.is_none(), stage.min, clip, |ui| {
-        page_content(ui, child_id, stage, clip, body)
+        page_content(ui, child_id, stage, clip, false, body)
     })
 }
 
@@ -162,14 +163,17 @@ pub(super) fn page_content<R>(
     child_id: Id,
     stage: Rect,
     clip: Rect,
+    entering: bool,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(child_id)
-            .max_rect(stage)
-            .layout(*ui.layout()),
-    );
+    let mut builder = egui::UiBuilder::new()
+        .id_salt(child_id)
+        .max_rect(stage)
+        .layout(*ui.layout());
+    if entering {
+        builder = builder.ui_stack_info(egui::UiStackInfo::default().with_tag(ENTERING_PAGE));
+    }
+    let mut child = ui.new_child(builder);
     child.set_clip_rect(clip);
     let result = body(&mut child);
     ui.advance_cursor_after_rect(child.min_rect());
@@ -412,6 +416,53 @@ fn apply_diffed_fade(
 mod tests {
     use super::{PageAxis, animated_page_switch};
     use egui::{Pos2, RawInput, Rect, vec2};
+
+    #[test]
+    fn selected_page_measures_expanded_rows_once_and_local_toggles_still_animate() {
+        let ctx = egui::Context::default();
+        let look = crate::tokens::Look::default();
+        crate::theme::apply(&ctx, look, crate::tokens::Palette::new(false, look.accent));
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(500., 460.));
+        let draw = |time, page, visible| {
+            let mut height = 0.;
+            drop(ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(area),
+                    ..RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        animated_page_switch(
+                            ui,
+                            egui::Id::new("preferences"),
+                            page,
+                            PageAxis::Vertical,
+                            area,
+                            |ui| {
+                                if page == 1 {
+                                    height =
+                                        super::animated_reveal(ui, "settings", visible, |ui| {
+                                            ui.allocate_space(vec2(140., 120.));
+                                        });
+                                }
+                            },
+                        );
+                    });
+                },
+            ));
+            height
+        };
+        draw(0., 0, false);
+        for t in [1., 1.01, 1.08, 1.6] {
+            assert!((draw(t, 1, true) - 120.).abs() < 0.01);
+        }
+        draw(1.7, 1, false);
+        assert!((1. ..119.).contains(&draw(1.77, 1, false)));
+        assert!(draw(2.3, 1, false) < 0.01);
+        draw(2.4, 1, true);
+        assert!((1. ..119.).contains(&draw(2.47, 1, true)));
+    }
 
     #[test]
     fn interrupted_slide_cannot_flash_a_page_that_never_became_visible() {

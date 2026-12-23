@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 egui.workspace = true
 egui-wgpu.workspace = true

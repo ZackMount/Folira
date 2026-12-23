@@ -1,0 +1,179 @@
+//! Keep CoreText shaping and truncation for rapidly changing table rows.
+//! Only the small coverage masks are shared across different lines.
+use super::{
+    ffi::{
+        CFArrayGetCount, CFArrayGetValueAtIndex, CFDictionaryGetValue, CFEqual, CFRange, CFRetain,
+        CGPoint, CTFontDrawGlyphs, CTFontGetBoundingRectsForGlyphs, CTFontRef, CTLineGetGlyphRuns,
+        CTRunGetAttributes, CTRunGetGlyphCount, CTRunGetGlyphs, CTRunGetPositions, CTRunGetStatus,
+        CfRef, create_line, kCTFontAttributeName, line_bounds,
+    },
+    fonts::{CACHE, FontStyle, Pixels},
+    raster::{optical_midpoint, render_bitmap, truncate_line},
+};
+use std::{
+    cell::RefCell,
+    ptr,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+struct Face {
+    id: u64,
+    font: CfRef,
+}
+
+// Font fallback (e.g. Latin + Han) is decided separately per run. A
+// pointer alone is not a key: CoreText can recycle it after a line drops.
+fn face(font: CTFontRef) -> Rc<Face> {
+    thread_local! {static FACES:RefCell<Vec<Rc<Face>>> = const { RefCell::new(Vec::new()) };}
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    FACES.with_borrow_mut(|faces| {
+        for f in faces.iter() {
+            // SAFETY: the line owns the run font and Face retains its CTFont.
+            if f.font.as_ptr() == font || unsafe { CFEqual(f.font.as_ptr(), font) != 0 } {
+                return Rc::clone(f);
+            }
+        }
+        // SAFETY: font is non-null and borrowed from a live CTRun.
+        // The retained reference is released once by CfRef.
+        let font = CfRef::own(unsafe { CFRetain(font) }).expect("retained run font");
+        let entry = Rc::new(Face {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            font,
+        });
+        if faces.len() >= 64 {
+            faces.remove(0);
+        }
+        faces.push(Rc::clone(&entry));
+        entry
+    })
+}
+
+pub(crate) struct Run {
+    face: Rc<Face>,
+    ids: Vec<u16>,
+    positions: Vec<CGPoint>,
+}
+
+pub(crate) struct Line {
+    pub width: f32,
+    pub above_baseline: f32,
+    pub runs: Vec<Run>,
+}
+
+pub(crate) struct Mask {
+    pub size: [usize; 2],
+    pub origin: [f32; 2],
+    pub alpha: Vec<u8>,
+}
+
+impl Run {
+    pub fn font_id(&self) -> u64 {
+        self.face.id
+    }
+    pub fn placements(&self) -> impl Iterator<Item = (u16, f32, f32)> {
+        self.ids
+            .iter()
+            .copied()
+            .zip(&self.positions)
+            .map(|(g, p)| (g, p.x as f32, p.y as f32))
+    }
+    pub fn mask(&self, id: u16, scale: f32, phase: f32) -> Option<Mask> {
+        let font = self.face.font.as_ptr();
+        let scale = f64::from(scale);
+        let phase = f64::from(phase);
+        // SAFETY: this retained horizontal CTFont owns the glyph; count 1 reads
+        // one CGGlyph (u16). The union rect is returned by value.
+        let bounds =
+            unsafe { CTFontGetBoundingRectsForGlyphs(font, 1, &raw const id, ptr::null_mut(), 1) };
+        if bounds.size.width <= 0. || bounds.size.height <= 0. {
+            return None;
+        }
+        let x = (bounds.origin.x * scale + phase).floor() - 1.;
+        let y = (bounds.origin.y * scale).floor() - 1.;
+        let width =
+            (((bounds.origin.x + bounds.size.width) * scale + phase).ceil() - x + 1.) as usize;
+        let height = (((bounds.origin.y + bounds.size.height) * scale).ceil() - y + 1.) as usize;
+        let point = CGPoint {
+            x: (phase - x) / scale,
+            y: -y / scale,
+        };
+        let pixels = CACHE.with_borrow(|c| {
+            render_bitmap(width, height, scale, c.gray, c.rgb, None, |context| {
+                // SAFETY: the context is live for the duration of this call, and
+                // the glyph and position arrays have exactly one element each.
+                unsafe {
+                    CTFontDrawGlyphs(font, &raw const id, &raw const point, 1, context);
+                }
+            })
+        });
+        let Pixels::Gray(alpha) = pixels else {
+            unreachable!("monochrome glyph")
+        };
+        Some(Mask {
+            size: [width, height],
+            origin: [x as f32, -y as f32 - height as f32],
+            alpha,
+        })
+    }
+}
+
+pub(crate) fn shape(
+    text: &str,
+    style: FontStyle,
+    size: f32,
+    system: bool,
+    limit: Option<f32>,
+) -> Option<Line> {
+    let (line, metrics) = CACHE.with_borrow_mut(|cache| {
+        let (_, attrs, metrics) = cache.font(style, size, system);
+        let original = create_line(text, attrs);
+        let line = if let Some(width) = limit
+            && line_bounds(original.as_ptr()).0 > f64::from(width) + 0.5
+        {
+            truncate_line(&original, width, attrs, cache.ellipsis.as_ptr())?
+        } else {
+            original
+        };
+        Some((line, metrics))
+    })?;
+    let mut runs = Vec::new();
+    // SAFETY: line retains the array, runs and attribute dictionaries throughout
+    // iteration. The array length bounds each CFIndex and CTRun supplies both
+    // buffers' exact lengths. CGGlyph is UInt16, CGPoint is two CGFloat (f64).
+    unsafe {
+        let array = CTLineGetGlyphRuns(line.as_ptr());
+        for index in 0..CFArrayGetCount(array) {
+            let run = CFArrayGetValueAtIndex(array, index);
+            if CTRunGetStatus(run) & 4 != 0 {
+                return None;
+            }
+            let count = CTRunGetGlyphCount(run);
+            if count == 0 {
+                continue;
+            }
+            let font = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+            if font.is_null() {
+                return None;
+            }
+            let range = CFRange {
+                location: 0,
+                length: count,
+            };
+            let mut ids = vec![0; count as usize];
+            let mut positions = vec![CGPoint { x: 0., y: 0. }; count as usize];
+            CTRunGetGlyphs(run, range, ids.as_mut_ptr());
+            CTRunGetPositions(run, range, positions.as_mut_ptr());
+            runs.push(Run {
+                face: face(font),
+                ids,
+                positions,
+            });
+        }
+    }
+    Some(Line {
+        width: line_bounds(line.as_ptr()).0 as f32,
+        above_baseline: optical_midpoint(text, metrics),
+        runs,
+    })
+}

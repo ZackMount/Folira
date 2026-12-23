@@ -8,6 +8,7 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
             node.select(panel);
         }
         self.spaces.push(Space {
+            key: 0,
             name: Some(name),
             preset: None,
             root,
@@ -21,6 +22,7 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
     }
     pub fn duplicate_space(&mut self, index: usize, name: String) -> usize {
         let mut cloned = self.spaces[index].clone();
+        cloned.key = 0;
         if let Some(root) = &mut cloned.root {
             root.visit_ids(&mut |id| *id = TileId(0));
         }
@@ -29,6 +31,9 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
         cloned.max = None;
         let insert_at = (index + 1).min(self.spaces.len());
         self.spaces.insert(insert_at, cloned);
+        if self.current >= insert_at {
+            self.current += 1;
+        }
         self.assign(false);
         self.switch(insert_at);
         insert_at
@@ -119,6 +124,7 @@ impl<P: Copy + Eq + Hash> Tiles<P> {
                 item.focus = None;
             }
             incoming.push(Space {
+                key: 0,
                 name: item.name,
                 preset: item.preset,
                 root: item.root,

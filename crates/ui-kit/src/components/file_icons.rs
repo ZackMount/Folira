@@ -6,7 +6,7 @@
 //! extension; plain directories share one native macOS folder glyph. Per-frame rasterization is
 //! budgeted so rapid scrolling through `/Applications` stays locked at 120 FPS.
 
-use super::{Icon, file_icon_texture, icon, icon_atlas::IconAtlas};
+use super::{Icon, file_icon_texture, icon, sprites::SpriteAtlas};
 use crate::{
     macos::symbols,
     tokens::{FileIconStyle, Radius, look, palette},
@@ -80,7 +80,7 @@ struct AtlasKey {
     scale_q: u16,
 }
 
-type FileAtlas = IconAtlas<AtlasKey, (), 1024>;
+type FileAtlas = SpriteAtlas<AtlasKey, (), 1024>;
 
 fn is_special_directory(path: &Path) -> bool {
     let mut comps = path.components();

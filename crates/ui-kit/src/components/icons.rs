@@ -1,4 +1,4 @@
-use super::icon_atlas::IconAtlas;
+use super::sprites::SpriteAtlas;
 use crate::{macos::symbols, tokens::palette};
 use egui::{
     Color32, ColorImage, Context, Id, Mesh, Painter, Rect, Shape, TextureHandle, TextureOptions,
@@ -206,7 +206,7 @@ struct Metrics {
     center: egui::Vec2,
 }
 
-type SymbolAtlas = IconAtlas<Key, Metrics, 512>;
+type SymbolAtlas = SpriteAtlas<Key, Metrics, 512>;
 
 fn symbol(ctx: &Context, key: Key) -> Option<(egui::TextureId, Rect, Metrics)> {
     SymbolAtlas::with(ctx, "folira-sf-symbols", |atlas| {

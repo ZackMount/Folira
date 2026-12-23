@@ -98,6 +98,7 @@ impl eframe::App for App {
             macos::hide_main(crate::NAME);
         }
         if self.handle_occluded_update(ctx, close_requested) {
+            ui_kit::layers::tick_blur_idle(ctx);
             return;
         }
         let before = self.state.clone();

@@ -1,4 +1,5 @@
 mod activity;
+mod checkpoint;
 mod mutations;
 
 pub(super) use activity::{Activity, Metrics};
@@ -28,7 +29,7 @@ impl Worker {
                        "callbacks":stats.callbacks,"max_callback_us":stats.longest_us})
             });
             if volume.settled() {
-                if let Err(e) = self.checkpoint(id, "shutdown") {
+                if let Err(e) = self.save_if_changed(id, &volume) {
                     failures.push(e.to_string());
                 }
             } else {
@@ -49,32 +50,6 @@ impl Worker {
             }
         }
         anyhow::ensure!(failures.is_empty(), "{}", failures.join(", "));
-        Ok(())
-    }
-
-    pub(super) fn checkpoint(&self, id: VolumeId, reason: &str) -> Result<()> {
-        let start = Instant::now();
-        let cache = {
-            let catalog = self.catalog.read().expect("catalog");
-            let loaded = &catalog.volumes[&id];
-            if loaded.coordinator.state == State::NeedsRescan || loaded.index().last_fsevent_id == 0
-            {
-                return Ok(());
-            }
-            loaded.cache.clone()
-        };
-        std::fs::create_dir_all(cache.parent().expect("snapshot directory"))?;
-        let snapshot = fs_index::snapshot::SnapshotFile::create(&cache)?;
-        let cursor = {
-            let catalog = self.catalog.read().expect("catalog");
-            let coordinator = &catalog.volumes[&id].coordinator;
-            coordinator.encode_snapshot(&snapshot)?;
-            coordinator.index.last_fsevent_id
-        };
-        let result = snapshot.commit();
-        self.log.info(||json!({"event":"checkpoint","reason":reason,"volume":id.0,"cursor":cursor,"elapsed_ms":start.elapsed().as_millis(),"error":result.as_ref().err().map(ToString::to_string)}));
-        result?;
-        self.metrics.checkpoints.fetch_add(1, Relaxed);
         Ok(())
     }
 
@@ -119,7 +94,7 @@ impl Worker {
         let trash_changed = c.index.trash_epoch() != before_trash;
         let transition = (state != c.state).then_some(c.state);
         let error = (errors != c.local_errors).then(|| (c.local_errors, c.last_denial.clone()));
-        let events = c.take_events();
+        let mut events = c.take_events();
         if changed {
             catalog.epoch += 1;
         }
@@ -185,6 +160,9 @@ impl Worker {
             self.log
                 .info(|| json!({"event":"slow_commit","volume":id.0,"repair":repair,"us":elapsed}));
         }
+        delta.filter_maintenance(&self.home, &mut events, repair, edits, |path| {
+            self.owns_snapshot(path)
+        });
         self.feed.publish(events.0, events.1);
         result
     }
@@ -280,7 +258,7 @@ impl Worker {
             self.volumes_refresh.dirty |= delta.has(Delta::VOLUMES);
             search.dirty |= delta.has(Delta::SEARCH);
             disk.dirty |= delta.has(Delta::DISK);
-            volume.changes += delta.changed;
+            volume.include_edits(&delta);
             self.activity.volumes.insert(id, volume);
         }
         more
@@ -406,7 +384,12 @@ impl Worker {
         if v.changes >= MIN_CHANGES && v.saved.elapsed() >= CHECKPOINT {
             if live {
                 match self.checkpoint(id, "periodic") {
-                    Ok(()) => v.changes = 0,
+                    Ok(Some(saved)) => {
+                        v.record_checkpoint(saved);
+                        // The new image includes this batch, too.
+                        delta.checkpointed = true;
+                    }
+                    Ok(None) => (),
                     Err(e) => self.failure(id, &e),
                 }
             }

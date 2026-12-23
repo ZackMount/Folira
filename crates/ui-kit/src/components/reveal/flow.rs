@@ -100,7 +100,13 @@ pub fn animated_reveal(
     body: impl FnOnce(&mut Ui),
 ) -> f32 {
     let id = ui.make_persistent_id(id_salt);
-    let frame = Presence::section(ui.ctx(), id.with("presence"), visible, true);
+    // A newly selected page already owns the entrance. Measure expanded
+    // settings immediately so the outer window gets its final height once.
+    let standalone = !ui
+        .stack()
+        .iter()
+        .any(|s| s.tags().contains(super::ENTERING_PAGE));
+    let frame = Presence::section(ui.ctx(), id.with("presence"), visible, standalone);
     reveal_body(ui, id, frame, visible, visible, body)
 }
 
@@ -113,15 +119,44 @@ pub fn animated_section(
     animate: bool,
     body: impl FnOnce(&mut Ui),
 ) -> bool {
+    measured_section(ui, salt, visible, animate, None, body)
+}
+
+pub(super) fn measured_section(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    visible: bool,
+    animate: bool,
+    last_height: Option<f32>,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
     let id = ui.make_persistent_id(salt);
     let frame = Presence::section(ui.ctx(), id.with("presence"), visible, animate);
+    // Waiting for the entire spring tail leaves a fully visible button inert.
+    // Accept input once only the trailing bleed remains and the scaled edges
+    // are within one point. Keep the interactive clip inside the painted row.
+    let exposed = last_height.filter(|h| {
+        h * (1. - frame.progress) <= FOCUS_RING_BLEED
+            && frame.slide_y.abs() <= 1.
+            && (1. - frame.scale).abs() * ui.available_width() <= 2.
+    });
+    let settled = frame.progress >= 0.999;
     reveal_body(
         ui,
         id,
         frame,
         visible,
-        visible && frame.progress >= 0.999,
-        body,
+        visible && (settled || exposed.is_some()),
+        |ui| {
+            if !settled && let Some(height) = exposed {
+                let mut clip = ui.clip_rect();
+                let top = ui.cursor().top() + frame.slide_y;
+                clip.min.y = clip.min.y.max(top);
+                clip.max.y = clip.max.y.min(top + height * frame.progress);
+                ui.set_clip_rect(clip);
+            }
+            body(ui);
+        },
     );
     frame.alive
 }

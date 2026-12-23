@@ -120,9 +120,15 @@ impl ScalarTrack {
         )
     }
 
+    /// Reset before retargeting from the last value actually painted.
+    pub fn set(ctx: &Context, id: Id, value: f32) {
+        Self::drive(ctx, id, value, value, 0., Easing::EaseOutCubic);
+    }
+
     #[must_use]
     pub fn snap(ctx: &Context, id: Id, target: f32) -> f32 {
-        Self::drive(ctx, id, target, target, 0., Easing::EaseOutCubic)
+        Self::set(ctx, id, target);
+        target
     }
 
     #[must_use]
