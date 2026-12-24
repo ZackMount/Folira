@@ -23,6 +23,9 @@ use ui_kit::{
 /// entire viewport window.
 pub(crate) const HARD_ZOOM_LIMIT: f64 = 1e9;
 const PINCH_SNAP_TO_ONE: f32 = 1.04;
+// Magnification events have no end marker. Bridge one 60 Hz input interval
+// without holding a visibly stretched canvas for the full pan timeout.
+const PINCH_RETURN_DELAY: f64 = 0.024;
 const PINCH_SETTLE_DELAY: f64 = 0.065;
 const TRACKPAD_SETTLE_DELAY: f64 = 0.065;
 const KEY_ZOOM_STEP: f32 = 1.45;
@@ -115,9 +118,7 @@ impl CameraView {
 
     #[must_use]
     pub(crate) fn is_identity(self) -> bool {
-        (self.zoom_f64 - 1.0).abs() < 1e-4
-            && (self.center_f64.0 - 0.5).abs() < 1e-4
-            && (self.center_f64.1 - 0.5).abs() < 1e-4
+        self == Self::identity(self.bounds)
     }
 
     /// Map a point in `1x` canvas-local coordinates (`[0..W] x [0..H]`) to screen-local coordinates.
@@ -577,6 +578,7 @@ fn apply_keyboard_commands(
 
 fn settle_idle_direct_gesture(ctx: &Context, state: &mut ViewportState, now: f64, animate: bool) {
     let delay = match state.direct_source {
+        Some(DirectSource::Pinch) if state.motion.zoom() < PINCH_SNAP_TO_ONE => PINCH_RETURN_DELAY,
         Some(DirectSource::Pinch) => PINCH_SETTLE_DELAY,
         Some(DirectSource::TrackpadPan) => TRACKPAD_SETTLE_DELAY,
         Some(DirectSource::KeyPan) | None => return,

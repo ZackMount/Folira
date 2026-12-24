@@ -14,10 +14,23 @@ use ui_kit::{
     theme::{self, TreemapColorTable, palette},
 };
 
-fn label_reveal_alpha(rect: Rect) -> f32 {
-    let w = ((rect.width() - 34.) / 12.).clamp(0., 1.);
-    let h = ((rect.height() - 14.) / 6.).clamp(0., 1.);
-    w.min(h)
+const LABEL_W: f32 = 34.;
+const LABEL_H: f32 = 14.;
+
+fn overview_weight(zoom: f32) -> f32 {
+    1. - ui_kit::motion::smoothstep((zoom - 1.).abs(), 0., 0.08)
+}
+
+fn label_reveal_alpha(visible: Rect, base: Rect, overview: f32) -> f32 {
+    let w = ((visible.width() - LABEL_W) / 12.).clamp(0., 1.);
+    let h = ((visible.height() - LABEL_H) / 6.).clamp(0., 1.);
+    let reveal = w.min(h);
+    // Labels that fit at rest must reach full opacity before the last camera frame.
+    if base.width() >= LABEL_W && base.height() >= LABEL_H {
+        reveal + (1. - reveal) * overview
+    } else {
+        reveal
+    }
 }
 
 pub(super) struct LabelPass<'a> {
@@ -67,7 +80,8 @@ pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
             }
         }
     } else {
-        let zoomed = !cam.is_identity();
+        let overview = overview_weight(cam.zoom);
+        let min_scale = cam.zoom.min(1.);
         let windows = frame_windows.map(|windows| {
             windows.map(|window| {
                 Rect::from_min_max(
@@ -87,8 +101,8 @@ pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
             }
             // When zoomed deep inside a large block, pin its label cleanly inside the visible
             // slice of the viewport so the user can still read what block they are inspecting.
-            let vis = if zoomed { rect.intersect(bounds) } else { rect };
-            if vis.width() < 34. || vis.height() < 14. {
+            let vis = rect.intersect(bounds);
+            if vis.width() < LABEL_W * min_scale || vis.height() < LABEL_H * min_scale {
                 continue;
             }
             // Don't shape and rasterize hundreds of transient filenames for tiles
@@ -96,8 +110,8 @@ pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
             if let Some(views) = &windows
                 && !views.iter().any(|window| {
                     let visible = b.rect.intersect(*window);
-                    visible.width() * bounds.width() >= 34. * window.width()
-                        && visible.height() * bounds.height() >= 14. * window.height()
+                    visible.width() * bounds.width() >= LABEL_W * window.width()
+                        && visible.height() * bounds.height() >= LABEL_H * window.height()
                 })
             {
                 continue;
@@ -106,14 +120,14 @@ pub(super) fn paint_leaf_labels(ui: &Ui, pass: LabelPass<'_>) {
             if lod_alpha <= 0.02 {
                 continue;
             }
-            let label = name(index, b.id);
-            let corners = shades_blended(index, b, palette_values, color_table, ext_blend);
             let block_ext = (!b.aggregate && !index.is_dir(b.id)).then(|| index.ext(b.id));
-            let reveal = if zoomed { label_reveal_alpha(vis) } else { 1.0 };
+            let reveal = label_reveal_alpha(vis, b.rect, overview);
             let alpha = (1.0 - 0.30 * ext_blend.mute_for(block_ext)) * reveal * lod_alpha;
             if alpha <= 0.02 {
                 continue;
             }
+            let label = name(index, b.id);
+            let corners = shades_blended(index, b, palette_values, color_table, ext_blend);
             leaf_label(
                 &bounds_painter,
                 &label,
@@ -253,4 +267,21 @@ fn leaf_label(paint: &egui::Painter, name_str: &str, spec: LeafLabelSpec) {
         },
         base_ink.gamma_multiply(0.88),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_labels_converge_to_their_resting_visibility_from_both_sides() {
+        for (width, expected) in [(35., 1.), (33., 0.)] {
+            let base = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 15.));
+            for zoom in [0.999, 1., 1.001] {
+                let visible = Rect::from_min_size(base.min, base.size() * zoom);
+                let alpha = label_reveal_alpha(visible, base, overview_weight(zoom));
+                assert!((alpha - expected).abs() < 0.001, "{width} pt at {zoom}×");
+            }
+        }
+    }
 }

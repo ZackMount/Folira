@@ -867,6 +867,40 @@ fn treemap_pinch_wheel_right_drag_pan_and_right_click_stay_distinct() {
 }
 
 #[test]
+fn treemap_pinch_returns_through_one_and_reverses_from_the_displayed_zoom() {
+    use egui::{Event, pos2};
+
+    let mut rig = ZoomRig::new();
+    let mut tick = |events| rig.frame(1. / 60., events, None).0;
+    let center = pos2(400., 250.);
+    // The left file now fills the viewport, lowering the live zoom limit.
+    let first = tick(vec![Event::PointerMoved(pos2(150., 380.)), Event::Zoom(3.)]);
+    let near = tick(vec![
+        Event::PointerMoved(pos2(440., 230.)),
+        Event::Zoom(1.005 / first.view.zoom),
+    ]);
+    let under = tick(vec![Event::Zoom(0.984)]);
+    assert!(
+        near.view.zoom > 1. && under.view.zoom < 1.,
+        "{:?} → {:?}",
+        near.view,
+        under.view
+    );
+    let shift = near.view.canvas_to_screen(center) - under.view.canvas_to_screen(center);
+    assert!(shift.length() < 3., "center jumped by {shift:?}");
+    assert_eq!(under.view.canvas_to_screen(center), center);
+
+    // A quiet frame can occur between trackpad samples. A second one should
+    // already be returning, and fresh input must take over the live camera.
+    assert_eq!(tick(vec![]).view, under.view);
+    let returning = tick(vec![]);
+    assert!(returning.view.zoom > under.view.zoom && returning.view.zoom < 1.);
+    let reversed = tick(vec![Event::Zoom(1.1)]);
+    assert!(reversed.view.zoom > 1. && reversed.view.zoom < 1.1);
+    assert_eq!(tick(vec![]).view, reversed.view);
+}
+
+#[test]
 fn treemap_minimap_stays_put_drags_freely_and_resets_via_pill() {
     use egui::{Event, Modifiers, PointerButton, pos2};
 

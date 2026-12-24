@@ -2,6 +2,7 @@ use super::{SoftScalar, Spring, spring::oscillate};
 use crate::tokens::Look;
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 mod frame;
+mod zoom;
 use frame::Framing;
 
 /// Exponential friction rate (s^-1) for inertial panning after mouse drag, trackpad momentum
@@ -16,6 +17,8 @@ const ZOOM_OVER_LOG: f64 = 0.26;
 /// Snap-to-rest tolerances for zoom and center springs (in viewport-relative units).
 const ZOOM_EPS: f64 = 0.0006;
 const CENTER_EPS: f64 = 0.0002;
+// At 1× the entire canvas is visible. Keep the last step below a tenth of a pixel on 4K.
+const OVERVIEW_EPS: f64 = 0.00001;
 
 /// High-precision (`f64`) velocity-carrying scalar for deep zoom camera coordinates (`<= 512x`)
 /// where `f32` ULP near `1.0` would otherwise cause visible sub-pixel stepping.
@@ -271,9 +274,9 @@ impl ViewportMotion {
 
     #[must_use]
     pub fn is_identity(&self) -> bool {
-        self.log_zoom.value.abs() < 1e-4
-            && (self.cx.value - 0.5).abs() < 1e-4
-            && (self.cy.value - 0.5).abs() < 1e-4
+        self.log_zoom.value.abs() < OVERVIEW_EPS
+            && (self.cx.value - 0.5).abs() < OVERVIEW_EPS
+            && (self.cy.value - 0.5).abs() < OVERVIEW_EPS
             && !self.is_animating()
     }
 
@@ -329,39 +332,6 @@ impl ViewportMotion {
         self.mode = CameraMode::Idle;
     }
 
-    /// Apply a live direct pinch zoom factor around normalized screen anchor `u` in `[0..1]^2`,
-    /// preserving exact pixel anchoring with smooth rubber-band past `[1.0, max_zoom]`.
-    pub fn apply_direct_pinch(&mut self, factor: f32, screen_u: Pos2) {
-        if !factor.is_finite() || factor <= 0.0 {
-            return;
-        }
-        let su = (f64::from(screen_u.x), f64::from(screen_u.y));
-        let anchor = self.screen_norm_to_canvas_f64(su);
-        let raw_prev = if self.log_zoom.value < self.min_log_zoom {
-            self.min_log_zoom
-                - unrubber_band_f64(self.min_log_zoom - self.log_zoom.value, ZOOM_OVER_LOG)
-        } else if self.log_zoom.value > self.max_log_zoom {
-            self.max_log_zoom
-                + unrubber_band_f64(self.log_zoom.value - self.max_log_zoom, ZOOM_OVER_LOG)
-        } else {
-            self.log_zoom.value
-        };
-        let next_log =
-            rubber_band_log_zoom_f64(raw_prev + f64::from(factor).ln(), self.max_log_zoom);
-        let next_zoom = next_log.exp();
-        let next_raw_x = anchor.0 - (su.0 - 0.5) / next_zoom;
-        let next_raw_y = anchor.1 - (su.1 - 0.5) / next_zoom;
-        let (bx, by) = if next_zoom <= 1.0 {
-            (0.5, 0.5)
-        } else {
-            rubber_band_center_f64(next_raw_x, next_raw_y, next_zoom)
-        };
-        self.log_zoom = Scalar64::at(next_log);
-        self.cx = Scalar64::at(bx);
-        self.cy = Scalar64::at(by);
-        self.mode = CameraMode::Direct;
-    }
-
     /// Apply a live direct pan delta in normalized canvas units (already divided by `zoom`).
     /// When `allow_rubber_band` is true, dragging past edges resists softly instead of hard-clamping.
     pub fn apply_direct_pan(&mut self, canvas_delta: Vec2, allow_rubber_band: bool) {
@@ -391,58 +361,6 @@ impl ViewportMotion {
         self.cx = Scalar64::at(apply_axis(self.cx.value, f64::from(canvas_delta.x)));
         self.cy = Scalar64::at(apply_axis(self.cy.value, f64::from(canvas_delta.y)));
         self.mode = CameraMode::Direct;
-    }
-
-    /// Settle after a direct gesture (pinch or trackpad scroll) finishes: snap tiny zooms (`< 1.04x`)
-    /// cleanly back to `1.0x`, and rebound any rubber-band over-zoom or overscroll with
-    /// [`Spring::Boundary`] so returning speed matches the outgoing elastic curve.
-    pub fn settle_direct(&mut self, snap_to_one_threshold: f32, animate: bool) {
-        if !animate && let CameraMode::Frame(target) = self.mode {
-            self.land_frame(target);
-            return;
-        }
-        let raw_z = self.zoom_f64();
-        let target_log = if raw_z < f64::from(snap_to_one_threshold) {
-            0.0
-        } else {
-            self.log_zoom
-                .value
-                .clamp(self.min_log_zoom, self.max_log_zoom)
-        };
-        let target_zoom = target_log.exp();
-        let (tcx, tcy) = clamp_center_f64(self.cx.value, self.cy.value, target_zoom);
-        let zoom_changed = (target_log - self.log_zoom.value).abs() > ZOOM_EPS;
-        let center_eps = CENTER_EPS / target_zoom.max(1.0);
-        let center_changed = (tcx - self.cx.value).hypot(tcy - self.cy.value) > center_eps;
-        if !zoom_changed && !center_changed {
-            self.log_zoom = Scalar64::at(target_log);
-            self.cx = Scalar64::at(tcx);
-            self.cy = Scalar64::at(tcy);
-            self.mode = CameraMode::Idle;
-            return;
-        }
-        if !animate {
-            self.log_zoom = Scalar64::at(target_log);
-            self.cx = Scalar64::at(tcx);
-            self.cy = Scalar64::at(tcy);
-            self.mode = CameraMode::Idle;
-            return;
-        }
-        if zoom_changed {
-            self.mode = CameraMode::Flight(FlightTarget {
-                cx: tcx,
-                cy: tcy,
-                log_zoom: target_log,
-                center_spring: Spring::Boundary,
-                anchor: None,
-            });
-        } else {
-            self.cx.velocity = 0.0;
-            self.cy.velocity = 0.0;
-            self.mode = CameraMode::Coast {
-                target_log_zoom: target_log,
-            };
-        }
     }
 
     /// Release a drag pan (or trackpad edge momentum handoff) into independent per-axis inertial
@@ -483,115 +401,6 @@ impl ViewportMotion {
         };
     }
 
-    /// Smoothly fly to a new zoom multiplied by `factor`, pinning the canvas point under `screen_u`.
-    /// Consecutive wheel ticks accumulate seamlessly onto the in-flight target while preserving velocity.
-    pub fn zoom_by_anchored(&mut self, factor: f32, screen_u: Pos2, animate: bool) {
-        if !factor.is_finite() || factor <= 0.0 {
-            return;
-        }
-        let su = (f64::from(screen_u.x), f64::from(screen_u.y));
-        let live_canvas = self.screen_norm_to_canvas_f64(su);
-        let (base_log, anchor_canvas) = match self.mode {
-            CameraMode::Flight(FlightTarget {
-                log_zoom,
-                anchor: Some((prev_u, prev_canvas)),
-                ..
-            }) if (prev_u.0 - su.0).hypot(prev_u.1 - su.1) < 0.015
-                && (prev_canvas.0 - live_canvas.0).hypot(prev_canvas.1 - live_canvas.1)
-                    < 1e-3 / self.zoom_f64().max(1.0) =>
-            {
-                (log_zoom, prev_canvas)
-            }
-            _ => (
-                self.log_zoom
-                    .value
-                    .clamp(self.min_log_zoom, self.max_log_zoom),
-                live_canvas,
-            ),
-        };
-        let raw_target = base_log + f64::from(factor).ln();
-        let target_log = if raw_target < 1.03_f64.ln() && factor < 1.0 {
-            0.0
-        } else {
-            raw_target.clamp(self.min_log_zoom, self.max_log_zoom)
-        };
-        if (target_log - self.log_zoom.value).abs() < ZOOM_EPS && self.is_identity() {
-            return;
-        }
-        let target_zoom = target_log.exp();
-        let (tcx, tcy) = if target_log <= 1e-4 {
-            (0.5, 0.5)
-        } else {
-            clamp_center_f64(
-                anchor_canvas.0 - (su.0 - 0.5) / target_zoom,
-                anchor_canvas.1 - (su.1 - 0.5) / target_zoom,
-                target_zoom,
-            )
-        };
-        if !animate {
-            self.log_zoom = Scalar64::at(target_log);
-            self.cx = Scalar64::at(tcx);
-            self.cy = Scalar64::at(tcy);
-            self.mode = CameraMode::Idle;
-            return;
-        }
-        let anchor = (target_log > 1e-4).then_some((su, anchor_canvas));
-        self.mode = CameraMode::Flight(FlightTarget {
-            cx: tcx,
-            cy: tcy,
-            log_zoom: target_log,
-            center_spring: Spring::Scroll,
-            anchor,
-        });
-    }
-
-    /// Smoothly fly the camera center to `target_center` (clamped) while keeping the current target zoom.
-    pub fn fly_to_center(&mut self, target_center: Pos2, animate: bool) {
-        let target_log = match self.mode {
-            CameraMode::Flight(target) => target.log_zoom,
-            CameraMode::Frame(target) => target.log_zoom,
-            CameraMode::Coast { target_log_zoom } => target_log_zoom,
-            _ => self
-                .log_zoom
-                .value
-                .clamp(self.min_log_zoom, self.max_log_zoom),
-        };
-        let (tcx, tcy) = clamp_center_f64(
-            f64::from(target_center.x),
-            f64::from(target_center.y),
-            target_log.exp(),
-        );
-        if !animate {
-            self.log_zoom = Scalar64::at(target_log);
-            self.cx = Scalar64::at(tcx);
-            self.cy = Scalar64::at(tcy);
-            self.mode = CameraMode::Idle;
-            return;
-        }
-        self.mode = CameraMode::Flight(FlightTarget {
-            cx: tcx,
-            cy: tcy,
-            log_zoom: target_log,
-            center_spring: Spring::Smooth,
-            anchor: None,
-        });
-    }
-
-    /// Smoothly fly back to the unzoomed `1.0x` overview.
-    pub fn fly_reset(&mut self, animate: bool) {
-        if !animate {
-            self.snap_identity();
-            return;
-        }
-        self.mode = CameraMode::Flight(FlightTarget {
-            cx: 0.5,
-            cy: 0.5,
-            log_zoom: 0.0,
-            center_spring: Spring::Smooth,
-            anchor: None,
-        });
-    }
-
     /// Advance physics by `dt` scaled seconds. Returns `true` while still animating (needs repaint).
     pub fn step(&mut self, dt: f32, look: Look) -> bool {
         let dt = f64::from(dt.max(0.0));
@@ -618,47 +427,6 @@ impl ViewportMotion {
             let (cx, cy) = clamp_center_f64(self.cx.value, self.cy.value, target_log_zoom.exp());
             self.cx = Scalar64::at(cx);
             self.cy = Scalar64::at(cy);
-            self.mode = CameraMode::Idle;
-            false
-        } else {
-            true
-        }
-    }
-
-    fn step_flight(&mut self, dt: f64, look: Look, target: FlightTarget) -> bool {
-        let z_done = self
-            .log_zoom
-            .step_with(target.log_zoom, dt, Spring::Layout, ZOOM_EPS, look);
-        let cur_zoom = self.zoom_f64().max(1.0);
-        let (goal_x, goal_y, c_done) = if let Some((su, ca)) = target.anchor {
-            let (ix, iy) = clamp_center_f64(
-                ca.0 - (su.0 - 0.5) / cur_zoom,
-                ca.1 - (su.1 - 0.5) / cur_zoom,
-                cur_zoom,
-            );
-            let prev_x = self.cx.value;
-            let prev_y = self.cy.value;
-            self.cx.value = ix;
-            self.cy.value = iy;
-            if dt > 1e-4 {
-                self.cx.velocity = (ix - prev_x) / dt;
-                self.cy.velocity = (iy - prev_y) / dt;
-            }
-            (ix, iy, z_done)
-        } else {
-            let eps = CENTER_EPS / cur_zoom;
-            let xd = self
-                .cx
-                .step_with(target.cx, dt, target.center_spring, eps, look);
-            let yd = self
-                .cy
-                .step_with(target.cy, dt, target.center_spring, eps, look);
-            (target.cx, target.cy, xd && yd)
-        };
-        if z_done && c_done {
-            self.log_zoom = Scalar64::at(target.log_zoom);
-            self.cx = Scalar64::at(goal_x);
-            self.cy = Scalar64::at(goal_y);
             self.mode = CameraMode::Idle;
             false
         } else {
