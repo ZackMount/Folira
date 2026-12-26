@@ -135,11 +135,24 @@ impl Selection {
             .items
             .iter()
             .any(|(k, s)| !c.index(k.volume).is_some_and(|v| s.current(v)))
-            || self
-                .bulk
-                .iter()
-                .any(|(&vol, set)| !c.index(vol).is_some_and(|v| set.current(v)))
         {
+            return None;
+        }
+        // A deletion can land between the last selection refresh and this
+        // command without changing the slot count or the reuse epoch.
+        let mut bulk = self.bulk.clone();
+        let mut live = self.items.len();
+        for (&vol, set) in &mut bulk {
+            let v = c.index(vol)?;
+            if !set.current(v) || !set.retain(v) {
+                return None;
+            }
+            live += match set {
+                VolumeSet::All { excluded, .. } => v.count() - excluded.len(),
+                VolumeSet::Bits { count, .. } => *count,
+            };
+        }
+        if live != self.len() {
             return None;
         }
         let mut volumes: Vec<_> = self
@@ -154,7 +167,7 @@ impl Selection {
             volumes,
             Self {
                 items: self.items.clone(),
-                bulk: self.bulk.clone(),
+                bulk,
                 revision: self.revision,
                 summary: self.summary,
                 ..Self::default()

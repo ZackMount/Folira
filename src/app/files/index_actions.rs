@@ -257,7 +257,6 @@ impl Files {
                     next.root = obj;
                     self.model.disk = Some(next);
                     self.model.insights.reset_pick();
-                    self.model.extension = None;
                     return self.engine.disk(self.model.disk.clone());
                 }
                 return Ok(());
@@ -273,7 +272,6 @@ impl Files {
                     next.root = obj;
                     self.model.disk = Some(next);
                     self.model.insights.reset_pick();
-                    self.model.extension = None;
                     return self.engine.disk(self.model.disk.clone());
                 }
                 return Ok(());

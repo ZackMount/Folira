@@ -2,102 +2,13 @@ use crate::map::Block;
 use egui::{Mesh, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use fs_index::VolumeIndex as Index;
 use std::sync::Arc;
-use ui_kit::{
-    motion::{DurationPreset, Easing, ScalarTrack},
-    theme::{Palette, TreemapColorTable, palette},
-};
+use ui_kit::theme::{Palette, TreemapColorTable, palette};
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ExtBlend {
-    from: Option<u16>,
-    to: Option<u16>,
-    from_blend: Option<(Option<u16>, f32)>,
-    seq: u64,
-    t: f32,
-}
+mod blend;
+pub(super) use blend::ExtBlend;
 
-impl ExtBlend {
-    pub(super) fn settled(extension: Option<u16>) -> Self {
-        Self {
-            from: extension,
-            to: extension,
-            from_blend: None,
-            seq: 0,
-            t: 1.0,
-        }
-    }
-
-    fn raw_mute(selected: Option<u16>, block_ext: Option<u16>) -> f32 {
-        match (selected, block_ext) {
-            (None, _) => 0.0,
-            (Some(_), None) => 1.0,
-            (Some(sel), Some(ext)) => f32::from(sel != ext),
-        }
-    }
-
-    pub(super) fn mute_for(self, block_ext: Option<u16>) -> f32 {
-        let end = Self::raw_mute(self.to, block_ext);
-        if self.t >= 0.999 {
-            return end;
-        }
-        let start = match self.from_blend {
-            Some((prev_from, prev_t)) => {
-                let a = Self::raw_mute(prev_from, block_ext);
-                let b = Self::raw_mute(self.from, block_ext);
-                a + (b - a) * prev_t
-            }
-            None => Self::raw_mute(self.from, block_ext),
-        };
-        start + (end - start) * self.t
-    }
-
-    pub(super) fn is_animating(self) -> bool {
-        self.t < 0.999
-    }
-
-    pub(super) fn step(ui: &Ui, target: Option<u16>, animate: bool) -> Self {
-        let state_id = ui.id().with("map-ext-blend");
-        let anim_base = ui.id().with("map-ext-blend-anim");
-        let prev = ui.ctx().data(|d| d.get_temp::<Self>(state_id));
-        let mut next = match prev {
-            None => Self::settled(target),
-            Some(mut cur) if !animate => {
-                cur.from = target;
-                cur.to = target;
-                cur.from_blend = None;
-                cur.t = 1.0;
-                cur
-            }
-            Some(mut cur) if cur.to != target => {
-                ScalarTrack::forget(ui.ctx(), anim_base.with(cur.seq));
-                cur.seq = cur.seq.wrapping_add(1);
-                cur.from_blend = (cur.t < 0.999).then_some((cur.from, cur.t));
-                cur.from = cur.to;
-                cur.to = target;
-                cur.t = 0.0;
-                cur
-            }
-            Some(cur) => cur,
-        };
-        if next.t < 0.999 {
-            next.t = ScalarTrack::sample_from(
-                ui.ctx(),
-                anim_base.with(next.seq),
-                0.0,
-                1.0,
-                DurationPreset::Normal,
-                Easing::EaseOutCubic,
-            )
-            .clamp(0.0, 1.0);
-            if next.t >= 0.999 {
-                next.from = next.to;
-                next.from_blend = None;
-                next.t = 1.0;
-            }
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(state_id, next));
-        next
-    }
+pub(super) fn dictionary(index: &Index) -> (u64, u64) {
+    (index.revision().0, index.extension_epoch())
 }
 
 pub(super) fn shades_blended(
@@ -305,7 +216,7 @@ pub(crate) fn mesh(
     blocks: &[Block],
     palette_values: Palette,
     colors: &TreemapColorTable,
-    extension: Option<u16>,
+    extension: Option<u32>,
     bounds: Rect,
     bottom_radius: f32,
 ) -> Mesh {
@@ -493,10 +404,11 @@ pub(super) fn remap_mesh_rect(src: &Mesh, src_bounds: Rect, dst_rect: Rect) -> M
 
 #[derive(Clone)]
 struct PaintCache {
+    dictionary: (u64, u64),
     blocks: Arc<Vec<Block>>,
     palette: Palette,
     color_table: Arc<TreemapColorTable>,
-    extension: Option<u16>,
+    extension: Option<u32>,
     bounds: Rect,
     bottom_radius_bits: u32,
     mesh: Arc<Mesh>,
@@ -507,7 +419,7 @@ pub(super) fn cached_static_mesh(
     index: &Index,
     blocks: &Arc<Vec<Block>>,
     color_table: &Arc<TreemapColorTable>,
-    extension: Option<u16>,
+    extension: Option<u32>,
     bounds: Rect,
     bottom_radius: f32,
 ) -> Arc<Mesh> {
@@ -518,6 +430,7 @@ pub(super) fn cached_static_mesh(
     if let Some(cache) = cached.filter(|x| {
         Arc::ptr_eq(&x.blocks, blocks)
             && Arc::ptr_eq(&x.color_table, color_table)
+            && x.dictionary == dictionary(index)
             && x.palette == palette_values
             && x.extension == extension
             && x.bounds.size() == bounds.size()
@@ -545,6 +458,7 @@ pub(super) fn cached_static_mesh(
             data.insert_temp(
                 cache_id,
                 PaintCache {
+                    dictionary: dictionary(index),
                     blocks: blocks.clone(),
                     palette: palette_values,
                     color_table: color_table.clone(),

@@ -424,7 +424,6 @@ impl App {
             Action::Origin(source) => {
                 self.files.model.insights.origin = source;
                 self.files.model.insights.reset_pick();
-                self.files.model.extension = None;
                 self.files.model.selected.scroll_ext = Some(0);
             }
             Action::FindExtension(value) => {

@@ -286,16 +286,20 @@ fn parse_meta<'a>(
         return Err(SnapshotError::WrongVolume);
     }
     let ext_count = cursor.u32()? as usize;
-    if !(1..=65536).contains(&ext_count) {
+    // Old indexes can retain up to 65,536 historical keys even for a
+    // single file. Beyond that point each new slot requires a distinct file.
+    if ext_count == 0 || ext_count > n.max(65_536) || ext_count > cursor.data.len() / 4 {
         return Err(Corrupted);
     }
     index.init_names()?;
     for i in 0..ext_count {
         let key = cursor.bytes()?;
-        if !key.is_ascii() && crate::fold(key).as_slice() != key {
+        if key.len() > usize::from(u16::MAX)
+            || !key.is_ascii() && crate::fold(key).as_slice() != key
+        {
             return Err(Corrupted);
         }
-        if usize::from(index.names.intern(key)?) != i {
+        if index.names.intern(key)? as usize != i {
             return Err(Corrupted);
         }
     }

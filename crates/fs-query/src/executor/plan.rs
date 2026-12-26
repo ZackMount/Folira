@@ -64,7 +64,7 @@ pub(super) enum Plan<'a> {
     Flag(EntryFlags, bool),
     Trashed(TrashedPlan),
     CreatedUnknown,
-    Ext(Vec<u16>),
+    Ext(Vec<u32>),
     Number(Field, i128, i128),
     Text(Target, Finder<'a>),
     FuzzyName {

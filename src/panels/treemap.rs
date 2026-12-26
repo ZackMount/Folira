@@ -459,7 +459,7 @@ fn resolve_static_mesh(
     index: &Index,
     target: &DrawTarget<'_>,
     color_table: &Arc<theme::TreemapColorTable>,
-    extension: Option<u16>,
+    extension: Option<u32>,
     ext_blend: geometry::ExtBlend,
     bottom_radius: f32,
 ) -> Arc<egui::Mesh> {
@@ -495,13 +495,15 @@ pub(crate) fn draw_blocks(
     let color_table = theme::treemap_color_table(ui.ctx());
     let l = theme::look(ui.ctx());
     let bottom_radius = (l.rounding - l.border - 1.).max(0.);
-    let ext_blend = geometry::ExtBlend::step(ui, model.extension, target.animate);
+    let extension = model.insights.picked_extension(index);
+    let ext_blend =
+        geometry::ExtBlend::step(ui, geometry::dictionary(index), extension, target.animate);
     let static_mesh = resolve_static_mesh(
         ui,
         index,
         &target,
         &color_table,
-        model.extension,
+        extension,
         ext_blend,
         bottom_radius,
     );

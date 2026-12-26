@@ -401,6 +401,47 @@ mod tests {
     }
 
     #[test]
+    fn journal_extension_ids_round_trip_without_narrowing_in_packed_rows_and_exports()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = EventStore::default();
+        let ext_ids = [0, 1, 65_535, 65_536, 65_537, u32::MAX];
+        for (row, ext_id) in ext_ids.into_iter().enumerate() {
+            let mut event = journal(row as u64);
+            event.path = "/tmp/outputs/model.gguf".into();
+            let Origin::Journal {
+                ext_id: value,
+                after,
+                ..
+            } = &mut event.origin
+            else {
+                unreachable!();
+            };
+            *value = ext_id;
+            *after = Some(1024);
+            store.push(event.clone());
+            assert_eq!(store.row(row).1, event);
+        }
+        let snapshot = store.snapshot();
+        let mut json = Vec::new();
+        let mut csv = Vec::new();
+        write(&mut json, Format::Json, &snapshot)?;
+        write(&mut csv, Format::Csv, &snapshot)?;
+        let parsed: serde_json::Value = serde_json::from_slice(&json)?;
+        let csv = String::from_utf8(csv)?;
+        let ids = csv
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(9).unwrap().parse::<u32>())
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(ids, ext_ids);
+        for (row, ext_id) in ext_ids.into_iter().enumerate() {
+            assert_eq!(parsed[row]["ext_id"], ext_id);
+            assert_eq!(parsed[row]["volume"], 1);
+            assert_eq!(parsed[row]["size_after"], 1024);
+        }
+        Ok(())
+    }
+    #[test]
     fn pause_eviction_resume_and_clear() {
         let mut s = EventStore::with_max_bytes(4096);
         s.push(journal(0));

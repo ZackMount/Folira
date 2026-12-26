@@ -187,7 +187,7 @@ impl Block {
                 id: get(&mut input),
                 flags: get(&mut input) as u32,
                 volume: get(&mut input) as u16,
-                ext_id: get(&mut input) as u16,
+                ext_id: get(&mut input) as u32,
                 replay: row.tag & 4 != 0,
                 before: (row.tag & 8 != 0).then(|| get(&mut input)),
                 after: (row.tag & 16 != 0).then(|| get(&mut input)),

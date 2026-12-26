@@ -484,7 +484,7 @@ fn extension_highlight_cross_fades_smoothly_and_handles_interruption() {
     let ctx = egui::Context::default();
     let look = theme::Look::default();
     theme::apply(&ctx, look, Palette::new(false, look.accent));
-    let run = |time: f64, target: Option<u16>| -> ExtBlend {
+    let run = |time: f64, target: Option<u32>| -> ExtBlend {
         let mut blend = ExtBlend::settled(None);
         let _ = ctx.run(
             egui::RawInput {
@@ -494,7 +494,7 @@ fn extension_highlight_cross_fades_smoothly_and_handles_interruption() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    blend = ExtBlend::step(ui, target, true);
+                    blend = ExtBlend::step(ui, (1, 0), target, true);
                 });
             },
         );
@@ -1195,4 +1195,62 @@ fn treemap_keyboard_camera_commands_and_drill_handoff_work_cleanly() {
         drilled.view.is_identity(),
         "camera must reset cleanly to 1.0x once drill flight takes ownership"
     );
+}
+
+#[test]
+fn wide_extension_colors_and_highlights_do_not_follow_a_recycled_id() -> anyhow::Result<()> {
+    let mut index = Index::new(
+        Volume {
+            id: VolumeId(9),
+            name: "x".into(),
+            uuid: "9".into(),
+            mount: "/x".into(),
+        },
+        Metadata::default(),
+    )?;
+    let id = crate::disk::seed_wide_extensions(&mut index)?;
+    let slot = index.ext(id);
+    let ctx = egui::Context::default();
+    let look = ui_kit::theme::Look::default();
+    let pal = Palette::new(true, look.accent);
+    ui_kit::theme::apply(&ctx, look, pal);
+    let table = Arc::new(default_table(pal));
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 240.));
+    let blocks = Arc::new(vec![Block {
+        id,
+        rect,
+        expanded: false,
+        aggregate: false,
+        weight: 128,
+    }]);
+    let draw = |index: &Index, target: Option<u32>| {
+        let mut result = None;
+        drop(ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let blend = ExtBlend::step(ui, super::geometry::dictionary(index), target, true);
+                let mesh =
+                    super::geometry::cached_static_mesh(ui, index, &blocks, &table, None, rect, 0.);
+                result = Some((blend, mesh));
+            });
+        }));
+        result.unwrap()
+    };
+    let (blend, first) = draw(&index, Some(slot));
+    assert_eq!(blend.mute_for(Some(0)), 1.);
+    assert_eq!(blend.mute_for(Some(slot)), 0.);
+    assert_eq!(
+        first.vertices[0].color,
+        pal.cushion(table.color_for(b"swift"), false)[0]
+    );
+    index.move_entry(id, EntryId::ROOT, b"scene.gguf")?;
+    assert_eq!(index.ext(id), slot);
+    let (reset, renamed) = draw(&index, None);
+    assert!(!reset.is_animating());
+    assert_eq!(reset.mute_for(Some(0)), 0.);
+    assert!(!Arc::ptr_eq(&first, &renamed));
+    assert_eq!(
+        renamed.vertices[0].color,
+        pal.cushion(table.color_for(b"gguf"), false)[0]
+    );
+    Ok(())
 }

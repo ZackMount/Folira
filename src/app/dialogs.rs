@@ -24,7 +24,7 @@ pub(super) enum DialogResult {
     },
     SearchFolder(PathBuf),
     AdvancedFolder(u64, Option<PathBuf>),
-    List(super::search::Plan, PathBuf),
+    List(Box<super::search::Plan>, PathBuf),
     ExclusionFolder(PathBuf),
     ColorExport(PathBuf),
     ColorImport(PathBuf),
@@ -209,7 +209,7 @@ impl App {
                 self.advanced_folder(ctx, ticket, path.as_deref());
             }
             DialogResult::SearchFolder(path) => self.folder_chosen(ctx, &path),
-            DialogResult::List(plan, path) => self.start_export(ctx, plan, path),
+            DialogResult::List(plan, path) => self.start_export(ctx, *plan, path),
             DialogResult::ExclusionFolder(dir) => {
                 if let Some(raw) = dir.to_str() {
                     self.state.exclusions.append_path(raw, &self.home);

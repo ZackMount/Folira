@@ -397,7 +397,7 @@ fn rebuild_name_block(
     raw_names: &[u8],
     name_lens: &[u16],
     flags: &[u16],
-    ext_ids: &FxHashMap<Vec<u8>, u16>,
+    ext_ids: &FxHashMap<std::sync::Arc<[u8]>, u32>,
 ) -> Result<NameBlock> {
     let mut pos = 0usize;
     // Originals fit in the first part. Folded bytes grow independently in
@@ -409,7 +409,7 @@ fn rebuild_name_block(
     let mut originals = 0usize;
     let mut exceptions = Vec::new();
     let mut scratch = Vec::with_capacity(256);
-    let mut last_ext: (&[u8], u16) = (b"", 0);
+    let mut last_ext: (&[u8], u32) = (b"", 0);
 
     for (offset, span) in spans.iter_mut().enumerate() {
         let i = start + offset;
@@ -469,6 +469,7 @@ fn rebuild_name_block(
         } else {
             0
         };
+        let ext = Span::packed_ext(ext);
         if differs {
             let orig_start = u32::try_from(originals).map_err(|_| Corrupted)?;
             data[originals..originals + len].copy_from_slice(orig);

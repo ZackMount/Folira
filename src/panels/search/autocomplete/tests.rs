@@ -361,3 +361,33 @@ fn extension_ranking_tracks_names_and_mounts_but_reuses_metadata_only_updates() 
     assert_eq!(extensions(&mut cache, std::iter::empty()).count(), 0);
     Ok(())
 }
+
+#[test]
+fn wide_extension_ranking_uses_visible_names_and_drops_recycled_spellings() -> anyhow::Result<()> {
+    use fs_index::{EntryId, Metadata, Volume, VolumeId, VolumeIndex};
+    let mut index = VolumeIndex::new(
+        Volume {
+            id: VolumeId(8),
+            name: "x".into(),
+            uuid: "8".into(),
+            mount: "/x".into(),
+        },
+        Metadata::default(),
+    )?;
+    let first = crate::disk::seed_wide_extensions(&mut index)?;
+    let second = index.insert(EntryId::ROOT, b"Program.swift", Metadata::default())?;
+    let mut cache = None;
+    assert_eq!(
+        extensions(&mut cache, [&index].into_iter()).next(),
+        Some("swift")
+    );
+    let old = index.ext(first);
+    index.remove(second);
+    index.move_entry(first, EntryId::ROOT, b"Kernel.metal")?;
+    assert_eq!(index.ext(first), old);
+    index.insert(EntryId::ROOT, b"Program.METAL", Metadata::default())?;
+    let mut labels = extensions(&mut cache, [&index].into_iter());
+    assert_eq!(labels.next(), Some("metal"));
+    assert!(!labels.any(|label| label == "swift"));
+    Ok(())
+}

@@ -78,7 +78,7 @@ fn extension_map(index: &VolumeIndex) -> BTreeMap<Vec<u8>, Totals> {
     let mut out = BTreeMap::new();
     for (i, stats) in index.extension_stats().iter().enumerate() {
         if stats.files > 0 {
-            out.insert(index.extension(i as u16).to_vec(), *stats);
+            out.insert(index.extension(i as u32).to_vec(), *stats);
         }
     }
     out
@@ -684,5 +684,58 @@ fn legacy_aefs0003_snapshot_triggers_clean_rescan_matching_fresh_v018() -> Resul
     let reopened = IndexCoordinator::open(volume, &snap, &ScanProgress::default())?;
     assert!(reopened.discarded.is_none());
     assert_matches_fresh(&reopened.index, &fresh.index, "reopened_v4_after_upgrade");
+    Ok(())
+}
+
+#[test]
+fn journal_creation_and_removal_retain_wide_extension_ids() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let volume = apfs::volume(VolumeId(32), &root)?;
+    let mut coord = IndexCoordinator::rescan_volume(volume, &ScanProgress::default())?;
+    // Seed the dictionary in memory. Only the file under observation needs to exist.
+    for i in 1..=u16::MAX {
+        coord.index.append_scanned(
+            Id::ROOT,
+            format!("cache.{i}").as_bytes(),
+            fs_index::Metadata::default(),
+        )?;
+    }
+    coord.index.finish_build();
+    let path = root.join("main.swift");
+    fs::write(&path, b"test")?;
+    let fid = coord.index.last_fsevent_id + 1;
+    coord.apply(&[RawFsEvent {
+        id: fid,
+        flags: 0x1_0100,
+        path: path.clone(),
+    }])?;
+    let slot = coord.index.extension_id(b"swift").unwrap();
+    assert!(slot > u32::from(u16::MAX));
+    fs::remove_file(&path)?;
+    coord.apply(&[RawFsEvent {
+        id: fid + 1,
+        flags: 0x1_0200,
+        path: path.clone(),
+    }])?;
+    let (events, lost) = coord.take_events();
+    assert_eq!(lost, 0);
+    let changes = events
+        .into_iter()
+        .filter(|e| e.path == path)
+        .map(|event| {
+            let fs_events::Origin::Journal {
+                ext_id,
+                before,
+                after,
+                ..
+            } = event.origin
+            else {
+                unreachable!()
+            };
+            (ext_id, before, after)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(changes, [(slot, None, Some(4)), (slot, Some(4), None)]);
     Ok(())
 }

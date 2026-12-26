@@ -150,7 +150,6 @@ impl Files {
         self.model.insights.frame_target = next.reveal.map(|object| (next.instance, object));
         self.model.disk = Some(next);
         self.model.insights.reset_pick();
-        self.model.extension = None;
         self.model.selected.scroll_tree = true;
         self.model.selected.scroll_tree_row = None;
     }

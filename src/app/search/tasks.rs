@@ -163,6 +163,21 @@ impl Insights {
     pub fn pick(&mut self, value: Option<Vec<u8>>) {
         self.picked = value;
     }
+    /// Slot numbers are local to a volume and can be recycled after the last file disappears.
+    pub fn picked_extension(&self, index: &fs_index::VolumeIndex) -> Option<u32> {
+        index
+            .extension_id(self.picked.as_deref()?)
+            .filter(|&id| index.extension_stats()[id as usize].files != 0)
+    }
+    pub fn reconcile_pick(&mut self, index: &fs_index::VolumeIndex) {
+        // A search result can include extensions that exist only on another volume.
+        if self.origin != Origin::Results
+            && self.picked.is_some()
+            && self.picked_extension(index).is_none()
+        {
+            self.reset_pick();
+        }
+    }
     pub fn reset_pick(&mut self) {
         self.picked = None;
     }
@@ -264,10 +279,6 @@ pub(super) fn poll_insights(
     let Some(c) = crate::app::frame_read(ctx, &engine.catalog) else {
         return false;
     };
-    model.extension = data
-        .picked
-        .as_deref()
-        .and_then(|value| c.index(d?.volume)?.extension_id(value));
     apply_position(ctx, model, api, &c)
 }
 

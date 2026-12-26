@@ -10,6 +10,10 @@ pub struct DirectoryMask {
 impl DirectoryMask {
     #[must_use]
     pub fn for_large_tree(v: &Index, root: Id) -> Option<Self> {
+        Self::for_large_view(&v.view(), root)
+    }
+    #[must_use]
+    pub fn for_large_view(v: &super::IndexView<'_>, root: Id) -> Option<Self> {
         let t = v.totals(root);
         let entries = (t.files + t.dirs) as usize;
         if entries < 65536 || entries < v.slots() / 8 {
@@ -27,9 +31,12 @@ impl DirectoryMask {
         Some(mask)
     }
     pub fn observe(&mut self, v: &Index, slots: Range<usize>) {
+        self.observe_view(&v.view(), slots);
+    }
+    pub fn observe_view(&mut self, v: &super::IndexView<'_>, slots: Range<usize>) {
         for slot in slots {
             let id = Id(slot as u32);
-            if !v.is_dir(id) || !v.live(id) {
+            if !v.live(id) || !v.is_dir(id) {
                 continue;
             }
             let mut p = id;
@@ -50,6 +57,10 @@ impl DirectoryMask {
     }
     #[must_use]
     pub fn contains(&self, v: &Index, id: Id) -> bool {
+        self.contains_view(&v.view(), id)
+    }
+    #[must_use]
+    pub fn contains_view(&self, v: &super::IndexView<'_>, id: Id) -> bool {
         id != Id::ROOT && v.live(id) && get(&self.inside, v.parent(id))
     }
 }

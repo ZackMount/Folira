@@ -495,7 +495,7 @@ impl IndexCoordinator {
         &self,
         timestamp_us: i64,
         event: &RawFsEvent,
-        ext_id: u16,
+        ext_id: u32,
         size_before: Option<u64>,
         size_after: Option<u64>,
         kind: EventKind,

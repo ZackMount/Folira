@@ -162,7 +162,6 @@ impl Files {
             self.model.filter.enabled.clear();
             self.model.disk = None;
             self.model.insights.reset_pick();
-            self.model.extension = None;
             self.model.selected.clear();
             self.engine.disk(None)?;
             self.engine.set_target(target)?;
@@ -179,7 +178,6 @@ impl Files {
             self.model.selected.clear();
             self.model.disk = None;
             self.model.insights.reset_pick();
-            self.model.extension = None;
             self.engine.disk(None)?;
             let mut ids: Vec<VolumeId> = self
                 .model
@@ -401,16 +399,12 @@ impl Files {
                     .or_else(|| c.volumes.values().next().map(crate::engine::Loaded::index));
                 self.model.disk = preferred.map(|v| self.model.request_for(v));
                 self.model.insights.reset_pick();
-                self.model.extension = None;
                 self.engine.disk(self.model.disk.clone())?;
             }
-            if let Some(id) = self.model.extension
-                && let Some(d) = &self.model.disk
-                && let Some(v) = c.index(d.volume)
-                && v.extension_stats()[id as usize].files == 0
+            if let Some(disk) = &self.model.disk
+                && let Some(index) = c.index(disk.volume)
             {
-                self.model.insights.reset_pick();
-                self.model.extension = None;
+                self.model.insights.reconcile_pick(index);
             }
         }
         if self.model.ticket == c.ticket && !c.rows_pending && !c.result_dirty {
@@ -446,7 +440,6 @@ impl Files {
         let v = c.index(id).context("volume removed")?;
         self.model.disk = Some(self.model.request_for(v));
         self.model.insights.reset_pick();
-        self.model.extension = None;
         Ok(())
     }
     pub(super) fn select(

@@ -1,9 +1,12 @@
 use super::{
     Depth, Error, Job, Jobs, Location, Outcome, ResultId, Stats,
-    jobs::{CHUNK, Rows, Work},
+    jobs::{CHUNK, Pinned, Rows, Work},
 };
 use crate::browser::Selection;
-use fs_index::{EntryFlags, EntryId, VolumeIndex};
+use fs_index::{
+    CREATED_UNKNOWN, EntryFlags, EntryId, GlobalEntryId as Key, IndexView, Metadata, VolumeId,
+    VolumeIndex,
+};
 use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
@@ -51,7 +54,7 @@ pub enum Format {
 }
 pub enum ExportFrom<'a> {
     Results(ResultId),
-    /// Pin the published order. Unrelated writes may continue while every exported entry stays unchanged.
+    /// Keep the published row order and file metadata at export start.
     Snapshot(ResultId),
     Selection(&'a Selection),
     Folder(Location, Depth),
@@ -70,57 +73,106 @@ pub struct Receipt {
 }
 
 enum Content {
+    Encoded(Vec<u8>),
     Entries(Rows),
     Extensions(Arc<Stats>),
 }
+/// One export request captured before presenting the native Save panel.
+pub(crate) struct PreparedExport {
+    stamp: super::Snapshot,
+    frozen: Outcome<Pinned>,
+    total: usize,
+    content: Content,
+    format: Format,
+}
+
 impl Jobs {
     /// TXT contains escaped paths. Extension CSV uses a fixed schema and an empty field list.
     /// # Errors
-    /// Rejects invalid format/source combinations, stale data or missing demand.
-    /// The completion channel reports I/O errors, cancellation or lost revisions.
+    /// Rejects invalid format/source combinations, stale inputs or missing demand.
+    /// Ongoing edits keep their original values. Cancellation, remounts,
+    /// changes to access and I/O errors still stop the export.
     pub fn export(&self, request: Export<'_>) -> Outcome<Job<Receipt>> {
         let Export {
             from,
             destination,
             format,
         } = request;
-        let c = self.catalog()?;
-        let (stamp, content) = match from {
-            ExportFrom::Results(id) => (self.results(&c, id)?, Content::Entries(Rows::Results)),
-            ExportFrom::Snapshot(id) => {
-                let mut stamp = self.results(&c, id)?;
-                stamp.pinned = true;
-                (stamp, Content::Entries(Rows::pinned(c.rows.clone())))
+        let plan = self.prepare_export(&*self.catalog()?, from, format)?;
+        self.run_export(plan, destination)
+    }
+
+    pub(crate) fn prepare_export(
+        &self,
+        c: &crate::engine::Catalog,
+        from: ExportFrom<'_>,
+        format: Format,
+    ) -> Outcome<PreparedExport> {
+        let (stamp, rows) = match from {
+            ExportFrom::Results(id) | ExportFrom::Snapshot(id) => {
+                (self.results(c, id)?, Rows::Pinned(c.rows.clone()))
             }
-            ExportFrom::Selection(selection) => {
-                let (stamp, rows) = self.selected(&c, selection)?;
-                (stamp, Content::Entries(rows))
-            }
+            ExportFrom::Selection(selection) => self.selected(c, selection)?,
             ExportFrom::Folder(location, depth) => {
                 if matches!(format, Format::Txt) {
                     return Err(Error::Invalid);
                 }
-                let (stamp, rows) = self.folder(&c, &location, depth)?;
-                (stamp, Content::Entries(rows))
+                self.folder(c, &location, depth)?
             }
             ExportFrom::Extensions(stats) => {
                 if !matches!(&format,Format::Csv(fields) if fields.is_empty()) {
                     return Err(Error::Invalid);
                 }
-                (stats.snapshot.clone(), Content::Extensions(stats))
+                return Ok(PreparedExport {
+                    frozen: self.check(c, &stats.snapshot).map(|()| Pinned::owned()),
+                    total: stats.rows.len(),
+                    stamp: stats.snapshot.clone(),
+                    content: Content::Extensions(stats),
+                    format,
+                });
             }
         };
-        let total = match &content {
-            Content::Entries(rows) => {
-                if matches!(&format,Format::Csv(fields) if fields.is_empty()) {
-                    return Err(Error::Invalid);
-                }
-                rows.len(&c)
-            }
-            Content::Extensions(stats) => stats.rows.len(),
+        if matches!(&format,Format::Csv(fields) if fields.is_empty()) {
+            return Err(Error::Invalid);
+        }
+        let total = rows.len(c);
+        // A small request can outlive a large unrelated cleanup while the
+        // user picks a destination. Keep just its encoded rows in that case.
+        let (content, frozen) = if total <= 128 {
+            let keys = rows.small_keys(c, total);
+            let bytes = encode(&keys, &format, &mut Vec::new(), |id| {
+                c.volumes[&id].index().view()
+            })?;
+            (Content::Encoded(bytes), Pinned::owned())
+        } else {
+            (Content::Entries(rows), Pinned::capture(c, &stamp))
         };
-        drop(c);
-        self.start(stamp, total, move |w| {
+        Ok(PreparedExport {
+            stamp,
+            frozen: Ok(frozen),
+            total,
+            content,
+            format,
+        })
+    }
+
+    pub(crate) fn run_export(
+        &self,
+        plan: PreparedExport,
+        destination: PathBuf,
+    ) -> Outcome<Job<Receipt>> {
+        let PreparedExport {
+            stamp,
+            frozen,
+            total,
+            content,
+            format,
+        } = plan;
+        let frozen = match frozen {
+            Ok(view) => view,
+            Err(error) => return self.start(stamp, total, move |_| Err(error)),
+        };
+        self.spawn(stamp, total, Some(frozen), move |w| {
             write_export(w, &content, &format, destination, total)
         })
     }
@@ -133,11 +185,7 @@ fn write_export(
     destination: PathBuf,
     total: usize,
 ) -> Outcome<Receipt> {
-    let validate = || match content {
-        Content::Entries(rows) => rows.read(w).map(drop),
-        Content::Extensions(_) => w.read().map(drop),
-    };
-    validate()?;
+    drop(w.read()?);
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -149,6 +197,13 @@ fn write_export(
     {
         let mut out = BufWriter::new(&mut file);
         match content {
+            Content::Encoded(bytes) => {
+                if let Format::Csv(fields) = format {
+                    csv_header(&mut out, fields)?;
+                }
+                out.write_all(bytes)?;
+                w.advance(total);
+            }
             Content::Entries(rows) => write_entries(w, rows, format, &mut out)?,
             Content::Extensions(stats) => {
                 out.write_all(b"extension,files,logical_bytes,allocated_bytes\r\n")?;
@@ -171,7 +226,7 @@ fn write_export(
     file.as_file().sync_all()?;
     let bytes = file.as_file().metadata()?.len();
     // No authority to replace an existing target, even if it appeared mid-export.
-    validate()?;
+    drop(w.read()?);
     file.persist_noclobber(&destination).map_err(|e| e.error)?;
     Ok(Receipt {
         destination,
@@ -187,26 +242,32 @@ fn write_entries(w: &Work, rows: &Rows, format: &Format, out: &mut impl Write) -
     let mut path = Vec::new();
     rows.walk(
         w,
-        |c, keys| {
-            let mut buf = Vec::with_capacity(keys.len() * 128);
-            for key in keys {
-                let v = c.volumes[&key.volume].index();
-                let id = key.entry;
-                match format {
-                    Format::Txt => {
-                        v.write_path(id, false, &mut path);
-                        txt(&mut buf, &path)?;
-                    }
-                    Format::Csv(fields) => {
-                        csv_row(&mut buf, v, id, fields, &mut path)?;
-                    }
-                }
-            }
-            Ok(buf)
-        },
+        |c, keys| Ok(encode(keys, format, &mut path, |volume| w.view(c, volume))?),
         |buf| Ok(out.write_all(&buf)?),
     )
 }
+
+fn encode<'a>(
+    keys: &[Key],
+    format: &Format,
+    path: &mut Vec<u8>,
+    mut view: impl FnMut(VolumeId) -> IndexView<'a>,
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(keys.len() * 128);
+    let mut views = std::collections::BTreeMap::new();
+    for key in keys {
+        let v = views.entry(key.volume).or_insert_with(|| view(key.volume));
+        match format {
+            Format::Txt => {
+                v.write_path(key.entry, path);
+                txt(&mut buf, path)?;
+            }
+            Format::Csv(fields) => write_row(&mut buf, v, key.entry, fields, path)?,
+        }
+    }
+    Ok(buf)
+}
+
 pub(crate) fn csv_header(out: &mut impl Write, fields: &[Field]) -> io::Result<()> {
     for (i, f) in fields.iter().enumerate() {
         if i > 0 {
@@ -224,44 +285,55 @@ pub(crate) fn csv_row(
     fields: &[Field],
     path: &mut Vec<u8>,
 ) -> io::Result<()> {
+    write_row(out, &v.view(), id, fields, path)
+}
+fn write_row(
+    out: &mut Vec<u8>,
+    v: &IndexView<'_>,
+    id: EntryId,
+    fields: &[Field],
+    path: &mut Vec<u8>,
+) -> io::Result<()> {
+    let meta = v.metadata(id);
     for (i, &f) in fields.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
-        cell(out, v, id, f, path)?;
+        cell(out, v, id, &meta, f, path)?;
     }
     out.extend_from_slice(b"\r\n");
     Ok(())
 }
 fn cell(
     out: &mut Vec<u8>,
-    v: &VolumeIndex,
+    v: &IndexView<'_>,
     id: EntryId,
+    meta: &Metadata,
     field: Field,
     path: &mut Vec<u8>,
 ) -> io::Result<()> {
     match field {
         Field::Name => csv(out, v.name(id)),
         Field::Path => {
-            v.write_path(id, false, path);
+            v.write_path(id, path);
             csv(out, path)
         }
-        Field::Volume => csv(out, v.volume.name.as_bytes()),
-        Field::Type => out.write_all(if v.is_dir(id) {
+        Field::Volume => csv(out, v.volume().name.as_bytes()),
+        Field::Type => out.write_all(if meta.flags.contains(EntryFlags::IS_DIR) {
             b"folder"
-        } else if v.flags(id).contains(EntryFlags::IS_SYMLINK) {
+        } else if meta.flags.contains(EntryFlags::IS_SYMLINK) {
             b"symlink"
         } else {
             b"file"
         }),
-        Field::Logical => write!(out, "{}", v.logical(id)),
-        Field::Allocated => write!(out, "{}", v.allocated(id)),
-        Field::Modified => write!(out, "{}", v.modified(id)),
+        Field::Logical => write!(out, "{}", meta.logical),
+        Field::Allocated => write!(out, "{}", meta.allocated),
+        Field::Modified => write!(out, "{}", meta.modified),
         Field::Created => {
-            if let Some(t) = v.created(id) {
-                write!(out, "{t}")
-            } else {
+            if meta.created == CREATED_UNKNOWN {
                 Ok(())
+            } else {
+                write!(out, "{}", meta.created)
             }
         }
     }

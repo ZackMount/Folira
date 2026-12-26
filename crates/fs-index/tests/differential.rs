@@ -340,7 +340,7 @@ impl RefTree {
             }
         }
         for (ext_id, stats) in index.extension_stats().iter().enumerate() {
-            let key = index.extension(ext_id as u16).to_vec();
+            let key = index.extension(ext_id as u32).to_vec();
             let expected = expected_exts.get(&key).copied().unwrap_or_default();
             assert_eq!(*stats, expected, "ext stats {:?} {}", key, ctx());
         }

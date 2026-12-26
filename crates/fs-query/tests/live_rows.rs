@@ -142,7 +142,7 @@ fn retired_extension_slots_survive_churn_and_reload_without_aliasing_filters() -
         assert_eq!(matches(&v)?, 0);
         v.move_entry(new, EntryId::ROOT, b"new.old")?;
         assert_eq!(matches(&v)?, 1);
-        assert_eq!(v.extension_stats()[usize::from(v.ext(new))].files, 1);
+        assert_eq!(v.extension_stats()[v.ext(new) as usize].files, 1);
         v.save(&file)?;
         let reopened = VolumeIndex::load(v.volume.clone(), &file)?;
         assert_eq!(matches(&reopened)?, 1);
@@ -151,8 +151,7 @@ fn retired_extension_slots_survive_churn_and_reload_without_aliasing_filters() -
     Ok(())
 }
 
-#[test]
-fn full_live_extension_table_preserves_other_files_and_renames_singletons() -> Test {
+fn wide_live_volume() -> std::io::Result<VolumeIndex> {
     let mut v = volume(9)?;
     for i in 1..=u16::MAX {
         v.append_scanned(
@@ -164,31 +163,106 @@ fn full_live_extension_table_preserves_other_files_and_renames_singletons() -> T
             },
         )?;
     }
-    assert!(
-        v.append_scanned(EntryId::ROOT, b"file.extra", Metadata::default())
-            .is_err()
-    );
+    v.append_scanned(EntryId::ROOT, b"file.ExTrA", Metadata::default())?;
     v.finish_build();
+    Ok(v)
+}
+
+#[test]
+fn full_live_extension_table_preserves_other_files_and_renames_singletons() -> Test {
+    let mut v = wide_live_volume()?;
     let first = v.child(EntryId::ROOT, b"file.1").unwrap();
     let other = v.child(EntryId::ROOT, b"file.2").unwrap();
-    assert!(
-        v.insert(EntryId::ROOT, b"file.extra", Metadata::default())
-            .is_err()
-    );
-    assert_eq!(v.count(), 65536);
+    let high = v.child(EntryId::ROOT, b"file.ExTrA").unwrap();
+    assert_eq!(v.ext(high), 65_536);
+    let live = v.insert(EntryId::ROOT, b"file.live", Metadata::default())?;
+    assert_eq!(v.ext(live), 65_537);
+    assert_eq!(v.count(), 65_538);
     let duplicate = v.insert(EntryId::ROOT, b"second.1", Metadata::default())?;
-    assert!(v.move_entry(first, EntryId::ROOT, b"new.name").is_err());
-    assert_eq!(v.extension(v.ext(duplicate)), b"1");
-    v.remove(duplicate);
     v.move_entry(first, EntryId::ROOT, b"new.name")?;
+    assert_eq!(v.extension(v.ext(duplicate)), b"1");
     assert_eq!(v.extension(v.ext(first)), b"name");
-    assert_eq!(v.extension_stats()[usize::from(v.ext(first))].logical, 4);
+    assert_eq!(v.extension_stats()[v.ext(first) as usize].logical, 4);
+    let retired = v.ext(duplicate);
+    v.remove(duplicate);
+    let reused = v.insert(EntryId::ROOT, b"cache.reused", Metadata::default())?;
+    assert_eq!(v.ext(reused), retired);
     assert_eq!(v.extension_id(b"1"), None);
+    v.move_entry(high, EntryId::ROOT, b"file.renamed")?;
+    assert_eq!(v.extension_id(b"extra"), None);
+    assert_eq!(v.extension(v.ext(high)), b"renamed");
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("full.idx");
     v.save(&path)?;
     let loaded = VolumeIndex::load(v.volume.clone(), &path)?;
-    assert_eq!(loaded.extension(loaded.ext(other)), b"2");
-    assert_eq!(loaded.extension(loaded.ext(first)), b"name");
+    for (entry, value) in [
+        (other, b"2".as_slice()),
+        (first, b"name"),
+        (high, b"renamed"),
+        (live, b"live"),
+        (reused, b"reused"),
+    ] {
+        assert_eq!(loaded.extension(loaded.ext(entry)), value);
+        assert_eq!(
+            loaded.extension_stats()[loaded.ext(entry) as usize].files,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn high_extension_queries_and_cross_volume_sort_follow_names_through_recycling() -> Test {
+    let mut wide = wide_live_volume()?;
+    let mut small = volume(3)?;
+    let extra = wide.child(EntryId::ROOT, b"file.ExTrA").unwrap();
+    let second = wide.insert(EntryId::ROOT, b"second.swift", Metadata::default())?;
+    let foreign = small.insert(EntryId::ROOT, b"third.EXTRA", Metadata::default())?;
+    assert_ne!(wide.ext(extra), small.ext(foreign));
+    let g = Generation::default();
+    let mut search = VolumeSearch::default();
+    let query = parse("ext:extra;swift")?;
+    let mut matched = |wide: &VolumeIndex, direction| {
+        search
+            .prepare(
+                [wide, &small],
+                &query,
+                SortColumn::Extension,
+                direction,
+                &g,
+                g.next(),
+            )
+            .map(|rows| {
+                rows.page(0..rows.len(), |id| {
+                    if id == wide.volume.id { wide } else { &small }
+                })
+                .collect::<Vec<_>>()
+            })
+    };
+    let high = Key {
+        volume: wide.volume.id,
+        entry: extra,
+    };
+    let low = Key {
+        volume: small.volume.id,
+        entry: foreign,
+    };
+    let swift = Key {
+        volume: wide.volume.id,
+        entry: second,
+    };
+    for direction in [SortOrder::Asc, SortOrder::Desc] {
+        let mut keys = matched(&wide, direction)?;
+        assert_eq!(keys.len(), 3);
+        if direction == SortOrder::Desc {
+            keys.reverse();
+        }
+        assert_eq!(keys.pop(), Some(swift));
+        assert!(keys.contains(&high) && keys.contains(&low));
+    }
+    wide.move_entry(extra, EntryId::ROOT, b"changed.markdown")?;
+    assert_eq!(matched(&wide, SortOrder::Asc)?, [low, swift]);
+    wide.move_entry(extra, EntryId::ROOT, b"changed.extra")?;
+    assert_eq!(matched(&wide, SortOrder::Asc)?.len(), 3);
     Ok(())
 }

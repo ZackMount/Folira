@@ -3,11 +3,9 @@ use crate::{
     browser::Model,
     i18n::Strings,
     notifications::Message,
-    unified::{
-        Depth, Error, Export, ExportFrom, Field, Format, Job, Location, Receipt, ResultId, Stats,
-    },
+    unified::{Depth, Error, ExportFrom, Field, Format, Job, PreparedExport, Receipt},
 };
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 use ui_kit::{
     components as c,
     theme::{self, Space},
@@ -37,16 +35,7 @@ impl ExportKind {
         }
     }
 }
-pub(crate) enum Input {
-    Results(ResultId),
-    Selection(u64),
-    Folder(Location, Depth),
-    Extensions(Arc<Stats>),
-}
-pub(crate) struct Plan {
-    source: Input,
-    format: Format,
-}
+pub(crate) type Plan = PreparedExport;
 
 #[derive(PartialEq, Clone, Copy)]
 pub(super) enum FileFormat {
@@ -216,10 +205,10 @@ impl App {
             ExportKind::Results => c
                 .result_id()
                 .filter(|id| id.ticket == model.ticket)
-                .map(Input::Results),
-            ExportKind::Selection => Some(Input::Selection(model.selected.revision())),
+                .map(ExportFrom::Snapshot),
+            ExportKind::Selection => Some(ExportFrom::Selection(&model.selected)),
             ExportKind::Folder => disk_location(model, &c).map(|l| {
-                Input::Folder(
+                ExportFrom::Folder(
                     l,
                     if window.recursive {
                         Depth::Recursive
@@ -228,9 +217,12 @@ impl App {
                     },
                 )
             }),
-            ExportKind::Extensions => model.insights.extensions().cloned().map(Input::Extensions),
+            ExportKind::Extensions => model
+                .insights
+                .extensions()
+                .cloned()
+                .map(ExportFrom::Extensions),
         };
-        drop(c);
         let Some(source) = source else {
             self.search.error = Some(s.data_changed);
             return;
@@ -253,6 +245,15 @@ impl App {
                     .collect(),
             )
         };
+        let plan = self.files.engine.jobs.prepare_export(&c, source, format);
+        drop(c);
+        let plan = match plan {
+            Ok(plan) => Box::new(plan),
+            Err(e) => {
+                self.search.error = Some(error_text(&e, s));
+                return;
+            }
+        };
         let tx = self.dialogs.tx.clone();
         let repaint = ctx.clone();
         self.search.open = false;
@@ -262,9 +263,7 @@ impl App {
             &[ext],
             move |chosen| {
                 if let Some(path) = chosen
-                    && tx
-                        .send(DialogResult::List(Plan { source, format }, path))
-                        .is_ok()
+                    && tx.send(DialogResult::List(plan, path)).is_ok()
                 {
                     repaint.request_repaint();
                 }
@@ -280,23 +279,7 @@ impl App {
             self.search_error(ctx, s.exporting_list);
             return;
         }
-        let from = match plan.source {
-            Input::Results(id) => ExportFrom::Snapshot(id),
-            Input::Selection(rev) if rev == model.selected.revision() => {
-                ExportFrom::Selection(&model.selected)
-            }
-            Input::Selection(_) => {
-                self.search_error(ctx, s.data_changed);
-                return;
-            }
-            Input::Folder(location, depth) => ExportFrom::Folder(location, depth),
-            Input::Extensions(stats) => ExportFrom::Extensions(stats),
-        };
-        match self.files.engine.jobs.export(Export {
-            from,
-            destination,
-            format: plan.format,
-        }) {
+        match self.files.engine.jobs.run_export(plan, destination) {
             Ok(job) => self.files.model.insights.export = Some(job),
             Err(e) => self.search_error(ctx, error_text(&e, s)),
         }

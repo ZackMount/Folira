@@ -79,7 +79,7 @@ pub enum Origin {
         id: u64,
         flags: u32,
         replay: bool,
-        ext_id: u16,
+        ext_id: u32,
         before: Option<u64>,
         after: Option<u64>,
     },

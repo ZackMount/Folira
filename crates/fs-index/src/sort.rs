@@ -235,16 +235,27 @@ impl VolumeIndex {
                 radix(ids, &|n| self.allocated(n), cancel)
             }
             SortColumn::Extension => {
-                let mut ranks = vec![0u64; self.names.stats.len()];
-                let mut order: Vec<_> = (0..ranks.len()).collect();
-                order.sort_unstable_by_key(|&i| self.extension(i as u16));
+                // A narrow search should not sort a whole high-cardinality dictionary.
+                if ids.len() < self.names.stats.len() / 8 {
+                    return text_sort(ids, |a, b| self.compare_key(column, a, b), cancel);
+                }
+                let mut order: Vec<_> = (0..self.names.stats.len() as u32).collect();
+                text_sort(
+                    &mut order,
+                    |a, b| self.extension(a).cmp(self.extension(b)),
+                    cancel,
+                )?;
+                let mut ranks = vec![0u32; order.len()];
                 for (rank, i) in order.into_iter().enumerate() {
-                    ranks[i] = rank as u64;
+                    if rank % 8192 == 0 {
+                        check(cancel)?;
+                    }
+                    ranks[i as usize] = rank as u32;
                 }
                 if !ids.is_sorted() {
                     radsort::sort_by_key(ids, |id| id.0);
                 }
-                radix(ids, &|n| ranks[self.ext(n) as usize], cancel)
+                radix(ids, &|n| u64::from(ranks[self.ext(n) as usize]), cancel)
             }
         }
     }

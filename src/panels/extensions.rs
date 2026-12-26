@@ -39,7 +39,7 @@ impl Density {
 
 pub(crate) enum Distribution<'a> {
     Ready(&'a [ExtensionRow]),
-    Projected(&'a fs_index::VolumeIndex, &'a [u16]),
+    Projected(&'a fs_index::VolumeIndex, &'a [u32]),
 }
 impl Distribution<'_> {
     pub(crate) fn len(&self) -> usize {
@@ -593,6 +593,89 @@ fn source_line(ui: &mut Ui, label: &str, tip: &str, partial: bool, s: &crate::i1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_projection_and_multi_volume_statistics_follow_names_after_reuse() -> anyhow::Result<()>
+    {
+        use crate::{
+            browser::{Model, ext},
+            disk::{Ordering, Projection, Request, seed_wide_extensions},
+            engine::{Catalog, Loaded},
+            unified::{Summary, VolumeTotals, merge_volumes},
+        };
+        use fs_index::{EntryId, Metadata, VolumeId};
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let tmp = tempfile::tempdir()?;
+        let mut catalog = Catalog::default();
+        let (a, b) = (VolumeId(14), VolumeId(15));
+        for vol in [a, b] {
+            let root = tmp.path().canonicalize()?.join(vol.0.to_string());
+            std::fs::create_dir(&root)?;
+            let co = fs_macos::coordinator::IndexCoordinator::rescan_volume(
+                fs_macos::apfs::volume(vol, &root)?,
+                &fs_macos::scanner::ScanProgress::default(),
+            )?;
+            catalog
+                .volumes
+                .insert(vol, Loaded::for_test(co, root.join("info.idx")));
+        }
+        let v = &mut catalog.volumes.get_mut(&a).unwrap().coordinator.index;
+        let high = seed_wide_extensions(v)?;
+        let slot = v.ext(high);
+        assert_eq!(ext(v, slot, &crate::i18n::EN), ".swift");
+        let request = Request::new(v);
+        let mut projection = Projection::default();
+        projection.build(v, &request, &mut Ordering::default());
+        catalog.disk = Arc::new(projection);
+        let mut model = Model {
+            disk: Some(request),
+            ..Model::default()
+        };
+        model.insights.pick(Some(b"swift".to_vec()));
+        assert_eq!(model.insights.picked_extension(v), Some(slot));
+        let mut part = VolumeTotals::new(v);
+        part.observe(v, high, &mut Summary::default(), false);
+        let other = &mut catalog.volumes.get_mut(&b).unwrap().coordinator.index;
+        other.insert(
+            EntryId::ROOT,
+            b"App.swift",
+            Metadata {
+                logical: 57,
+                allocated: 8192,
+                ..Metadata::default()
+            },
+        )?;
+        assert_ne!(other.extension_id(b"swift"), Some(slot));
+        let totals = BTreeMap::from([(a, part), (b, VolumeTotals::whole(other))]);
+        let mut merged = BTreeMap::new();
+        merge_volumes(&catalog, totals, &mut merged);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[b"swift".as_slice()],
+            Amount {
+                files: 2,
+                logical: 185,
+                allocated: 12_288
+            }
+        );
+        let (rows, _) = distribution(&model, &catalog).unwrap();
+        assert_eq!(rows.len(), 65_536);
+        assert_eq!(rows.value(0), b"swift");
+        assert_eq!(rows.amount(0).allocated, 4096);
+
+        let v = &mut catalog.volumes.get_mut(&a).unwrap().coordinator.index;
+        v.move_entry(high, EntryId::ROOT, b"kernel.metal")?;
+        assert_eq!(v.ext(high), slot);
+        assert_eq!(model.insights.picked_extension(v), None);
+        model.insights.origin = Origin::Results;
+        model.insights.reconcile_pick(v);
+        assert_eq!(model.insights.picked.as_deref(), Some(b"swift".as_slice()));
+        model.insights.origin = Origin::Volume;
+        model.insights.reconcile_pick(v);
+        assert!(model.insights.picked.is_none());
+        Ok(())
+    }
 
     #[test]
     fn extension_rows_stay_anchored_while_index_coverage_changes() {

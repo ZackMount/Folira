@@ -219,7 +219,7 @@ pub struct Projection {
     pub tree: Arc<Vec<(Object, u32)>>,
     pub reveal_row: Option<usize>,
     root_order: Option<PreparedOrder>,
-    pub extensions: Arc<Vec<u16>>,
+    pub extensions: Arc<Vec<u32>>,
     pub blocks: Arc<Vec<Block>>,
     block_objects: Arc<Vec<Object>>,
     pub revision: Option<(u64, u64)>,
@@ -240,7 +240,7 @@ impl Projection {
         {
             return false;
         }
-        let empty = |&e: &u16| index.extension_stats()[usize::from(e)].files == 0;
+        let empty = |&e: &u32| index.extension_stats()[e as usize].files == 0;
         let first = if removed.is_empty() {
             None
         } else {
@@ -425,7 +425,7 @@ impl Projection {
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.files > 0)
-                .map(|(i, _)| i as u16)
+                .map(|(i, _)| i as u32)
                 .collect();
             extensions.sort_unstable_by(|&a, &b| {
                 let ta = stats[a as usize];
@@ -504,4 +504,28 @@ fn sort_tree_children(v: &Index, kids: &mut [Id], col: TreeSort, order: SortOrde
         };
         ord.then_with(|| v.lower(a).cmp(v.lower(b)))
     });
+}
+
+#[cfg(test)]
+pub(crate) fn seed_wide_extensions(v: &mut Index) -> std::io::Result<Id> {
+    use fs_index::Metadata;
+    for i in 1..=u16::MAX {
+        v.append_scanned(
+            Id::ROOT,
+            format!("cache.{i}").as_bytes(),
+            Metadata::default(),
+        )?;
+    }
+    let file = v.append_scanned(
+        Id::ROOT,
+        b"Kernel.SWIFT",
+        Metadata {
+            logical: 128,
+            allocated: 4096,
+            ..Metadata::default()
+        },
+    )?;
+    v.finish_build();
+    assert_eq!(v.ext(file), 65_536);
+    Ok(file)
 }

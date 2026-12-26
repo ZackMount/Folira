@@ -31,7 +31,7 @@ struct Row<'a> {
     event_id: Option<u64>,
     flags: Option<u32>,
     replay: Option<bool>,
-    ext_id: Option<u16>,
+    ext_id: Option<u32>,
     size_before: Option<u64>,
     size_after: Option<u64>,
     size_delta: Option<i128>,

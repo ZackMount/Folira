@@ -31,6 +31,7 @@ pub struct Volume {
 }
 mod directories;
 mod fold;
+mod history;
 mod names;
 mod rollup;
 pub mod snapshot;
@@ -40,6 +41,7 @@ mod trash;
 use directories::Directories;
 pub use fold::{fold, fold_into, nfc, nfc_into};
 use hashbrown::HashTable;
+pub use history::{IndexView, ReadSnapshot};
 pub use names::NameCompaction;
 use names::{Names, Span};
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -108,6 +110,7 @@ pub struct VolumeIndex {
     trash_epoch: u64,
     edits: u64,
     identity: u64,
+    history: history::Readers,
     c: Columns,
     names: Names,
     dirs: Directories,
@@ -133,6 +136,7 @@ impl VolumeIndex {
             trash_epoch: 0,
             edits: 0,
             identity: NEXT.fetch_add(1, Ordering::Relaxed),
+            history: history::Readers::default(),
             c: Columns::default(),
             names: Names::default(),
             dirs: Directories::default(),
@@ -196,9 +200,10 @@ impl VolumeIndex {
         let mut stack = vec![root];
         let mut changed = 0usize;
         while let Some(id) = stack.pop() {
-            let slot = &mut self.c.flags[id.i()];
-            let had = *slot & bit != 0;
+            let had = self.c.flags[id.i()] & bit != 0;
             if had != trashed {
+                self.remember(id);
+                let slot = &mut self.c.flags[id.i()];
                 if trashed {
                     *slot |= bit;
                 } else {
@@ -226,11 +231,12 @@ impl VolumeIndex {
             return false;
         }
         let bit = F::TRASHED.bits();
-        let slot = &mut self.c.flags[id.i()];
-        let had = *slot & bit != 0;
+        let had = self.c.flags[id.i()] & bit != 0;
         if had == trashed {
             return false;
         }
+        self.remember(id);
+        let slot = &mut self.c.flags[id.i()];
         if trashed {
             *slot |= bit;
         } else {
@@ -426,6 +432,7 @@ impl VolumeIndex {
     }
     fn detach(&mut self, n: EntryId, hash: u64) {
         let parent = self.parent(n);
+        self.remember(parent);
         let next = self.c.next[n.i()];
         let dir = self.dirs.get_mut(parent).expect("parent directory");
         dir.direct -= 1;
@@ -454,6 +461,7 @@ impl VolumeIndex {
         if previous == EntryId::NONE {
             dir.first = next;
         } else {
+            self.remember(previous);
             self.c.next[previous.i()] = next;
         }
     }
@@ -535,6 +543,7 @@ impl VolumeIndex {
     }
 
     fn promote_link(&mut self, n: EntryId) {
+        self.remember(n);
         self.c.flags[n.i()] |= F::MULTILINK.bits();
         self.register(n);
     }
@@ -544,24 +553,6 @@ impl VolumeIndex {
         let c = &self.c;
         self.inodes
             .insert_unique(hash, n, |x| hash_inode(c.inode[x.i()], c.flags[x.i()]));
-    }
-    pub fn write_path(&self, mut n: EntryId, fold: bool, out: &mut Vec<u8>) {
-        out.clear();
-        while n != EntryId::ROOT {
-            let part = if fold { self.lower(n) } else { self.name(n) };
-            out.extend(part.iter().rev());
-            n = self.parent(n);
-            if n != EntryId::ROOT || self.volume.mount.as_os_str() != "/" {
-                out.push(b'/');
-            }
-        }
-        let base = if fold {
-            &self.names.mount[..]
-        } else {
-            self.volume.mount.as_os_str().as_encoded_bytes()
-        };
-        out.extend(base.iter().rev());
-        out.reverse();
     }
 }
 

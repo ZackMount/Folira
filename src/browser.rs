@@ -100,7 +100,6 @@ pub struct Model {
     pub ticket: u64,
     pub disk: Option<Request>,
     pub history: DiskHistory,
-    pub extension: Option<u16>,
     pub selected: Selection,
     pub(crate) item_issue: Option<(u64, Key, crate::unified::Unavailable)>,
     pub(crate) refreshing_item: Option<Key>,
@@ -325,7 +324,7 @@ pub fn is_in_trash(v: &Index, id: Id) -> bool {
     }
     false
 }
-pub fn ext(v: &Index, id: u16, s: &Strings) -> String {
+pub fn ext(v: &Index, id: u32, s: &Strings) -> String {
     if id == 0 {
         s.no_ext.into()
     } else {

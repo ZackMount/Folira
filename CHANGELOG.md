@@ -6,7 +6,8 @@
 
 - Move items to the Trash, put them back, or delete them permanently while you continue browsing. Cancel a batch to stop the remaining items.
 - Visible windows keep up with file changes while you work in another app.
-- Search result exports can continue when unrelated files change on the same volume.
+- CSV and text exports preserve names, paths, and sizes even if files change during export.
+- Search, sort, and view disk usage for more than 65,535 distinct file extensions on one volume.
 
 ### Fixed
 
@@ -15,7 +16,6 @@
 - Restoring a batch reports items whose original location is unknown.
 - A new file at the same path no longer inherits the old file’s Trash status.
 - The treemap returns smoothly to 1× after zooming or panning.
-- Temporary files with changing extensions no longer exhaust the index over time.
 
 ## v0.2.1 - 2026-12-23
 

@@ -31,7 +31,7 @@ pub(super) fn check_compacted(catalog: &Catalog, index: &VolumeIndex, old: &Proj
             .disk
             .extensions
             .iter()
-            .all(|&ext| index.extension_stats()[usize::from(ext)].files > 0)
+            .all(|&ext| index.extension_stats()[ext as usize].files > 0)
     );
 }
 

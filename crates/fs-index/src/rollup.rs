@@ -27,6 +27,7 @@ impl VolumeIndex {
         let mut bounds = [new.logical, new.allocated];
         let mut source = child;
         while parent != Id::NONE {
+            self.remember(parent);
             let logical = self.logical(parent) - old.logical + new.logical;
             let allocated = self.allocated(parent) - old.allocated + new.allocated;
             let dir = self.dirs.get_mut(parent).expect("ancestor");
@@ -85,6 +86,7 @@ impl VolumeIndex {
         if p == Id::NONE {
             return;
         }
+        self.remember(p);
         let d = self.dirs.get_mut(p).expect("parent directory");
         let first = std::mem::replace(&mut d.first, n);
         self.c.next[n.i()] = first;
@@ -100,6 +102,9 @@ impl VolumeIndex {
         t
     }
     fn propagate(&mut self, n: Id, add: bool) {
+        self.propagate_with_extension(n, add, self.ext(n));
+    }
+    fn propagate_with_extension(&mut self, n: Id, add: bool, ext: u32) {
         let parent = self.parent(n);
         if self.batch.is_some()
             && parent != Id::NONE
@@ -111,8 +116,7 @@ impl VolumeIndex {
         }
         let t = self.contribution(n);
         if !self.is_dir(n) {
-            let e = self.ext(n) as usize;
-            let s = &mut self.names.stats[e];
+            let s = &mut self.names.stats[ext as usize];
             adjust(&mut s.logical, t.logical, add);
             adjust(&mut s.allocated, t.allocated, add);
             adjust(&mut s.files, 1, add);
@@ -121,6 +125,7 @@ impl VolumeIndex {
         let mut source = n;
         let mut p = self.parent(n);
         while p != Id::NONE {
+            self.remember(p);
             let d = self.dirs.get_mut(p).expect("parent directory");
             d.revision = self.generation + 1;
             if add {
@@ -145,6 +150,7 @@ impl VolumeIndex {
     }
     fn allocate(&mut self) -> io::Result<Id> {
         if let Some(n) = self.free.pop() {
+            self.remember(n);
             self.reuse_epoch += 1;
             if self.reused.len() == 4096 {
                 self.reused.pop_front();
@@ -159,7 +165,6 @@ impl VolumeIndex {
         let c = &mut self.c;
         c.parent.push(Id::NONE);
         c.next.push(Id::NONE);
-
         c.span.push(super::Span {
             offset: 0,
             len: 0,
@@ -191,11 +196,13 @@ impl VolumeIndex {
                 return Err(e);
             }
         };
-        self.c.flags[i] = (meta.flags - F::TOMBSTONE - F::IS_HARDLINK_DUP).bits();
+        let flags = meta.flags - F::TOMBSTONE - F::IS_HARDLINK_DUP;
+        self.c.flags[i] = self
+            .name_flags(n, flags, flags.contains(F::IS_HIDDEN))
+            .bits();
         self.c.inode[i] = meta.inode;
         self.c.modified.set(n, meta.modified.cast_unsigned());
         self.c.created.set(n, meta.created.cast_unsigned());
-        self.set_name_flags(n, meta.flags.contains(F::IS_HIDDEN));
         if dir {
             self.dirs.insert(
                 n,
@@ -258,7 +265,6 @@ impl VolumeIndex {
         let c = &mut self.c;
         c.parent.reserve_exact(entries);
         c.next.reserve_exact(entries);
-
         c.span.reserve_exact(entries);
         c.flags.reserve_exact(entries);
         c.logical.compact.reserve_exact(entries);
@@ -300,6 +306,14 @@ impl VolumeIndex {
         self.rollup_count();
     }
     pub(super) fn rollup_count(&mut self) -> usize {
+        if self.has_readers() {
+            for i in 0..self.slots() {
+                let id = Id(i as u32);
+                if self.live(id) && self.is_dir(id) {
+                    self.remember(id);
+                }
+            }
+        }
         // The file columns are contiguous, but siblings may be far apart after
         // a merge. Keep only the unfinished totals in a dense directory array.
         let mut sums = vec![Totals::default(); self.dirs.slot_count()];
@@ -380,20 +394,22 @@ impl VolumeIndex {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let old_hash = self.name_hash(n);
+        self.remember(n);
         let had_os_hidden =
             self.flags(n).contains(F::IS_HIDDEN) && !self.lower(n).starts_with(b".");
         self.ensure_name_space(name.len())?;
         let previous = self.c.span[n.i()];
-        let span = self
-            .names
-            .add(n, name, self.is_dir(n), Some(previous.ext))?;
+        // A unique wide suffix can be recycled by this rename, so resolve
+        // its ID before replacing its dictionary key.
+        let old_ext = self.ext(n);
+        let span = self.names.add(n, name, self.is_dir(n), Some(old_ext))?;
         self.names.dead_lower += usize::from(previous.len);
 
-        self.propagate(n, false);
+        self.propagate_with_extension(n, false, old_ext);
         self.flush_parent();
         self.detach(n, old_hash);
         self.c.span[n.i()] = span;
-        self.set_name_flags(n, had_os_hidden);
+        self.c.flags[n.i()] = self.name_flags(n, self.flags(n), had_os_hidden).bits();
         self.attach(n, p);
 
         if self.is_dir(n) {
@@ -414,6 +430,7 @@ impl VolumeIndex {
             self.mark_dirty(n);
         }
         self.propagate(n, true);
+        self.names.release_extension(old_ext);
         self.changed();
         self.compact_if_needed();
         Ok(())
@@ -429,50 +446,48 @@ impl VolumeIndex {
         } else {
             Vec::new()
         };
-        let multi = linked;
-        let mut logical = false;
-        let mut allocated = false;
-        let mut modified = false;
-        let mut created = false;
-        let mut dataless = false;
-        let mut flags_changed = false;
+        let (mut logical, mut allocated) = (false, false);
+        let (mut modified, mut created) = (false, false);
+        let (mut dataless, mut flags_changed) = (false, false);
         let mut changed = false;
         for x in links.into_iter().chain((!linked).then_some(n)) {
             let before = self.metadata(x);
             let i = x.i();
-            let dup = self.flags(x) & F::IS_HARDLINK_DUP;
-            let trashed = self.flags(x) & F::TRASHED;
+            let dup = before.flags & F::IS_HARDLINK_DUP;
+            let trashed = before.flags & F::TRASHED;
             let bytes = if dup.is_empty() && !m.flags.contains(F::IS_DATALESS) {
                 m.allocated
             } else {
                 0
             };
             let sizes =
-                !self.is_dir(x) && (self.logical(x) != m.logical || self.allocated(x) != bytes);
+                !self.is_dir(x) && (before.logical != m.logical || before.allocated != bytes);
+            let mut flags = (m.flags - F::IS_HARDLINK_DUP) | dup | trashed;
+            flags.set(F::MULTILINK, linked || m.flags.contains(F::MULTILINK));
+            let flags = self.name_flags(x, flags, m.flags.contains(F::IS_HIDDEN));
+            let dates = (before.modified, before.created) != (m.modified, m.created);
+            if !sizes && !dates && before.flags == flags {
+                continue;
+            }
+            self.remember(x);
             if sizes {
-                logical |= self.logical(x) != m.logical;
-                allocated |= self.allocated(x) != bytes;
+                logical |= before.logical != m.logical;
+                allocated |= before.allocated != bytes;
                 self.propagate(x, false);
                 self.c.logical.set(x, m.logical);
                 self.c.allocated.set(x, bytes);
                 self.propagate(x, true);
             }
-            modified |= self.modified(x) != m.modified;
-            created |= self.created_raw(x) != m.created;
+            modified |= before.modified != m.modified;
+            created |= before.created != m.created;
             self.c.modified.set(x, m.modified.cast_unsigned());
             self.c.created.set(x, m.created.cast_unsigned());
-            self.c.flags[i] = ((m.flags - F::IS_HARDLINK_DUP) | dup | trashed).bits();
-            if multi {
-                self.c.flags[i] |= F::MULTILINK.bits();
-            }
-            self.set_name_flags(x, m.flags.contains(F::IS_HIDDEN));
-            let diff_flags = before.flags ^ self.flags(x);
+            self.c.flags[i] = flags.bits();
+            let diff_flags = before.flags ^ flags;
             dataless |= diff_flags.contains(F::IS_DATALESS);
             flags_changed |= diff_flags.intersects(F::IS_HIDDEN | F::IS_SYMLINK | F::IS_DATALESS);
-            if before != self.metadata(x) {
-                self.mark_dirty(x);
-                changed = true;
-            }
+            self.mark_dirty(x);
+            changed = true;
         }
         if changed {
             let next = self.generation + 1;
@@ -506,7 +521,10 @@ impl VolumeIndex {
         assert!(self.live(n) && self.is_dir(n));
         let before = self.generation;
         let inode_changed = self.c.inode[n.i()] != m.inode;
-        self.c.inode[n.i()] = m.inode;
+        if inode_changed {
+            self.remember(n);
+            self.c.inode[n.i()] = m.inode;
+        }
         self.update(n, m);
         if inode_changed && self.generation == before {
             self.mark_dirty(n);
@@ -522,6 +540,11 @@ impl VolumeIndex {
             self.flush_parent();
         }
         let nodes = self.subtree(n);
+        if self.has_readers() {
+            for &id in &nodes {
+                self.remember(id);
+            }
+        }
         if let Some(removed) = &mut self.removed {
             removed.extend_from_slice(&nodes);
         }
@@ -537,6 +560,7 @@ impl VolumeIndex {
             if self.flags(x).contains(F::MULTILINK) && !self.flags(x).contains(F::IS_HARDLINK_DUP) {
                 let next = self.links(x).next();
                 if let Some(y) = next {
+                    self.remember(y);
                     self.mark_dirty(y);
                     self.propagate(y, false);
                     self.c.flags[y.i()] &= !F::IS_HARDLINK_DUP.bits();
@@ -552,18 +576,19 @@ impl VolumeIndex {
         self.detach(n, self.name_hash(n));
         for x in nodes {
             self.mark_dirty(x);
-            if x != n && !self.is_dir(x) {
-                let e = self.ext(x) as usize;
-                let t = self.totals(x);
-                let s = &mut self.names.stats[e];
-                s.files -= 1;
-                s.logical -= t.logical;
-                s.allocated -= t.allocated;
-            }
-
             if self.is_dir(x) {
                 self.dirs.remove(x);
                 self.wide_dirs.remove(&x);
+            } else {
+                let ext = self.ext(x);
+                if x != n {
+                    let t = self.totals(x);
+                    let s = &mut self.names.stats[ext as usize];
+                    s.files -= 1;
+                    s.logical -= t.logical;
+                    s.allocated -= t.allocated;
+                }
+                self.names.release_extension(ext);
             }
             self.names.retire(x, self.c.span[x.i()]);
             self.c.flags[x.i()] = F::TOMBSTONE.bits();

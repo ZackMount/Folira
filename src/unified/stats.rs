@@ -363,7 +363,7 @@ pub(crate) fn merge_volumes(
             .filter(|(_, a)| a.files > 0)
         {
             merged
-                .entry(v.extension(i as u16).to_vec())
+                .entry(v.extension(i as u32).to_vec())
                 .or_default()
                 .add(amount);
         }

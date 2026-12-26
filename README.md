@@ -95,7 +95,7 @@ In Inspector, click **Disk Tree** to locate a result in both views. To search a 
 
 **Inspector** totals the results and the selection separately. A file selected along with its folder counts only once.
 
-Export results, selections, folder listings, and extension summaries as CSV. Results and selections also support plain-text path lists.
+Export results, selections, folder listings, and extension summaries as CSV. Results and selections also support plain-text path lists. Folira uses the names, paths, and sizes recorded when you choose **Export list**.
 
 ### Quick Look & Trash
 

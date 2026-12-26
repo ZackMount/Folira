@@ -310,7 +310,7 @@ impl IndexCoordinator {
         let ext = current
             .map(|id| self.index.ext(id))
             .or(ext)
-            .unwrap_or(u16::MIN);
+            .unwrap_or(u32::MIN);
         self.publish(self.journal_event(
             obs.time,
             event,
@@ -385,7 +385,7 @@ impl IndexCoordinator {
         }
         false
     }
-    fn defer_observation(&mut self, obs: &Observation, ext: u16, before: Option<u64>) {
+    fn defer_observation(&mut self, obs: &Observation, ext: u32, before: Option<u64>) {
         if self.deferred.len() == super::PENDING_EVENT_CAP {
             self.deferred.pop_front();
             self.lost_events += 1;

@@ -1,4 +1,5 @@
 mod pinned;
+pub(super) use pinned::Pinned;
 
 use super::{Depth, Location, Unavailable};
 use crate::{
@@ -6,7 +7,7 @@ use crate::{
     engine::{Catalog, Loaded},
 };
 use crossbeam_channel::{Receiver, bounded};
-use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
+use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId};
 use fs_macos::{coordinator::State, fsevents::WakeCallback};
 use fs_query::executor::Generation;
 use std::{
@@ -93,7 +94,6 @@ pub struct Snapshot {
     pub selection: Option<u64>,
     pub incomplete: bool,
     policy: u64,
-    pub(super) pinned: bool,
 }
 
 struct Control {
@@ -171,10 +171,9 @@ impl Jobs {
     pub(crate) fn check(&self, c: &Catalog, s: &Snapshot) -> Outcome<()> {
         if s.policy != c.policy
             || s.policy != self.policy.load(Acquire)
-            || !s.pinned
-                && s.result.is_some_and(|r| {
-                    c.result_id() != Some(r) || self.generation.check(r.ticket).is_err()
-                })
+            || s.result.is_some_and(|r| {
+                c.result_id() != Some(r) || self.generation.check(r.ticket).is_err()
+            })
             || s.revisions.iter().any(|r| {
                 c.volumes
                     .get(&r.volume)
@@ -241,7 +240,6 @@ impl Jobs {
             selection: None,
             incomplete,
             policy: self.policy.load(Acquire),
-            pinned: false,
         };
         self.check(c, &stamp)?;
         Ok(stamp)
@@ -250,6 +248,15 @@ impl Jobs {
         &self,
         snapshot: Snapshot,
         total: usize,
+        task: impl FnOnce(&Work) -> Outcome<T> + Send + 'static,
+    ) -> Outcome<Job<T>> {
+        self.spawn(snapshot, total, None, task)
+    }
+    pub(super) fn spawn<T: Send + 'static>(
+        &self,
+        snapshot: Snapshot,
+        total: usize,
+        pinned: Option<Pinned>,
         task: impl FnOnce(&Work) -> Outcome<T> + Send + 'static,
     ) -> Outcome<Job<T>> {
         if !self.visible.load(Acquire) {
@@ -263,6 +270,7 @@ impl Jobs {
             done: AtomicUsize::new(0),
         });
         let work = Work {
+            pinned,
             control: control.clone(),
             jobs: self.clone(),
             snapshot: snapshot.clone(),
@@ -295,6 +303,7 @@ impl Drop for Permit {
 }
 
 pub(super) struct Work {
+    pinned: Option<Pinned>,
     jobs: Jobs,
     control: Arc<Control>,
     pub snapshot: Snapshot,
@@ -315,7 +324,11 @@ impl Work {
     }
     pub fn read(&self) -> Outcome<RwLockReadGuard<'_, Catalog>> {
         let c = self.acquire()?;
-        self.jobs.check(&c, &self.snapshot)?;
+        if self.pinned.is_some() {
+            Pinned::validate(&self.jobs, &c, &self.snapshot)?;
+        } else {
+            self.jobs.check(&c, &self.snapshot)?;
+        }
         Ok(c)
     }
     pub fn advance(&self, count: usize) {
@@ -329,7 +342,7 @@ impl Work {
 pub(super) const CHUNK: usize = 2048;
 pub(super) enum Rows {
     Results,
-    Pinned(Box<pinned::PinnedRows>),
+    Pinned(fs_query::volumes::MergedRows),
     Folder(Key, Depth),
     Selected(Box<Selection>),
 }
@@ -360,19 +373,10 @@ impl Jobs {
     }
 }
 impl Rows {
-    pub(super) fn pinned(rows: fs_query::volumes::MergedRows) -> Self {
-        Self::Pinned(Box::new(pinned::PinnedRows::new(rows)))
-    }
-    pub(super) fn read<'a>(&self, work: &'a Work) -> Outcome<RwLockReadGuard<'a, Catalog>> {
-        match self {
-            Self::Pinned(pin) => pin.read(work),
-            _ => work.read(),
-        }
-    }
     pub fn len(&self, c: &Catalog) -> usize {
         match self {
             Self::Results => c.rows.len(),
-            Self::Pinned(pin) => pin.rows.len(),
+            Self::Pinned(rows) => rows.len(),
             Self::Selected(s) => s.len(),
             Self::Folder(key, depth) => {
                 let v = c.volumes[&key.volume].index();
@@ -381,6 +385,27 @@ impl Rows {
                 }
                 let t = v.totals(key.entry);
                 t.files as usize + t.dirs as usize
+            }
+        }
+    }
+    pub(super) fn small_keys(&self, c: &Catalog, total: usize) -> Vec<Key> {
+        match self {
+            Self::Results | Self::Pinned(_) => c.page(0..total).collect(),
+            Self::Selected(s) => {
+                let mut keys = s.collect_keys_limit(c, total);
+                keys.sort_unstable_by_key(|k| (k.volume, k.entry));
+                keys
+            }
+            Self::Folder(root, depth) => {
+                let v = c.volumes[&root.volume].index().view();
+                std::iter::successors(v.first_child(root.entry), |&id| {
+                    successor(&v, id, root.entry, *depth)
+                })
+                .map(|entry| Key {
+                    volume: root.volume,
+                    entry,
+                })
+                .collect()
             }
         }
     }
@@ -421,11 +446,11 @@ impl Rows {
         };
         match self {
             Self::Results | Self::Pinned(_) => {
-                let n = self.len(&*self.read(work)?);
+                let n = self.len(&*work.read()?);
                 for start in (0..n).step_by(CHUNK) {
-                    let c = self.read(work)?;
+                    let c = work.read()?;
                     let rows = match self {
-                        Self::Pinned(pin) => &pin.rows,
+                        Self::Pinned(rows) => rows,
                         _ => &c.rows,
                     };
                     keys.extend(
@@ -439,29 +464,29 @@ impl Rows {
                     && let Some(mask) = large_tree(work, *root)?
                 {
                     let volume = root.volume;
-                    let n = work.read()?.volumes[&volume].index().slots();
+                    let n = work.view(&*work.read()?, volume).slots();
                     for start in (0..n).step_by(CHUNK) {
                         let c = work.read()?;
-                        let v = c.volumes[&volume].index();
+                        let v = work.view(&c, volume);
                         keys.extend(
                             (start..n.min(start + CHUNK))
                                 .map(|i| Id(i as u32))
-                                .filter(|&id| mask.contains(v, id))
+                                .filter(|&id| mask.contains_view(&v, id))
                                 .map(|entry| Key { volume, entry }),
                         );
+                        drop(v);
                         if !keys.is_empty() {
                             emit(c, &mut keys)?;
                         }
                     }
                     return Ok(());
                 }
-                let mut next = work.read()?.volumes[&root.volume]
-                    .index()
-                    .children(root.entry)
-                    .next();
+                let mut next = work
+                    .view(&*work.read()?, root.volume)
+                    .first_child(root.entry);
                 while next.is_some() {
                     let c = work.read()?;
-                    let v = c.volumes[&root.volume].index();
+                    let v = work.view(&c, root.volume);
                     for _ in 0..CHUNK {
                         let Some(entry) = next else {
                             break;
@@ -470,8 +495,9 @@ impl Rows {
                             volume: root.volume,
                             entry,
                         });
-                        next = successor(v, entry, root.entry, *depth);
+                        next = successor(&v, entry, root.entry, *depth);
                     }
+                    drop(v);
                     emit(c, &mut keys)?;
                 }
             }
@@ -485,10 +511,10 @@ impl Rows {
                 }
                 for r in &work.snapshot.revisions {
                     let volume = r.volume;
-                    let n = work.read()?.volumes[&volume].index().slots();
+                    let n = work.view(&*work.read()?, volume).slots();
                     for start in (0..n).step_by(CHUNK) {
                         let c = work.read()?;
-                        let v = c.volumes[&volume].index();
+                        let v = work.view(&c, volume);
                         keys.extend(
                             (start..n.min(start + CHUNK))
                                 .map(|i| Key {
@@ -497,6 +523,7 @@ impl Rows {
                                 })
                                 .filter(|&key| v.live(key.entry) && selection.contains(key)),
                         );
+                        drop(v);
                         if !keys.is_empty() {
                             emit(c, &mut keys)?;
                         }
@@ -507,10 +534,10 @@ impl Rows {
         Ok(())
     }
 }
-fn successor(v: &Index, mut id: Id, root: Id, depth: Depth) -> Option<Id> {
+fn successor(v: &fs_index::IndexView<'_>, mut id: Id, root: Id, depth: Depth) -> Option<Id> {
     if depth == Depth::Recursive
         && v.is_dir(id)
-        && let Some(child) = v.children(id).next()
+        && let Some(child) = v.first_child(id)
     {
         return Some(child);
     }
@@ -527,15 +554,16 @@ fn successor(v: &Index, mut id: Id, root: Id, depth: Depth) -> Option<Id> {
 
 fn large_tree(w: &Work, root: Key) -> Outcome<Option<fs_index::DirectoryMask>> {
     let c = w.read()?;
-    let v = c.volumes[&root.volume].index();
+    let v = w.view(&c, root.volume);
     let n = v.slots();
-    let Some(mut mask) = fs_index::DirectoryMask::for_large_tree(v, root.entry) else {
+    let Some(mut mask) = fs_index::DirectoryMask::for_large_view(&v, root.entry) else {
         return Ok(None);
     };
+    drop(v);
     drop(c);
     for start in (0..n).step_by(CHUNK) {
         let c = w.read()?;
-        mask.observe(c.volumes[&root.volume].index(), start..n.min(start + CHUNK));
+        mask.observe_view(&w.view(&c, root.volume), start..n.min(start + CHUNK));
     }
     Ok(Some(mask))
 }

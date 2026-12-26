@@ -85,7 +85,7 @@ impl Extensions {
                 if files == 0 || (top.len() == LIMIT && files <= top[LIMIT - 1].0) {
                     continue;
                 }
-                let Ok(ext) = std::str::from_utf8(index.extension(id as u16)) else {
+                let Ok(ext) = std::str::from_utf8(index.extension(id as u32)) else {
                     continue;
                 };
                 if ext.is_empty() || ext.contains([',', ';', '/']) {

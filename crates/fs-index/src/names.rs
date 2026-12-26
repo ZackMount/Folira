@@ -1,5 +1,5 @@
 use super::{EntryId, F, FxHashMap, Pod, Totals, VolumeIndex, Zeroable, fold, fold_into};
-use std::io;
+use std::{collections::BTreeSet, io, sync::Arc};
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 #[repr(C)]
 pub(super) struct Span {
@@ -7,6 +7,7 @@ pub(super) struct Span {
     pub len: u16,
     pub ext: u16,
 }
+const _: () = assert!(size_of::<Span>() == 8);
 // Each page uses rank within a bitmap to find its packed span, with storage
 // coming from size-class slabs. Promotion frees a slot for another page.
 const PAGE: usize = 64;
@@ -167,6 +168,11 @@ impl Originals {
     }
 }
 
+struct ExtensionReuse {
+    vacant: BTreeSet<u32>,
+    epoch: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Names {
     external_compaction: bool,
@@ -174,15 +180,21 @@ pub(super) struct Names {
     pub lower: Vec<u8>,
     pub originals: Vec<u8>,
     pub exceptions: Originals,
-    pub extensions: Vec<Vec<u8>>,
+    pub extensions: Vec<Arc<[u8]>>,
     pub stats: Vec<Totals>,
-    pub ids: FxHashMap<Vec<u8>, u16>,
-    recycle_from: usize,
+    pub ids: FxHashMap<Arc<[u8]>, u32>,
+    reuse: Option<Box<ExtensionReuse>>,
     scratch: Vec<u8>,
     pub(super) dead_lower: usize,
     dead_originals: usize,
 }
 impl Span {
+    // A wide ID already lives in the dictionary keyed by the folded extension.
+    // Avoid adding an extra column (or a wide side table) to every index.
+    pub(super) fn packed_ext(id: u32) -> u16 {
+        id.min(u32::from(u16::MAX)) as u16
+    }
+
     pub fn range(self) -> std::ops::Range<usize> {
         let start = self.offset as usize;
         start..start + self.len as usize
@@ -206,36 +218,56 @@ impl Names {
             .get(id)
             .map_or_else(|| &self.lower[span.range()], |s| &self.originals[s.range()])
     }
-    pub fn intern(&mut self, key: &[u8]) -> io::Result<u16> {
+    pub fn intern(&mut self, key: &[u8]) -> io::Result<u32> {
         if let Some(id) = self.ids.get(key) {
             return Ok(*id);
         }
-        let id = u16::try_from(self.extensions.len()).map_err(io::Error::other)?;
-        self.extensions.push(key.to_vec());
-        self.ids.insert(key.to_vec(), id);
+        self.push_extension(key.into())
+    }
+    fn push_extension(&mut self, key: Arc<[u8]>) -> io::Result<u32> {
+        let id = u32::try_from(self.extensions.len()).map_err(io::Error::other)?;
+        self.extensions.push(key.clone());
+        self.ids.insert(key, id);
         self.stats.push(Totals::default());
         Ok(id)
     }
     // Scanners and snapshot decoders have not built their rollups yet. Only an
     // incremental edit can prove that an extension is no longer referenced.
-    fn recycle_extension(&mut self, key: Vec<u8>, previous: u16) -> io::Result<u16> {
-        let start = self.recycle_from.max(1);
-        // A rename may release the only remaining slot in the same edit.
-        let old = usize::from(previous);
-        let i = if old != 0 && self.stats[old].files == 1 {
-            old
+    fn vacant_extension(&mut self, previous: u32) -> Option<u32> {
+        // Seed once after the compact range fills. Re-scanning on every new
+        // extension would make a high-cardinality incremental scan quadratic.
+        let reuse = self.reuse.get_or_insert_with(|| {
+            let vacant = self
+                .stats
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter_map(|(i, s)| (s.files == 0).then_some(i as u32))
+                .collect();
+            Box::new(ExtensionReuse { vacant, epoch: 0 })
+        });
+        // An old extension may have become live again under its original ID.
+        let id = if previous != 0 && self.stats[previous as usize].files == 1 {
+            previous
         } else {
-            (start..self.stats.len())
-                .chain(1..start)
-                .find(|&i| self.stats[i].files == 0)
-                .ok_or_else(|| io::Error::other("live extension limit"))?
+            loop {
+                let id = reuse.vacant.pop_first()?;
+                if self.stats[id as usize].files == 0 {
+                    break id;
+                }
+            }
         };
-        self.recycle_from = i;
-        let id = i as u16;
-        let old = std::mem::replace(&mut self.extensions[i], key.clone());
-        self.ids.remove(&old);
-        self.ids.insert(key, id);
-        Ok(id)
+        reuse.epoch = reuse.epoch.wrapping_add(1);
+        Some(id)
+    }
+
+    pub(super) fn release_extension(&mut self, id: u32) {
+        if let Some(reuse) = &mut self.reuse
+            && id != 0
+            && self.stats[id as usize].files == 0
+        {
+            reuse.vacant.insert(id);
+        }
     }
 
     pub fn add(
@@ -243,7 +275,7 @@ impl Names {
         n: EntryId,
         name: &[u8],
         dir: bool,
-        previous: Option<u16>,
+        previous: Option<u32>,
     ) -> io::Result<Span> {
         if name.is_empty()
             || name.contains(&0)
@@ -271,18 +303,24 @@ impl Names {
             if let Some(id) = self.ids.get(key) {
                 *id
             } else {
-                let owned = key.to_vec();
+                let owned = Arc::<[u8]>::from(key);
                 if let Some(old) = previous
                     && self.extensions.len() > usize::from(u16::MAX)
+                    && let Some(id) = self.vacant_extension(old)
                 {
-                    self.recycle_extension(owned, old)?
+                    let vacant =
+                        std::mem::replace(&mut self.extensions[id as usize], owned.clone());
+                    self.ids.remove(&vacant);
+                    self.ids.insert(owned, id);
+                    id
                 } else {
-                    self.intern(&owned)?
+                    self.push_extension(owned)?
                 }
             }
         } else {
             0
         };
+        let ext = Span::packed_ext(ext);
         let original = if name == self.scratch {
             None
         } else {
@@ -298,7 +336,40 @@ impl Names {
         Ok(span)
     }
 }
+pub(super) fn write_path_bytes<'a>(
+    mut id: EntryId,
+    mount: &[u8],
+    out: &mut Vec<u8>,
+    part: impl Fn(EntryId) -> (EntryId, &'a [u8]),
+) {
+    out.clear();
+    while id != EntryId::ROOT {
+        let (parent, name) = part(id);
+        out.extend(name.iter().rev());
+        id = parent;
+        if id != EntryId::ROOT || mount != b"/" {
+            out.push(b'/');
+        }
+    }
+    out.extend(mount.iter().rev());
+    out.reverse();
+}
+
 impl VolumeIndex {
+    pub fn write_path(&self, id: EntryId, fold: bool, out: &mut Vec<u8>) {
+        let mount = if fold {
+            &self.names.mount[..]
+        } else {
+            self.volume.mount.as_os_str().as_encoded_bytes()
+        };
+        write_path_bytes(id, mount, out, |n| {
+            (
+                self.parent(n),
+                if fold { self.lower(n) } else { self.name(n) },
+            )
+        });
+    }
+
     #[must_use]
     pub fn lower(&self, n: EntryId) -> &[u8] {
         &self.names.lower[self.c.span[n.i()].range()]
@@ -307,17 +378,30 @@ impl VolumeIndex {
     pub fn name(&self, n: EntryId) -> &[u8] {
         self.names.original(n, self.c.span[n.i()])
     }
+    /// # Panics
+    /// The entry must be live in this index.
     #[must_use]
-    pub fn ext(&self, n: EntryId) -> u16 {
-        self.c.span[n.i()].ext
+    pub fn ext(&self, n: EntryId) -> u32 {
+        let span = self.c.span[n.i()];
+        if span.ext != u16::MAX {
+            return u32::from(span.ext);
+        }
+        let folded = &self.names.lower[span.range()];
+        let key = folded.rsplit(|&b| b == b'.').next().expect("extension");
+        self.names.ids[key]
     }
     #[must_use]
-    pub fn extension(&self, id: u16) -> &[u8] {
+    pub fn extension(&self, id: u32) -> &[u8] {
         &self.names.extensions[id as usize]
     }
     #[must_use]
-    pub fn extension_id(&self, key: &[u8]) -> Option<u16> {
+    pub fn extension_id(&self, key: &[u8]) -> Option<u32> {
         self.names.ids.get(key).copied()
+    }
+    /// Disambiguates recycled IDs within this index instance.
+    #[must_use]
+    pub fn extension_epoch(&self) -> u64 {
+        self.names.reuse.as_ref().map_or(0, |reuse| reuse.epoch)
     }
     #[must_use]
     pub fn extension_stats(&self) -> &[Totals] {
@@ -328,12 +412,11 @@ impl VolumeIndex {
         self.names.intern(b"")?;
         Ok(())
     }
-    pub(super) fn set_name_flags(&mut self, n: EntryId, hidden: bool) {
-        let mut flags = self.flags(n);
+    pub(super) fn name_flags(&self, n: EntryId, mut flags: F, hidden: bool) -> F {
         flags.set(F::IS_HIDDEN, hidden || self.lower(n).starts_with(b"."));
         flags.set(
             F::IS_PACKAGE,
-            self.is_dir(n)
+            flags.contains(F::IS_DIR)
                 && [
                     b".app".as_slice(),
                     b".framework",
@@ -344,7 +427,7 @@ impl VolumeIndex {
                 .iter()
                 .any(|s| self.lower(n).ends_with(s)),
         );
-        self.c.flags[n.i()] = flags.bits();
+        flags
     }
 }
 
