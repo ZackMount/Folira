@@ -178,6 +178,7 @@ impl eframe::App for App {
         self.persist(ctx, before != self.state);
     }
     fn on_exit(&mut self) {
+        self.files.stop_file_operations();
         self.owner = None;
         self.mcp = None;
         if !self.ime.is_composing()

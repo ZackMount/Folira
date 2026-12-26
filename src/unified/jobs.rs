@@ -1,3 +1,5 @@
+mod pinned;
+
 use super::{Depth, Location, Unavailable};
 use crate::{
     browser::Selection,
@@ -299,14 +301,20 @@ pub(super) struct Work {
     suspension: u64,
 }
 impl Work {
-    pub fn read(&self) -> Outcome<RwLockReadGuard<'_, Catalog>> {
-        let c = self.jobs.catalog.read().map_err(|_| Error::Worker)?;
-        if self.control.cancel.load(Acquire)
+    fn cancelled(&self) -> bool {
+        self.control.cancel.load(Acquire)
             || !self.jobs.visible.load(Acquire)
             || self.suspension != self.jobs.suspension.load(Acquire)
-        {
+    }
+    fn acquire(&self) -> Outcome<RwLockReadGuard<'_, Catalog>> {
+        let c = self.jobs.catalog.read().map_err(|_| Error::Worker)?;
+        if self.cancelled() {
             return Err(Error::Cancelled);
         }
+        Ok(c)
+    }
+    pub fn read(&self) -> Outcome<RwLockReadGuard<'_, Catalog>> {
+        let c = self.acquire()?;
         self.jobs.check(&c, &self.snapshot)?;
         Ok(c)
     }
@@ -321,7 +329,7 @@ impl Work {
 pub(super) const CHUNK: usize = 2048;
 pub(super) enum Rows {
     Results,
-    Pinned(fs_query::volumes::MergedRows),
+    Pinned(Box<pinned::PinnedRows>),
     Folder(Key, Depth),
     Selected(Box<Selection>),
 }
@@ -352,10 +360,19 @@ impl Jobs {
     }
 }
 impl Rows {
+    pub(super) fn pinned(rows: fs_query::volumes::MergedRows) -> Self {
+        Self::Pinned(Box::new(pinned::PinnedRows::new(rows)))
+    }
+    pub(super) fn read<'a>(&self, work: &'a Work) -> Outcome<RwLockReadGuard<'a, Catalog>> {
+        match self {
+            Self::Pinned(pin) => pin.read(work),
+            _ => work.read(),
+        }
+    }
     pub fn len(&self, c: &Catalog) -> usize {
         match self {
             Self::Results => c.rows.len(),
-            Self::Pinned(rows) => rows.len(),
+            Self::Pinned(pin) => pin.rows.len(),
             Self::Selected(s) => s.len(),
             Self::Folder(key, depth) => {
                 let v = c.volumes[&key.volume].index();
@@ -404,16 +421,16 @@ impl Rows {
         };
         match self {
             Self::Results | Self::Pinned(_) => {
-                let n = self.len(&*work.read()?);
+                let n = self.len(&*self.read(work)?);
                 for start in (0..n).step_by(CHUNK) {
-                    let c = work.read()?;
-                    if let Self::Pinned(rows) = self {
-                        keys.extend(
-                            rows.page(start..start + CHUNK, |volume| c.volumes[&volume].index()),
-                        );
-                    } else {
-                        keys.extend(c.page(start..start + CHUNK));
-                    }
+                    let c = self.read(work)?;
+                    let rows = match self {
+                        Self::Pinned(pin) => &pin.rows,
+                        _ => &c.rows,
+                    };
+                    keys.extend(
+                        rows.page(start..start + CHUNK, |volume| c.volumes[&volume].index()),
+                    );
                     emit(c, &mut keys)?;
                 }
             }

@@ -36,13 +36,6 @@ impl Loaded {
         self.coordinator.resolve_disk_path(&indexed)
     }
 
-    /// Resolve `(current_trash_path, restore_destination_path)` for Put Back.
-    #[must_use]
-    pub fn resolve_restore_target(&self, id: fs_index::EntryId) -> Option<(PathBuf, PathBuf)> {
-        let indexed = crate::browser::path(self.index(), id);
-        self.coordinator.resolve_restore_target(&indexed)
-    }
-
     #[cfg(test)]
     #[must_use]
     pub fn for_test(coordinator: IndexCoordinator, cache: PathBuf) -> Self {
@@ -82,6 +75,25 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Retire deleted identities in the same write as the index mutation.
+    /// A cached slot can be live again before the next search, even in this batch.
+    pub(super) fn reconcile_rows(&mut self, id: VolumeId) -> bool {
+        let loaded = self.volumes.get_mut(&id).expect("installed volume");
+        let ids = loaded.coordinator.index.take_removals();
+        let index = loaded.index();
+        if ids.is_empty() && index.changes().entries != index.revision().1 {
+            return false;
+        }
+        let removed = fs_query::volumes::Removed::new(&ids);
+        let search = !ids.is_empty() && !self.rows_pending && self.rows.remove(id, &removed);
+        if search {
+            self.publication += 1;
+            self.result_dirty = true;
+        }
+        let disk = Projection::retire(&mut self.disk, index, &removed);
+        search || disk
+    }
+
     pub fn page(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = Key> + '_ {
         self.rows.page(range, |id| self.volumes[&id].index())
     }

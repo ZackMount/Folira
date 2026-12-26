@@ -226,6 +226,56 @@ pub struct Projection {
     pub request: Option<Request>,
 }
 impl Projection {
+    /// Keep the last geometry and ordering until the worker finishes the new
+    /// projection. The tree and extension lists can already close their gaps.
+    pub fn retire(
+        published: &mut Arc<Self>,
+        index: &Index,
+        removed: &fs_query::volumes::Removed<'_>,
+    ) -> bool {
+        if !published
+            .request
+            .as_ref()
+            .is_some_and(|r| r.volume == index.volume.id && r.instance == index.revision().0)
+        {
+            return false;
+        }
+        let empty = |&e: &u16| index.extension_stats()[usize::from(e)].files == 0;
+        let first = if removed.is_empty() {
+            None
+        } else {
+            published
+                .tree
+                .iter()
+                .position(|(object, _)| removed.contains(object.id))
+        };
+        let drop_ext = published.extensions.iter().any(empty);
+        if first.is_none() && !drop_ext {
+            return false;
+        }
+        let next = Arc::make_mut(published);
+        if let Some(start) = first {
+            let tree = Arc::make_mut(&mut next.tree);
+            let mut dest = start;
+            for i in start + 1..tree.len() {
+                if !removed.contains(tree[i].0.id) {
+                    tree[dest] = tree[i];
+                    dest += 1;
+                }
+            }
+            tree.truncate(dest);
+            next.reveal_row = next
+                .request
+                .as_ref()
+                .and_then(|r| r.reveal)
+                .and_then(|target| tree.iter().position(|row| row.0 == target));
+        }
+        if drop_ext {
+            Arc::make_mut(&mut next.extensions).retain(|e| !empty(e));
+        }
+        true
+    }
+
     pub fn prepare_detail_order(&self, order: &mut Ordering) {
         if let Some((instance, _)) = self.revision {
             order.bind(instance);

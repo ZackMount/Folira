@@ -1,5 +1,5 @@
-use super::{Catalog, Files, Strings, VolumeId, actions, bytes, target};
-use crate::browser::Op;
+use super::{Catalog, Files, Key, Strings, actions, bytes, target};
+use crate::browser::{Op, Stamp};
 use anyhow::{Context as _, Result, ensure};
 use fs_macos::actions::Target;
 use std::path::PathBuf;
@@ -12,7 +12,8 @@ pub enum DeleteMode {
 }
 
 pub struct PendingEntry {
-    pub volume: VolumeId,
+    pub key: Key,
+    pub stamp: Stamp,
     pub original_path: PathBuf,
     pub target: Target,
 }
@@ -21,14 +22,20 @@ pub struct Confirmation {
     pub mode: DeleteMode,
     pub items: Vec<PendingEntry>,
     pub allocated: u64,
+    pub selection: u64,
 }
 
-pub(super) struct RestoreJob {
-    pub volume: VolumeId,
-    pub original_path: PathBuf,
-    pub trash_path: PathBuf,
-    pub dest_path: PathBuf,
-    pub target: Target,
+impl PendingEntry {
+    pub(super) fn capture(c: &Catalog, key: Key, s: &Strings) -> Result<Self> {
+        let loaded = c.volumes.get(&key.volume).context(s.changed)?;
+        let index = loaded.index();
+        Ok(Self {
+            key,
+            stamp: Stamp::new(index, key.entry),
+            original_path: crate::browser::path(index, key.entry),
+            target: target(loaded, key.entry),
+        })
+    }
 }
 
 impl Files {
@@ -44,12 +51,7 @@ impl Files {
 
         for (k, size_bytes) in entries {
             let loaded = c.volumes.get(&k.volume).context(s.changed)?;
-            let original_path = crate::browser::path(loaded.index(), k.entry);
-            let entry = PendingEntry {
-                volume: k.volume,
-                original_path,
-                target: target(loaded, k.entry),
-            };
+            let entry = PendingEntry::capture(c, k, s)?;
             if crate::browser::is_in_trash(loaded.index(), k.entry) {
                 trashed_allocated = trashed_allocated
                     .checked_add(size_bytes)
@@ -63,11 +65,13 @@ impl Files {
             }
         }
 
+        let selection = self.model.selected.user_revision();
         if !live_items.is_empty() {
             self.confirmation = Some(Confirmation {
                 mode: DeleteMode::MoveToTrash,
                 items: live_items,
                 allocated: live_allocated,
+                selection,
             });
             return Ok(());
         }
@@ -79,85 +83,9 @@ impl Files {
             mode: DeleteMode::DeletePermanently,
             items: trashed_items,
             allocated: trashed_allocated,
+            selection,
         });
         Ok(())
-    }
-
-    pub(super) fn collect_restore_jobs(
-        &self,
-        c: &Catalog,
-        s: &Strings,
-    ) -> Result<Option<Vec<RestoreJob>>> {
-        let entries = self
-            .model
-            .selected
-            .collect_top_level_trash(c, s.changed, s.protected)?;
-        let mut any_trashed = false;
-        let mut jobs = Vec::new();
-        for (k, _) in entries {
-            let loaded = c.volumes.get(&k.volume).context(s.changed)?;
-            if !crate::browser::is_in_trash(loaded.index(), k.entry) {
-                continue;
-            }
-            any_trashed = true;
-            if let Some((trash_path, dest_path)) = loaded.resolve_restore_target(k.entry) {
-                jobs.push(RestoreJob {
-                    volume: k.volume,
-                    original_path: crate::browser::path(loaded.index(), k.entry),
-                    trash_path,
-                    dest_path,
-                    target: target(loaded, k.entry),
-                });
-            }
-        }
-        if !any_trashed {
-            return Ok(None);
-        }
-        ensure!(!jobs.is_empty(), s.restore_origin_unknown);
-        Ok(Some(jobs))
-    }
-
-    pub(super) fn run_restore_jobs(
-        &mut self,
-        jobs: Vec<RestoreJob>,
-        s: &Strings,
-    ) -> Result<crate::notifications::Message> {
-        let mut restored = Vec::with_capacity(jobs.len());
-        let mut failures: Vec<fs_macos::actions::ItemFailure> = Vec::new();
-        for job in jobs {
-            match actions::restore_from_trash_verified(
-                &job.trash_path,
-                &job.dest_path,
-                Some(&job.target),
-            ) {
-                Ok(actual) => restored.push((job.volume, job.original_path, actual)),
-                Err(err) => failures.push(fs_macos::actions::ItemFailure {
-                    path: job.original_path,
-                    kind: err.kind(),
-                    reason: fs_macos::actions::FailureReason::classify(&err),
-                    message: err.to_string(),
-                }),
-            }
-        }
-        let count = restored.len();
-        if !restored.is_empty() {
-            self.engine.restore_trashed(restored)?;
-        }
-        if failures.is_empty() {
-            return Ok(crate::notifications::Message::Restored(count));
-        }
-        if count > 0 {
-            return Ok(crate::notifications::batch_partial_notice(
-                "restore", count, &failures, s,
-            ));
-        }
-        let first = &failures[0];
-        let reason = crate::notifications::failure_reason_label(first.reason, s);
-        let has_log = crate::logging::record_error_detail("restore", &first.message).is_some();
-        Ok(crate::notifications::Message::Error {
-            summary: reason.into(),
-            has_log,
-        })
     }
 
     #[must_use]
@@ -229,7 +157,19 @@ mod tests {
         let conf = Confirmation {
             mode: DeleteMode::DeletePermanently,
             items: vec![PendingEntry {
-                volume: VolumeId(1),
+                key: fs_index::GlobalEntryId {
+                    volume: VolumeId(1),
+                    entry: fs_index::EntryId(2),
+                },
+                stamp: crate::browser::Stamp {
+                    instance: 1,
+                    object: crate::disk::Object {
+                        id: fs_index::EntryId(2),
+                        inode: 1,
+                        created: 1,
+                        data: false,
+                    },
+                },
                 original_path: PathBuf::from("/Users/test/Desktop/movie.mp4"),
                 target: Target {
                     path: PathBuf::from("/Users/test/.Trash/movie.mp4"),
@@ -239,6 +179,7 @@ mod tests {
                 },
             }],
             allocated: 4096,
+            selection: 1,
         };
         assert_eq!(conf.mode, DeleteMode::DeletePermanently);
         assert_eq!(conf.items.len(), 1);

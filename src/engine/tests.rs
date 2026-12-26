@@ -289,6 +289,7 @@ fn rendered(
     };
     let output = ctx.run(
         egui::RawInput {
+            time: ctx.data(|d| d.get_temp(egui::Id::new("deletion-test-time"))),
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(width, 520.),
@@ -387,11 +388,7 @@ fn live_fsevents_never_blanks_disk_view() -> Result<()> {
     {
         let catalog = engine.catalog.read().unwrap();
         let index = catalog.index(id).unwrap();
-        assert_ne!(old.revision, Some(index.revision()));
-        assert!(
-            Arc::ptr_eq(&old, &catalog.disk),
-            "background revision was not coalesced"
-        );
+        deletions::check_compacted(&catalog, index, &old);
         for panel in panels {
             let (text, meshes) = rendered(&ctx, &model, Some(&catalog), None, panel, 813.);
             assert!(
@@ -1169,6 +1166,8 @@ fn multi_volume_concurrent_search_converges_under_live_mutations() -> Result<()>
     engine.shutdown()
 }
 
+mod deletions;
 mod performance;
+mod receipts;
 
 mod unified;

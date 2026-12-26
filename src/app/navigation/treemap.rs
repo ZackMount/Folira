@@ -276,11 +276,14 @@ impl App {
             return;
         };
         c::set_keyboard_focus_visible(ctx, true);
-        let Some(report) = self.files.model.insights.extensions() else {
+        let Some(catalog) = crate::app::frame_read(ctx, &self.files.engine.catalog) else {
             return;
         };
-        let exts = &report.rows;
-        if exts.is_empty() {
+        let Some((exts, _)) = crate::panels::extensions::distribution(&self.files.model, &catalog)
+        else {
+            return;
+        };
+        if exts.len() == 0 {
             return;
         }
         let current = self
@@ -289,12 +292,12 @@ impl App {
             .insights
             .picked
             .as_ref()
-            .and_then(|value| exts.iter().position(|e| e.value == *value));
-        let len = exts.len();
-        let Some((target, ..)) = action.target(current, page, len, 0) else {
+            .and_then(|value| (0..exts.len()).find(|&i| exts.value(i) == value));
+        let Some((target, ..)) = action.target(current, page, exts.len(), 0) else {
             return;
         };
-        let picked = exts[target].value.clone();
+        let picked = exts.value(target).to_vec();
+        drop(catalog);
         self.files.model.insights.pick(Some(picked));
         self.files.model.selected.scroll_ext = Some(target);
         ctx.request_repaint();

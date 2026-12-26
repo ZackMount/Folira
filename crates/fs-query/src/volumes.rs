@@ -7,6 +7,8 @@ use fs_index::{
     sort::{SortColumn, SortOrder},
 };
 use std::{cmp::Ordering, collections::HashMap, ops::Range, sync::Arc};
+mod visibility;
+pub use visibility::Removed;
 
 #[derive(Default)]
 pub struct VolumeSearch {
@@ -205,11 +207,12 @@ impl Merge<'_> {
 #[derive(Default, Clone)]
 pub struct MergedRows {
     root: Option<Arc<Node>>,
+    hidden: Arc<[usize]>,
 }
 impl MergedRows {
     #[must_use]
     pub fn len(&self) -> usize {
-        self.root.as_ref().map_or(0, |r| r.len())
+        self.root.as_ref().map_or(0, |r| r.len()) - self.hidden.len()
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -222,14 +225,30 @@ impl MergedRows {
         range: Range<usize>,
         _index: F,
     ) -> impl Iterator<Item = Key> + use<F> {
-        let root = self.root.clone();
         let end = range.end.min(self.len());
-        (range.start..end).map(move |i| root.as_ref().expect("nonempty page").at(i))
+        let rows = self.clone();
+        let mut skipped = rows.skipped_before(range.start);
+        (range.start..end).map(move |i| {
+            while rows.hidden.get(skipped) == Some(&(i + skipped)) {
+                skipped += 1;
+            }
+            rows.root.as_ref().expect("nonempty page").at(i + skipped)
+        })
     }
     pub fn for_each_source(&self, mut f: impl FnMut(VolumeId, &[EntryId])) {
-        if let Some(root) = &self.root {
-            root.for_each_source(&mut f);
-        }
+        self.for_each_partition(|volume, ids, hidden| {
+            if hidden.is_empty() {
+                f(volume, ids);
+            } else {
+                let mask = Removed::new(hidden);
+                let visible: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !mask.contains(*id))
+                    .collect();
+                f(volume, &visible);
+            }
+        });
     }
 }
 impl VolumeSearch {
@@ -362,7 +381,10 @@ impl VolumeSearch {
                 Some(root)
             }
         };
-        Ok(MergedRows { root })
+        Ok(MergedRows {
+            root,
+            ..MergedRows::default()
+        })
     }
     /// # Errors
     /// Returns cancellation before publishing any partial result.

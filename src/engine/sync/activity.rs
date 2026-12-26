@@ -161,7 +161,7 @@ pub(super) struct Delta {
 impl Delta {
     pub const SEARCH: u8 = 1;
     pub const DISK: u8 = 2;
-    pub const VOLUMES: u8 = 4;
+    pub const PAINT: u8 = 4;
     pub const TRASH: u8 = 8;
 
     pub fn mark(&mut self, flag: u8, on: bool) {

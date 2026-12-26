@@ -184,16 +184,13 @@ impl Files {
             ui_kit::macos::quicklook::toggle(&paths)?;
             return Ok(None);
         }
-        if cmd == Command::RestoreFromTrash {
-            let jobs = self.collect_restore_jobs(&c, s)?;
-            drop(c);
-            let Some(jobs) = jobs else {
-                return Ok(None);
-            };
-            return Ok(Some(self.run_restore_jobs(jobs, s)?));
-        }
-        if cmd == Command::Trash {
-            self.prepare_trash_or_delete(&c, s)?;
+        if matches!(cmd, Command::RestoreFromTrash | Command::Trash) {
+            ensure!(self.operation.is_none(), s.file_operation_busy);
+            if cmd == Command::Trash {
+                self.prepare_trash_or_delete(&c, s)?;
+            } else {
+                self.start_restore(ctx, &c, s)?;
+            }
             return Ok(None);
         }
         let keys = self.model.selected.collect_keys(&c, s.changed)?;

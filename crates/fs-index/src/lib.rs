@@ -113,6 +113,7 @@ pub struct VolumeIndex {
     dirs: Directories,
     wide_dirs: FxHashMap<EntryId, HashTable<EntryId>>,
     free: Vec<EntryId>,
+    removed: Option<Vec<EntryId>>,
     reused: std::collections::VecDeque<EntryId>,
     reuse_epoch: u64,
     inodes: HashTable<EntryId>,
@@ -137,6 +138,7 @@ impl VolumeIndex {
             dirs: Directories::default(),
             wide_dirs: FxHashMap::default(),
             free: Vec::new(),
+            removed: None,
             reused: std::collections::VecDeque::new(),
             reuse_epoch: 0,
             inodes: HashTable::new(),
@@ -164,6 +166,15 @@ impl VolumeIndex {
     #[must_use]
     pub fn revision(&self) -> (u64, u64) {
         (self.identity, self.generation)
+    }
+    /// Published views can outlive a slot, including a remove/insert in one journal slice.
+    /// Only the live coordinator needs to collect these identities.
+    pub fn track_removals(&mut self) {
+        self.removed = Some(Vec::new());
+    }
+
+    pub fn take_removals(&mut self) -> Vec<EntryId> {
+        self.removed.as_mut().map_or_else(Vec::new, std::mem::take)
     }
     /// Monotonic counter incremented when in-place `TRASHED` flags change without altering
     /// tree structure, entry sizes, or Treemap block layout.

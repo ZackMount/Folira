@@ -1,5 +1,6 @@
 mod collect;
 mod marquee;
+mod rows;
 
 use super::volume_set::{SelectionSummary, VolumeSet};
 use crate::{disk::Object, engine::Catalog};
@@ -38,10 +39,8 @@ pub struct Selection {
     bulk: HashMap<VolumeId, VolumeSet>,
     /// Temporary snapshot kept only while an additive (`Cmd+drag`) marquee is in progress.
     marquee_base: Option<(HashMap<Key, Stamp>, HashMap<VolumeId, VolumeSet>)>,
-    /// Last non-additive search marquee span `(epoch, ticket, start, end)` for O(delta) updates.
-    marquee_search_range: Option<(u64, u64, usize, usize)>,
-    /// Last non-additive disk-tree marquee span `(epoch, volume, start, end)` for O(delta) updates.
-    marquee_tree_range: Option<(u64, VolumeId, usize, usize)>,
+    marquee_order: Option<marquee::Order>,
+    marquee_span: Option<(usize, usize)>,
     /// True when a live bulk marquee used O(1) raw totals and should deduplicate bytes on release.
     marquee_deferred_summary: bool,
     pub primary: Option<Key>,
@@ -49,6 +48,10 @@ pub struct Selection {
     summary: SelectionSummary,
     single_volume: Option<VolumeId>,
     revision: u64,
+    user_revision: u64,
+    anchor_stamp: Option<Stamp>,
+    tree_anchor_stamp: Option<Stamp>,
+    tree_cursor: Option<usize>,
     pub anchor: Option<(usize, Key)>,
     pub search_cursor: Option<usize>,
     pub tree_anchor: Option<(usize, Key)>,
@@ -88,6 +91,15 @@ impl Selection {
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn user_revision(&self) -> u64 {
+        self.user_revision
+    }
+
+    fn user_changed(&mut self) {
+        self.user_revision = self.user_revision.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     #[must_use]
@@ -152,25 +164,27 @@ impl Selection {
     pub fn clear(&mut self) {
         self.items.clear();
         self.bulk.clear();
-        self.marquee_base = None;
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
+        self.end_marquee();
         self.marquee_deferred_summary = false;
         self.primary = None;
         self.primary_stamp = None;
         self.summary = SelectionSummary::default();
         self.single_volume = None;
-        self.revision = self.revision.wrapping_add(1);
+        self.user_changed();
         self.anchor = None;
+        self.tree_cursor = None;
+        self.anchor_stamp = None;
+        self.tree_anchor_stamp = None;
         self.search_cursor = None;
         self.tree_anchor = None;
     }
 
     pub fn retain(&mut self, c: &Catalog) {
         let count = self.len();
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
-        self.marquee_deferred_summary = false;
+        if let Some((items, bulk)) = &mut self.marquee_base {
+            items.retain(|key, stamp| c.index(key.volume).is_some_and(|v| stamp.current(v)));
+            bulk.retain(|&vol, set| c.index(vol).is_some_and(|v| set.retain(v)));
+        }
         self.items
             .retain(|key, stamp| c.index(key.volume).is_some_and(|v| stamp.current(v)));
         self.bulk
@@ -179,9 +193,57 @@ impl Selection {
             let next = self.first_live_key(c);
             self.set_primary(c, next);
         }
-        self.refresh_summary_inner(c, false);
+        self.refresh_summary_inner(c, self.marquee_deferred_summary);
         // Retention can only remove keys. Metadata edits do not change membership.
         if self.len() != count {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// A batch receipt changes membership, but does not supersede the user's next receipt.
+    pub fn remove_completed(&mut self, c: &Catalog, keys: &[Key]) {
+        let mut removed = false;
+        let mut folders = HashMap::<VolumeId, std::collections::HashSet<Id>>::new();
+        for &key in keys {
+            if self.contains(key) {
+                if let Some(v) = c.index(key.volume)
+                    && v.is_dir(key.entry)
+                    && v.child_count(key.entry) != 0
+                {
+                    folders.entry(key.volume).or_default().insert(key.entry);
+                }
+                self.remove_key(c, key);
+                removed = true;
+            }
+        }
+        for (volume, roots) in folders {
+            let v = c.volumes[&volume].index();
+            // Moving a folder to Trash keeps its descendants live at the old index path.
+            // Match the already-deduplicated batch once per volume, not once per key.
+            let covered = |mut id: Id| {
+                while id != Id::ROOT {
+                    id = v.parent(id);
+                    if roots.contains(&id) {
+                        return true;
+                    }
+                }
+                false
+            };
+            if let Some(set) = self.bulk.get_mut(&volume) {
+                set.remove_descendants(v, &roots, covered);
+                if set.is_empty_for(v) {
+                    self.bulk.remove(&volume);
+                }
+            } else {
+                self.items
+                    .retain(|k, _| k.volume != volume || !covered(k.entry));
+            }
+        }
+        if removed {
+            if self.primary_current(c).is_none() {
+                self.set_primary(c, self.first_live_key(c));
+            }
+            self.refresh_summary_inner(c, false);
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -193,9 +255,7 @@ impl Selection {
         row: Option<usize>,
         modifiers: egui::Modifiers,
     ) {
-        self.marquee_base = None;
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
+        self.end_marquee();
         self.marquee_deferred_summary = false;
         if !modifiers.command {
             self.items.clear();
@@ -203,11 +263,10 @@ impl Selection {
         }
         if modifiers.shift
             && !c.rows_pending
-            && !c.result_dirty
-            && let (Some(end), Some((start, anchor))) = (row, self.anchor)
+            && let Some(end) = row
             && end < c.rows.len()
-            && start < c.rows.len()
-            && c.at(start) == anchor
+            && c.at(end) == key
+            && let Some(start) = self.search_anchor_row(c)
         {
             let range = start.min(end)..start.max(end) + 1;
             let use_bulk = range.len() > BULK_THRESHOLD || !self.bulk.is_empty();
@@ -221,13 +280,14 @@ impl Selection {
                 }
             }
         } else {
-            self.anchor = row.map(|i| (i, key));
+            self.set_search_anchor(c, row, key);
             if modifiers.command && self.contains(key) {
                 self.remove_key(c, key);
             } else {
                 self.insert_key(c, key);
             }
         }
+        self.tree_cursor = None;
         self.search_cursor = row;
         let next_primary = if self.contains(key) {
             Some(key)
@@ -245,20 +305,16 @@ impl Selection {
         row: Option<usize>,
         modifiers: egui::Modifiers,
     ) {
-        self.marquee_base = None;
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
+        self.end_marquee();
         self.marquee_deferred_summary = false;
         if !modifiers.command {
             self.items.clear();
             self.bulk.clear();
         }
         if modifiers.shift
-            && let (Some(end), Some((start, anchor))) = (row, self.tree_anchor)
-            && end < c.disk.tree.len()
-            && start < c.disk.tree.len()
-            && c.disk.tree[start].0.id == anchor.entry
-            && anchor.volume == key.volume
+            && let Some(end) = row
+            && c.disk.tree.get(end).is_some_and(|r| r.0.id == key.entry)
+            && let Some(start) = self.tree_anchor_row(c, key.volume)
             && let Some(v) = c.index(key.volume)
         {
             let slice = &c.disk.tree[start.min(end)..=start.max(end)];
@@ -277,14 +333,15 @@ impl Selection {
                 }
             }
         } else {
-            self.tree_anchor = row.map(|i| (i, key));
+            self.set_tree_anchor(c, row, key);
             if modifiers.command && self.contains(key) {
                 self.remove_key(c, key);
             } else {
                 self.insert_key(c, key);
             }
         }
-        self.search_cursor = row;
+        self.tree_cursor = row;
+        self.search_cursor = None;
         let next_primary = if self.contains(key) {
             Some(key)
         } else {
@@ -297,40 +354,39 @@ impl Selection {
     /// Truly select every row in the current Search results with no item cap.
     /// Full-volume queries use `O(1)` memory; filtered queries use a `1 bit / slot` bitset.
     pub fn select_all_search(&mut self, c: &Catalog) {
-        if c.rows_pending || c.result_dirty || c.rows.is_empty() {
+        if c.rows_pending || c.rows.is_empty() {
             return;
         }
-        self.marquee_base = None;
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
+        self.end_marquee();
         self.marquee_deferred_summary = false;
         self.items.clear();
         self.bulk.clear();
-        c.rows.for_each_source(|vol, ids| {
+        c.rows.for_each_partition(|vol, ids, hidden| {
             if let Some(v) = c.index(vol)
-                && let Some(set) = VolumeSet::from_ids(v, ids)
+                && let Some(set) = VolumeSet::from_partition(v, ids, hidden)
             {
                 self.bulk.insert(vol, set);
             }
         });
         let first_key = c.page(0..c.rows.len()).find(|&k| c.live(k));
         self.set_primary(c, first_key);
-        self.anchor = first_key.map(|k| (0, k));
+        if let Some(key) = first_key {
+            self.set_search_anchor(c, Some(0), key);
+        }
+        self.tree_cursor = None;
         self.search_cursor = first_key.map(|_| 0);
         self.refresh_summary(c);
     }
 
     /// Truly select every visible row in the current Disk Tree with no item cap.
     pub fn select_all_tree(&mut self, c: &Catalog, volume: VolumeId) {
-        if c.disk.tree.is_empty() {
+        if c.disk.tree.is_empty() || c.disk.request.as_ref().is_some_and(|r| r.volume != volume) {
             return;
         }
         let Some(v) = c.index(volume) else {
             return;
         };
-        self.marquee_base = None;
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
+        self.end_marquee();
         self.marquee_deferred_summary = false;
         self.items.clear();
         self.bulk.clear();
@@ -345,7 +401,11 @@ impl Selection {
             self.bulk.insert(volume, set);
         }
         self.set_primary(c, first_key);
-        self.tree_anchor = first_key.map(|k| (0, k));
+        if let Some(key) = first_key {
+            self.set_tree_anchor(c, Some(0), key);
+        }
+        self.tree_cursor = first_key.map(|_| 0);
+        self.search_cursor = None;
         self.refresh_summary(c);
     }
 
@@ -437,12 +497,12 @@ impl Selection {
 
     fn refresh_summary(&mut self, c: &Catalog) {
         self.refresh_summary_inner(c, false);
-        self.revision = self.revision.wrapping_add(1);
+        self.user_changed();
     }
 
     fn refresh_summary_live(&mut self, c: &Catalog) {
         self.refresh_summary_inner(c, true);
-        self.revision = self.revision.wrapping_add(1);
+        self.user_changed();
     }
 
     fn refresh_summary_inner(&mut self, c: &Catalog, fast_bulk: bool) {

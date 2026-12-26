@@ -103,6 +103,8 @@ Select a file in Search or Disk Tree and press the Space bar to preview it.
 
 Items moved to the Trash in Folira remain visible in their original folders, with a red line through each name. A red outline marks them on the treemap. Choose **Put Back** to restore an item.
 
+You can continue browsing while Folira moves items to the Trash, puts them back, or deletes them permanently. Choose **Cancel** to stop processing the remaining items.
+
 Moving files to the Trash doesn’t free space. After permanent deletion, hard links, APFS clones, and snapshots can affect how much space you recover.
 
 ---

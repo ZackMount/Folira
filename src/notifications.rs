@@ -18,6 +18,7 @@ pub struct ScanActivity {
 pub enum NoticeAction {
     OpenUpdate,
     RevealLog,
+    CancelFiles,
 }
 
 pub enum Message {
@@ -63,7 +64,7 @@ pub enum Message {
     },
 }
 impl Message {
-    fn text(&self, s: &Strings) -> String {
+    pub(crate) fn text(&self, s: &Strings) -> String {
         match self {
             Self::ListExported(n) => format!("{} · {}", s.export_done, grouped(*n)),
             Self::Exported(n) => format!("{} · {}", s.exported, grouped(*n)),
@@ -150,6 +151,7 @@ impl Message {
         match self.action_kind()? {
             NoticeAction::OpenUpdate => Some(s.update_view_details),
             NoticeAction::RevealLog => Some(s.view_log),
+            NoticeAction::CancelFiles => Some(s.cancel),
         }
     }
     fn sticky(&self) -> bool {
@@ -218,6 +220,8 @@ pub struct Notices {
     scan_dismissed: bool,
     was_scanning: bool,
     last_scan: Option<ScanActivity>,
+    files: Option<FileActivity>,
+    last_files: Option<FileActivity>,
 }
 fn scan_card(ui: &mut egui::Ui, s: &Strings, activity: &ScanActivity, dismiss: bool) -> bool {
     let p = palette(ui.ctx());
@@ -277,6 +281,83 @@ fn scan_card(ui: &mut egui::Ui, s: &Strings, activity: &ScanActivity, dismiss: b
     )
     .inner
 }
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FileOperation {
+    Trash,
+    Delete,
+    Restore,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileActivity {
+    pub kind: FileOperation,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub stopping: bool,
+}
+
+fn file_card(ui: &mut egui::Ui, s: &Strings, activity: FileActivity, elevated: bool) -> bool {
+    let p = palette(ui.ctx());
+    let (icon, title) = match activity.kind {
+        FileOperation::Trash => (c::Icon::Trash, s.trash),
+        FileOperation::Delete => (c::Icon::Trash, s.delete_permanently),
+        FileOperation::Restore => (c::Icon::PutBack, s.put_back),
+    };
+    let body = if elevated {
+        c::SurfaceKind::Elevated
+    } else {
+        c::SurfaceKind::Inset
+    };
+    c::surface(ui, body, Space::MD, |ui| {
+        ui.set_width(ui.available_width());
+        let cancel = ui
+            .horizontal(|ui| {
+                c::glyph(ui, icon, p.accent[0]);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clicked = c::button(
+                        ui,
+                        s.cancel,
+                        c::ButtonSpec {
+                            enabled: !activity.stopping,
+                            ..c::ButtonSpec::default()
+                        },
+                    )
+                    .clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        c::truncate_label(
+                            ui,
+                            if activity.stopping {
+                                s.file_stopping
+                            } else {
+                                title
+                            },
+                            p.text,
+                        );
+                    });
+                    clicked
+                })
+                .inner
+            })
+            .inner;
+        let mut counts = format!(
+            "{} / {}",
+            grouped(activity.done + activity.failed),
+            grouped(activity.total)
+        );
+        if activity.failed > 0 {
+            use std::fmt::Write as _;
+            write!(counts, " · {} {}", s.file_failed, grouped(activity.failed))
+                .expect("formatting progress");
+        }
+        c::wrap_caption(ui, counts, p.subtext);
+        let ratio = (activity.done + activity.failed) as f32 / activity.total as f32;
+        c::progress_bar(ui, ui.id().with("file-progress"), Some(ratio), 5.);
+        cancel
+    })
+    .inner
+}
+
 fn toast_card(ui: &mut egui::Ui, s: &Strings, n: &Notice) -> (bool, Option<NoticeAction>) {
     let text = n.message.text(s);
     let action = n.message.action(s);
@@ -349,6 +430,12 @@ impl Notices {
         self.stack = ToastStack::default();
         self.unread = 0;
     }
+    pub(crate) fn track_files(&mut self, files: Option<FileActivity>) {
+        self.files = files;
+        if files.is_some() {
+            self.last_files = files;
+        }
+    }
     pub fn track_scan(&mut self, scan: Option<&ScanActivity>) -> bool {
         let finished = self.was_scanning && scan.is_none();
         if scan.is_some() {
@@ -367,7 +454,11 @@ impl Notices {
         scan: Option<&ScanActivity>,
     ) -> Option<NoticeAction> {
         let _ = self.track_scan(scan);
-        let live_visible = scan.is_some() && !self.scan_dismissed;
+        let live_visible = self.files.is_some() || scan.is_some() && !self.scan_dismissed;
+        if self.files.is_none() && live_visible {
+            self.last_files = None;
+        }
+        let mut cancel_files = false;
         let snapshot = scan.or(self.last_scan.as_ref()).cloned();
         let mut triggered_action = None;
         let dismissed = self.stack.show_live(
@@ -375,6 +466,10 @@ impl Notices {
             live_visible,
             |ui| {
                 ui.set_width(316.);
+                if let Some(files) = self.last_files {
+                    cancel_files = file_card(ui, s, files, true);
+                    return false;
+                }
                 snapshot
                     .as_ref()
                     .is_some_and(|activity| scan_card(ui, s, activity, true))
@@ -391,6 +486,9 @@ impl Notices {
                 close
             },
         );
+        if cancel_files && self.files.is_some() {
+            return Some(NoticeAction::CancelFiles);
+        }
         if dismissed {
             self.scan_dismissed = true;
         }
@@ -410,9 +508,16 @@ impl Notices {
         ui.set_min_height(height);
         let mut clear = false;
         let mut triggered_action = None;
-        if let Some(activity) = scan {
+        if scan.is_some() || self.files.is_some() {
             c::small(ui, s.active_tasks);
-            scan_card(ui, s, activity, false);
+            if let Some(files) = self.files
+                && file_card(ui, s, files, false)
+            {
+                triggered_action = Some(NoticeAction::CancelFiles);
+            }
+            if let Some(activity) = scan {
+                scan_card(ui, s, activity, false);
+            }
             ui.add_space(Space::SM);
             ui.separator();
         }
@@ -421,7 +526,7 @@ impl Notices {
         c::animated_list(ui, ui.id().with("notice-history"), stage, |ui| {
             let len = self.history.len();
             if len == 0 {
-                if scan.is_none() {
+                if scan.is_none() && self.files.is_none() {
                     c::empty_state(ui, c::Icon::Bell, s.no_notices, "", None);
                 }
                 return (0, ());
@@ -435,7 +540,7 @@ impl Notices {
             ui.add_space(Space::XS);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .max_height((height - if scan.is_some() { 154. } else { 44. }).max(100.))
+                .max_height((stage.height() - 44.).max(60.))
                 .show(ui, |ui| {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::same(theme::FOCUS_RING_BLEED as i8))
@@ -471,6 +576,68 @@ impl Notices {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_activity_is_cancellable_in_every_locale_and_stays_within_toast() {
+        use super::{FileActivity, FileOperation, file_card};
+        use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+        let ctx = egui::Context::default();
+        let look = ui_kit::theme::Look::default();
+        ui_kit::theme::apply(&ctx, look, ui_kit::theme::Palette::new(true, look.accent));
+        let pos = pos2(285., 24.);
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for locale in crate::i18n::Locale::ALL {
+            let render = |events, stopping| {
+                let mut action = false;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 360.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.scope(|ui| {
+                                    ui.set_width(316.);
+                                    action = file_card(
+                                        ui,
+                                        locale.strings(),
+                                        FileActivity {
+                                            kind: FileOperation::Delete,
+                                            total: 5_000_000,
+                                            done: 4_000_000,
+                                            failed: 999_999,
+                                            stopping,
+                                        },
+                                        true,
+                                    );
+                                    assert!(
+                                        ui.min_rect().width() < 317.,
+                                        "{:?} {:?}",
+                                        locale,
+                                        ui.min_rect()
+                                    );
+                                });
+                            });
+                    },
+                );
+                drop(out);
+                action
+            };
+            assert!(!render(vec![Event::PointerMoved(pos)], false));
+            assert!(!render(vec![pointer(true)], false));
+            assert!(render(vec![pointer(false)], false));
+            assert!(!render(vec![pointer(true)], true));
+            assert!(!render(vec![pointer(false)], true));
+        }
+    }
+
     #[test]
     fn history_is_bounded_and_clear_resets_unread() {
         let ctx = egui::Context::default();

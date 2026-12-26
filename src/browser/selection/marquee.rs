@@ -2,11 +2,39 @@ use super::{BULK_THRESHOLD, Selection};
 use crate::engine::Catalog;
 use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId};
 
+use crate::disk::Object;
+use std::sync::{Arc, Weak};
+
+pub(super) enum Order {
+    Search {
+        publication: u64,
+        ticket: u64,
+    },
+    Tree {
+        volume: VolumeId,
+        rows: Weak<Vec<(Object, u32)>>,
+    },
+}
+
 impl Selection {
+    /// The pointer can stay still while the worker replaces equally sized lists.
+    pub fn marquee_needs_update(&self, c: &Catalog, tree: bool) -> bool {
+        match &self.marquee_order {
+            Some(Order::Tree { rows, .. }) if tree => {
+                !std::ptr::eq(rows.as_ptr(), Arc::as_ptr(&c.disk.tree))
+            }
+            Some(Order::Search {
+                publication,
+                ticket,
+            }) if !tree => *publication != c.publication || *ticket != c.ticket,
+            _ => true,
+        }
+    }
+
     pub fn end_marquee(&mut self) {
         self.marquee_base = None;
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
+        self.marquee_order = None;
+        self.marquee_span = None;
     }
 
     pub fn end_marquee_with_catalog(&mut self, c: &Catalog) {
@@ -33,23 +61,20 @@ impl Selection {
         additive: bool,
         begin: bool,
     ) {
-        if c.rows_pending || c.rows.is_empty() {
+        if c.rows_pending {
             return;
         }
-        self.marquee_tree_range = None;
         let clamped = range.and_then(|(start, end)| {
             (start <= end && start < c.rows.len()).then(|| (start, end.min(c.rows.len() - 1)))
         });
-        let incremental = !additive
+        let reordered = self.marquee_needs_update(c, false);
+        if !additive
             && !begin
-            && clamped.zip(self.marquee_search_range).is_some_and(
-                |((new_s, new_e), (ep, tk, old_s, old_e))| {
-                    ep == c.epoch && tk == c.ticket && new_s <= old_e + 1 && old_s <= new_e + 1
-                },
-            );
-        if incremental {
-            let (new_s, new_e) = clamped.expect("checked");
-            let (_, _, old_s, old_e) = self.marquee_search_range.expect("checked");
+            && !reordered
+            && let (Some((new_s, new_e)), Some((old_s, old_e))) = (clamped, self.marquee_span)
+            && new_s <= old_e + 1
+            && old_s <= new_e + 1
+        {
             let use_bulk = (new_e - new_s + 1) > BULK_THRESHOLD || !self.bulk.is_empty();
             for span in [old_s..new_s, new_e + 1..old_e + 1] {
                 if span.start < span.end {
@@ -67,7 +92,6 @@ impl Selection {
                     }
                 }
             }
-            self.marquee_search_range = Some((c.epoch, c.ticket, new_s, new_e));
         } else {
             self.prepare_marquee(c, additive, begin);
             if let Some((start, clamped_end)) = clamped {
@@ -79,17 +103,20 @@ impl Selection {
                     }
                 }
             }
-            self.marquee_search_range = (!additive)
-                .then_some(clamped.map(|(s, e)| (c.epoch, c.ticket, s, e)))
-                .flatten();
         }
+        self.marquee_order = Some(Order::Search {
+            publication: c.publication,
+            ticket: c.ticket,
+        });
+        self.marquee_span = if additive { None } else { clamped };
         let mut next_primary = None;
         if let Some((start, clamped_end)) = clamped {
             let p_row = primary_row.clamp(start, clamped_end);
             let p_key = c.at(p_row);
-            if begin {
-                self.anchor = Some((p_row, p_key));
+            if begin || reordered {
+                self.set_search_anchor(c, Some(p_row), p_key);
             }
+            self.tree_cursor = None;
             self.search_cursor = Some(p_row);
             if self.contains(p_key) {
                 next_primary = Some(p_key);
@@ -109,27 +136,22 @@ impl Selection {
         additive: bool,
         begin: bool,
     ) {
-        if c.disk.tree.is_empty() {
-            return;
-        }
         let Some(v) = c.index(volume) else {
             return;
         };
-        self.marquee_search_range = None;
         let clamped = range.and_then(|(start, end)| {
             (start <= end && start < c.disk.tree.len())
                 .then(|| (start, end.min(c.disk.tree.len() - 1)))
         });
-        let incremental = !additive
+        let reordered = self.marquee_needs_update(c, true);
+        if !additive
             && !begin
-            && clamped.zip(self.marquee_tree_range).is_some_and(
-                |((new_s, new_e), (ep, prev_vol, old_s, old_e))| {
-                    ep == c.epoch && prev_vol == volume && new_s <= old_e + 1 && old_s <= new_e + 1
-                },
-            );
-        if incremental {
-            let (new_s, new_e) = clamped.expect("checked");
-            let (_, _, old_s, old_e) = self.marquee_tree_range.expect("checked");
+            && !reordered
+            && matches!(self.marquee_order, Some(Order::Tree { volume: prev, .. }) if prev == volume)
+            && let (Some((new_s, new_e)), Some((old_s, old_e))) = (clamped, self.marquee_span)
+            && new_s <= old_e + 1
+            && old_s <= new_e + 1
+        {
             let use_bulk = (new_e - new_s + 1) > BULK_THRESHOLD || !self.bulk.is_empty();
             for span in [old_s..new_s, new_e + 1..old_e + 1] {
                 if span.start < span.end {
@@ -160,7 +182,6 @@ impl Selection {
                     }
                 }
             }
-            self.marquee_tree_range = Some((c.epoch, volume, new_s, new_e));
         } else {
             self.prepare_marquee(c, additive, begin);
             if let Some((start, clamped_end)) = clamped {
@@ -179,10 +200,12 @@ impl Selection {
                     }
                 }
             }
-            self.marquee_tree_range = (!additive)
-                .then_some(clamped.map(|(s, e)| (c.epoch, volume, s, e)))
-                .flatten();
         }
+        self.marquee_order = Some(Order::Tree {
+            volume,
+            rows: Arc::downgrade(&c.disk.tree),
+        });
+        self.marquee_span = if additive { None } else { clamped };
         let mut next_primary = None;
         if let Some((start, clamped_end)) = clamped {
             let p_row = primary_row.clamp(start, clamped_end);
@@ -190,10 +213,11 @@ impl Selection {
                 volume,
                 entry: c.disk.tree[p_row].0.id,
             };
-            if begin {
-                self.tree_anchor = Some((p_row, p_key));
+            if begin || reordered {
+                self.set_tree_anchor(c, Some(p_row), p_key);
             }
-            self.search_cursor = Some(p_row);
+            self.tree_cursor = Some(p_row);
+            self.search_cursor = None;
             if self.contains(p_key) {
                 next_primary = Some(p_key);
             }
@@ -212,8 +236,8 @@ impl Selection {
         additive: bool,
         begin: bool,
     ) {
-        self.marquee_search_range = None;
-        self.marquee_tree_range = None;
+        self.marquee_order = None;
+        self.marquee_span = None;
         self.prepare_marquee(c, additive, begin);
         if let Some(v) = c.index(volume) {
             let use_bulk = entries.len() > BULK_THRESHOLD || !self.bulk.is_empty();

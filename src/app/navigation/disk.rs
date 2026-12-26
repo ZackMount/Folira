@@ -80,18 +80,12 @@ impl App {
             return;
         };
         let tree = &c.disk.tree;
-        if tree.is_empty() {
+        if tree.is_empty() || !c.disk.matches(v, disk) {
             return;
         }
-        let current = self
-            .files
-            .model
-            .selected
-            .primary
-            .filter(|k| k.volume == disk_vol)
-            .and_then(|k| tree.iter().position(|(obj, _)| obj.id == k.entry));
 
         if let Some(act) = key_action {
+            let current = self.files.model.selected.current_tree_row(&c, disk_vol);
             c::set_keyboard_focus_visible(ctx, true);
             match act {
                 TreeKeyAction::Open => {
@@ -144,6 +138,10 @@ impl App {
             ctx.request_repaint();
             return;
         }
+        let selected = &self.files.model.selected;
+        let current = selected
+            .current_tree_row(&c, disk_vol)
+            .or_else(|| action.after_removal(selected.vacated_row(&c, true)?, tree.len()));
         self.apply_tree_list_nav(ctx, &c, disk_vol, current, page, action);
     }
 
@@ -158,7 +156,10 @@ impl App {
     ) {
         let tree = &c.disk.tree;
         let len = tree.len();
-        let Some((target, shift, fast_repeat)) = action.target(current, page, len, 0) else {
+        let index = c.volumes[&disk_vol].index();
+        let Some((target, shift, fast_repeat)) =
+            action.live_target(current, page, len, |row| tree[row].0.current(index))
+        else {
             return;
         };
         let key = KeyId {
@@ -202,6 +203,8 @@ impl App {
                 let catalog = self.files.engine.catalog.clone();
                 if let Ok(c) = catalog.try_read()
                     && let Some(disk) = self.files.model.disk.as_ref()
+                    && c.index(disk.volume)
+                        .is_some_and(|v| c.disk.matches(v, disk))
                     && let Some((obj, _)) = c.disk.tree.first()
                 {
                     let key = KeyId {
@@ -245,18 +248,25 @@ impl App {
         if right {
             if is_dir && !expanded {
                 self.dispatch_tree_expand(ctx, obj.id);
-            } else if is_dir && idx + 1 < tree.len() {
+            } else if is_dir
+                && let Some(next) = (idx + 1..tree.len())
+                    .take_while(|&i| tree[i].1 > tree[idx].1)
+                    .find(|&i| tree[i].1 == tree[idx].1 + 1 && tree[i].0.current(v))
+            {
                 let key = KeyId {
                     volume: disk_vol,
-                    entry: tree[idx + 1].0.id,
+                    entry: tree[next].0.id,
                 };
-                self.select_tree_row(ctx, c, key, idx + 1, false);
+                self.select_tree_row(ctx, c, key, next, false);
             }
         } else if is_dir && obj.id != disk_root && expanded {
             self.dispatch_tree_expand(ctx, obj.id);
         } else if obj.id != disk_root {
             let parent = v.parent(obj.id);
-            if let Some(p_idx) = tree.iter().position(|(o, _)| o.id == parent) {
+            if let Some(p_idx) = tree
+                .iter()
+                .position(|(o, _)| o.id == parent && o.current(v))
+            {
                 let key = KeyId {
                     volume: disk_vol,
                     entry: parent,

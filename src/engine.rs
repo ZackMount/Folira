@@ -16,7 +16,11 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use diag::Log;
 use fs_index::VolumeId;
 use fs_macos::{
-    actions::TrashedItem, apfs, coordinator::State, fsevents::WakeCallback, scanner::ScanProgress,
+    actions::{Target, TrashedItem},
+    apfs,
+    coordinator::State,
+    fsevents::WakeCallback,
+    scanner::ScanProgress,
     volumes::Mount,
 };
 use fs_query::{
@@ -59,9 +63,7 @@ enum Task {
         home: PathBuf,
         scoped: bool,
     },
-    MarkTrashed(Vec<(VolumeId, TrashedItem)>),
-    RestoreTrashed(Vec<(VolumeId, PathBuf, PathBuf)>),
-    RemoveTrashed(Vec<(VolumeId, PathBuf)>),
+    FileReceipts(Vec<FileReceipt>),
     ReconcileItem(IndexedItem, Option<Sender<()>>),
     Query(Box<Filter>, u64),
     Disk(Option<Request>),
@@ -71,6 +73,36 @@ enum Task {
     Visible(ui_kit::macos::Presentation),
     Panels(u8),
     Stop,
+}
+
+#[derive(Debug)]
+pub(crate) enum FileChange {
+    Trashed(TrashedItem),
+    Restored(PathBuf),
+    Removed,
+}
+
+#[derive(Debug)]
+pub(crate) struct FileReceipt {
+    pub key: fs_index::GlobalEntryId,
+    pub instance: u64,
+    pub target: Target,
+    pub original_path: PathBuf,
+    pub change: FileChange,
+}
+
+#[derive(Clone)]
+pub(crate) struct FileReceipts(Sender<Task>);
+
+impl FileReceipts {
+    pub(crate) fn send(&self, receipts: Vec<FileReceipt>) -> Result<()> {
+        if !receipts.is_empty() {
+            self.0
+                .send(Task::FileReceipts(receipts))
+                .map_err(|_| anyhow::anyhow!("index worker disconnected"))?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Engine {
@@ -146,7 +178,8 @@ impl Engine {
             clock,
             presentation: ui_kit::macos::Presentation::Active,
             panels: 7,
-            volumes_refresh: Refresh::default(),
+            paint_refresh: Refresh::default(),
+            trash_write: None,
             feed: timeline.journal.clone(),
             target: target.clone(),
             ctx: ctx.clone(),
@@ -283,28 +316,8 @@ impl Engine {
         })
     }
 
-    /// Mark items `TRASHED` in place without altering sizes or triggering a Treemap relayout.
-    pub fn mark_trashed(&self, items: Vec<(VolumeId, TrashedItem)>) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        self.send(Task::MarkTrashed(items))
-    }
-
-    /// Clear `TRASHED` in place after restoring items back from macOS Trash.
-    pub fn restore_trashed(&self, items: Vec<(VolumeId, PathBuf, PathBuf)>) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        self.send(Task::RestoreTrashed(items))
-    }
-
-    /// Permanently remove trashed entries from the index after confirmed deletion on disk.
-    pub fn remove_trashed(&self, items: Vec<(VolumeId, PathBuf)>) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        self.send(Task::RemoveTrashed(items))
+    pub(crate) fn file_receipts(&self) -> FileReceipts {
+        FileReceipts(self.tx.clone())
     }
 
     fn effective_excluded(&self) -> Vec<PathBuf> {
@@ -479,6 +492,7 @@ impl Drop for Engine {
 #[derive(Default)]
 struct Refresh {
     dirty: bool,
+    fast: bool,
     last: Option<Instant>,
 }
 
@@ -488,8 +502,24 @@ impl Refresh {
         self.due_after(now, explicit, REFRESH_COALESCE)
     }
 
+    fn expedite(&mut self) {
+        self.fast = self.dirty;
+    }
+
+    fn interval(&self, interval: Duration) -> Duration {
+        if self.fast {
+            interval.min(Duration::from_millis(120))
+        } else {
+            interval
+        }
+    }
+
     fn due_after(&self, now: Instant, explicit: bool, interval: Duration) -> bool {
-        explicit || self.dirty && self.last.is_none_or(|t| now.duration_since(t) >= interval)
+        explicit
+            || self.dirty
+                && self
+                    .last
+                    .is_none_or(|t| now.duration_since(t) >= self.interval(interval))
     }
 
     fn remaining(&self, now: Instant, interval: Duration) -> Option<Duration> {
@@ -497,13 +527,15 @@ impl Refresh {
             return None;
         }
         Some(self.last.map_or(Duration::ZERO, |t| {
-            interval.saturating_sub(now.duration_since(t))
+            self.interval(interval)
+                .saturating_sub(now.duration_since(t))
         }))
     }
 
     fn published(&mut self, now: Instant) {
         self.last = Some(now);
         self.dirty = false;
+        self.fast = false;
     }
 }
 
@@ -521,7 +553,8 @@ fn mounts_changed(prev: &[Mount], next: &[Mount]) -> bool {
 
 struct Worker {
     background_notices: Arc<AtomicBool>,
-    volumes_refresh: Refresh,
+    paint_refresh: Refresh,
+    trash_write: Option<Instant>,
     presentation: ui_kit::macos::Presentation,
     panels: u8,
     wake: WakeCallback,

@@ -1,5 +1,5 @@
 use super::SelectionSummary;
-use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId, VolumeIndex as Index};
+use fs_index::{EntryId as Id, VolumeIndex as Index};
 use std::collections::HashSet;
 
 pub(super) fn bits_get(words: &[u64], id: Id) -> bool {
@@ -64,49 +64,29 @@ pub(super) fn all_selected_bytes(v: &Index, excluded: &HashSet<Id>) -> (u64, u64
     for &ex in excluded {
         mark_ancestors(v, ex, &mut has_ex_desc);
     }
-    bytes_in_all(v, excluded, &has_ex_desc, Id::ROOT)
-}
-
-fn bytes_in_all(
-    v: &Index,
-    excluded: &HashSet<Id>,
-    has_ex_desc: &HashSet<Id>,
-    id: Id,
-) -> (u64, u64) {
-    if !excluded.contains(&id) && !has_ex_desc.contains(&id) {
-        return (v.logical(id), v.allocated(id));
-    }
-    if !v.is_dir(id) {
-        return (0, 0);
-    }
     let mut logical = 0u64;
     let mut allocated = 0u64;
-    for child in v.children(id) {
-        let (cl, ca) = bytes_in_all(v, excluded, has_ex_desc, child);
-        logical = logical.saturating_add(cl);
-        allocated = allocated.saturating_add(ca);
-    }
+    visit_all_top_level(v, excluded, &has_ex_desc, Id::ROOT, &mut |id| {
+        logical = logical.saturating_add(v.logical(id));
+        allocated = allocated.saturating_add(v.allocated(id));
+        true
+    });
     (logical, allocated)
 }
 
-pub(super) fn collect_all_top_level(
+pub(super) fn visit_all_top_level(
     v: &Index,
-    volume: VolumeId,
     excluded: &HashSet<Id>,
     has_ex_desc: &HashSet<Id>,
     id: Id,
-    out: &mut Vec<(Key, u64)>,
-) {
+    visit: &mut impl FnMut(Id) -> bool,
+) -> bool {
     if !excluded.contains(&id) && !has_ex_desc.contains(&id) {
-        out.push((Key { volume, entry: id }, v.allocated(id)));
-        return;
+        return visit(id);
     }
-    if !v.is_dir(id) {
-        return;
-    }
-    for child in v.children(id) {
-        collect_all_top_level(v, volume, excluded, has_ex_desc, child, out);
-    }
+    !v.is_dir(id)
+        || v.children(id)
+            .all(|child| visit_all_top_level(v, excluded, has_ex_desc, child, visit))
 }
 
 pub(super) fn bits_selected_summary(v: &Index, words: &[u64], has_dirs: bool) -> SelectionSummary {

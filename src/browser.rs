@@ -1,7 +1,6 @@
 mod selection;
 mod volume_set;
 pub use selection::Selection;
-#[cfg(test)]
 pub use selection::Stamp;
 
 use crate::{

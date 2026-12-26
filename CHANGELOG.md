@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.2 - Unreleased
+
+### Improved
+
+- Move items to the Trash, put them back, or delete them permanently while you continue browsing. Cancel a batch to stop the remaining items.
+- Visible windows keep up with file changes while you work in another app.
+- Search result exports can continue when unrelated files change on the same volume.
+
+### Fixed
+
+- Deleted items no longer leave blank rows in search results or the disk tree.
+- Keyboard navigation and drag selection stay aligned as rows move or disappear.
+- Restoring a batch reports items whose original location is unknown.
+- A new file at the same path no longer inherits the old file’s Trash status.
+- The treemap returns smoothly to 1× after zooming or panning.
+- Temporary files with changing extensions no longer exhaust the index over time.
+
 ## v0.2.1 - 2026-12-23
 
 ### New

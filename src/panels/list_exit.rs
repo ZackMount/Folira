@@ -1,5 +1,5 @@
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
-use fs_index::GlobalEntryId as Key;
+use fs_index::GlobalEntryId as EntryKey;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -13,13 +13,40 @@ use ui_kit::{
 const MAX_DEPARTING_ROWS: usize = 24;
 const MAX_ENTERING_ROWS: usize = 48;
 
+#[cfg(test)]
+pub(super) fn record_row(ctx: &egui::Context, key: EntryKey, rect: Rect) {
+    let id = Id::new("deletion-test-rects");
+    ctx.data_mut(|d| {
+        if let Some(rows) = d.get_temp_mut_or_insert_with::<Option<Vec<(u32, Rect)>>>(id, || None) {
+            rows.push((key.entry.0, rect));
+        }
+    });
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(super) enum Key {
+    Entry(EntryKey),
+    Extension(Id),
+}
+
+impl Key {
+    pub(super) fn gone(self, catalog: &crate::engine::Catalog) -> bool {
+        matches!(self, Self::Entry(k) if !catalog.live(k))
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum RowIcon {
+    File(PathBuf, bool),
+    Swatch(egui::Color32),
+}
+
 #[derive(Clone)]
 pub(super) struct TrackedRow {
     pub row_index: usize,
     pub key: Key,
     pub name: String,
-    pub path: PathBuf,
-    pub dir: bool,
+    pub icon: RowIcon,
     pub in_trash: bool,
     pub indent_x: f32,
 }
@@ -29,8 +56,7 @@ struct DepartingRow {
     key: Key,
     anchor_row: usize,
     name: String,
-    path: PathBuf,
-    dir: bool,
+    icon: RowIcon,
     in_trash: bool,
     indent_x: f32,
     clock: WaveClock,
@@ -50,9 +76,11 @@ struct ListExitState {
     data_rev: u64,
     scroll_row: usize,
     visible_len: usize,
+    total_rows: usize,
     wholesale_epoch: u64,
     prev_visible: Vec<TrackedRow>,
     departing: Vec<DepartingRow>,
+    painted: Vec<(usize, RowDeparture)>,
     entering: HashMap<Key, EnteringRow>,
 }
 
@@ -145,12 +173,38 @@ impl ListExitFrame {
         }
     }
 
-    pub(super) fn finish(self, ctx: &egui::Context) {
+    pub(super) fn finish(mut self, ctx: &egui::Context) {
         if !self.ghosts.is_empty() || !self.entering.is_empty() {
             request_repaint_if_visible(ctx);
         }
+        self.state.painted = self.ghosts;
         ctx.data_mut(|d| d.insert_temp(self.state_id, self.state));
     }
+}
+
+/// Map a drag spanning animated rows back to the compact, selectable content.
+/// A collapsing row has no selectable area, even before its opacity reaches zero.
+pub(super) fn live_span(
+    ctx: &egui::Context,
+    id: Id,
+    row_h: f64,
+    start: f64,
+    end: f64,
+) -> (f64, f64) {
+    ctx.data_mut(|d| {
+        let s = d.get_temp_mut_or_default::<ListExitState>(id.with("list-exit-state"));
+        let map = |mut y: f64| {
+            for (anchor, frame) in &s.painted {
+                let top = *anchor as f64 * row_h;
+                if y <= top {
+                    break;
+                }
+                y = (y - f64::from(frame.remaining) * row_h).max(top);
+            }
+            y
+        };
+        (map(start), map(end))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +225,39 @@ pub(super) fn current_wholesale_epoch(ctx: &egui::Context, id: Id) -> u64 {
         d.get_temp_mut_or_default::<ListExitState>(id.with("list-exit-state"))
             .wholesale_epoch
     })
+}
+
+/// Preserve the first visible item and its fractional offset when rows disappear
+/// above it. Search only the range that can have shifted into this viewport.
+pub(super) fn anchored_offset(
+    ctx: &egui::Context,
+    id: Id,
+    context: u64,
+    total: usize,
+    offset: f64,
+    row_h: f32,
+    find: impl FnOnce(EntryKey, std::ops::Range<usize>) -> Option<usize>,
+) -> Option<f64> {
+    if offset < f64::from(row_h)
+        || ctx.input(|i| i.pointer.any_down() || i.raw_scroll_delta != egui::Vec2::ZERO)
+    {
+        return None;
+    }
+    let (key, index, count) = ctx.data_mut(|d| {
+        let s = d.get_temp_mut_or_default::<ListExitState>(id.with("list-exit-state"));
+        let row = s.prev_visible.first()?;
+        let Key::Entry(key) = row.key else {
+            return None;
+        };
+        (context == s.context_hash && s.total_rows > total).then_some((
+            key,
+            row.row_index,
+            s.total_rows,
+        ))
+    })?;
+    let left = index.saturating_sub(count - total);
+    let after = find(key, left..(index + 1).min(total))?;
+    (after < index).then(|| (offset - (index - after) as f64 * f64::from(row_h)).max(0.))
 }
 
 /// Synchronize a virtualized list's visible rows against the previous frame and drive low-cost
@@ -200,6 +287,7 @@ where
         && state.data_rev == spec.data_rev
         && state.scroll_row == spec.scroll_row
         && state.visible_len == spec.visible_len
+        && state.total_rows == spec.total_rows
     {
         return sample(ctx, state_id, state, spec.total_rows, motion_on);
     }
@@ -214,8 +302,18 @@ where
         curr_map.insert(row.key, row.row_index);
     }
 
-    // Cancel any departing ghost whose entry immediately re-entered (e.g. type then backspace).
-    state.departing.retain(|g| !curr_map.contains_key(&g.key));
+    // Keep in-flight exits attached to their surviving neighbour across rapid
+    // deletes. Reusing the previous absolute slot can open a second gap.
+    state.departing.retain_mut(|g| {
+        if curr_map.contains_key(&g.key) || g.anchor_row < spec.scroll_row {
+            return false;
+        }
+        let pos = state
+            .prev_visible
+            .partition_point(|p| p.row_index < g.anchor_row);
+        g.anchor_row = resolve_anchor(&state.prev_visible, pos, &curr_map, spec.scroll_row);
+        true
+    });
 
     if !context_changed && !small_scroll {
         // Pure fast scroll: keep 1:1 locked to viewport with zero ghost or enter lag.
@@ -224,17 +322,19 @@ where
     } else if motion_on && let Some(clock) = WaveClock::start(ctx) {
         if same_context
             && small_scroll
+            && state.data_rev != spec.data_rev
             && let Some(is_gone) = live_exit
         {
+            let shrinking = spec.total_rows < state.total_rows;
             spawn_departing(
                 &mut state,
                 &curr_map,
                 spec.scroll_row,
                 spec.total_rows,
                 clock,
-                is_gone,
+                |key| (!matches!(key, Key::Extension(_)) || shrinking) && is_gone(key),
             );
-            if state.data_rev != spec.data_rev && spec.scroll_row == state.scroll_row {
+            if spec.scroll_row == state.scroll_row {
                 spawn_entering(&mut state, &current, clock, -6.0);
             }
         } else if context_changed {
@@ -278,6 +378,7 @@ where
     state.data_rev = spec.data_rev;
     state.scroll_row = spec.scroll_row;
     state.visible_len = spec.visible_len;
+    state.total_rows = spec.total_rows;
     state.prev_visible = current;
 
     sample(ctx, state_id, state, spec.total_rows, motion_on)
@@ -294,7 +395,13 @@ fn sample(
         state.departing.clear();
         state.entering.clear();
     }
-    let ghosts = advance_departing(ctx, &mut state.departing, total);
+    state.departing.sort_by_key(|g| g.anchor_row);
+    let ghosts = advance_departing(
+        ctx,
+        &mut state.departing,
+        total,
+        std::mem::take(&mut state.painted),
+    );
     let entering = advance_entering(ctx, &mut state.entering);
 
     ListExitFrame {
@@ -326,8 +433,7 @@ fn spawn_departing(
             key: prev.key,
             anchor_row: anchor_row.min(total_rows),
             name: prev.name.clone(),
-            path: prev.path.clone(),
-            dir: prev.dir,
+            icon: prev.icon.clone(),
             in_trash: prev.in_trash,
             indent_x: prev.indent_x,
             clock,
@@ -371,11 +477,12 @@ fn advance_departing(
     ctx: &egui::Context,
     departing: &mut Vec<DepartingRow>,
     total_rows: usize,
+    mut ghosts: Vec<(usize, RowDeparture)>,
 ) -> Vec<(usize, RowDeparture)> {
+    ghosts.clear();
     if departing.is_empty() {
-        return Vec::new();
+        return ghosts;
     }
-    let mut ghosts = Vec::with_capacity(departing.len());
     departing.retain_mut(|g| {
         g.anchor_row = g.anchor_row.min(total_rows);
         let Some(frame) = g.clock.row_departure(ctx, g.rank) else {
@@ -416,7 +523,7 @@ fn resolve_anchor(
     curr_map: &HashMap<Key, usize>,
     scroll_row: usize,
 ) -> usize {
-    for row in &prev_visible[vanished_pos + 1..] {
+    for row in &prev_visible[vanished_pos..] {
         if let Some(&new_idx) = curr_map.get(&row.key) {
             return new_idx;
         }
@@ -458,14 +565,16 @@ fn paint_ghost_row(
             virtual_row.center().y,
         );
         let icon_rect = Rect::from_center_size(icon_center, egui::Vec2::splat(theme::ICON));
-        c::paint_entry_icon(
-            child.painter(),
-            icon_rect,
-            &ghost.path,
-            ghost.dir,
-            ghost.in_trash,
-        );
-
+        match &ghost.icon {
+            RowIcon::File(path, dir) => {
+                c::paint_entry_icon(child.painter(), icon_rect, path, *dir, ghost.in_trash);
+            }
+            RowIcon::Swatch(color) => c::swatch(
+                child,
+                Rect::from_center_size(icon_center, egui::Vec2::splat(theme::SWATCH)),
+                *color,
+            ),
+        }
         let text_left = icon_center.x + theme::ICON * 0.5 + 4.;
         let text_right = (virtual_row.left() + name_col_width).max(text_left + 16.);
         let text_rect = Rect::from_min_max(
@@ -489,10 +598,10 @@ mod tests {
     use fs_index::{EntryId, VolumeId};
 
     fn key(id: u32) -> Key {
-        Key {
+        Key::Entry(EntryKey {
             volume: VolumeId(1),
             entry: EntryId(id),
-        }
+        })
     }
 
     fn row(idx: usize, id: u32, name: &str) -> TrackedRow {
@@ -500,8 +609,7 @@ mod tests {
             row_index: idx,
             key: key(id),
             name: name.to_owned(),
-            path: PathBuf::from(format!("/tmp/{name}")),
-            dir: false,
+            icon: RowIcon::File(PathBuf::from(format!("/tmp/{name}")), false),
             in_trash: false,
             indent_x: 0.,
         }
@@ -548,6 +656,66 @@ mod tests {
             },
         );
         res
+    }
+
+    #[test]
+    fn deletion_above_a_deep_view_preserves_the_fractional_scroll_anchor() {
+        let ctx = egui::Context::default();
+        let id = Id::new("anchor");
+        let first = 3_000_000;
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id.with("list-exit-state"),
+                ListExitState {
+                    context_hash: 8,
+                    scroll_row: first,
+                    prev_visible: vec![row(first, 42, "main.rs")],
+                    total_rows: first + 50,
+                    ..ListExitState::default()
+                },
+            );
+        });
+        let offset = first as f64 * 26. + 0.875;
+        let next = anchored_offset(&ctx, id, 8, first + 40, offset, 26., |key, range| {
+            assert_eq!(key.entry.0, 42);
+            assert_eq!(range, first - 10..first + 1);
+            Some(first - 8)
+        });
+        assert_eq!(next, Some(offset - 8. * 26.));
+        assert_eq!(
+            anchored_offset(&ctx, id, 9, first + 40, offset, 26., |_, _| unreachable!()),
+            None
+        );
+    }
+
+    #[test]
+    fn collapsing_rows_are_excluded_from_marquee_hit_testing() {
+        let ctx = egui::Context::default();
+        let look = theme::Look::default();
+        theme::apply(&ctx, look, theme::Palette::new(false, look.accent));
+        let id = Id::new("drag");
+        let initial = [
+            row(0, 1, "a"),
+            row(1, 2, "b"),
+            row(2, 3, "c"),
+            row(3, 4, "d"),
+        ];
+        sync_at(&ctx, id, 0., 3, 1, &initial, key(0));
+        let after = [row(0, 1, "a"), row(1, 3, "c"), row(2, 4, "d")];
+        let (_, _, _, _, offset) = sync_at(&ctx, id, 0.03, 3, 2, &after, key(2));
+        let (near, far) = live_span(&ctx, id, 26., 28., 52. + f64::from(offset));
+        assert_eq!(near, 26.);
+        assert!((far - 52.).abs() < 0.01);
+        let end = [row(0, 3, "c"), row(1, 4, "d")];
+        let (_, _, _, above, shift) = sync_at(&ctx, id, 0.06, 3, 3, &end, key(1));
+        let anchors = ctx
+            .data(|d| d.get_temp::<ListExitState>(id.with("list-exit-state")))
+            .unwrap();
+        assert_eq!(anchors.painted.len(), 2);
+        assert!(anchors.painted.iter().all(|(row, _)| *row == 0));
+        assert!(above > offset && above < 2. * offset && (above - shift).abs() < 0.01);
+        sync_at(&ctx, id, 0.7, 3, 3, &end, key(1));
+        assert_eq!(live_span(&ctx, id, 26., 10., 39.), (10., 39.));
     }
 
     #[test]

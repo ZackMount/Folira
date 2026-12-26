@@ -82,18 +82,18 @@ impl App {
         let Ok(c) = catalog.try_read() else {
             return;
         };
-        if c.ticket != self.files.model.ticket || c.result_id().is_none() || c.rows.is_empty() {
+        if c.ticket != self.files.model.ticket
+            || c.rows_pending
+            || c.rows.is_empty()
+            || (!down && c.result_id().is_none())
+        {
             return;
         }
+        let current = self.files.model.selected.current_search_row(&c);
         let target_row = if down {
-            usize::from(self.files.model.selected.search_cursor == Some(0) && c.rows.len() > 1)
+            usize::from(current == Some(0) && c.rows.len() > 1)
         } else {
-            self.files
-                .model
-                .selected
-                .search_cursor
-                .filter(|&r| r < c.rows.len())
-                .unwrap_or(0)
+            current.unwrap_or(0)
         };
         let key = c.at(target_row);
         if !c.live(key) {
@@ -131,6 +131,7 @@ impl App {
         if select_if_empty && self.files.model.selected.primary.is_none() {
             let catalog = self.files.engine.catalog.clone();
             if let Ok(c) = catalog.try_read()
+                && c.ticket == self.files.model.ticket
                 && !c.rows_pending
                 && !c.rows.is_empty()
             {
@@ -242,16 +243,11 @@ impl App {
         let Ok(c) = catalog.try_read() else {
             return;
         };
-        if c.rows_pending || c.rows.is_empty() {
+        if c.ticket != self.files.model.ticket || c.rows_pending || c.rows.is_empty() {
             return;
         }
         let len = c.rows.len();
-        let current = self
-            .files
-            .model
-            .selected
-            .search_cursor
-            .filter(|&row| row < len && self.files.model.selected.primary == Some(c.at(row)));
+        let current = self.files.model.selected.current_search_row(&c);
         // Holding Up stops at row zero. A fresh Up moves to the search field.
         if let ListNav::Up(mv) = action
             && !mv.shift
@@ -264,13 +260,15 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        let Some((target, shift, fast_repeat)) = action.target(current, page, len, 0) else {
+        let current = current.or_else(|| {
+            action.after_removal(self.files.model.selected.vacated_row(&c, false)?, len)
+        });
+        let Some((target, shift, fast_repeat)) =
+            action.live_target(current, page, len, |i| c.live(c.at(i)))
+        else {
             return;
         };
         let key = c.at(target);
-        if !c.live(key) {
-            return;
-        }
         let mods = if shift {
             Modifiers::SHIFT
         } else {

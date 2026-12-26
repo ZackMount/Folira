@@ -5,6 +5,39 @@ use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId};
 use std::collections::BTreeMap;
 
 impl Selection {
+    pub fn trash_state(&self, c: &Catalog) -> (bool, bool) {
+        let (mut trash, mut live) = (false, false);
+        for (&key, &stamp) in &self.items {
+            let Some(v) = c.index(key.volume) else {
+                continue;
+            };
+            if !stamp.current(v) || self.has_selected_ancestor_in_items(v, key) {
+                continue;
+            }
+            if crate::browser::is_in_trash(v, key.entry) {
+                trash = true;
+            } else {
+                live = true;
+            }
+            if trash && live {
+                return (true, false);
+            }
+        }
+        for (&volume, set) in &self.bulk {
+            if let Some(v) = c.index(volume)
+                && set.current(v)
+            {
+                let (t, l) = set.trash_mix(v);
+                trash |= t;
+                live |= l;
+                if trash && live {
+                    return (true, false);
+                }
+            }
+        }
+        (trash, trash && !live)
+    }
+
     /// Collect up to `limit` live selected keys for bounded OS operations (e.g. native file drag).
     #[must_use]
     pub fn collect_keys_limit(&self, c: &Catalog, limit: usize) -> Vec<Key> {

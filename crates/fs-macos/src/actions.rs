@@ -241,7 +241,8 @@ impl<T> BatchOutcome<T> {
 
 /// Preserve the original objects and selection order, including their verified
 /// identities. Only parent paths are resolved, never the final symlink.
-fn top_level<T>(items: &[T], path: impl Fn(&T) -> &Path) -> (Vec<&T>, Vec<PathBuf>) {
+#[must_use]
+pub fn top_level<T>(items: &[T], path: impl Fn(&T) -> &Path) -> (Vec<&T>, Vec<PathBuf>) {
     let mut parents = std::collections::HashMap::new();
     let mut keys = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {

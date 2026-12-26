@@ -1,6 +1,6 @@
 use super::{View, events};
 use crate::{
-    browser::Op,
+    browser::{Op, Stamp},
     commands::{Command, Panel},
 };
 use egui::{Context, Id, LayerId, Response, Ui};
@@ -10,7 +10,7 @@ use ui_kit::components as c;
 
 #[derive(Clone)]
 pub(super) enum OpenContextTarget {
-    File(Key),
+    File(Key, Stamp),
     Extension(Vec<u8>),
     Event(PathBuf),
 }
@@ -99,21 +99,7 @@ impl View<'_> {
             let t = is_trashed(key);
             return (t, t);
         }
-        let sample = self.model.selected.collect_keys_limit(c, 256);
-        if sample.is_empty() {
-            let t = is_trashed(key);
-            return (t, t);
-        }
-        let mut any = false;
-        let mut all = true;
-        for k in sample {
-            if is_trashed(k) {
-                any = true;
-            } else {
-                all = false;
-            }
-        }
-        (any, all)
+        self.model.selected.trash_state(c)
     }
 
     fn file_menu_body(&self, ui: &mut Ui, key: Key, out: &mut Vec<Op>) {
@@ -281,8 +267,30 @@ impl View<'_> {
     }
 
     pub(super) fn menu(&self, panel: Panel, res: &Response, key: Key, out: &mut Vec<Op>) {
-        let open = show_context_popup(res, |ui| self.file_menu_body(ui, key, out));
-        record_context_menu(panel, res, open, || OpenContextTarget::File(key));
+        let open = show_context_popup(res, |ui| {
+            // Repainting a recycled row must not give its new occupant the old popup.
+            let slot = open_menu_slot(ui.ctx(), panel);
+            if !res.secondary_clicked()
+                && let Some(saved) = ui.ctx().data(|d| d.get_temp::<OpenContextMenu>(slot))
+                && saved.popup_id == egui::Popup::default_response_id(res)
+                && let OpenContextTarget::File(previous, stamp) = saved.target
+                && (previous != key || !self.menu_current(previous, stamp))
+            {
+                ui.close();
+                return;
+            }
+            self.file_menu_body(ui, key, out);
+        });
+        record_context_menu(panel, res, open, || {
+            let index = self.catalog.expect("published row").volumes[&key.volume].index();
+            OpenContextTarget::File(key, Stamp::new(index, key.entry))
+        });
+    }
+
+    fn menu_current(&self, key: Key, stamp: Stamp) -> bool {
+        self.catalog
+            .and_then(|c| c.index(key.volume))
+            .is_some_and(|v| stamp.current(v))
     }
 
     pub(super) fn extension_menu(&self, res: &Response, id: &[u8], out: &mut Vec<Op>) {
@@ -302,8 +310,19 @@ impl View<'_> {
             return;
         }
         let still_open = match &saved.target {
-            OpenContextTarget::File(key) => {
+            OpenContextTarget::File(key, stamp)
+                if self.catalog.is_some() && !self.menu_current(*key, *stamp) =>
+            {
+                egui::Popup::close_id(ctx, saved.popup_id);
+                false
+            }
+            OpenContextTarget::File(key, _) => {
                 reopen_context_popup(ctx, saved.popup_id, saved.layer_id, |ui| {
+                    // Lock contention is temporary. Keep the popup in place until
+                    // we can verify that it still belongs to the same file.
+                    if self.catalog.is_none() {
+                        ui.disable();
+                    }
                     self.file_menu_body(ui, *key, out);
                 })
             }

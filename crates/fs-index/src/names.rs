@@ -177,6 +177,7 @@ pub(super) struct Names {
     pub extensions: Vec<Vec<u8>>,
     pub stats: Vec<Totals>,
     pub ids: FxHashMap<Vec<u8>, u16>,
+    recycle_from: usize,
     scratch: Vec<u8>,
     pub(super) dead_lower: usize,
     dead_originals: usize,
@@ -215,7 +216,35 @@ impl Names {
         self.stats.push(Totals::default());
         Ok(id)
     }
-    pub fn add(&mut self, n: EntryId, name: &[u8], dir: bool) -> io::Result<Span> {
+    // Scanners and snapshot decoders have not built their rollups yet. Only an
+    // incremental edit can prove that an extension is no longer referenced.
+    fn recycle_extension(&mut self, key: Vec<u8>, previous: u16) -> io::Result<u16> {
+        let start = self.recycle_from.max(1);
+        // A rename may release the only remaining slot in the same edit.
+        let old = usize::from(previous);
+        let i = if old != 0 && self.stats[old].files == 1 {
+            old
+        } else {
+            (start..self.stats.len())
+                .chain(1..start)
+                .find(|&i| self.stats[i].files == 0)
+                .ok_or_else(|| io::Error::other("live extension limit"))?
+        };
+        self.recycle_from = i;
+        let id = i as u16;
+        let old = std::mem::replace(&mut self.extensions[i], key.clone());
+        self.ids.remove(&old);
+        self.ids.insert(key, id);
+        Ok(id)
+    }
+
+    pub fn add(
+        &mut self,
+        n: EntryId,
+        name: &[u8],
+        dir: bool,
+        previous: Option<u16>,
+    ) -> io::Result<Span> {
         if name.is_empty()
             || name.contains(&0)
             || (n != EntryId::ROOT && (name.contains(&b'/') || name == b"." || name == b".."))
@@ -243,7 +272,13 @@ impl Names {
                 *id
             } else {
                 let owned = key.to_vec();
-                self.intern(&owned)?
+                if let Some(old) = previous
+                    && self.extensions.len() > usize::from(u16::MAX)
+                {
+                    self.recycle_extension(owned, old)?
+                } else {
+                    self.intern(&owned)?
+                }
             }
         } else {
             0

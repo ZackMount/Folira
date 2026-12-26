@@ -84,9 +84,15 @@ pub(super) fn load(id: VolumeId, mount: &Mount, options: LoadOptions<'_>) -> Res
         excluded,
         scope,
     )?;
-    let saved_trash = trash_store::load(home);
-    let _ = coordinator.reconcile_trashed(&saved_trash);
-    let cold = !had_cache || coordinator.discarded.is_some();
+    let saved_trash = match trash_store::load(home) {
+        Ok(items) => items,
+        Err(error) => {
+            crate::logging::warn("trash_state", &error.to_string());
+            Vec::new()
+        }
+    };
+    let restored_index = coordinator.reconcile_trashed(&saved_trash);
+    let cold = !had_cache || coordinator.discarded.is_some() || restored_index;
     log.info(|| {
         let profile = if fresh {
             "manual"

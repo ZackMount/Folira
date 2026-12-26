@@ -1,7 +1,7 @@
 mod context_menu;
 mod disk_tree;
 pub mod events;
-mod extensions;
+pub(crate) mod extensions;
 mod http_panel;
 mod inspector;
 mod list_exit;

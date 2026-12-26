@@ -1,5 +1,5 @@
 use super::{
-    BatchOutcome, FailureReason, ItemFailure, Target, ns_error_to_io, protected, top_level_targets,
+    BatchOutcome, ItemFailure, Target, ns_error_to_io, protected, top_level_targets,
     transfer::cross_volume_move_with, unique_dest_path, url,
 };
 use objc2::rc::Retained;
@@ -134,72 +134,74 @@ fn validate_trash_target(item: &Target, require_in_trash: bool) -> io::Result<Pa
     Ok(canonical)
 }
 
-/// Move verified items to macOS Trash with parent+child deduplication, cancellation support, and
-/// per-item outcome reporting (never discarding previously trashed items when a later item fails).
-#[must_use]
-pub fn trash_items_batch(items: &[Target], cancel: &AtomicBool) -> BatchOutcome<TrashedItem> {
+impl Target {
+    /// # Errors
+    /// Re-checks identity and reports a failed move or missing Trash location.
+    pub fn trash_verified(&self) -> io::Result<TrashedItem> {
+        validate_trash_target(self, false)?;
+        objc2::rc::autoreleasepool(|_| {
+            let mut resulting: Option<Retained<NSURL>> = None;
+            NSFileManager::defaultManager()
+                .trashItemAtURL_resultingItemURL_error(&*url(&self.path)?, Some(&mut resulting))
+                .map_err(|e| ns_error_to_io(&self.path.display().to_string(), &e))?;
+            let trash_path = resulting
+                .and_then(|u| u.filePathURL().or(Some(u)))
+                .and_then(|u| u.path())
+                .map(|p| PathBuf::from(p.to_string()))
+                .ok_or_else(|| io::Error::other("missing Trash destination"))?;
+            Ok(TrashedItem {
+                original_path: self.path.clone(),
+                trash_path,
+                inode: self.inode,
+                device: self.device,
+                created: self.created,
+            })
+        })
+    }
+
+    /// # Errors
+    /// Refuses non-Trash paths and entries whose identity changed since confirmation.
+    pub fn delete_permanently_verified(&self) -> io::Result<()> {
+        let canonical = validate_trash_target(self, true)?;
+        objc2::rc::autoreleasepool(|_| {
+            NSFileManager::defaultManager()
+                .removeItemAtURL_error(&*url(&canonical)?)
+                .map_err(|e| ns_error_to_io(&self.path.display().to_string(), &e))
+        })
+    }
+}
+
+fn verified_batch<T>(
+    items: &[Target],
+    cancel: &AtomicBool,
+    execute: impl Fn(&Target) -> io::Result<T>,
+) -> BatchOutcome<T> {
     let (selected, pruned) = top_level_targets(items);
     let mut outcome = BatchOutcome {
         skipped: pruned,
         ..BatchOutcome::default()
     };
-    let manager = NSFileManager::defaultManager();
     for (idx, item) in selected.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            for rem in &selected[idx..] {
-                outcome.cancelled.push(rem.path.clone());
-            }
+            outcome
+                .cancelled
+                .extend(selected[idx..].iter().map(|i| i.path.clone()));
             break;
         }
-        if let Err(err) = validate_trash_target(item, false) {
-            outcome
+        match execute(item) {
+            Ok(done) => outcome.succeeded.push(done),
+            Err(err) => outcome
                 .failed
-                .push(ItemFailure::from_io(item.path.clone(), &err));
-            continue;
-        }
-        let path = &item.path;
-        let Ok(file_url) = url(path) else {
-            outcome.failed.push(ItemFailure {
-                path: path.clone(),
-                kind: io::ErrorKind::InvalidInput,
-                reason: FailureReason::Other,
-                message: "invalid file URL".into(),
-            });
-            continue;
-        };
-        let mut resulting: Option<Retained<NSURL>> = None;
-        match manager.trashItemAtURL_resultingItemURL_error(&file_url, Some(&mut resulting)) {
-            Ok(()) => {
-                let trash_path = resulting
-                    .and_then(|u| u.filePathURL().or(Some(u)))
-                    .and_then(|u| u.path())
-                    .map(|p| PathBuf::from(p.to_string()));
-                if let Some(trash_path) = trash_path {
-                    outcome.succeeded.push(TrashedItem {
-                        original_path: path.clone(),
-                        trash_path,
-                        inode: item.inode,
-                        device: item.device,
-                        created: item.created,
-                    });
-                } else {
-                    outcome.failed.push(ItemFailure {
-                        path: path.clone(),
-                        kind: io::ErrorKind::Other,
-                        reason: FailureReason::Other,
-                        message: "missing Trash destination".into(),
-                    });
-                }
-            }
-            Err(e) => {
-                let io_err = ns_error_to_io(&path.display().to_string(), &e);
-                outcome
-                    .failed
-                    .push(ItemFailure::from_io(path.clone(), &io_err));
-            }
+                .push(ItemFailure::from_io(item.path.clone(), &err)),
         }
     }
     outcome
+}
+
+/// Move verified items to macOS Trash, reporting progress by top-level item.
+#[must_use]
+pub fn trash_items_batch(items: &[Target], cancel: &AtomicBool) -> BatchOutcome<TrashedItem> {
+    verified_batch(items, cancel, Target::trash_verified)
 }
 
 /// # Errors
@@ -226,6 +228,14 @@ pub fn trash_items(items: &[Target]) -> io::Result<Vec<TrashedItem>> {
 /// Rejects paths outside macOS Trash, identity mismatches, protected destinations, missing items,
 /// or filesystem move failures.
 pub fn restore_from_trash_verified(
+    trash_path: &Path,
+    original_path: &Path,
+    expected: Option<&Target>,
+) -> io::Result<PathBuf> {
+    objc2::rc::autoreleasepool(|_| restore_one(trash_path, original_path, expected))
+}
+
+fn restore_one(
     trash_path: &Path,
     original_path: &Path,
     expected: Option<&Target>,
@@ -321,48 +331,10 @@ pub fn restore_from_trash(trash_path: &Path, original_path: &Path) -> io::Result
 /// lost if a later item fails.
 #[must_use]
 pub fn delete_permanently_batch(items: &[Target], cancel: &AtomicBool) -> BatchOutcome<Target> {
-    let (selected, pruned) = top_level_targets(items);
-    let mut outcome = BatchOutcome {
-        skipped: pruned,
-        ..BatchOutcome::default()
-    };
-    let manager = NSFileManager::defaultManager();
-    for (idx, item) in selected.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            for rem in &selected[idx..] {
-                outcome.cancelled.push(rem.path.clone());
-            }
-            break;
-        }
-        let canonical = match validate_trash_target(item, true) {
-            Ok(p) => p,
-            Err(err) => {
-                outcome
-                    .failed
-                    .push(ItemFailure::from_io(item.path.clone(), &err));
-                continue;
-            }
-        };
-        let Ok(file_url) = url(&canonical) else {
-            outcome.failed.push(ItemFailure {
-                path: item.path.clone(),
-                kind: io::ErrorKind::InvalidInput,
-                reason: FailureReason::Other,
-                message: "invalid file URL".into(),
-            });
-            continue;
-        };
-        match manager.removeItemAtURL_error(&file_url) {
-            Ok(()) => outcome.succeeded.push((*item).clone()),
-            Err(e) => {
-                let io_err = ns_error_to_io(&item.path.display().to_string(), &e);
-                outcome
-                    .failed
-                    .push(ItemFailure::from_io(item.path.clone(), &io_err));
-            }
-        }
-    }
-    outcome
+    verified_batch(items, cancel, |item| {
+        item.delete_permanently_verified()?;
+        Ok(item.clone())
+    })
 }
 
 /// Permanently delete verified items strictly inside macOS Trash (irreversible).

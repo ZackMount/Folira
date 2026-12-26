@@ -24,7 +24,7 @@ rustix = { version = "1", features = ["fs"] }
 zip = { version = "6", default-features = false }
 mime_guess = "2"
 percent-encoding = "2"
-local-ip-address = "0.6"
+if-addrs = { version = "0.16", features = ["link-local"] }
 qrcode = { version = "0.14", default-features = false }
 subtle = "2"
 blake3 = "1"

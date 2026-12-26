@@ -652,3 +652,45 @@ fn fast_repeat_scroll_locks_viewport_to_selection_row() {
         "held arrow repeat should glide smoothly instead of teleporting"
     );
 }
+
+#[test]
+fn keyboard_skips_expired_neighbors_in_both_directions() {
+    use super::list::{ListNav, VerticalMove};
+    let key = VerticalMove {
+        shift: true,
+        repeat: false,
+        events: 1,
+        ramp_secs: 0.,
+        repeats: 0,
+    };
+    let valid = |row| matches!(row, 1 | 4);
+    assert_eq!(
+        ListNav::Down(key).live_target(Some(1), 5, 6, valid),
+        Some((4, true, false))
+    );
+    assert_eq!(
+        ListNav::Up(key).live_target(Some(4), 5, 6, valid),
+        Some((1, true, false))
+    );
+    assert_eq!(
+        ListNav::Home(false).live_target(None, 5, 6, valid),
+        Some((1, false, false))
+    );
+    assert_eq!(
+        ListNav::End(false).live_target(None, 5, 6, valid),
+        Some((4, false, false))
+    );
+    assert_eq!(ListNav::Down(key).live_target(None, 5, 6, |_| false), None);
+    for (nav, gap, expected) in [
+        (ListNav::Down(key), 3, 3),
+        (ListNav::Up(key), 3, 2),
+        (ListNav::Down(key), 6, 5),
+        (ListNav::Up(key), 0, 0),
+    ] {
+        let from = nav.after_removal(gap, 6);
+        assert_eq!(
+            nav.live_target(from, 5, 6, |_| true),
+            Some((expected, true, false))
+        );
+    }
+}

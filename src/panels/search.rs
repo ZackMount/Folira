@@ -146,6 +146,7 @@ fn search_context_hash(filter: &crate::engine::Filter) -> u64 {
 
 fn search_data_rev(catalog: &Catalog) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    catalog.publication.hash(&mut h);
     catalog.epoch.hash(&mut h);
     catalog.rows.len().hash(&mut h);
     let mut vol_xor = 0_u64;
@@ -187,7 +188,7 @@ fn render_empty_results(
             total_rows: 0,
         },
         Vec::new,
-        Some(&|k| !catalog.live(k)),
+        Some(&|k| k.gone(catalog)),
     );
     if exit.is_active() {
         let avail_w = ui.available_width().floor().max(1.);
@@ -360,6 +361,23 @@ fn prepare_v_scroll(
             l.v_metrics.viewport,
             max_scroll,
         )
+        .or_else(|| {
+            list_exit::anchored_offset(
+                ui.ctx(),
+                l.v_id,
+                search_context_hash(&view.model.filter),
+                catalog.rows.len(),
+                l.v_metrics.offset,
+                row_h,
+                |key, range| {
+                    let first = range.start;
+                    catalog
+                        .page(range)
+                        .position(|k| k == key)
+                        .map(|n| first + n)
+                },
+            )
+        })
     };
     (scroll, explicit_offset)
 }
@@ -390,6 +408,7 @@ fn search_rows(
         ui,
         ListMarqueeSpec {
             id: l.v_id,
+            reordered: view.model.selected.marquee_needs_update(catalog, false),
             viewport: v_out.inner_rect,
             scroll_offset: v_out.offset,
             row_h,

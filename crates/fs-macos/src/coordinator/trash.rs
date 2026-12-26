@@ -1,5 +1,5 @@
 use super::IndexCoordinator;
-use crate::actions::{self, TrashedItem};
+use crate::actions::{self, Target, TrashedItem};
 use fs_index::EntryId as Id;
 use std::{
     fs, io,
@@ -26,6 +26,30 @@ pub(super) fn path_exists_same_object(path: &Path, item: &TrashedItem) -> bool {
 }
 
 impl IndexCoordinator {
+    /// Registry changes include permanent removals, which do not toggle a live flag.
+    #[must_use]
+    pub fn trash_registry_revision(&self) -> u64 {
+        self.trash_registry_revision
+    }
+
+    fn identity_matches(&self, id: Id, inode: u64, device: u64, created: i64) -> bool {
+        let m = self.index.metadata(id);
+        m.inode == inode
+            && m.created == created
+            && self.policy.accepts(device)
+            && (m.flags & fs_index::EntryFlags::DATA_DEVICE) == self.policy.device(device)
+    }
+
+    /// Delayed file operations must still address the captured object at the captured
+    /// on-disk path. In particular an old delete cannot remove a file put back in place.
+    #[must_use]
+    pub fn matches_receipt(&self, id: Id, original: &Path, target: &Target) -> bool {
+        id != Id::ROOT
+            && self.lookup(original) == Some(id)
+            && self.identity_matches(id, target.inode, target.device, target.created)
+            && self.resolve_disk_path(original) == target.path
+    }
+
     pub(super) fn find_trashed_ancestor(&self, orig_path: &Path) -> Option<(PathBuf, TrashedItem)> {
         if self.trashed_by_original.is_empty() {
             return None;
@@ -50,20 +74,19 @@ impl IndexCoordinator {
         let norm = self.visible_path(root);
         let drop_keys: Vec<PathBuf> = self
             .trashed_by_original
-            .keys()
-            .filter(|p| p.starts_with(&norm))
-            .cloned()
+            .range(norm.clone()..)
+            .take_while(|(p, _)| p.starts_with(&norm))
+            .map(|(p, _)| p.clone())
             .collect();
         for key in drop_keys {
-            if let Some(removed) = self.trashed_by_original.remove(&key) {
-                self.trashed_by_trash.remove(&removed.trash_path);
-            }
+            self.unregister_trashed_original(&key);
         }
     }
 
     pub(super) fn unregister_trashed_original(&mut self, orig: &Path) -> Option<TrashedItem> {
         let removed = self.trashed_by_original.remove(orig)?;
         self.trashed_by_trash.remove(&removed.trash_path);
+        self.trash_registry_revision = self.trash_registry_revision.wrapping_add(1);
         Some(removed)
     }
 
@@ -75,11 +98,18 @@ impl IndexCoordinator {
         let Some(id) = self.lookup(&orig) else {
             return false;
         };
+        if id == Id::ROOT || !self.identity_matches(id, item.inode, item.device, item.created) {
+            return false;
+        }
         item.original_path.clone_from(&orig);
         item.trash_path.clone_from(&trash);
+        if self.trashed_by_original.get(&orig) == Some(&item) {
+            return false;
+        }
         if let Some(old) = self.trashed_by_original.insert(orig.clone(), item) {
             self.trashed_by_trash.remove(&old.trash_path);
         }
+        self.trash_registry_revision = self.trash_registry_revision.wrapping_add(1);
         self.trashed_by_trash.insert(trash, orig);
         self.index.set_trashed_subtree(id, true);
         true
@@ -145,10 +175,17 @@ impl IndexCoordinator {
     /// macOS Trash on disk, bumping index generation so lists and Treemap animate its exit.
     pub fn remove_trashed_in_place(&mut self, original_path: &Path) -> bool {
         let orig = self.visible_path(original_path);
-        self.drop_trashed_under(&orig);
         let Some(id) = self.lookup(&orig) else {
             return false;
         };
+        if id == Id::ROOT || !(self.index.is_trashed(id) || actions::is_trash_entry_path(&orig)) {
+            return false;
+        }
+        if self.index.is_dir(id) {
+            self.drop_trashed_under(&orig);
+        } else {
+            self.unregister_trashed_original(&orig);
+        }
         self.index.remove(id);
         true
     }
@@ -213,21 +250,19 @@ impl IndexCoordinator {
         let mut structural_change = false;
         for item in saved {
             let orig = self.visible_path(&item.original_path);
-            if !orig.starts_with(&self.index.volume.mount) {
+            let Some(id) = self.lookup(&orig) else {
+                continue;
+            };
+            if id == Id::ROOT || !self.identity_matches(id, item.inode, item.device, item.created) {
                 continue;
             }
             if trash_entry_live_on_disk(item) {
-                let mut normalized = item.clone();
-                normalized.original_path = orig;
-                normalized.trash_path = self.visible_path(&item.trash_path);
-                let _ = self.mark_trashed(normalized);
-            } else if let Some(id) = self.lookup(&orig) {
-                if path_exists_same_object(&orig, item) {
-                    self.index.set_trashed_subtree(id, false);
-                } else if self.index.is_trashed(id) {
-                    self.index.remove(id);
-                    structural_change = true;
-                }
+                self.mark_trashed(item.clone());
+            } else if path_exists_same_object(&orig, item) {
+                self.index.set_trashed_subtree(id, false);
+            } else if self.index.is_trashed(id) {
+                self.index.remove(id);
+                structural_change = true;
             }
         }
         // Clean any stale `TRASHED` flag left over from a snapshot with no matching registry record.
@@ -309,3 +344,6 @@ impl IndexCoordinator {
         removed
     }
 }
+
+#[cfg(test)]
+mod tests;

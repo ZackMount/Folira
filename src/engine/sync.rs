@@ -22,6 +22,9 @@ impl Worker {
     // a walk the last on-disk checkpoint remains the replay boundary.
     pub(super) fn stop(mut self) -> Result<()> {
         let mut failures = vec![];
+        if let Err(e) = self.flush_trash() {
+            failures.push(e.to_string());
+        }
         for (id, mut volume) in std::mem::take(&mut self.activity.volumes) {
             self.log.debug(|| {
                 let stats = volume.inbox.stats();
@@ -59,6 +62,37 @@ impl Worker {
         self.notify(Notice::Error(format!("volume {}: {e}", id.0)));
     }
 
+    fn scoped_query(&self) -> bool {
+        !matches!(self.filter.state.scope, crate::unified::Scope::Global)
+    }
+
+    fn search_affected(
+        &self,
+        old: fs_index::sort::Changes,
+        columns: fs_index::sort::Changes,
+    ) -> bool {
+        let sort_affected = match self.filter.state.sort {
+            fs_query::SearchSort::Column(col, _) => columns.affects(old, col),
+            fs_query::SearchSort::Relevance => columns.entries != old.entries,
+        };
+        self.scoped_query()
+            || sort_affected
+            || self
+                .query
+                .as_ref()
+                .is_some_and(|q| q.affected(old, columns))
+    }
+
+    fn paint_changes(&self, id: VolumeId, delta: &mut Delta, immediate: bool, metadata: bool) {
+        if immediate && self.presentation == ui_kit::macos::Presentation::Active && self.visible() {
+            self.ctx.request_repaint();
+        } else if immediate || (metadata && self.filter.enabled.contains(&id)) {
+            // Size and date labels may change without affecting filtering or sort.
+            // Share the volume repaint timer instead of enqueuing another search.
+            delta.mark(Delta::PAINT, true);
+        }
+    }
+
     fn write<T>(
         &self,
         id: VolumeId,
@@ -76,6 +110,7 @@ impl Worker {
         let old = c.index.changes();
         let before_edits = c.index.edits();
         let before_trash = c.index.trash_epoch();
+        let before_registry = c.trash_registry_revision();
         let state = c.state;
         let errors = c.local_errors;
         let denied_before = c.denied_events;
@@ -83,7 +118,7 @@ impl Worker {
             (self.panels & 4 != 0).then(|| c.index.totals(fs_index::EntryId::ROOT));
         let result = edit(c);
         delta.mark(
-            Delta::VOLUMES,
+            Delta::PAINT,
             c.denied_events != denied_before
                 || previous_totals
                     .is_some_and(|before| before != c.index.totals(fs_index::EntryId::ROOT)),
@@ -92,32 +127,22 @@ impl Worker {
         let edits = c.index.edits() - before_edits;
         let changed = edits != 0;
         let trash_changed = c.index.trash_epoch() != before_trash;
+        let registry_changed = c.trash_registry_revision() != before_registry;
         let transition = (state != c.state).then_some(c.state);
         let error = (errors != c.local_errors).then(|| (c.local_errors, c.last_denial.clone()));
         let mut events = c.take_events();
         if changed {
             catalog.epoch += 1;
         }
-        let sort_affected = match self.filter.state.sort {
-            fs_query::SearchSort::Column(col, _) => columns.affects(old, col),
-            fs_query::SearchSort::Relevance => columns.entries != old.entries,
-        };
-        let scoped = !matches!(self.filter.state.scope, crate::unified::Scope::Global);
         let refresh = self.filter.enabled.contains(&id)
-            && ((changed
-                && (scoped
-                    || sort_affected
-                    || self
-                        .query
-                        .as_ref()
-                        .is_some_and(|q| q.affected(old, columns))))
+            && ((changed && self.search_affected(old, columns))
                 || (trash_changed
                     && self
                         .query
                         .as_ref()
                         .is_some_and(fs_query::parser::Query::depends_on_trash))
                 || transition == Some(State::NeedsRescan)
-                || (scoped && error.is_some()));
+                || (self.scoped_query() && error.is_some()));
         if transition.is_some() || error.is_some() {
             catalog.resolution.incomplete =
                 (matches!(catalog.published.state.scope, crate::unified::Scope::Global)
@@ -129,14 +154,16 @@ impl Worker {
                     });
         }
         catalog.result_dirty |= refresh;
+        let compacted = changed && catalog.reconcile_rows(id);
         drop(catalog);
+        self.paint_changes(id, delta, compacted || trash_changed, changed && !refresh);
         let elapsed = start.elapsed().as_micros() as u64;
         if repair {
             self.metrics.max_slice_us.fetch_max(elapsed, Relaxed);
         } else {
             self.metrics.max_write_us.fetch_max(elapsed, Relaxed);
         }
-        delta.mark(Delta::TRASH, trash_changed);
+        delta.mark(Delta::TRASH, registry_changed);
         delta.mark(Delta::SEARCH, refresh);
         if changed {
             delta.changed += edits;
@@ -250,21 +277,20 @@ impl Worker {
                     drop(old);
                 }
             }
-            if delta.has(Delta::TRASH) {
-                self.persist_trash_state();
-                if self.presentation == ui_kit::macos::Presentation::Active
-                    && self.ui_visible.load(Relaxed)
-                {
-                    self.ctx.request_repaint();
-                }
-            }
-            self.volumes_refresh.dirty |= delta.has(Delta::VOLUMES);
-            search.dirty |= delta.has(Delta::SEARCH);
-            disk.dirty |= delta.has(Delta::DISK);
+            self.update_views(&delta, search, disk);
             volume.include_edits(&delta);
             self.activity.volumes.insert(id, volume);
         }
         more
+    }
+
+    fn update_views(&mut self, delta: &Delta, search: &mut Refresh, disk: &mut Refresh) {
+        if delta.has(Delta::TRASH) {
+            self.trash_write.get_or_insert_with(Instant::now);
+        }
+        self.paint_refresh.dirty |= delta.has(Delta::PAINT);
+        search.dirty |= delta.has(Delta::SEARCH);
+        disk.dirty |= delta.has(Delta::DISK);
     }
 
     fn service(&mut self, id: VolumeId, v: &mut Volume, delta: &mut Delta) -> Result<bool> {

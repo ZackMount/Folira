@@ -1,4 +1,7 @@
-use super::super::{Notice, VolumeFailure, Worker, snapshot_cache_path, trash_store};
+use super::super::{
+    FileChange, FileReceipt, Notice, Refresh, VolumeFailure, Worker, snapshot_cache_path,
+};
+use super::Delta;
 use super::activity::MIN_CHANGES;
 use fs_index::VolumeId;
 use std::{path::PathBuf, time::Instant};
@@ -39,127 +42,78 @@ impl Worker {
         }
     }
 
-    pub(in crate::engine) fn persist_trash_state(&self) {
-        let items: Vec<fs_macos::actions::TrashedItem> = {
-            let c = self.catalog.read().expect("catalog");
-            c.volumes
-                .values()
-                .flat_map(|loaded| loaded.coordinator.tracked_trashed())
-                .collect()
-        };
-        trash_store::save(&self.home, &items);
-    }
-
-    pub(in crate::engine) fn apply_mark_trashed(
-        &self,
-        items: Vec<(VolumeId, fs_macos::actions::TrashedItem)>,
-    ) -> bool {
-        let mut any = false;
-        {
-            let mut c = self.catalog.write().expect("catalog");
-            for (vol, item) in items {
-                if let Some(loaded) = c.volumes.get_mut(&vol)
-                    && loaded.coordinator.mark_trashed(item)
-                {
-                    any = true;
-                    c.result_dirty |= self
-                        .query
-                        .as_ref()
-                        .is_some_and(fs_query::parser::Query::depends_on_trash);
-                }
-            }
-        }
-        if any {
-            self.persist_trash_state();
-            self.ctx.request_repaint();
-        }
-        any && self
-            .query
-            .as_ref()
-            .is_some_and(fs_query::parser::Query::depends_on_trash)
-    }
-
-    pub(in crate::engine) fn apply_restore_trashed(
+    pub(in crate::engine) fn apply_receipts(
         &mut self,
-        items: Vec<(VolumeId, PathBuf, PathBuf)>,
-    ) -> bool {
-        let mut any_flag = false;
-        let mut structural = false;
-        {
-            let mut c = self.catalog.write().expect("catalog");
-            for (vol, orig, restored) in items {
-                if let Some(loaded) = c.volumes.get_mut(&vol) {
-                    let before = loaded.index().edits();
-                    match loaded
-                        .coordinator
-                        .restore_trashed_in_place(&orig, &restored)
+        receipts: Vec<FileReceipt>,
+        search: &mut Refresh,
+        disk: &mut Refresh,
+    ) {
+        // Preserve command order within each volume, but publish a single index
+        // revision for each batch of acknowledged operations.
+        let mut batches: std::collections::BTreeMap<VolumeId, Vec<FileReceipt>> =
+            std::collections::BTreeMap::new();
+        for receipt in receipts {
+            batches.entry(receipt.key.volume).or_default().push(receipt);
+        }
+        for (id, batch) in batches {
+            if !self.activity.volumes.contains_key(&id) {
+                continue;
+            }
+            let mut delta = Delta::default();
+            let mut errors = Vec::new();
+            let result = self.write(id, &mut delta, false, |c| {
+                c.index.begin_batch();
+                for receipt in batch {
+                    if receipt.instance != c.index.revision().0
+                        || !c.matches_receipt(
+                            receipt.key.entry,
+                            &receipt.original_path,
+                            &receipt.target,
+                        )
                     {
-                        Ok(true) => {
-                            any_flag = true;
-                            if loaded.index().edits() != before {
-                                structural = true;
+                        continue;
+                    }
+                    match receipt.change {
+                        FileChange::Trashed(item) => {
+                            c.mark_trashed(item);
+                        }
+                        FileChange::Restored(path) => {
+                            if let Err(err) =
+                                c.restore_trashed_in_place(&receipt.original_path, &path)
+                            {
+                                errors.push(err);
                             }
                         }
-                        Ok(false) => {}
-                        Err(e) => crate::logging::warn(
-                            "trash_restore",
-                            &format!("{}: {e}", orig.display()),
-                        ),
+                        FileChange::Removed => {
+                            c.remove_trashed_in_place(&receipt.original_path);
+                        }
                     }
                 }
+                c.index.finish_batch();
+                Ok(())
+            });
+            if let Err(err) = result {
+                self.failure(id, &err);
             }
-            if any_flag
-                && self
-                    .query
-                    .as_ref()
-                    .is_some_and(fs_query::parser::Query::depends_on_trash)
-            {
-                c.result_dirty = true;
+            for error in errors {
+                self.failure(id, &error);
             }
-            if structural {
-                c.result_dirty = true;
-                c.epoch += 1;
+            self.activity
+                .volumes
+                .get_mut(&id)
+                .expect("installed volume")
+                .include_edits(&delta);
+            self.update_views(&delta, search, disk);
+            self.paint_refresh.expedite();
+            // FSEvents may have already applied this exact change. Bring forward
+            // that outstanding publication but don't rerun a settled query.
+            if self.filter.enabled.contains(&id) {
+                search.expedite();
             }
-        }
-        if any_flag || structural {
-            self.persist_trash_state();
-            self.ctx.request_repaint();
-        }
-        if structural {
-            self.volumes_refresh.dirty = true;
-        }
-        structural
-            || (any_flag
-                && self
-                    .query
-                    .as_ref()
-                    .is_some_and(fs_query::parser::Query::depends_on_trash))
-    }
-
-    pub(in crate::engine) fn apply_remove_trashed(
-        &mut self,
-        items: Vec<(VolumeId, PathBuf)>,
-    ) -> bool {
-        let mut removed = false;
-        {
-            let mut c = self.catalog.write().expect("catalog");
-            for (vol, orig) in items {
-                if let Some(loaded) = c.volumes.get_mut(&vol)
-                    && loaded.coordinator.remove_trashed_in_place(&orig)
-                {
-                    removed = true;
-                }
-            }
-            if removed {
-                c.result_dirty = true;
-                c.epoch += 1;
+            if self.disk.as_ref().is_some_and(|r| r.volume == id) {
+                disk.expedite();
             }
         }
-        if removed {
-            self.persist_trash_state();
-            self.volumes_refresh.dirty = true;
-        }
-        removed
     }
 
     /// Update exclusions across all loaded volumes in memory without triggering any full rescan.
@@ -213,7 +167,10 @@ impl Worker {
                     }
                     if touched {
                         c.epoch += 1;
-                        c.rows_pending = true;
+                        let repaint = c.reconcile_rows(id);
+                        if repaint && self.visible() {
+                            self.ctx.request_repaint();
+                        }
                     }
                     c.result_dirty = true;
                     any_changed = true;
@@ -238,7 +195,7 @@ impl Worker {
             ));
         }
         if any_changed {
-            self.volumes_refresh.dirty = true;
+            self.paint_refresh.dirty = true;
         }
         any_changed
     }

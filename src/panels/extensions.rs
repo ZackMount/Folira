@@ -1,5 +1,6 @@
+mod transitions;
 use super::{
-    View, percentage_bar, percentage_label, percentage_split, percentage_val_width,
+    View, list_exit, percentage_bar, percentage_label, percentage_split, percentage_val_width,
     prepare_list_scroll,
 };
 use crate::{
@@ -36,18 +37,18 @@ impl Density {
     }
 }
 
-enum Distribution<'a> {
+pub(crate) enum Distribution<'a> {
     Ready(&'a [ExtensionRow]),
     Projected(&'a fs_index::VolumeIndex, &'a [u16]),
 }
 impl Distribution<'_> {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Ready(rows) => rows.len(),
             Self::Projected(_, ids) => ids.len(),
         }
     }
-    fn value(&self, i: usize) -> &[u8] {
+    pub(crate) fn value(&self, i: usize) -> &[u8] {
         match self {
             Self::Ready(rows) => &rows[i].value,
             Self::Projected(v, ids) => v.extension(ids[i]),
@@ -67,24 +68,36 @@ impl Distribution<'_> {
         }
     }
 }
-fn distribution<'a>(view: &'a View<'_>) -> Option<(Distribution<'a>, u64)> {
-    let d = view.model.disk.as_ref()?;
-    let c = view.catalog?;
-    if let Some(report) = view.model.insights.extensions() {
-        return Some((
-            Distribution::Ready(&report.rows),
-            report.summary.direct.bytes(d.metric),
-        ));
-    }
-    // During FSEvents coalescing keep the previous order and read only visible rows.
-    if view.model.insights.origin == Origin::Volume {
+pub(crate) fn distribution<'a>(
+    model: &'a crate::browser::Model,
+    c: &'a crate::engine::Catalog,
+) -> Option<(Distribution<'a>, u64)> {
+    let d = model.disk.as_ref()?;
+    let report = model.insights.extensions();
+    if model.insights.origin == Origin::Volume {
         let v = c.index(d.volume)?;
-        return Some((
-            Distribution::Projected(v, &c.disk.extensions),
-            d.metric.bytes(v, fs_index::EntryId::ROOT),
-        ));
+        if !c.disk.matches(v, d) {
+            return None;
+        }
+        // A completed report can lag a removal. The compacted projection already
+        // excludes empty extensions and uses the same order as keyboard navigation.
+        if !report.is_some_and(|r| {
+            r.snapshot
+                .revisions
+                .iter()
+                .any(|stamp| stamp.volume == d.volume && stamp.index == v.revision())
+        }) {
+            return Some((
+                Distribution::Projected(v, &c.disk.extensions),
+                d.metric.bytes(v, fs_index::EntryId::ROOT),
+            ));
+        }
     }
-    None
+    let stats = report?;
+    Some((
+        Distribution::Ready(&stats.rows),
+        stats.summary.direct.bytes(d.metric),
+    ))
 }
 
 pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
@@ -95,7 +108,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
     source_picker(view, ui, out);
     let stage = ui.available_rect_before_wrap();
     c::animated_list(ui, ui.id().with("extensions-stage"), stage, |ui| {
-        let Some((report, total)) = distribution(view) else {
+        let Some((report, total)) = distribution(model, view.catalog.expect("ready")) else {
             let status = if let Some(e) = model.insights.error.as_ref() {
                 search::error_text(e, strings)
             } else if let Some(reason) = view.catalog.and_then(|c| c.resolution.unavailable) {
@@ -110,6 +123,7 @@ pub fn show(view: &View<'_>, ui: &mut Ui, out: &mut Vec<Op>) {
         };
         controls(view, ui, out);
         if report.len() == 0 {
+            list_exit::forget(ui.ctx(), ui.id().with("ext-rows-scroll"));
             c::empty_state(ui, c::Icon::Stack, strings.no_files, "", None);
             return (1, ());
         }
@@ -163,6 +177,7 @@ fn draw_table(
     }
     let pct_val_w = percentage_val_width(ui.ctx());
     let layout = ExtLayout {
+        enter: (1., 0.),
         width,
         density,
         total,
@@ -177,7 +192,10 @@ fn draw_table(
         report.len(),
         explicit_offset,
         |ui, range| {
-            let backdrop_stroke = c::list_backdrop(
+            let color_table = theme::treemap_color_table(ui.ctx());
+            let exit = transitions::sync(view, ui, scroll_id, report, &range, &color_table);
+            let offset = selected_idx.map_or(0., |i| exit.offset_above_row(i, row_h));
+            let backdrop_stroke = c::list_backdrop_with_offset(
                 ui,
                 scroll_id,
                 &c::ListBackdrop {
@@ -190,17 +208,36 @@ fn draw_table(
                     primary: selected_idx,
                     active_focus,
                 },
+                offset,
             );
-            let color_table = theme::treemap_color_table(ui.ctx());
             let mut batched = Vec::with_capacity(range.len());
-            // Pass 1: allocate rows, paint untextured hover overlays, swatches, and share bars.
+            let end = range.end;
+            let name_width = columns(
+                Rect::from_min_size(ui.cursor().min, vec2(width, row_h)),
+                density,
+            )[0]
+            .width();
             for i in range {
-                if let Some(prepared) =
-                    prepare_ext_row(view, ui, report, i, layout, &color_table, out)
-                {
-                    batched.push(prepared);
-                }
+                exit.paint_before_row(ui, i, width, row_h, name_width);
+                let layout = ExtLayout {
+                    enter: exit.enter_sample(transitions::key(report, i)),
+                    ..layout
+                };
+                c::paint_row_batch(
+                    ui,
+                    &[layout],
+                    |l| l.enter.0,
+                    |ui, &l| {
+                        if let Some(row) =
+                            prepare_ext_row(view, ui, report, i, l, &color_table, out)
+                        {
+                            batched.push(row);
+                        }
+                    },
+                );
             }
+            exit.paint_trailing(ui, end, width, row_h, name_width);
+            exit.finish(ui.ctx());
             paint_batched_ext_rows(ui, report, strings, p, &batched);
             if let Some(stroke) = backdrop_stroke {
                 stroke.paint(ui.painter());
@@ -215,6 +252,7 @@ fn draw_table(
 
 #[derive(Clone, Copy)]
 struct ExtLayout {
+    enter: (f32, f32),
     width: f32,
     density: Density,
     total: u64,
@@ -222,6 +260,7 @@ struct ExtLayout {
 }
 
 struct VisibleExtRow {
+    alpha: f32,
     id: usize,
     name_col: Rect,
     pct_value: Option<Rect>,
@@ -233,34 +272,39 @@ struct VisibleExtRow {
 }
 
 fn paint_batched_ext_rows(
-    ui: &Ui,
+    ui: &mut Ui,
     report: &Distribution<'_>,
     strings: &'static crate::i18n::Strings,
     p: ui_kit::tokens::Palette,
     batched: &[VisibleExtRow],
 ) {
     // Pass 2: batch all CoreText extension names, percentages, sizes, and counts.
-    for row in batched {
-        let label = if report.value(row.id).is_empty() {
-            strings.no_ext_short.to_owned()
-        } else {
-            search::extension_label(report.value(row.id), strings)
-        };
-        c::compact_cell(ui, row.name_col, &label, p.text, false);
-        if let Some(pct_rect) = row.pct_value {
-            percentage_label(ui, pct_rect, row.ratio);
-        }
-        c::compact_cell(ui, row.size_col, &bytes(row.bytes), p.text, true);
-        if row.files_col.is_positive() {
-            c::compact_cell(
-                ui,
-                row.files_col,
-                &compact_count(row.files),
-                p.subtext,
-                true,
-            );
-        }
-    }
+    c::paint_row_batch(
+        ui,
+        batched,
+        |r| r.alpha,
+        |ui, row| {
+            let label = if report.value(row.id).is_empty() {
+                strings.no_ext_short.to_owned()
+            } else {
+                search::extension_label(report.value(row.id), strings)
+            };
+            c::compact_cell(ui, row.name_col, &label, p.text, false);
+            if let Some(pct_rect) = row.pct_value {
+                percentage_label(ui, pct_rect, row.ratio);
+            }
+            c::compact_cell(ui, row.size_col, &bytes(row.bytes), p.text, true);
+            if row.files_col.is_positive() {
+                c::compact_cell(
+                    ui,
+                    row.files_col,
+                    &compact_count(row.files),
+                    p.subtext,
+                    true,
+                );
+            }
+        },
+    );
 }
 
 fn prepare_ext_row(
@@ -278,10 +322,11 @@ fn prepare_ext_row(
     let stats = data.amount(id);
     let value = data.value(id);
     let row_h = theme::row_height(ui.ctx());
-    let (row, res) = ui.allocate_exact_size(vec2(layout.width, row_h), Sense::click());
     if stats.files == 0 {
         return None;
     }
+    let (row, _) = ui.allocate_exact_size(vec2(layout.width, row_h), Sense::hover());
+    let res = ui.interact(row, ui.id().with(("extension", value)), Sense::click());
     let n = if disk.metric == Metric::Allocated {
         stats.allocated
     } else {
@@ -289,7 +334,7 @@ fn prepare_ext_row(
     };
     let selected = model.insights.picked.as_deref() == Some(value);
     c::table_row_hover(ui, row, res.hovered() && !selected);
-    let cols = columns(row, layout.density);
+    let cols = columns(row.translate(vec2(0., layout.enter.1)), layout.density);
     c::swatch(
         ui,
         Rect::from_center_size(
@@ -302,9 +347,9 @@ fn prepare_ext_row(
     name_col.min.x += theme::ICON + 2.;
     let ratio = fraction(n, layout.total);
     let pct_value = if cols[1].is_positive() {
-        let (track, value) = percentage_split(cols[1], layout.pct_val_w);
-        percentage_bar(ui, ui.id().with(("ext-pct", id)), track, ratio);
-        Some(value)
+        let (track, pct) = percentage_split(cols[1], layout.pct_val_w);
+        percentage_bar(ui, ui.id().with(("ext-pct", value)), track, ratio);
+        Some(pct)
     } else {
         None
     };
@@ -332,6 +377,7 @@ fn prepare_ext_row(
         view.extension_menu(&res, value, out);
     }
     Some(VisibleExtRow {
+        alpha: layout.enter.0,
         id,
         name_col,
         pct_value,

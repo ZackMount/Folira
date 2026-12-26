@@ -88,6 +88,34 @@ pub(super) enum ListNav {
 }
 
 impl ListNav {
+    pub(super) fn after_removal(self, row: usize, len: usize) -> Option<usize> {
+        let row = row.min(len);
+        match self {
+            Self::Up(_) | Self::PageUp(_) => Some(row),
+            Self::Down(_) | Self::PageDown(_) => row.checked_sub(1),
+            _ => None,
+        }
+    }
+
+    /// Continue in the requested direction if an identity expired before input delivery.
+    pub(super) fn live_target(
+        self,
+        current: Option<usize>,
+        page: usize,
+        len: usize,
+        valid: impl Fn(usize) -> bool,
+    ) -> Option<(usize, bool, bool)> {
+        let (row, shift, fast) = self.target(current, page, len, 0)?;
+        let backwards = matches!(self, Self::End(_))
+            || current.is_some() && matches!(self, Self::Up(_) | Self::PageUp(_));
+        let live = if backwards {
+            (0..=row).rev().find(|&i| valid(i))
+        } else {
+            (row..len).find(|&i| valid(i))
+        }?;
+        Some((live, shift, fast))
+    }
+
     /// Return destination, range selection, and whether to defer slow previews.
     /// With no cursor, Up starts at the newest event or the first file.
     pub(super) fn target(

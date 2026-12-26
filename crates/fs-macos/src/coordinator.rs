@@ -48,7 +48,8 @@ pub struct IndexCoordinator {
     pub last_denial: Option<PathBuf>,
     policy: Arc<Policy>,
     watch: Watch,
-    trashed_by_original: std::collections::HashMap<PathBuf, TrashedItem>,
+    trash_registry_revision: u64,
+    trashed_by_original: std::collections::BTreeMap<PathBuf, TrashedItem>,
     trashed_by_trash: std::collections::HashMap<PathBuf, PathBuf>,
 }
 fn kind(flags: u32, before: Option<u64>, after: Option<u64>) -> EventKind {
@@ -223,7 +224,8 @@ impl IndexCoordinator {
             pending_events: std::collections::VecDeque::new(),
             lost_events: 0,
             deferred: std::collections::VecDeque::new(),
-            trashed_by_original: std::collections::HashMap::new(),
+            trash_registry_revision: 0,
+            trashed_by_original: std::collections::BTreeMap::new(),
             trashed_by_trash: std::collections::HashMap::new(),
         })
     }

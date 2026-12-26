@@ -435,6 +435,14 @@ impl IndexCoordinator {
         if !same_object(self.index.metadata(id), meta) || meta.flags.contains(F::MULTILINK) {
             return Ok(false);
         }
+        // A fresh object may already occupy the old path, including after a
+        // move to Trash. Apply both observations separately in that case.
+        let Ok(previous) = old.meta else {
+            return Ok(false);
+        };
+        if previous.is_some_and(|m| !same_object(m, meta) || m.created != meta.created) {
+            return Ok(false);
+        }
         // Moving into macOS Trash (from Folira or Finder): keep the entry frozen in its original
         // folder with `EntryFlags::TRASHED` so Treemap never jumps or re-layouts.
         if !actions::is_trash_entry_path(&old.target) && actions::is_trash_entry_path(&new.target) {
@@ -461,13 +469,6 @@ impl IndexCoordinator {
             return Ok(false);
         }
         if !self.covers(&new.target) || self.lookup(&new.target).is_some() {
-            return Ok(false);
-        }
-        // The producer may already have started the next build at the old path.
-        let Ok(previous) = old.meta else {
-            return Ok(false);
-        };
-        if previous.is_some_and(|m| !same_object(m, meta)) {
             return Ok(false);
         }
         let (parent, name) = self.destination(&new.target)?;

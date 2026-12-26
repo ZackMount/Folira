@@ -196,10 +196,12 @@ impl App {
     }
     pub(super) fn show_overlays(&mut self, ctx: &Context, scan: Option<&ScanActivity>) {
         let s = self.state.locale.strings();
+        self.notices.track_files(self.files.file_activity());
         if let Some(notice_action) = self.notices.toasts(ctx, s, scan) {
             match notice_action {
                 NoticeAction::OpenUpdate => self.open_overlay(ctx, Kind::Update),
                 NoticeAction::RevealLog => Self::reveal_error_log(),
+                NoticeAction::CancelFiles => self.files.cancel_files(),
             }
         }
         if let Some(confirm) = self.confirmation() {
@@ -242,6 +244,7 @@ impl App {
                 close = true;
             }
             Some(NoticeAction::RevealLog) => Self::reveal_error_log(),
+            Some(NoticeAction::CancelFiles) => self.files.cancel_files(),
             None => {}
         }
         if let Some(ua) = update_action {

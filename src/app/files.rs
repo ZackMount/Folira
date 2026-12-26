@@ -2,6 +2,7 @@ mod commands;
 pub(super) mod cut;
 mod history;
 mod index_actions;
+mod operations;
 mod trash;
 use crate::{
     browser::{Card, Model, Op, bytes, chain, target},
@@ -25,14 +26,14 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-pub use trash::{Confirmation, DeleteMode};
+pub use trash::Confirmation;
 pub struct Files {
     pub model: Model,
     pub searches: crate::unified::Store,
     history: history::Pending,
+    operation: Option<operations::Running>,
     pub engine: Engine,
     pub confirmation: Option<Confirmation>,
-    pub(super) pending_notices: Vec<crate::notifications::Message>,
     default_hide_folders: bool,
     default_fuzzy: bool,
     default_typo: fs_query::parser::TypoMode,
@@ -96,7 +97,7 @@ impl Files {
             history: history::Pending::default(),
             engine,
             confirmation: None,
-            pending_notices: Vec::new(),
+            operation: None,
             default_hide_folders: search.hide_folders_in_search,
             default_fuzzy: search.matching.pinyin_fuzzy_search,
             default_typo: typo,
@@ -149,6 +150,8 @@ impl Files {
         if !target_changed && !scope_changed {
             return Ok(());
         }
+        self.cancel_files();
+        self.confirmation = None;
         self.engine.set_access_scope(scope);
         if matches!(target, IndexTarget::Paused) {
             let ids: Vec<VolumeId> = self.model.cards.keys().copied().collect();
@@ -313,7 +316,7 @@ impl Files {
         auto_select_first: bool,
         s: &Strings,
     ) -> Result<Vec<crate::notifications::Message>> {
-        let mut messages = std::mem::take(&mut self.pending_notices);
+        let mut messages = Vec::new();
 
         while let Ok(event) = self.engine.notices.try_recv() {
             match event {
@@ -370,6 +373,9 @@ impl Files {
             }
         };
         self.sync_results(&c, auto_select_first)?;
+        if let Some(message) = self.poll_files(ctx, &c, s)? {
+            messages.push(message);
+        }
         if ui_kit::macos::presentation() == ui_kit::macos::Presentation::Active
             && self.model.cards.values().any(|c| c.progress.is_some())
         {
@@ -566,6 +572,7 @@ impl Files {
             }
             Op::ClearSelection => self.model.selected.clear(),
             Op::EndMarquee => self.model.selected.end_marquee(),
+            Op::Confirm => self.confirm_delete(ctx, s)?,
             Op::Cancel => self.confirmation = None,
             action => {
                 let result = self.index_action(action, s)?;

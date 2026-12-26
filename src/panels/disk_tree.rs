@@ -252,6 +252,23 @@ fn prepare_tree_scroll(
             metrics.viewport,
             max_scroll,
         )
+    })
+    .or_else(|| {
+        list_exit::anchored_offset(
+            ui.ctx(),
+            scroll_id,
+            rows::tree_context_hash(disk),
+            total_rows,
+            metrics.offset,
+            row_h,
+            |key, range| {
+                let first = range.start;
+                catalog.disk.tree[range]
+                    .iter()
+                    .position(|(o, _)| o.id == key.entry)
+                    .map(|n| first + n)
+            },
+        )
     });
     (scroll, explicit_offset, selected)
 }
@@ -396,6 +413,10 @@ fn finish_tree_rows(
             ui,
             ListMarqueeSpec {
                 id: info.scroll_id,
+                reordered: view
+                    .model
+                    .selected
+                    .marquee_needs_update(view.catalog.expect("published tree"), true),
                 viewport,
                 scroll_offset: output.offset,
                 row_h: info.row_h,

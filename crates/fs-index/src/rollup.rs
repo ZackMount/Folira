@@ -184,7 +184,7 @@ impl VolumeIndex {
         let n = self.allocate()?;
         let i = n.i();
         let dir = meta.flags.contains(F::IS_DIR);
-        self.c.span[i] = match self.names.add(n, name, dir) {
+        self.c.span[i] = match self.names.add(n, name, dir, incremental.then_some(0)) {
             Ok(s) => s,
             Err(e) => {
                 self.free.push(n);
@@ -384,7 +384,9 @@ impl VolumeIndex {
             self.flags(n).contains(F::IS_HIDDEN) && !self.lower(n).starts_with(b".");
         self.ensure_name_space(name.len())?;
         let previous = self.c.span[n.i()];
-        let span = self.names.add(n, name, self.is_dir(n))?;
+        let span = self
+            .names
+            .add(n, name, self.is_dir(n), Some(previous.ext))?;
         self.names.dead_lower += usize::from(previous.len);
 
         self.propagate(n, false);
@@ -520,6 +522,9 @@ impl VolumeIndex {
             self.flush_parent();
         }
         let nodes = self.subtree(n);
+        if let Some(removed) = &mut self.removed {
+            removed.extend_from_slice(&nodes);
+        }
         for &x in &nodes {
             if !self.flags(x).contains(F::MULTILINK) || self.is_dir(x) {
                 continue;

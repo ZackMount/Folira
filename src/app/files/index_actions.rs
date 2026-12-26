@@ -1,4 +1,3 @@
-use super::actions;
 use super::{Catalog, Command, Files, Id, Object, Op, Order, Strings, VolumeId};
 use crate::disk::Metric;
 use crate::unified::{Depth, Location, Scope};
@@ -95,11 +94,6 @@ impl Files {
                 ensure!(c.epoch == self.epoch, s.changed);
                 self.model.insights.pick(id);
             }
-            Op::Confirm => {
-                drop(c);
-                self.confirm_delete(s)?;
-            }
-
             Op::Choose(id) => {
                 self.choose(&c, id)?;
                 self.engine.disk(self.model.disk.clone())?;
@@ -108,103 +102,6 @@ impl Files {
             other => self.disk_action(&c, &other, s)?,
         }
         Ok(None)
-    }
-
-    fn finish_delete_batch<T>(
-        &mut self,
-        scope: &str,
-        outcome: &actions::BatchOutcome<T>,
-        success_notice: impl FnOnce(usize) -> crate::notifications::Message,
-        s: &Strings,
-    ) {
-        let done = outcome.succeeded.len();
-        if outcome.is_complete() {
-            self.model.selected.clear();
-            if done > 0 {
-                self.pending_notices.push(success_notice(done));
-            }
-        } else if done > 0 && !outcome.failed.is_empty() {
-            self.pending_notices
-                .push(crate::notifications::batch_partial_notice(
-                    scope,
-                    done,
-                    &outcome.failed,
-                    s,
-                ));
-        } else if let Some(first) = outcome.failed.first() {
-            let reason = crate::notifications::failure_reason_label(first.reason, s);
-            let detail = outcome
-                .summary_error()
-                .map_or_else(|| first.message.clone(), |e| e.to_string());
-            let has_log = crate::logging::record_error_detail(scope, &detail).is_some();
-            self.pending_notices
-                .push(crate::notifications::Message::Error {
-                    summary: reason.into(),
-                    has_log,
-                });
-        } else if !outcome.cancelled.is_empty() {
-            self.pending_notices
-                .push(crate::notifications::Message::Cancelled);
-        }
-    }
-
-    fn confirm_delete(&mut self, s: &Strings) -> Result<()> {
-        let pending = self.confirmation.take().context(s.changed)?;
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let targets: Vec<_> = pending.items.iter().map(|i| i.target.clone()).collect();
-        match pending.mode {
-            super::DeleteMode::MoveToTrash => {
-                let outcome = actions::trash_items_batch(&targets, &cancel);
-                if !outcome.succeeded.is_empty() {
-                    let marked: Vec<_> = outcome
-                        .succeeded
-                        .iter()
-                        .filter_map(|item| {
-                            pending
-                                .items
-                                .iter()
-                                .find(|e| e.target.path == item.original_path)
-                                .map(|entry| (entry.volume, item.clone()))
-                        })
-                        .collect();
-                    if !marked.is_empty() {
-                        self.engine.mark_trashed(marked)?;
-                    }
-                }
-                self.finish_delete_batch(
-                    "trash",
-                    &outcome,
-                    crate::notifications::Message::Trashed,
-                    s,
-                );
-            }
-            super::DeleteMode::DeletePermanently => {
-                let outcome = actions::delete_permanently_batch(&targets, &cancel);
-                if !outcome.succeeded.is_empty() {
-                    let removed: Vec<_> = outcome
-                        .succeeded
-                        .iter()
-                        .filter_map(|done| {
-                            pending
-                                .items
-                                .iter()
-                                .find(|e| e.target == *done)
-                                .map(|entry| (entry.volume, entry.original_path.clone()))
-                        })
-                        .collect();
-                    if !removed.is_empty() {
-                        self.engine.remove_trashed(removed)?;
-                    }
-                }
-                self.finish_delete_batch(
-                    "delete",
-                    &outcome,
-                    crate::notifications::Message::DeletedPermanently,
-                    s,
-                );
-            }
-        }
-        Ok(())
     }
 
     fn selection_action(&mut self, c: &Catalog, op: Op, s: &Strings) -> Result<()> {

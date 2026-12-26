@@ -51,7 +51,7 @@ pub enum Format {
 }
 pub enum ExportFrom<'a> {
     Results(ResultId),
-    /// Preserve the published order while the user continues searching. Index changes still invalidate it.
+    /// Pin the published order. Unrelated writes may continue while every exported entry stays unchanged.
     Snapshot(ResultId),
     Selection(&'a Selection),
     Folder(Location, Depth),
@@ -90,7 +90,7 @@ impl Jobs {
             ExportFrom::Snapshot(id) => {
                 let mut stamp = self.results(&c, id)?;
                 stamp.pinned = true;
-                (stamp, Content::Entries(Rows::Pinned(c.rows.clone())))
+                (stamp, Content::Entries(Rows::pinned(c.rows.clone())))
             }
             ExportFrom::Selection(selection) => {
                 let (stamp, rows) = self.selected(&c, selection)?;
@@ -121,19 +121,23 @@ impl Jobs {
         };
         drop(c);
         self.start(stamp, total, move |w| {
-            write_export(w, content, &format, destination, total)
+            write_export(w, &content, &format, destination, total)
         })
     }
 }
 
 fn write_export(
     w: &Work,
-    content: Content,
+    content: &Content,
     format: &Format,
     destination: PathBuf,
     total: usize,
 ) -> Outcome<Receipt> {
-    drop(w.read()?);
+    let validate = || match content {
+        Content::Entries(rows) => rows.read(w).map(drop),
+        Content::Extensions(_) => w.read().map(drop),
+    };
+    validate()?;
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -145,7 +149,7 @@ fn write_export(
     {
         let mut out = BufWriter::new(&mut file);
         match content {
-            Content::Entries(rows) => write_entries(w, &rows, format, &mut out)?,
+            Content::Entries(rows) => write_entries(w, rows, format, &mut out)?,
             Content::Extensions(stats) => {
                 out.write_all(b"extension,files,logical_bytes,allocated_bytes\r\n")?;
                 for chunk in stats.rows.chunks(CHUNK) {
@@ -167,7 +171,7 @@ fn write_export(
     file.as_file().sync_all()?;
     let bytes = file.as_file().metadata()?.len();
     // No authority to replace an existing target, even if it appeared mid-export.
-    drop(w.read()?);
+    validate()?;
     file.persist_noclobber(&destination).map_err(|e| e.error)?;
     Ok(Receipt {
         destination,
@@ -294,3 +298,6 @@ fn txt(out: &mut Vec<u8>, path: &[u8]) -> io::Result<()> {
     out.push(b'\n');
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

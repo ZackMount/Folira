@@ -27,7 +27,7 @@ fn clear_tree_blank_click(ui: &mut Ui, size: egui::Vec2, marquee_active: bool, o
     }
 }
 
-fn tree_context_hash(disk: &Request) -> u64 {
+pub(super) fn tree_context_hash(disk: &Request) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     disk.volume.0.hash(&mut h);
     disk.root.id.0.hash(&mut h);
@@ -67,7 +67,7 @@ fn sync_tree_exit(
             context_hash: tree_context_hash(
                 catalog.disk.request.as_ref().expect("published request"),
             ),
-            data_rev: catalog.disk.revision.expect("published revision").1,
+            data_rev: egui::Id::new((catalog.disk.revision, pass.total_rows)).value(),
             scroll_row: visible.start,
             visible_len: visible.len(),
             total_rows: pass.total_rows,
@@ -91,21 +91,19 @@ fn sync_tree_exit(
                         .clamp(4., name_col_w);
                     Some(TrackedRow {
                         row_index,
-                        key: Key {
+                        key: list_exit::Key::Entry(Key {
                             volume: disk.volume,
                             entry: id,
-                        },
+                        }),
                         name: name(index, id).into_owned(),
-                        path: path(index, id),
-                        dir: index.is_dir(id),
+                        icon: list_exit::RowIcon::File(path(index, id), index.is_dir(id)),
                         in_trash: crate::browser::is_in_trash(index, id),
                         indent_x: indent,
                     })
                 })
                 .collect()
         },
-        // Only a user expanding or collapsing a folder should displace existing rows.
-        None,
+        Some(&|key| key.gone(catalog)),
     )
 }
 
@@ -197,9 +195,6 @@ pub(super) fn render_visible_tree_rows(
         exit.paint_before_row(ui, i, pass.width, pass.row_h, name_col_w);
         let (object, _) = catalog.disk.tree[i];
         let Some(values) = values[i - visible.start].filter(|_| object.current(index)) else {
-            if !exit.is_active() {
-                ui.allocate_space(vec2(pass.width, pass.row_h));
-            }
             continue;
         };
         let key = Key {
@@ -212,7 +207,7 @@ pub(super) fn render_visible_tree_rows(
         } else {
             presence.sample(entry_presence_key(key), model.selected.contains(key))
         };
-        let (enter_alpha, enter_dy) = exit.enter_sample(key);
+        let (enter_alpha, enter_dy) = exit.enter_sample(list_exit::Key::Entry(key));
         let row_spec = TreeRowSpec {
             index: i,
             values,
@@ -433,6 +428,8 @@ fn prepare_tree_row(
     };
     let row_h = theme::row_height(ui.ctx());
     let (rect, _response) = ui.allocate_exact_size(vec2(spec.width, row_h), Sense::hover());
+    #[cfg(test)]
+    list_exit::record_row(ui.ctx(), key, rect);
     let shift_y = vec2(0., spec.enter_dy);
     let cols = layout::column_rects(&spec.widths, rect.translate(shift_y));
     let root = id == disk.root.id;
@@ -441,7 +438,12 @@ fn prepare_tree_row(
     if geo.toggle_hit.is_positive() {
         hit.min.x = geo.toggle_hit.right();
     }
-    let res = ui.interact(hit, ui.id().with(("entry", id)), Sense::click_and_drag());
+    let identity = (disk.instance, object);
+    let res = ui.interact(
+        hit,
+        ui.id().with(("entry", identity)),
+        Sense::click_and_drag(),
+    );
     let list_active =
         view.focus.active_panel == Some(Panel::Tree) && view.focus.tree == TreeFocus::List;
     let selection_stroke = c::table_row_selection_overlay(
@@ -454,12 +456,16 @@ fn prepare_tree_row(
         list_active,
     );
     let dir = index.is_dir(id);
-    let expanded = root || disk.expanded.contains(&Object::new(index, id));
+    let expanded = root || disk.expanded.contains(&object);
     if dir
         && !root
         && geo.toggle_hit.is_positive()
         && ui
-            .interact(geo.toggle_hit, ui.id().with(("expand", id)), Sense::click())
+            .interact(
+                geo.toggle_hit,
+                ui.id().with(("expand", identity)),
+                Sense::click(),
+            )
             .clicked()
     {
         if ui.ctx().input(|i| i.modifiers.alt) {
@@ -470,7 +476,7 @@ fn prepare_tree_row(
     }
     let ratio = spec.values.ratio;
     let (pct_track, pct_value) = percentage_split(cols[1], spec.pct_val_w);
-    percentage_bar(ui, ui.id().with(("tree-pct", id)), pct_track, ratio);
+    percentage_bar(ui, ui.id().with(("tree-pct", identity)), pct_track, ratio);
     if !spec.marquee_active {
         handle_row_interactions(view, &res, key, spec.index, dir, out);
     }

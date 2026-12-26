@@ -83,13 +83,22 @@ fn prepare_search_row(
     key: fs_index::GlobalEntryId,
     out: &mut Vec<Op>,
 ) -> Option<VisibleSearchRow> {
-    let row_h = theme::row_height(ui.ctx());
-    let (rect, res) = ui.allocate_exact_size(vec2(place.width, row_h), Sense::click_and_drag());
     if !catalog.live(key) {
         return None;
     }
+    let row_h = theme::row_height(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(place.width, row_h), Sense::hover());
+    #[cfg(test)]
+    list_exit::record_row(ui.ctx(), key, rect);
     let index = catalog.volumes[&key.volume].index();
     let id = key.entry;
+    // A release must not activate a different file that slid under the pointer.
+    let hit_id = ui.id().with((
+        "entry",
+        index.revision().0,
+        crate::disk::Object::new(index, id),
+    ));
+    let res = ui.interact(rect, hit_id, Sense::click_and_drag());
     let list_active =
         view.focus.active_panel == Some(Panel::Search) && view.focus.search == SearchFocus::Results;
     let selection_stroke = c::table_row_selection_overlay(
@@ -278,17 +287,16 @@ fn sync_search_exit(
                     let id = key.entry;
                     TrackedRow {
                         row_index,
-                        key,
+                        key: list_exit::Key::Entry(key),
                         name: name(index, id).into_owned(),
-                        path: path(index, id),
-                        dir: index.is_dir(id),
+                        icon: list_exit::RowIcon::File(path(index, id), index.is_dir(id)),
                         in_trash: crate::browser::is_in_trash(index, id),
                         indent_x: 0.,
                     }
                 })
                 .collect()
         },
-        Some(&|k| !catalog.live(k)),
+        Some(&|k| k.gone(catalog)),
     )
 }
 
@@ -407,16 +415,13 @@ pub(super) fn render_visible_search_rows(
         // Pass 1: allocate rows, paint untextured selection/hover fills, handle input.
         for (i, key) in real.clone().zip(catalog.page(real)) {
             exit.paint_before_row(ui, i, l.width, row_h, view.widths[0]);
-            if !catalog.live(key) && exit.is_active() {
-                continue;
-            }
             let is_single_primary = !per_row_mode && primary_row == Some(i);
             let selection = if is_single_primary {
                 SelectionPresenceSample::INACTIVE
             } else {
                 presence.sample(entry_presence_key(key), view.model.selected.contains(key))
             };
-            let (enter_alpha, enter_dy) = exit.enter_sample(key);
+            let (enter_alpha, enter_dy) = exit.enter_sample(list_exit::Key::Entry(key));
             let place = RowPlace {
                 index: i,
                 is_single_primary,

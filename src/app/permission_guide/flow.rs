@@ -239,6 +239,7 @@ impl App {
             || self.files.engine.timeline.exporting()
             || self.files.model.insights.export.is_some()
             || self.files.confirmation.is_some()
+            || self.files.file_operation_active()
             || (self.sharing.server.is_some() && !self.sharing.log.active().0.is_empty())
     }
 

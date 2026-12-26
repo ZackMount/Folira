@@ -31,11 +31,12 @@ pub struct QrMatrix {
 /// # Errors
 /// Reports interface discovery failures and absence of a LAN interface.
 pub fn lan_address() -> io::Result<Ipv4Addr> {
-    let interfaces = local_ip_address::list_afinet_netifas().map_err(io::Error::other)?;
-    interfaces
+    if_addrs::get_if_addrs()?
         .into_iter()
-        .filter_map(|(name, ip)| match ip {
-            IpAddr::V4(v) if !v.is_loopback() && !v.is_unspecified() => Some((name != "en0", v)),
+        .filter_map(|interface| match interface.ip() {
+            IpAddr::V4(v) if !v.is_loopback() && !v.is_unspecified() => {
+                Some((interface.name != "en0", v))
+            }
             _ => None,
         })
         .min()

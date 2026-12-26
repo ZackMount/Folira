@@ -75,6 +75,7 @@ enum ListMarqueeState {
 #[derive(Clone, Copy)]
 pub(super) struct ListMarqueeSpec {
     pub id: Id,
+    pub reordered: bool,
     pub viewport: Rect,
     pub scroll_offset: f64,
     pub row_h: f32,
@@ -235,9 +236,11 @@ fn step_active_list_marquee(
     paint_clipped_marquee(ui, spec.viewport, drag_rect);
     let cur_y = (scroll_y + f64::from(cur_pos.y - spec.viewport.top())).max(0.);
     let row_h64 = f64::from(spec.row_h);
+    let (origin_y, cur_y) =
+        super::list_exit::live_span(ui.ctx(), spec.id, row_h64, content_origin_y, cur_y);
     let range = row_range_for_span(
-        content_origin_y.min(cur_y),
-        content_origin_y.max(cur_y),
+        origin_y.min(cur_y),
+        origin_y.max(cur_y),
         row_h64,
         spec.total_rows,
     );
@@ -246,7 +249,7 @@ fn step_active_list_marquee(
     } else {
         ((cur_y / row_h64).floor().max(0.) as usize).min(spec.total_rows - 1)
     };
-    let changed = begin || range != last_range || primary_row != last_primary;
+    let changed = begin || spec.reordered || range != last_range || primary_row != last_primary;
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             key,
@@ -548,6 +551,7 @@ mod tests {
                             ui,
                             ListMarqueeSpec {
                                 id: Id::new("test-list"),
+                                reordered: false,
                                 viewport,
                                 scroll_offset: 0.,
                                 row_h: 24.,

@@ -36,6 +36,10 @@ impl Cycle {
     }
 }
 impl Worker {
+    pub(super) fn visible(&self) -> bool {
+        self.presentation != Presentation::Occluded && self.ui_visible.load(Atomic::Acquire)
+    }
+
     pub(super) fn notify(&self, n: Notice) {
         if self.send.send(n).is_err() {
             eprintln!("desktop receiver closed");
@@ -93,25 +97,26 @@ impl Worker {
         if pump_more {
             return Some(Duration::from_millis(16));
         }
-        if !active {
-            // Inactive or occluded: zero periodic timer wakeups and zero GPU repaints.
-            // FSEvents still wake `rx.recv()` via `Task::Wake` to keep the in-memory index fresh,
-            // and returning to `Presentation::Active` publishes any dirty deltas in one frame.
+        if !self.visible() {
             return None;
         }
+        // A window beside Finder still needs updates. While inactive, only
+        // changed projections may schedule a wake, never a periodic mount poll.
         let now = Instant::now();
-        let mut soonest = discovery.map_or(Duration::ZERO, |last| {
-            MOUNT_POLL_INTERVAL.saturating_sub(now.duration_since(last))
-        });
         let interval = super::REFRESH_COALESCE;
-        for rem in [
-            (self.panels & 4 != 0)
-                .then(|| self.volumes_refresh.remaining(now, interval))
+        [
+            active.then(|| {
+                discovery.map_or(Duration::ZERO, |last| {
+                    MOUNT_POLL_INTERVAL.saturating_sub(now.duration_since(last))
+                })
+            }),
+            (self.panels != 0)
+                .then(|| self.paint_refresh.remaining(now, interval))
                 .flatten(),
             (self.panels & Cycle::QUERY != 0)
                 .then(|| search_refresh.remaining(now, interval))
                 .flatten(),
-            (self.panels & Cycle::QUERY != 0)
+            (active && self.panels & Cycle::QUERY != 0)
                 .then(|| {
                     self.query_deadline
                         .map(|deadline| deadline.saturating_duration_since(now))
@@ -123,10 +128,7 @@ impl Worker {
         ]
         .into_iter()
         .flatten()
-        {
-            soonest = soonest.min(rem);
-        }
-        Some(soonest)
+        .min()
     }
     fn handle_time_changed(&mut self, cycle: &mut Cycle) {
         if self
@@ -174,8 +176,8 @@ impl Worker {
         &mut self,
         task: Task,
         discovery: Option<Instant>,
-        search_refresh: &Refresh,
-        disk_refresh: &Refresh,
+        search_refresh: &mut Refresh,
+        disk_refresh: &mut Refresh,
         cycle: &mut Cycle,
     ) -> bool {
         match task {
@@ -213,6 +215,7 @@ impl Worker {
                 cycle.set(Cycle::DISK);
             }
             Task::Remove(id) => {
+                self.save_trash_changes();
                 self.activity.remove(id);
                 let mut c = self.catalog.write().expect("catalog");
                 let removed = c.volumes.remove(&id);
@@ -239,20 +242,8 @@ impl Worker {
                     cycle.set(Cycle::PUMP | Cycle::QUERY | Cycle::DISK);
                 }
             }
-            Task::MarkTrashed(items) => {
-                if self.apply_mark_trashed(items) {
-                    cycle.set(Cycle::QUERY);
-                }
-            }
-            Task::RestoreTrashed(items) => {
-                if self.apply_restore_trashed(items) {
-                    cycle.set(Cycle::QUERY | Cycle::DISK);
-                }
-            }
-            Task::RemoveTrashed(items) => {
-                if self.apply_remove_trashed(items) {
-                    cycle.set(Cycle::QUERY | Cycle::DISK);
-                }
+            Task::FileReceipts(receipts) => {
+                self.apply_receipts(receipts, search_refresh, disk_refresh);
             }
             Task::ReconcileItem(item, ready) => self.reconcile_item(item, ready),
             Task::Load(_, progress, _) if progress.cancelled.load(Atomic::Relaxed) => (),
@@ -269,8 +260,10 @@ impl Worker {
         mut v: Box<super::Loaded>,
         cycle: &mut Cycle,
     ) {
+        self.save_trash_changes();
         v.coordinator.index.defer_compaction();
         v.coordinator.index.defer_sort_drop();
+        v.coordinator.index.track_removals();
         let cold = v.cold;
         self.activity.install(id, &v);
         self.log
@@ -290,6 +283,26 @@ impl Worker {
         self.notify(Notice::Loaded(id, reason));
         cycle.set(Cycle::PUMP | Cycle::QUERY | Cycle::DISK);
     }
+    // Keep order relative to policy changes, scans and shutdown. The batch bound
+    // limits the time during which a burst of receipts holds the catalog lock.
+    fn coalesced(tasks: impl Iterator<Item = Task>) -> impl Iterator<Item = Task> {
+        let mut pending = tasks.peekable();
+        std::iter::from_fn(move || {
+            let mut task = pending.next()?;
+            if let Task::FileReceipts(batch) = &mut task {
+                while batch.len() < 128 {
+                    let Some(Task::FileReceipts(mut more)) =
+                        pending.next_if(|t| matches!(t, Task::FileReceipts(_)))
+                    else {
+                        break;
+                    };
+                    batch.append(&mut more);
+                }
+            }
+            Some(task)
+        })
+    }
+
     pub(super) fn run(mut self, rx: &Receiver<Task>) -> Result<()> {
         let mut discovery: Option<Instant> = None;
         let mut disk_refresh = Refresh::default();
@@ -308,6 +321,7 @@ impl Worker {
             let wait = wait
                 .into_iter()
                 .chain(self.activity.delay(Instant::now()))
+                .chain(self.trash_delay())
                 .min();
             let first = match wait {
                 Some(timeout) => match rx.recv_timeout(timeout) {
@@ -321,10 +335,19 @@ impl Worker {
                 },
             };
             let mut cycle = Cycle(if pump_more { Cycle::PUMP } else { 0 });
-            for task in first.into_iter().chain(rx.try_iter()) {
-                if !self.handle_task(task, discovery, &search_refresh, &disk_refresh, &mut cycle) {
+            for task in Self::coalesced(first.into_iter().chain(rx.try_iter())) {
+                if !self.handle_task(
+                    task,
+                    discovery,
+                    &mut search_refresh,
+                    &mut disk_refresh,
+                    &mut cycle,
+                ) {
                     return self.stop();
                 }
+            }
+            if self.trash_delay() == Some(Duration::ZERO) {
+                self.save_trash_changes();
             }
             if cycle.has(Cycle::MOUNTS) {
                 discovery = Some(Instant::now());
@@ -341,16 +364,9 @@ impl Worker {
             if time_expired {
                 cycle.set(Cycle::QUERY);
             }
-            let want_query = cycle.has(Cycle::QUERY);
-            let want_disk = cycle.has(Cycle::DISK);
-            search_refresh.dirty |= want_query;
-            disk_refresh.dirty |= want_disk;
-            let active =
-                self.presentation == Presentation::Active && self.ui_visible.load(Atomic::Acquire);
-            if !active && !want_query && !want_disk {
-                continue;
-            }
-            if !self.ui_visible.load(Atomic::Acquire) {
+            search_refresh.dirty |= cycle.has(Cycle::QUERY);
+            disk_refresh.dirty |= cycle.has(Cycle::DISK);
+            if !self.visible() {
                 continue;
             }
             let interval = super::REFRESH_COALESCE;
@@ -364,26 +380,26 @@ impl Worker {
             {
                 search_refresh.published(Instant::now());
             }
-            let project = disk_due && self.ui_visible.load(Atomic::Acquire);
+            if run_search && self.visible() {
+                self.ctx.request_repaint();
+            }
+            let project = disk_due && self.visible();
             if project {
                 self.project();
                 disk_refresh.published(Instant::now());
             }
-            let volumes = active
-                && self.panels & 4 != 0
+            let paint = self.panels != 0
                 && self
-                    .volumes_refresh
+                    .paint_refresh
                     .due_after(Instant::now(), false, interval);
-            if volumes {
-                self.volumes_refresh.published(Instant::now());
+            if paint {
+                self.paint_refresh.published(Instant::now());
             }
-            if active && (run_search || project || volumes) {
-                if run_search || project {
-                    self.ctx.request_repaint();
-                } else {
-                    self.ctx
-                        .request_repaint_after(crate::engine::BACKGROUND_REPAINT);
-                }
+            if project && self.visible() {
+                self.ctx.request_repaint();
+            } else if paint && !run_search && self.visible() {
+                self.ctx
+                    .request_repaint_after(crate::engine::BACKGROUND_REPAINT);
             }
         }
     }
