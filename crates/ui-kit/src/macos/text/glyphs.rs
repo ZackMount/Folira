@@ -1,5 +1,7 @@
 //! Keep CoreText shaping and truncation for rapidly changing table rows.
 //! Only the small coverage masks are shared across different lines.
+mod digits;
+
 use super::{
     ffi::{
         CFArrayGetCount, CFArrayGetValueAtIndex, CFDictionaryGetValue, CFEqual, CFRange, CFRetain,
@@ -130,17 +132,70 @@ pub(crate) fn shape(
     system: bool,
     limit: Option<f32>,
 ) -> Option<Line> {
-    let (line, metrics) = CACHE.with_borrow_mut(|cache| {
+    if style == FontStyle::Mono
+        && let Some(line) = digits::shape(text, size, system, limit)
+    {
+        return Some(line);
+    }
+    shape_native(text, style, size, system, limit)
+}
+
+fn shape_native(
+    text: &str,
+    style: FontStyle,
+    size: f32,
+    system: bool,
+    limit: Option<f32>,
+) -> Option<Line> {
+    shape_measured(text, style, size, system, limit, |_| {})
+}
+
+// Highlight positions refer to the full label, even when the painted line
+// ends in an ellipsis. Extract them before truncation on the shaping thread.
+pub(crate) struct Measured {
+    pub line: Line,
+    pub spans: Vec<(f32, f32)>,
+}
+
+pub(crate) fn shape_matched(
+    text: &str,
+    style: FontStyle,
+    size: f32,
+    system: bool,
+    limit: Option<f32>,
+    ranges: &[std::ops::Range<usize>],
+) -> Option<Measured> {
+    let mut spans = Vec::new();
+    let line = shape_measured(text, style, size, system, limit, |original| {
+        if super::highlight::cacheable(text, ranges) {
+            spans = super::highlight::offsets(text, original, ranges);
+        }
+    })?;
+    Some(Measured { line, spans })
+}
+
+fn shape_measured(
+    text: &str,
+    style: FontStyle,
+    size: f32,
+    system: bool,
+    limit: Option<f32>,
+    measure: impl FnOnce(&CfRef),
+) -> Option<Line> {
+    let (line, width, metrics) = CACHE.with_borrow_mut(|cache| {
         let (_, attrs, metrics) = cache.font(style, size, system);
         let original = create_line(text, attrs);
-        let line = if let Some(width) = limit
-            && line_bounds(original.as_ptr()).0 > f64::from(width) + 0.5
+        measure(&original);
+        let original_width = line_bounds(original.as_ptr()).0;
+        if let Some(width) = limit
+            && original_width > f64::from(width) + 0.5
         {
-            truncate_line(&original, width, cache.ellipsis(attrs))?
+            let line = truncate_line(&original, width, cache.ellipsis(attrs))?;
+            let clipped = line_bounds(line.as_ptr()).0;
+            Some((line, clipped as f32, metrics))
         } else {
-            original
-        };
-        Some((line, metrics))
+            Some((original, original_width as f32, metrics))
+        }
     })?;
     let mut runs = Vec::new();
     // SAFETY: line retains the array, runs and attribute dictionaries throughout
@@ -177,7 +232,7 @@ pub(crate) fn shape(
         }
     }
     Some(Line {
-        width: line_bounds(line.as_ptr()).0 as f32,
+        width,
         above_baseline: optical_midpoint(text, metrics),
         runs,
     })
@@ -185,10 +240,7 @@ pub(crate) fn shape(
 
 // Keep indexing and UI work on separate pools. A queue of large sorts must
 // never block a frame that only needs a handful of visible labels.
-pub(crate) fn shape_batch<T>(
-    items: &[T],
-    shape_one: fn(&T) -> Option<Line>,
-) -> Option<Vec<Option<Line>>>
+pub(crate) fn shape_batch<T, R: Send>(items: &[T], shape_one: fn(&T) -> R) -> Option<Vec<R>>
 where
     T: Sync + std::panic::RefUnwindSafe,
 {

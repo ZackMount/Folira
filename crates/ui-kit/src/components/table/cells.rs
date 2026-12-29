@@ -6,6 +6,9 @@ use crate::{
 };
 use egui::{Align, Color32, Id, Rect, Response, Sense, Ui, pos2, vec2};
 
+#[cfg(test)]
+mod highlight_tests;
+
 pub fn share_bar(ui: &mut Ui, ratio: f32, height: f32, label: Option<&str>) -> Response {
     let id = ui.next_auto_id();
     let h = if label.is_some() {
@@ -216,8 +219,8 @@ pub fn highlighted_cell_styled(
     if !ui.is_rect_visible(inner) {
         return;
     }
-    let metrics = text::measure_line(ui.ctx(), text_str, TextRole::Body, false);
-    let pill_h = (metrics.cap_height_pt + 6.).min(r.height() - 4.);
+    let metrics = text::role_metrics(ui.ctx(), TextRole::Body, false);
+    let pill_h = (metrics.cap_height + 6.).min(r.height() - 4.);
     let (pill_bg, pill_border) = highlight_pill_colors(p);
     for (x0, x1) in text::highlight_spans(ui.ctx(), text_str, TextRole::Body, ranges) {
         let left = (inner.left() + x0 - 0.5).max(inner.left());
@@ -291,8 +294,8 @@ pub fn paint_highlighted_text(
     let ctx = painter.ctx();
     let p = palette(ctx);
     if !ranges.is_empty() {
-        let metrics = text::measure_line(ctx, text_str, role, strong);
-        let pill_h = (metrics.cap_height_pt + 5.).min(rect.height().max(12.) - 2.);
+        let metrics = text::role_metrics(ctx, role, strong);
+        let pill_h = (metrics.cap_height + 5.).min(rect.height().max(12.) - 2.);
         let (pill_bg, pill_border) = highlight_pill_colors(p);
         for (x0, x1) in text::highlight_spans(ctx, text_str, role, ranges) {
             let left = (rect.left() + x0 - 1.0).max(rect.left());

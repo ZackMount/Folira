@@ -13,6 +13,12 @@ use ui_kit::{
 const MAX_DEPARTING_ROWS: usize = 24;
 const MAX_ENTERING_ROWS: usize = 48;
 
+// Only the caller's stable file identity should register an interactive widget.
+pub(super) fn allocate_row(ui: &mut Ui, size: egui::Vec2) -> Rect {
+    let (_, rect) = ui.allocate_space(size);
+    ui.layout().align_size_within_rect(size, rect)
+}
+
 #[cfg(test)]
 pub(super) fn record_row(ctx: &egui::Context, key: EntryKey, rect: Rect) {
     let id = Id::new("deletion-test-rects");
@@ -297,9 +303,11 @@ where
     let context_changed = had_prev && state.context_hash != spec.context_hash;
     let small_scroll = spec.scroll_row.abs_diff(state.scroll_row) <= 2;
     let current = build_visible();
-    let mut curr_map = HashMap::with_capacity(current.len());
-    for row in &current {
-        curr_map.insert(row.key, row.row_index);
+    // Ordinary scrolling still refreshes the snapshot for the next deletion.
+    // Only changed rows and existing ghosts need a key-to-position lookup.
+    let mut curr_map = HashMap::new();
+    if context_changed || state.data_rev != spec.data_rev || !state.departing.is_empty() {
+        curr_map.extend(current.iter().map(|row| (row.key, row.row_index)));
     }
 
     // Keep in-flight exits attached to their surviving neighbour across rapid
@@ -784,6 +792,56 @@ mod tests {
         let (exiting_s, entering_s, epoch_s, _, _) =
             sync_at(&ctx, list_id, 0.20, 200, 4, &swapped, key(99));
         assert!(!exiting_s && entering_s && epoch_s == 1);
+    }
+
+    #[test]
+    fn scrolling_refreshes_the_snapshot_before_a_visible_row_disappears() {
+        let ctx = egui::Context::default();
+        let look = theme::Look::default();
+        theme::apply(&ctx, look, theme::Palette::new(false, look.accent));
+        let id = Id::new("scroll-then-delete");
+        for (time, first, revision, visible, exiting) in [
+            (1.00, 0, 1, [0, 1, 2], false),
+            (1.01, 20, 1, [20, 21, 22], false),
+            (1.02, 21, 1, [21, 22, 23], false),
+            (1.03, 21, 2, [21, 22, 24], true),
+            (1.04, 22, 2, [22, 24, 25], true),
+            (1.60, 22, 2, [22, 24, 25], false),
+        ] {
+            drop(ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let frame = sync(
+                        ctx,
+                        ListExitSync {
+                            id,
+                            context_hash: 1,
+                            data_rev: revision,
+                            scroll_row: first,
+                            visible_len: visible.len(),
+                            total_rows: if revision == 1 { 100 } else { 99 },
+                        },
+                        || {
+                            visible
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &k)| row(first + i, k, "item"))
+                                .collect()
+                        },
+                        Some(&|k| k == key(23)),
+                    );
+                    assert_eq!(frame.is_active(), exiting);
+                    if exiting {
+                        assert!(frame.state.departing[0].key == key(23));
+                        assert_eq!(frame.ghosts[0].0, 23);
+                    }
+                    frame.finish(ctx);
+                },
+            ));
+        }
     }
 
     #[test]

@@ -194,48 +194,6 @@ pub fn measure_wrap(
     })
 }
 
-/// Returns horizontal `(start_x, end_x)` spans in points for UTF-8 byte ranges on a single line.
-#[must_use]
-pub fn highlight_spans(
-    text: &str,
-    style: FontStyle,
-    size: f32,
-    system: bool,
-    ranges: &[std::ops::Range<usize>],
-) -> Vec<(f32, f32)> {
-    if text.is_empty() || ranges.is_empty() {
-        return Vec::new();
-    }
-    CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        let (_, attrs, _) = cache.font(style, size, system);
-        let line = create_line(text, attrs);
-        ranges
-            .iter()
-            .filter_map(|range| {
-                let start_b = range.start.min(text.len());
-                let end_b = range.end.min(text.len());
-                if start_b >= end_b
-                    || !text.is_char_boundary(start_b)
-                    || !text.is_char_boundary(end_b)
-                {
-                    return None;
-                }
-                let start_u16 = text[..start_b].encode_utf16().count().cast_signed();
-                let end_u16 = text[..end_b].encode_utf16().count().cast_signed();
-                // SAFETY: `line` is valid and indices are within UTF-16 code unit bounds.
-                let (x0, x1) = unsafe {
-                    (
-                        CTLineGetOffsetForStringIndex(line.as_ptr(), start_u16, ptr::null_mut()),
-                        CTLineGetOffsetForStringIndex(line.as_ptr(), end_u16, ptr::null_mut()),
-                    )
-                };
-                Some((x0 as f32, x1 as f32))
-            })
-            .collect()
-    })
-}
-
 fn collect_char_u16_spans(text: &str) -> Vec<(usize, usize, isize, isize)> {
     let mut out = Vec::with_capacity(text.len());
     let mut u16_pos = 0isize;

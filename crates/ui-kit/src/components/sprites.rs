@@ -12,7 +12,7 @@ use std::{
 
 const PAD: usize = 1;
 
-pub(super) struct SpriteAtlas<K, V, const SIDE: usize> {
+pub(super) struct SpriteAtlas<K, V, const SIDE: usize, const KEEP: usize = 0> {
     name: &'static str,
     texture: TextureHandle,
     entries: FxHashMap<K, Option<(Rect, V)>>,
@@ -21,17 +21,17 @@ pub(super) struct SpriteAtlas<K, V, const SIDE: usize> {
     shelf: usize,
     pass: u64,
     rasters: u8,
+    prefix: Vec<Color32>,
+    prefix_used: bool,
 }
 
-impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
-    SpriteAtlas<K, V, SIDE>
+impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize, const KEEP: usize>
+    SpriteAtlas<K, V, SIDE, KEEP>
 {
-    fn blank(ctx: &Context, name: &'static str) -> TextureHandle {
-        ctx.load_texture(
-            name,
-            ColorImage::filled([SIDE, SIDE], Color32::TRANSPARENT),
-            TextureOptions::LINEAR,
-        )
+    fn page(ctx: &Context, name: &'static str, prefix: &[Color32]) -> TextureHandle {
+        let mut image = ColorImage::filled([SIDE, SIDE], Color32::TRANSPARENT);
+        image.pixels[..prefix.len()].copy_from_slice(prefix);
+        ctx.load_texture(name, image, TextureOptions::LINEAR)
     }
 
     pub fn with<R>(ctx: &Context, name: &'static str, run: impl FnOnce(&mut Self) -> R) -> R {
@@ -42,13 +42,15 @@ impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
         } else {
             let created = Arc::new(Mutex::new(Self {
                 name,
-                texture: Self::blank(ctx, name),
+                texture: Self::page(ctx, name, &[]),
                 entries: FxHashMap::default(),
                 retired: Vec::new(),
                 cursor: [PAD; 2],
                 shelf: 0,
                 pass,
                 rasters: 0,
+                prefix: Vec::with_capacity(SIDE * KEEP),
+                prefix_used: false,
             }));
             ctx.data_mut(|d| d.get_temp_mut_or(id, created).clone())
         };
@@ -65,6 +67,10 @@ impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
         self.texture.id()
     }
 
+    pub fn held_for_pass(&self, texture: TextureId) -> bool {
+        self.retired.iter().any(|page| page.id() == texture)
+    }
+
     pub fn lookup(
         &mut self,
         ctx: &Context,
@@ -73,6 +79,9 @@ impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
         rasterize: impl FnOnce() -> Option<(ColorImage, V)>,
     ) -> Option<(TextureId, Rect, V)> {
         if let Some(&value) = self.entries.get(&key) {
+            if KEEP != 0 && !self.prefix_used {
+                self.prefix_used = value.is_some_and(|(uv, _)| Self::in_prefix(uv));
+            }
             return value.map(|(uv, metrics)| (self.texture.id(), uv, metrics));
         }
         if budget.is_some_and(|limit| self.rasters >= limit) {
@@ -84,6 +93,10 @@ impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
             rasterize().and_then(|(image, metrics)| self.pack(ctx, image).map(|uv| (uv, metrics)));
         self.entries.insert(key, value);
         value.map(|(uv, metrics)| (self.texture.id(), uv, metrics))
+    }
+
+    fn in_prefix(uv: Rect) -> bool {
+        uv.bottom() <= KEEP as f32 / SIDE as f32
     }
 
     fn pack(&mut self, ctx: &Context, image: ColorImage) -> Option<Rect> {
@@ -99,14 +112,34 @@ impl<K: Eq + Hash + Send + 'static, V: Copy + Send + 'static, const SIDE: usize>
         if self.cursor[1] + h + PAD > SIDE {
             // A pinned handle keeps the allocation alive. Rotate the
             // texture ID and let this pass finish taking its own snapshots.
-            let fresh = Self::blank(ctx, self.name);
+            // Seed the new page with the frequently reused first shelves.
+            // The texture upload is already required. Avoid hundreds of tiny
+            // uploads and re-rasterizations in the same frame as the rollover.
+            if self.prefix_used && KEEP + h + 2 * PAD <= SIDE {
+                self.entries
+                    .retain(|_, v| v.is_some_and(|(uv, _)| Self::in_prefix(uv)));
+            } else {
+                self.prefix.clear();
+                self.entries.clear();
+            }
+            self.prefix_used = false;
+            let fresh = Self::page(ctx, self.name, &self.prefix);
             self.retired
                 .push(std::mem::replace(&mut self.texture, fresh));
-            self.entries.clear();
-            self.cursor = [PAD; 2];
+            self.cursor = [PAD, self.prefix.len() / SIDE + PAD];
             self.shelf = 0;
         }
         let [x, y] = self.cursor;
+        if y + h <= KEEP {
+            let len = SIDE * (y + h);
+            if len > self.prefix.len() {
+                self.prefix.resize(len, Color32::TRANSPARENT);
+            }
+            for (row, src) in image.pixels.chunks_exact(w).enumerate() {
+                let start = (row + y) * SIDE + x;
+                self.prefix[start..start + w].copy_from_slice(src);
+            }
+        }
         self.texture
             .set_partial([x, y], image, TextureOptions::LINEAR);
         self.cursor[0] += w + PAD;
@@ -186,6 +219,59 @@ mod tests {
         drop(pins);
         assert!(textures.read().meta(old).is_none());
         assert!(textures.read().meta(latest).is_some());
+    }
+
+    #[test]
+    fn active_prefix_survives_one_rollover_without_uploading_glyphs_again() {
+        type Sheet = SpriteAtlas<u8, (), 16, 4>;
+        let ctx = Context::default();
+        let mut target = None;
+        let pass = ctx.run(egui::RawInput::default(), |ctx| {
+            Sheet::with(ctx, "prefix", |sheet| {
+                let block = |height, color| Some((ColorImage::filled([14, height], color), ()));
+                let (old, uv, ()) = sheet
+                    .lookup(ctx, 1, None, || block(3, Color32::RED))
+                    .unwrap();
+                assert_eq!(
+                    sheet.lookup(ctx, 1, None, || unreachable!()).unwrap().0,
+                    old
+                );
+                sheet
+                    .lookup(ctx, 2, None, || block(10, Color32::BLUE))
+                    .unwrap();
+                let (next, lower, ()) = sheet
+                    .lookup(ctx, 3, None, || block(10, Color32::GREEN))
+                    .unwrap();
+                assert_ne!(next, old);
+                assert!(!sheet.entries.contains_key(&2));
+                assert!(lower.top() > uv.bottom());
+                assert_eq!(
+                    sheet.lookup(ctx, 1, None, || unreachable!()),
+                    Some((next, uv, ()))
+                );
+                assert_eq!(sheet.prefix.len(), 16 * 4);
+                target = Some(next);
+                // Oversized glyphs must reclaim the whole page, including the prefix.
+                let (full, _, ()) = sheet
+                    .lookup(ctx, 4, None, || block(14, Color32::BLUE))
+                    .unwrap();
+                assert_ne!(full, next);
+                assert!(!sheet.entries.contains_key(&1));
+            });
+        });
+        let uploads = pass
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| Some(*id) == target)
+            .map(|(_, change)| change)
+            .collect::<Vec<_>>();
+        assert_eq!(uploads.len(), 2);
+        let egui::ImageData::Color(page) = &uploads[0].image;
+        assert_eq!(page[(1, 1)], Color32::RED);
+        assert_eq!(page[(14, 3)], Color32::RED);
+        assert_eq!(page[(4, 4)], Color32::TRANSPARENT);
+        assert_eq!(uploads[1].pos, Some([1, 5]));
     }
 
     #[test]

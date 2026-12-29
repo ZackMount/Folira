@@ -208,7 +208,7 @@ pub(super) fn render_visible_tree_rows(
             index: i,
             values,
             widths: pass.widths,
-            width: pass.width,
+            size: vec2(pass.width, pass.row_h),
             is_single_primary,
             marquee_active: pass.marquee_active,
             selection,
@@ -251,7 +251,7 @@ struct TreeRowSpec {
     index: usize,
     values: values::Values,
     widths: [f32; 9],
-    width: f32,
+    size: egui::Vec2,
     is_single_primary: bool,
     marquee_active: bool,
     selection: SelectionPresenceSample,
@@ -422,8 +422,7 @@ fn prepare_tree_row(
         volume: disk.volume,
         entry: id,
     };
-    let row_h = theme::row_height(ui.ctx());
-    let (rect, _response) = ui.allocate_exact_size(vec2(spec.width, row_h), Sense::hover());
+    let rect = list_exit::allocate_row(ui, spec.size);
     #[cfg(test)]
     list_exit::record_row(ui.ctx(), key, rect);
     let shift_y = vec2(0., spec.enter_dy);

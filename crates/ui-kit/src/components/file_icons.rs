@@ -109,25 +109,25 @@ fn is_special_directory(path: &Path) -> bool {
     false
 }
 
-fn classify_icon_key(path: &Path, is_dir: bool) -> (NativeIconKey, PathBuf) {
+fn classify_icon_key(path: &Path, is_dir: bool) -> (NativeIconKey, &Path) {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         if BUNDLE_EXTS.binary_search(&lower.as_str()).is_ok() {
-            return (NativeIconKey::Path(path.to_path_buf()), path.to_path_buf());
+            return (NativeIconKey::Path(path.to_path_buf()), path);
         }
         if !is_dir {
-            return (NativeIconKey::Extension(lower), path.to_path_buf());
+            return (NativeIconKey::Extension(lower), path);
         }
     }
     if is_dir {
         if is_special_directory(path) {
-            return (NativeIconKey::Path(path.to_path_buf()), path.to_path_buf());
+            return (NativeIconKey::Path(path.to_path_buf()), path);
         }
-        return (NativeIconKey::GenericFolder, PathBuf::from("/private/tmp"));
+        return (NativeIconKey::GenericFolder, Path::new("/private/tmp"));
     }
     (
         NativeIconKey::GenericFile,
-        PathBuf::from("/.folira-generic-file-icon"),
+        Path::new("/.folira-generic-file-icon"),
     )
 }
 
@@ -183,7 +183,7 @@ pub fn paint_entry_icon(painter: &Painter, rect: Rect, path: &Path, is_dir: bool
                 },
             )
         };
-        draw(kind, &source, Some(MAX_RASTERS_PER_PASS)).or_else(|| {
+        draw(kind, source, Some(MAX_RASTERS_PER_PASS)).or_else(|| {
             if is_dir {
                 draw(
                     NativeIconKey::GenericFolder,
@@ -289,6 +289,26 @@ mod tests {
         assert_eq!(
             classify_icon_key(Path::new("/Users/zack/work/Makefile"), false).0,
             NativeIconKey::GenericFile
+        );
+    }
+
+    #[test]
+    fn icon_source_borrows_visible_paths_and_preserves_generic_fallbacks() {
+        for (path, dir) in [
+            ("/Applications/Folira.app", true),
+            ("/Users/zack/Desktop", true),
+            ("/sources/main.rs", false),
+        ] {
+            let path = Path::new(path);
+            assert!(std::ptr::eq(classify_icon_key(path, dir).1, path));
+        }
+        assert_eq!(
+            classify_icon_key(Path::new("/sources"), true).1,
+            Path::new("/private/tmp")
+        );
+        assert_eq!(
+            classify_icon_key(Path::new("/sources/README"), false).1,
+            Path::new("/.folira-generic-file-icon")
         );
     }
 

@@ -8,7 +8,11 @@ use crate::{
 };
 use egui::{Align, Color32, ColorImage, Id, Mesh, Painter, Rect, Shape, TextureId, Vec2, vec2};
 use rustc_hash::FxHashMap;
-use std::sync::{Arc, Mutex};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct GlyphKey {
@@ -20,11 +24,12 @@ struct GlyphKey {
 }
 const SIDE: usize = 1024;
 const PHASES: i32 = 8;
-type Atlas = SpriteAtlas<GlyphKey, Vec2, SIDE>;
+// Half a MiB of CPU storage retains common glyph coverage at 2×.
+type Atlas = SpriteAtlas<GlyphKey, Vec2, SIDE, 128>;
 
 #[derive(Hash, PartialEq, Eq)]
-struct Key {
-    text: String,
+struct Key<'a> {
+    text: Cow<'a, str>,
     style: FontStyle,
     size: u32,
     system: bool,
@@ -49,15 +54,16 @@ struct Line {
 
 #[derive(Default)]
 struct Lines {
-    entries: FxHashMap<Arc<Key>, Arc<Line>>,
-    order: std::collections::VecDeque<Arc<Key>>,
+    entries: FxHashMap<Arc<Key<'static>>, Arc<Line>>,
+    order: std::collections::VecDeque<Arc<Key<'static>>>,
     quads: usize,
 }
 
 impl Lines {
     // Evict a few old rows per frame. Clearing the whole table at the
     // capacity boundary would discard labels prepared for the current pass.
-    fn insert(&mut self, key: Key, line: Arc<Line>) {
+    fn insert(&mut self, key: Key<'_>, line: Arc<Line>) {
+        let key = key.into_owned();
         self.quads += line.quads.len();
         if let Some(old) = self.entries.get_mut(&key) {
             self.quads -= old.quads.len();
@@ -79,7 +85,12 @@ impl Lines {
     }
 }
 impl Line {
-    fn new(ctx: &egui::Context, atlas: &mut Atlas, key: &Key, line: &glyphs::Line) -> Option<Self> {
+    fn new(
+        ctx: &egui::Context,
+        atlas: &mut Atlas,
+        key: &Key<'_>,
+        line: &glyphs::Line,
+    ) -> Option<Self> {
         let scale = f32::from_bits(key.scale);
         let texture = atlas.texture_id();
         let mut quads = Vec::with_capacity(key.text.len().min(96));
@@ -179,7 +190,14 @@ impl Line {
     }
 }
 
-impl Key {
+impl Key<'_> {
+    fn into_owned(self) -> Key<'static> {
+        Key {
+            text: Cow::Owned(self.text.into_owned()),
+            ..self
+        }
+    }
+
     fn shape(&self) -> Option<glyphs::Line> {
         glyphs::shape(
             &self.text,
@@ -198,12 +216,15 @@ fn cache(ctx: &egui::Context) -> Arc<Mutex<Lines>> {
     })
 }
 
-fn cached(ctx: &egui::Context, key: Key) -> Option<Arc<Line>> {
+fn cached(ctx: &egui::Context, key: Key<'_>, drawing: bool) -> Option<Arc<Line>> {
     let cache = cache(ctx);
     Atlas::with(ctx, "folira-table-glyphs", |atlas| {
         let mut lines = cache.lock().expect("table glyph cache");
+        // A batch can rotate the page between shaping and painting. Draw
+        // previously prepared lines with their own page for this pass only.
+        // The next pass will reshape them in parallel on the current page.
         if let Some(line) = lines.entries.get(&key)
-            && line.texture == atlas.texture_id()
+            && (line.texture == atlas.texture_id() || drawing && atlas.held_for_pass(line.texture))
         {
             return Some(Arc::clone(line));
         }
@@ -213,7 +234,12 @@ fn cached(ctx: &egui::Context, key: Key) -> Option<Arc<Line>> {
     })
 }
 
-fn make_key(ctx: &egui::Context, label: &str, role: TextRole, limit: Option<f32>) -> Option<Key> {
+fn make_key<'a>(
+    ctx: &egui::Context,
+    label: &'a str,
+    role: TextRole,
+    limit: Option<f32>,
+) -> Option<Key<'a>> {
     // Standalone punctuation uses the measured optical midpoint of all ink.
     if label.is_empty()
         || label.len() > 4096
@@ -225,7 +251,7 @@ fn make_key(ctx: &egui::Context, label: &str, role: TextRole, limit: Option<f32>
     let (style, size, system) = text::resolve_role(ctx, role, false);
     let scale = ctx.pixels_per_point().clamp(1., 4.);
     Some(Key {
-        text: label.to_owned(),
+        text: Cow::Borrowed(label),
         style,
         size: size.to_bits(),
         system,
@@ -241,7 +267,7 @@ fn prepare(
     role: TextRole,
     limit: Option<f32>,
 ) -> Option<Arc<Line>> {
-    cached(ctx, make_key(ctx, label, role, limit)?)
+    cached(ctx, make_key(ctx, label, role, limit)?, false)
 }
 
 /// Shape the visible names together on large jumps. Small changes and repeated
@@ -254,36 +280,79 @@ pub fn prepare_table_labels<'a>(
     ctx: &egui::Context,
     labels: impl Iterator<Item = (&'a str, Option<Rect>)>,
 ) {
+    prepare_table_matches(ctx, labels.map(|(s, rect)| (s, rect, &[][..])));
+}
+
+type MatchLabel<'a> = (Key<'a>, &'a [Range<usize>]);
+
+fn measure_match((key, ranges): &MatchLabel<'_>) -> Option<glyphs::Measured> {
+    glyphs::shape_matched(
+        &key.text,
+        key.style,
+        f32::from_bits(key.size),
+        key.system,
+        key.limit.map(f32::from_bits),
+        ranges,
+    )
+}
+
+/// Prepare visible table labels and the logical highlight spans on their original text.
+///
+/// # Panics
+/// Panics if a previous panic poisoned the table glyph cache.
+pub fn prepare_table_matches<'a>(
+    ctx: &egui::Context,
+    labels: impl Iterator<Item = (&'a str, Option<Rect>, &'a [Range<usize>])>,
+) {
+    const BATCH: usize = 12;
     let mut missing: Vec<_> = labels
-        .filter_map(|(s, rect)| {
+        .filter_map(|(s, rect, ranges)| {
             let limit = rect.map(|r| r.shrink2(vec2(super::cells::PADDING, 0.)).width());
             if limit.is_some_and(|w| w < 1.) {
                 return None;
             }
-            make_key(ctx, s, TextRole::Body, limit)
+            make_key(ctx, s, TextRole::Body, limit).map(|k| (k, ranges))
         })
         .collect();
+    if missing.is_empty() {
+        return;
+    }
     let cache = cache(ctx);
-    {
+    // Rotating the atlas retires the previous texture, including cached lines.
+    Atlas::with(ctx, "folira-table-glyphs", |atlas| {
         let state = cache.lock().expect("table glyph cache");
-        missing.retain(|k| !state.entries.contains_key(k));
-    }
-    if missing.len() >= 12
-        && let Some(lines) = glyphs::shape_batch(&missing, Key::shape)
-    {
-        // The atlas belongs to the UI thread. Only the copied glyph positions
-        // and retained fonts cross the worker boundary.
-        Atlas::with(ctx, "folira-table-glyphs", |atlas| {
-            let mut state = cache.lock().expect("table glyph cache");
-            for (key, line) in missing.into_iter().zip(lines) {
-                if let Some(shaped) = line
-                    && let Some(line) = Line::new(ctx, atlas, &key, &shaped)
-                {
-                    state.insert(key, Arc::new(line));
-                }
-            }
+        missing.retain(|(k, _)| {
+            state
+                .entries
+                .get(k)
+                .is_none_or(|l| l.texture != atlas.texture_id())
         });
+    });
+    if missing.len() < BATCH && !missing.iter().any(|(_, r)| !r.is_empty()) {
+        return;
     }
+    let measured = (missing.len() >= BATCH)
+        .then(|| glyphs::shape_batch(&missing, measure_match))
+        .flatten()
+        .unwrap_or_else(|| missing.iter().map(measure_match).collect());
+    // Only copied offsets and retained run fonts cross the worker boundary.
+    Atlas::with(ctx, "folira-table-glyphs", |atlas| {
+        let mut state = cache.lock().expect("table glyph cache");
+        for ((key, ranges), result) in missing.into_iter().zip(measured) {
+            let Some(shaped) = result else { continue };
+            native::highlight::remember(
+                &key.text,
+                key.style,
+                f32::from_bits(key.size),
+                key.system,
+                ranges,
+                shaped.spans,
+            );
+            if let Some(line) = Line::new(ctx, atlas, &key, &shaped.line) {
+                state.insert(key, Arc::new(line));
+            }
+        }
+    });
 }
 
 /// Horizontal name panning and painting can share the same shaped line.
@@ -305,7 +374,8 @@ pub(super) fn paint(
     truncate: bool,
 ) -> bool {
     if rect.width() >= 1.
-        && let Some(line) = prepare(paint.ctx(), label, role, truncate.then_some(rect.width()))
+        && let Some(key) = make_key(paint.ctx(), label, role, truncate.then_some(rect.width()))
+        && let Some(line) = cached(paint.ctx(), key, true)
     {
         text::record_label(paint, label);
         let scale = paint.ctx().pixels_per_point().clamp(1., 4.);
@@ -368,7 +438,11 @@ mod tests {
             let mut entries = Lines::default();
             let short = prepare(ctx, "a", TextRole::Body, None).unwrap();
             let long = prepare(ctx, &"a".repeat(128), TextRole::Body, None).unwrap();
-            let key = |n| make_key(ctx, &format!("name{n}"), TextRole::Body, None).unwrap();
+            let key = |n| {
+                make_key(ctx, &format!("name{n}"), TextRole::Body, None)
+                    .unwrap()
+                    .into_owned()
+            };
             for i in 0..1025 {
                 entries.insert(key(i), short.clone());
             }
@@ -479,6 +553,17 @@ mod tests {
                     .unwrap();
                 assert_ne!(line.texture, next);
             });
+            let held = cached(
+                ctx,
+                make_key(ctx, "Report", TextRole::Body, None).unwrap(),
+                true,
+            )
+            .unwrap();
+            assert!(Arc::ptr_eq(&line, &held));
+            assert_eq!(
+                held.mesh(Vec2::ZERO, Color32::WHITE).texture_id,
+                line.texture
+            );
             // The first attempt crosses a page boundary and must take the
             // full-line paint path for this frame. Subsequent hits are safe.
             assert!(get().is_none());

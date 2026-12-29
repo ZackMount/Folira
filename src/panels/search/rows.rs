@@ -21,7 +21,14 @@ use ui_kit::{
     theme::{self, palette},
 };
 
-fn highlighted(ui: &Ui, catalog: &Catalog, rect: Rect, text: &str, is_path: bool, in_trash: bool) {
+fn highlighted(
+    ui: &Ui,
+    ranges: &[std::ops::Range<usize>],
+    rect: Rect,
+    text: &str,
+    is_path: bool,
+    in_trash: bool,
+) {
     let palette_values = palette(ui.ctx());
     let normal = if in_trash && !is_path {
         palette_values.red
@@ -30,7 +37,6 @@ fn highlighted(ui: &Ui, catalog: &Catalog, rect: Rect, text: &str, is_path: bool
     } else {
         palette_values.text
     };
-    let ranges = catalog.highlights.ranges(text, is_path);
     if ranges.is_empty() {
         if in_trash && !is_path {
             c::table_cell_strikethrough(ui, rect, text, palette_values.red, false);
@@ -44,7 +50,7 @@ fn highlighted(ui: &Ui, catalog: &Catalog, rect: Rect, text: &str, is_path: bool
         ui,
         rect,
         text,
-        &ranges,
+        ranges,
         strike.then_some(palette_values.red),
         strike,
     );
@@ -58,7 +64,7 @@ struct RowPlace {
     selection: SelectionPresenceSample,
     enter_alpha: f32,
     enter_dy: f32,
-    width: f32,
+    size: egui::Vec2,
     scroll_id: egui::Id,
 }
 
@@ -68,6 +74,8 @@ struct VisibleSearchRow {
     in_trash: bool,
     enter_alpha: f32,
     full_path: std::path::PathBuf,
+    name_hits: Vec<std::ops::Range<usize>>,
+    path_hits: Vec<std::ops::Range<usize>>,
     icon_rect: Rect,
     cols: [Rect; 7],
     selection_stroke: Option<c::SelectionStroke>,
@@ -85,8 +93,7 @@ fn prepare_search_row(
     if !catalog.live(key) {
         return None;
     }
-    let row_h = theme::row_height(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(vec2(place.width, row_h), Sense::hover());
+    let rect = list_exit::allocate_row(ui, place.size);
     #[cfg(test)]
     list_exit::record_row(ui.ctx(), key, rect);
     let index = catalog.volumes[&key.volume].index();
@@ -125,6 +132,18 @@ fn prepare_search_row(
         dir,
         in_trash,
         enter_alpha: place.enter_alpha,
+        name_hits: if ui.is_rect_visible(cols[0]) {
+            catalog.highlights.ranges(&name(index, id), false)
+        } else {
+            Vec::new()
+        },
+        path_hits: if ui.is_rect_visible(cols[1]) {
+            catalog
+                .highlights
+                .ranges(&full_path.to_string_lossy(), true)
+        } else {
+            Vec::new()
+        },
         full_path,
         icon_rect,
         cols,
@@ -147,7 +166,14 @@ fn paint_search_row_text(
             continue;
         }
         match spec.col {
-            Col::Name => highlighted(ui, catalog, rect, &name(index, id), false, row.in_trash),
+            Col::Name => highlighted(
+                ui,
+                &row.name_hits,
+                rect,
+                &name(index, id),
+                false,
+                row.in_trash,
+            ),
             Col::Path => {
                 let mut path = rect;
                 if let Some(issue) = view.model.issue_for(row.key) {
@@ -159,7 +185,7 @@ fn paint_search_row_text(
                 if path.is_positive() {
                     highlighted(
                         ui,
-                        catalog,
+                        &row.path_hits,
                         path,
                         &row.full_path.to_string_lossy(),
                         true,
@@ -330,7 +356,7 @@ fn paint_batched_search_rows(
             );
         },
     );
-    c::prepare_table_labels(
+    c::prepare_table_matches(
         ui.ctx(),
         batched.iter().flat_map(|row| {
             let idx = catalog.volumes[&row.key.volume].index();
@@ -338,13 +364,20 @@ fn paint_batched_search_rows(
                 std::borrow::Cow::Borrowed(s) if !row.in_trash => Some(s),
                 _ => None,
             };
-            [(title, row.cols[0]), (row.full_path.to_str(), row.cols[1])]
-                .into_iter()
-                .filter_map(|(label, rect)| {
-                    label
-                        .filter(|_| ui.is_rect_visible(rect))
-                        .map(|s| (s, Some(rect)))
-                })
+            [
+                (title, row.cols[0], row.name_hits.as_slice()),
+                (
+                    row.full_path.to_str(),
+                    row.cols[1],
+                    row.path_hits.as_slice(),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(label, rect, hits)| {
+                label
+                    .filter(|_| ui.is_rect_visible(rect))
+                    .map(|s| (s, Some(rect), hits))
+            })
         }),
     );
     // Pass 3: batch all CoreText labels into one contiguous texture run.
@@ -439,7 +472,7 @@ pub(super) fn render_visible_search_rows(
                 selection,
                 enter_alpha,
                 enter_dy,
-                width: l.width,
+                size: vec2(l.width, row_h),
                 scroll_id: l.v_id,
             };
             if let Some(prepared) = prepare_search_row(view, ui, catalog, place, key, specs, out) {
