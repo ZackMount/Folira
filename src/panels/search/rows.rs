@@ -70,8 +70,6 @@ struct VisibleSearchRow {
     full_path: std::path::PathBuf,
     icon_rect: Rect,
     cols: [Rect; 7],
-    specs: [SearchColumnSpec; 7],
-    col_count: usize,
     selection_stroke: Option<c::SelectionStroke>,
 }
 
@@ -81,6 +79,7 @@ fn prepare_search_row(
     catalog: &Catalog,
     place: RowPlace,
     key: fs_index::GlobalEntryId,
+    specs: &[SearchColumnSpec],
     out: &mut Vec<Op>,
 ) -> Option<VisibleSearchRow> {
     if !catalog.live(key) {
@@ -108,10 +107,9 @@ fn prepare_search_row(
         place.selection,
         list_active,
     );
-    let (specs, col_count) = column_specs(view);
-    let mut cols = cells(rect, &specs, col_count);
+    let mut cols = cells(rect, specs);
     if place.enter_dy.abs() > 0.05 {
-        for c_rect in &mut cols[..col_count] {
+        for c_rect in &mut cols[..specs.len()] {
             *c_rect = c_rect.translate(vec2(0., place.enter_dy));
         }
     }
@@ -130,8 +128,6 @@ fn prepare_search_row(
         full_path,
         icon_rect,
         cols,
-        specs,
-        col_count,
         selection_stroke,
     })
 }
@@ -141,15 +137,15 @@ fn paint_search_row_text(
     ui: &Ui,
     catalog: &Catalog,
     row: &VisibleSearchRow,
+    specs: &[SearchColumnSpec],
     palette_values: ui_kit::tokens::Palette,
 ) {
     let index = catalog.volumes[&row.key.volume].index();
     let id = row.key.entry;
-    let path_text = row.full_path.to_string_lossy();
-    for (&rect, &spec) in row.cols[..row.col_count]
-        .iter()
-        .zip(&row.specs[..row.col_count])
-    {
+    for (&rect, spec) in row.cols.iter().zip(specs) {
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
         match spec.col {
             Col::Name => highlighted(ui, catalog, rect, &name(index, id), false, row.in_trash),
             Col::Path => {
@@ -161,7 +157,14 @@ fn paint_search_row_text(
                     path.min.x += space;
                 }
                 if path.is_positive() {
-                    highlighted(ui, catalog, path, &path_text, true, false);
+                    highlighted(
+                        ui,
+                        catalog,
+                        path,
+                        &row.full_path.to_string_lossy(),
+                        true,
+                        false,
+                    );
                 }
             }
             Col::LogicalSize => cell(
@@ -193,11 +196,12 @@ fn paint_search_row_text(
                 true,
             ),
             Col::Extension => {
-                if index.ext(id) != 0 {
+                let extension = index.ext(id);
+                if extension != 0 {
                     cell(
                         ui,
                         rect,
-                        ext(index, index.ext(id), view.strings),
+                        ext(index, extension, view.strings),
                         palette_values.subtext,
                         false,
                     );
@@ -305,6 +309,7 @@ fn paint_batched_search_rows(
     ui: &mut Ui,
     catalog: &Catalog,
     batched: &[VisibleSearchRow],
+    specs: &[SearchColumnSpec],
 ) {
     let palette_values = palette(ui.ctx());
     // Pass 2: batch all entry icons into one contiguous atlas texture run.
@@ -313,6 +318,9 @@ fn paint_batched_search_rows(
         batched,
         |row| row.enter_alpha,
         |ui, row| {
+            if !ui.is_rect_visible(row.icon_rect) {
+                return;
+            }
             c::paint_entry_icon(
                 ui.painter(),
                 row.icon_rect,
@@ -345,7 +353,7 @@ fn paint_batched_search_rows(
         batched,
         |row| row.enter_alpha,
         |ui, row| {
-            paint_search_row_text(view, ui, catalog, row, palette_values);
+            paint_search_row_text(view, ui, catalog, row, specs, palette_values);
         },
     );
 }
@@ -412,6 +420,8 @@ pub(super) fn render_visible_search_rows(
     if range.start < real_end {
         let real = range.start..real_end;
         let mut batched = Vec::with_capacity(real.len());
+        let (columns, count) = column_specs(view);
+        let specs = &columns[..count];
         // Pass 1: allocate rows, paint untextured selection/hover fills, handle input.
         for (i, key) in real.clone().zip(catalog.page(real)) {
             exit.paint_before_row(ui, i, l.width, row_h, view.widths[0]);
@@ -432,12 +442,12 @@ pub(super) fn render_visible_search_rows(
                 width: l.width,
                 scroll_id: l.v_id,
             };
-            if let Some(prepared) = prepare_search_row(view, ui, catalog, place, key, out) {
+            if let Some(prepared) = prepare_search_row(view, ui, catalog, place, key, specs, out) {
                 row_strokes.extend(prepared.selection_stroke);
                 batched.push(prepared);
             }
         }
-        paint_batched_search_rows(view, ui, catalog, &batched);
+        paint_batched_search_rows(view, ui, catalog, &batched, specs);
     }
     exit.paint_trailing(ui, real_end, l.width, row_h, view.widths[0]);
     c::paint_selection_strokes(ui.painter(), backdrop_stroke, row_strokes);

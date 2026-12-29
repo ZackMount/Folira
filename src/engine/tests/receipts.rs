@@ -1,5 +1,5 @@
 use super::{Engine, Filter, Id, Request, Result, VolumeId, until};
-use crate::engine::{FileChange, FileReceipt, Refresh, trash_store};
+use crate::engine::{FileChange, FileReceipt, Notice, Refresh, trash_store};
 use fs_index::GlobalEntryId;
 use fs_macos::actions::TrashedItem;
 use std::{
@@ -171,6 +171,50 @@ fn late_success_brings_forward_only_an_unpublished_change() {
 
 #[test]
 fn shutdown_commits_the_final_receipt_and_keeps_detached_volume_mappings() -> Result<()> {
+    save_on_shutdown(Scenario::Normal)
+}
+
+#[test]
+fn shutdown_recovers_trash_receipts_after_a_temporary_store_error() -> Result<()> {
+    save_on_shutdown(Scenario::Retry)
+}
+
+#[test]
+fn temporary_store_failure_survives_volume_removal() -> Result<()> {
+    save_on_shutdown(Scenario::Remove)
+}
+
+#[test]
+fn temporary_store_failure_survives_replacement_scan() -> Result<()> {
+    save_on_shutdown(Scenario::Reload)
+}
+
+#[test]
+fn temporary_store_failure_does_not_revive_a_put_back_after_disconnect() -> Result<()> {
+    save_on_shutdown(Scenario::PutBack)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Normal,
+    Retry,
+    Remove,
+    Reload,
+    PutBack,
+}
+
+fn wait_for_store_error(engine: &Engine, limit: Instant) -> Result<()> {
+    loop {
+        match engine.notices.recv_deadline(limit)? {
+            Notice::Error(_) => return Ok(()),
+            Notice::Failed(_, e) => anyhow::bail!("{}", e.detail),
+            Notice::Loaded(..) | Notice::Mounts(_) => (),
+        }
+    }
+}
+
+fn save_on_shutdown(scenario: Scenario) -> Result<()> {
+    let interrupt = scenario != Scenario::Normal;
     let (_tmp, root, mut engine) = fixture()?;
     let home = root.parent().unwrap();
     let watch = engine
@@ -206,16 +250,63 @@ fn shutdown_commits_the_final_receipt_and_keeps_detached_volume_mappings() -> Re
         device: u64::MAX,
         ..item.clone()
     };
-    trash_store::save(home, vec![detached.clone()])?;
+    let mut stored = vec![detached.clone()];
+    if scenario == Scenario::PutBack {
+        stored.push(item.clone());
+    }
+    trash_store::save(home, stored)?;
+    let store = home.join("Library/Application Support/Folira/trash_state.json");
+    let held = home.join("original.json");
+    if interrupt {
+        fs::rename(&store, &held)?;
+        fs::create_dir(&store)?;
+    }
     fs::rename(&item.original_path, &item.trash_path)?;
     engine.file_receipts().send(vec![FileReceipt {
         key,
         instance,
-        target,
+        target: target.clone(),
         original_path: item.original_path.clone(),
         change: FileChange::Trashed(item.clone()),
     }])?;
+    if interrupt {
+        let limit = Instant::now() + Duration::from_secs(10);
+        wait_for_store_error(&engine, limit)?;
+        if scenario == Scenario::PutBack {
+            fs::rename(&item.trash_path, &item.original_path)?;
+            engine.file_receipts().send(vec![FileReceipt {
+                key,
+                instance,
+                target: fs_macos::actions::Target {
+                    path: item.trash_path.clone(),
+                    ..target
+                },
+                original_path: item.original_path.clone(),
+                change: FileChange::Restored(item.original_path.clone()),
+            }])?;
+        }
+        // Removal and replacement both flush before dropping the old coordinator.
+        if matches!(scenario, Scenario::Remove | Scenario::PutBack) {
+            engine.remove(VOLUME)?;
+            wait_for_store_error(&engine, limit)?;
+        } else if scenario == Scenario::Reload {
+            engine.load(VOLUME, fs_macos::volumes::inspect(&root)?, true)?;
+            loop {
+                match engine.notices.recv_deadline(limit)? {
+                    Notice::Failed(_, e) => anyhow::bail!("{}", e.detail),
+                    Notice::Loaded(VOLUME, _) => break,
+                    Notice::Loaded(..) | Notice::Mounts(_) | Notice::Error(_) => (),
+                }
+            }
+        }
+        fs::remove_dir(&store)?;
+        fs::rename(held, &store)?;
+    }
     engine.shutdown()?;
-    assert_eq!(trash_store::load(home)?, [detached, item]);
+    if scenario == Scenario::PutBack {
+        assert_eq!(trash_store::load(home)?, [detached]);
+    } else {
+        assert_eq!(trash_store::load(home)?, [detached, item]);
+    }
     Ok(())
 }

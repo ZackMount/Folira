@@ -333,6 +333,9 @@ pub fn ext(v: &Index, id: u32, s: &Strings) -> String {
 }
 pub fn grouped(value: usize) -> String {
     let digits = value.to_string();
+    if value < 1000 {
+        return digits;
+    }
     let mut result = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -365,14 +368,17 @@ pub fn bytes(n: u64) -> String {
     format!("{x:.1} {unit}")
 }
 pub fn date(seconds: i64) -> String {
-    chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
-        || seconds.to_string(),
-        |d| {
-            d.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        },
-    )
+    use chrono::Timelike;
+    let Some(utc) = chrono::DateTime::from_timestamp(seconds, 0) else {
+        return seconds.to_string();
+    };
+    let local = utc.with_timezone(&chrono::Local);
+    // Avoid parsing a format string for every table cell. A local offset can
+    // cross chrono's date range for a valid UTC timestamp at either extreme.
+    let Some(time) = utc.naive_utc().checked_add_offset(*local.offset()) else {
+        return local.format("%Y-%m-%d %H:%M").to_string();
+    };
+    format!("{} {:02}:{:02}", time.date(), time.hour(), time.minute())
 }
 pub fn created_date(seconds: i64, s: &Strings) -> String {
     if seconds == fs_index::CREATED_UNKNOWN {
@@ -419,6 +425,40 @@ pub fn journal_bytes(delta: i128) -> String {
 }
 #[cfg(test)]
 mod byte_tests {
+    #[test]
+    fn table_dates_and_small_counts_keep_their_original_format() {
+        for seconds in [
+            i64::MIN,
+            -62_167_219_200,
+            -1,
+            0,
+            1,
+            1_711_846_800,
+            1_761_440_400,
+            253_402_300_800,
+            i64::MAX,
+        ] {
+            let formatted = chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
+                || seconds.to_string(),
+                |utc| {
+                    utc.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                },
+            );
+            assert_eq!(super::date(seconds), formatted);
+        }
+        for (n, expected) in [
+            (0, "0"),
+            (19, "19"),
+            (999, "999"),
+            (1000, "1,000"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(super::grouped(n), expected);
+        }
+    }
+
     #[test]
     fn signs_and_full_journal_range() {
         assert_eq!(super::signed_bytes(0), "0 B");

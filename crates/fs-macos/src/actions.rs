@@ -243,9 +243,28 @@ impl<T> BatchOutcome<T> {
 /// identities. Only parent paths are resolved, never the final symlink.
 #[must_use]
 pub fn top_level<T>(items: &[T], path: impl Fn(&T) -> &Path) -> (Vec<&T>, Vec<PathBuf>) {
+    let Some(result) = top_level_until(items, path, || false) else {
+        unreachable!("unconditional selection")
+    };
+    result
+}
+
+/// Cancellation discards the entire plan before any file operation starts.
+/// An in-flight filesystem call finishes before the next cancellation check.
+#[must_use]
+pub fn top_level_until<T>(
+    items: &[T],
+    path: impl Fn(&T) -> &Path,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<(Vec<&T>, Vec<PathBuf>)> {
     let mut parents = std::collections::HashMap::new();
-    let mut keys = Vec::with_capacity(items.len());
+    // Keep subtrees adjacent while collecting paths, avoiding one uninterruptible
+    // sort. Equal canonical paths retain the first selected identity.
+    let mut keys = std::collections::BTreeMap::new();
     for (i, item) in items.iter().enumerate() {
+        if cancelled() {
+            return None;
+        }
         let p = path(item);
         let key = if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
             // Unresolvable parents keep their spelling for the per-item
@@ -257,39 +276,40 @@ pub fn top_level<T>(items: &[T], path: impl Fn(&T) -> &Path) -> (Vec<&T>, Vec<Pa
         } else {
             p.to_owned()
         };
-        keys.push((key, i));
+        keys.entry(key).or_insert(i);
     }
 
-    // Path ordering groups each subtree directly after its parent. The
-    // original index breaks ties so the first selected identity wins.
-    keys.sort_unstable();
     let mut keep = vec![false; items.len()];
     let mut covered: Option<&Path> = None;
-    let mut previous = None;
-    for (pos, (key, i)) in keys.iter().enumerate() {
-        if previous == Some(key) || covered.is_some_and(|p| key.starts_with(p)) {
+    let mut ordered = keys.iter().peekable();
+    while let Some((key, &i)) = ordered.next() {
+        if cancelled() {
+            return None;
+        }
+        if covered.is_some_and(|p| key.starts_with(p)) {
             continue;
         }
-        previous = Some(key);
-        keep[*i] = true;
-        let has_children = keys
-            .get(pos + 1)
+        keep[i] = true;
+        let has_children = ordered
+            .peek()
             .is_some_and(|(next, _)| next.starts_with(key));
-        covered = (has_children
-            && fs::symlink_metadata(path(&items[*i])).is_ok_and(|m| m.is_dir()))
-        .then_some(key);
+        covered = (has_children && fs::symlink_metadata(path(&items[i])).is_ok_and(|m| m.is_dir()))
+            .then_some(key);
     }
 
     let mut selected = Vec::new();
     let mut skipped = Vec::new();
     for (item, keep) in items.iter().zip(keep) {
+        if cancelled() {
+            return None;
+        }
         if keep {
             selected.push(item);
         } else {
             skipped.push(path(item).to_owned());
         }
     }
-    (selected, skipped)
+    Some((selected, skipped))
 }
 
 /// Returns the top-level selection and the skipped duplicates and descendants.
@@ -441,6 +461,39 @@ mod tests {
                 outer.join("inside")
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_selection_preparation_never_returns_a_partial_plan() -> io::Result<()> {
+        use std::{cell::Cell, path::PathBuf};
+
+        let tmp = tempfile::tempdir()?;
+        let paths: Vec<_> = (0..128)
+            .map(|n| tmp.path().join(format!("parent-{n}/file")))
+            .collect();
+        let visited = Cell::new(0);
+        let plan = super::top_level_until(
+            &paths,
+            |path| {
+                visited.set(visited.get() + 1);
+                path.as_path()
+            },
+            || visited.get() == 4,
+        );
+        assert!(plan.is_none());
+        assert_eq!(visited.get(), 4);
+
+        // Cancel during ordered pruning and while restoring input order.
+        for limit in [paths.len() + 3, paths.len() * 2 + 3] {
+            let mut checks = 0;
+            let plan = super::top_level_until(&paths, PathBuf::as_path, || {
+                checks += 1;
+                checks == limit
+            });
+            assert!(plan.is_none());
+            assert_eq!(checks, limit);
+        }
         Ok(())
     }
 

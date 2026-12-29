@@ -181,3 +181,104 @@ fn active_selectors_keep_their_clear_buttons_and_avoid_repeating_a_single_catego
         }
     }
 }
+
+#[test]
+fn clipped_search_and_tree_dates_reappear_on_widening() -> anyhow::Result<()> {
+    use crate::{
+        commands::Panel,
+        disk::{Ordering, Projection, Request},
+        engine::Loaded,
+        i18n::EN,
+    };
+    use fs_index::{
+        EntryId, Metadata, VolumeId,
+        sort::{SortColumn, SortOrder},
+    };
+    use fs_macos::{apfs, coordinator::IndexCoordinator, scanner::ScanProgress};
+    use std::sync::Arc;
+    let home = tempfile::tempdir()?;
+    let root = home.path().canonicalize()?;
+    let volume = VolumeId(1);
+    let guard = crate::engine::DISK_FIXTURE.lock().expect("native fixtures");
+    let mut co =
+        IndexCoordinator::rescan_volume(apfs::volume(volume, &root)?, &ScanProgress::default())?;
+    drop(co.detach_watch());
+    drop(guard);
+    let file = Metadata {
+        inode: 21,
+        created: 1_650_000_000,
+        modified: 1_720_000_000,
+        ..Metadata::default()
+    };
+    co.index.insert(EntryId::ROOT, b"decoder.rs", file)?;
+    let request = Request::new(&co.index);
+    let mut projection = Projection::default();
+    projection.build(&co.index, &request, &mut Ordering::default());
+    let g = fs_query::executor::Generation::default();
+    let rows = fs_query::volumes::VolumeSearch::default().prepare(
+        [&co.index],
+        &fs_query::parser::parse("ext:rs")?,
+        SortColumn::Name,
+        SortOrder::Asc,
+        &g,
+        g.next(),
+    )?;
+    let mut catalog = Catalog {
+        disk: Arc::new(projection),
+        rows,
+        ..Catalog::default()
+    };
+    catalog
+        .volumes
+        .insert(volume, Loaded::for_test(co, root.join("index")));
+    let model = Model {
+        disk: Some(request),
+        ..Model::default()
+    };
+    let monitor = Monitor::default();
+    let sharing = Sharing::new();
+    let view = View {
+        catalog: Some(&catalog),
+        show_created_column: true,
+        ..View::for_test(&model, &sharing, &monitor, &EN)
+    };
+    let dates = [
+        crate::browser::date(file.created),
+        crate::browser::date(file.modified),
+    ];
+    for panel in [Panel::Search, Panel::Tree] {
+        let ctx = Context::default();
+        let look = theme::Look {
+            reduce_motion: true,
+            ..Default::default()
+        };
+        theme::apply(&ctx, look, theme::Palette::new(true, look.accent));
+        for width in [440., 1440., 440.] {
+            ui_kit::text::begin_capture(&ctx);
+            drop(ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 640.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| view.show(panel, ui, &mut Vec::new()));
+                },
+            ));
+            let captured = ui_kit::text::take_captured(&ctx);
+            assert!(
+                captured.iter().any(|cell| cell == "decoder.rs"),
+                "{panel:?} {width} {captured:?}"
+            );
+            for date in &dates {
+                assert_eq!(
+                    captured.contains(date),
+                    width > 1000.,
+                    "{panel:?} {width} {captured:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

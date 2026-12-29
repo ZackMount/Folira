@@ -222,3 +222,99 @@ fn renaming_the_last_extension_updates_the_intermediate_volume_order() -> Result
     assert_eq!(c.disk.tree.len(), 6);
     Ok(())
 }
+
+#[test]
+fn creation_date_change_keeps_the_tree_row_but_not_its_old_selection() -> Result<()> {
+    let (mut c, mut model) = fixture()?;
+    let ctx = egui::Context::default();
+    let look = Look::default();
+    tokens::apply(&ctx, look, Palette::new(true, look.accent));
+    let before = frame(&ctx, &model, &c, Panel::Tree, 1.);
+    let old = c.disk.clone();
+    let key = c.at(2);
+    assert_eq!(key.entry, Id(3));
+    model
+        .selected
+        .select(&c, key, Some(2), egui::Modifiers::NONE);
+    let v = &mut c.volumes.get_mut(&VOL).unwrap().coordinator.index;
+    let mut meta = v.metadata(key.entry);
+    meta.created += 1;
+    v.update(key.entry, meta);
+    c.epoch += 1;
+    c.reconcile_rows(VOL);
+    model.selected.retain(&c);
+    assert!(!model.selected.contains(key));
+    assert_eq!(frame(&ctx, &model, &c, Panel::Tree, 1.1), before);
+    let v = c.index(VOL).unwrap();
+    assert!(!old.tree[3].0.current(v));
+    assert!(c.disk.tree[3].0.current(v));
+    assert_eq!(c.at(2), key);
+    assert_eq!(old.revision, c.disk.revision);
+    assert!(Arc::ptr_eq(&old.blocks, &c.disk.blocks));
+    assert!(!c.reconcile_rows(VOL));
+    Ok(())
+}
+
+#[test]
+fn directory_rekey_and_slot_reuse_in_one_batch_preserve_only_survivors() -> Result<()> {
+    let (mut c, mut model) = fixture()?;
+    let v = &mut c.volumes.get_mut(&VOL).unwrap().coordinator.index;
+    let folder = v.insert(
+        Id::ROOT,
+        b"folder",
+        Metadata {
+            inode: 11,
+            flags: fs_index::EntryFlags::IS_DIR,
+            ..Metadata::default()
+        },
+    )?;
+    let child = v.insert(
+        folder,
+        b"child",
+        Metadata {
+            inode: 12,
+            ..Metadata::default()
+        },
+    )?;
+    let old_folder = crate::disk::Object::new(v, folder);
+    model.disk.as_mut().unwrap().expanded.insert(old_folder);
+    publish(&mut c, &model)?;
+    let previous = c.disk.clone();
+    let v = &mut c.volumes.get_mut(&VOL).unwrap().coordinator.index;
+    let mut meta = v.metadata(folder);
+    meta.modified += 1;
+    v.update(folder, meta);
+    assert!(!c.reconcile_rows(VOL));
+    assert!(Arc::ptr_eq(&previous, &c.disk));
+    let v = &mut c.volumes.get_mut(&VOL).unwrap().coordinator.index;
+    v.edit_batch(|v| -> std::io::Result<()> {
+        meta.inode += 10;
+        v.rekey_directory(folder, meta);
+        let mut moved = v.metadata(Id(2));
+        moved.flags.insert(fs_index::EntryFlags::DATA_DEVICE);
+        v.update(Id(2), moved);
+        let mut dropped = v.metadata(Id(3));
+        dropped.created += 1;
+        v.update(Id(3), dropped);
+        v.remove(Id(3));
+        dropped.inode += 20;
+        assert_eq!(v.insert(Id::ROOT, b"new.rs", dropped)?, Id(3));
+        Ok(())
+    })?;
+    assert!(c.reconcile_rows(VOL));
+    let v = c.index(VOL).unwrap();
+    assert!(!old_folder.current(v));
+    assert!(c.disk.tree.iter().all(|(object, _)| object.current(v)));
+    let rows = |p: &Projection| {
+        p.tree
+            .iter()
+            .map(|(object, depth)| (object.id, *depth))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = rows(&previous);
+    assert!(expected.contains(&(child, 2)));
+    expected.retain(|(id, _)| *id != Id(3));
+    assert_eq!(rows(&c.disk), expected);
+    assert!(c.page(0..c.rows.len()).all(|key| key.entry != Id(3)));
+    Ok(())
+}

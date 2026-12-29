@@ -224,11 +224,7 @@ pub(super) fn poll_insights(
     let api = &engine.jobs;
     let d = model.disk.as_ref();
     let data = &mut model.insights;
-    let order = d.map_or_else(Order::default, |d| Order {
-        metric: d.metric,
-        sort: d.ext_sort,
-        direction: d.ext_order,
-    });
+    let order = d.map_or_else(Order::default, Order::from);
     let result_key = demand.has(Demand::RESULTS).then_some((model.ticket, order));
     let disk_key = d
         .filter(|_| demand.has(Demand::EXTENSIONS))

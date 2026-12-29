@@ -19,6 +19,59 @@ struct Changes {
     slots: FxHashMap<Id, Option<u32>>,
     entries: Vec<Entry>,
     names: Vec<u8>,
+    trash: TrashToggles,
+}
+
+// A Trash move only flips one bit, even for a directory of millions of files.
+// Allocate one 512-byte page per 4096 touched slots, independently per snapshot.
+const PAGE_WORDS: usize = 64;
+const PAGE_SLOTS: usize = PAGE_WORDS * 64;
+
+#[derive(Default)]
+struct TrashToggles {
+    pages: Vec<Option<Box<[u64; PAGE_WORDS]>>>,
+}
+
+impl TrashToggles {
+    fn toggle(&mut self, id: Id) {
+        let page = id.i() / PAGE_SLOTS;
+        if page >= self.pages.len() {
+            self.pages.resize_with(page + 1, || None);
+        }
+        let words = self.pages[page].get_or_insert_with(|| Box::new([0; PAGE_WORDS]));
+        words[id.i() / 64 % PAGE_WORDS] ^= 1 << (id.i() % 64);
+    }
+
+    fn original(&self, id: Id, mut meta: Metadata) -> Metadata {
+        if let Some(Some(words)) = self.pages.get(id.i() / PAGE_SLOTS)
+            && words[id.i() / 64 % PAGE_WORDS] & (1 << (id.i() % 64)) != 0
+        {
+            meta.flags.toggle(F::TRASHED);
+        }
+        meta
+    }
+}
+
+impl Readers {
+    pub(super) fn record_trash(&mut self, changed: &[Id]) {
+        self.0
+            .get_mut()
+            .expect("snapshot registry")
+            .retain(|reader| {
+                let Some(start) = reader.upgrade() else {
+                    return false;
+                };
+                let mut history = start.changes.write().expect("index history");
+                for &id in changed {
+                    // Captured entries already include their initial flag. A reused
+                    // slot may also represent an entry absent at the time of pinning.
+                    if id.i() < start.slots && !history.slots.contains_key(&id) {
+                        history.trash.toggle(id);
+                    }
+                }
+                true
+            });
+    }
 }
 
 struct Entry {
@@ -85,23 +138,22 @@ impl VolumeIndex {
     #[inline]
     pub(super) fn remember(&mut self, id: Id) {
         if self.has_readers() {
-            self.capture_before(id);
+            self.remember_batch(std::slice::from_ref(&id));
         }
     }
 
-    fn capture_before(&mut self, id: Id) {
+    pub(super) fn remember_batch(&mut self, ids: &[Id]) {
         // Exclusive access to the index rules out simultaneous registration.
         let mut readers = std::mem::take(self.history.0.get_mut().expect("snapshot registry"));
         readers.retain(|reader| {
             let Some(start) = reader.upgrade() else {
                 return false;
             };
-            if id.i() < start.slots {
-                start
-                    .changes
-                    .write()
-                    .expect("index history")
-                    .remember(self, id);
+            let mut history = start.changes.write().expect("index history");
+            for &id in ids {
+                if id.i() < start.slots {
+                    history.remember(self, id);
+                }
             }
             true
         });
@@ -118,15 +170,22 @@ impl Changes {
             let n = self.entries.len() as u32;
             let offset = self.names.len();
             self.names.extend_from_slice(v.name(id));
-            let totals = v.totals(id);
+            let (first, files, dirs) = v.dirs.get(id).map_or((None, 0, 0), |dir| {
+                (
+                    (dir.first != Id::NONE).then_some(dir.first),
+                    dir.files,
+                    dir.dirs,
+                )
+            });
             self.entries.push(Entry {
                 name: offset..self.names.len(),
-                meta: v.metadata(id),
+                // Promote a flag-only history before the old slot is overwritten.
+                meta: self.trash.original(id, v.metadata(id)),
                 parent: v.parent(id),
                 next: v.next_sibling(id),
-                first: v.children(id).next(),
-                files: totals.files,
-                dirs: totals.dirs,
+                first,
+                files,
+                dirs,
             });
             Some(n)
         });
@@ -188,8 +247,13 @@ impl IndexView<'_> {
 
     #[must_use]
     pub fn metadata(&self, id: Id) -> Metadata {
-        self.previous(id)
-            .map_or_else(|| self.index.metadata(id), |row| row.meta)
+        if let Some(previous) = self.previous(id) {
+            return previous.meta;
+        }
+        let current = self.index.metadata(id);
+        self.changes
+            .as_ref()
+            .map_or(current, |d| d.trash.original(id, current))
     }
 
     #[must_use]
@@ -245,6 +309,74 @@ impl IndexView<'_> {
             }
         });
     }
+}
+
+#[test]
+fn trash_only_changes_keep_paged_bits_instead_of_entries() -> std::io::Result<()> {
+    let mut v = VolumeIndex::new(
+        Volume {
+            id: super::VolumeId(1),
+            mount: "/".into(),
+            uuid: "trash".into(),
+            name: "Mac".into(),
+        },
+        Metadata::default(),
+    )?;
+    let dir = v.append_scanned(
+        Id::ROOT,
+        b"cache",
+        Metadata {
+            flags: F::IS_DIR,
+            ..Metadata::default()
+        },
+    )?;
+    let count = PAGE_SLOTS * 16 + 17;
+    for i in 0..count {
+        v.append_scanned(dir, format!("object-{i}.o").as_bytes(), Metadata::default())?;
+    }
+    v.finish_build();
+    let end = Id((v.slots() - 1) as u32);
+    let saved = v.pin();
+    assert!(v.set_trashed_single(end, true));
+    {
+        let changes = saved.0.changes.read().unwrap();
+        assert_eq!(changes.trash.pages.iter().flatten().count(), 1);
+    }
+    assert_eq!(v.set_trashed_subtree(dir, true), count);
+    assert_eq!(v.set_trashed_subtree(dir, true), 0);
+    {
+        let changes = saved.0.changes.read().unwrap();
+        assert_eq!(changes.slots.capacity(), 0);
+        assert_eq!(changes.entries.capacity(), 0);
+        assert_eq!(changes.names.capacity(), 0);
+        assert_eq!(
+            changes.trash.pages.iter().flatten().count(),
+            v.slots().div_ceil(PAGE_SLOTS)
+        );
+    }
+    let original = saved.view(&v).unwrap();
+    assert!(
+        v.ids()
+            .all(|id| !original.metadata(id).flags.contains(F::TRASHED))
+    );
+    drop(original);
+    assert_eq!(v.set_trashed_subtree(dir, false), count + 1);
+    assert!(
+        saved
+            .0
+            .changes
+            .read()
+            .unwrap()
+            .trash
+            .pages
+            .iter()
+            .flatten()
+            .all(|p| p.iter().all(|&w| w == 0))
+    );
+    drop(saved);
+    v.set_trashed_subtree(dir, true);
+    assert!(!v.has_readers());
+    Ok(())
 }
 
 #[test]

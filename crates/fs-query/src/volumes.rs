@@ -207,7 +207,7 @@ impl Merge<'_> {
 #[derive(Default, Clone)]
 pub struct MergedRows {
     root: Option<Arc<Node>>,
-    hidden: Arc<[usize]>,
+    hidden: Arc<Vec<usize>>,
 }
 impl MergedRows {
     #[must_use]
@@ -229,8 +229,13 @@ impl MergedRows {
         let rows = self.clone();
         let mut skipped = rows.skipped_before(range.start);
         (range.start..end).map(move |i| {
-            while rows.hidden.get(skipped) == Some(&(i + skipped)) {
+            if rows.hidden.get(skipped) == Some(&(i + skipped)) {
+                // A deleted directory can leave millions of consecutive holes
+                // between two visible rows. Jump to the next live rank.
                 skipped += 1;
+                if rows.hidden.get(skipped) == Some(&(i + skipped)) {
+                    skipped = rows.skipped_before(i);
+                }
             }
             rows.root.as_ref().expect("nonempty page").at(i + skipped)
         })

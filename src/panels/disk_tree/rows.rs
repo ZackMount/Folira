@@ -187,11 +187,7 @@ pub(super) fn render_visible_tree_rows(
     let pct_val_w = percentage_val_width(ui.ctx());
     let values = values::visible(ui.ctx(), pass.scroll_id, &catalog.disk, index, &visible);
     let mut batched = Vec::with_capacity(visible.len());
-    for i in range {
-        if i >= pass.total_rows {
-            clear_tree_blank_click(ui, vec2(pass.width, pass.row_h), pass.marquee_active, out);
-            continue;
-        }
+    for i in visible.clone() {
         exit.paint_before_row(ui, i, pass.width, pass.row_h, name_col_w);
         let (object, _) = catalog.disk.tree[i];
         let Some(values) = values[i - visible.start].filter(|_| object.current(index)) else {
@@ -238,6 +234,11 @@ pub(super) fn render_visible_tree_rows(
         batched.iter().filter_map(|row| row.selection_stroke),
     );
     presence.finish();
+    // A deleted last row collapses against its surviving neighbour. Reserving
+    // scrollbar clearance earlier would push the exit below the viewport.
+    for _ in real_end..range.end {
+        clear_tree_blank_click(ui, vec2(pass.width, pass.row_h), pass.marquee_active, out);
+    }
     let spare = (pass.v_height - (pass.total_rows + pass.pad_rows) as f32 * pass.row_h).max(0.);
     if spare > 1. {
         clear_tree_blank_click(ui, vec2(pass.width, spare), pass.marquee_active, out);
@@ -363,15 +364,10 @@ fn paint_batched_tree_rows(
         batched,
         |row| row.enter_alpha,
         |ui, row| {
-            percentage_label(ui, row.pct_value, row.values.ratio);
-            numbers(
-                ui,
-                &row.cols[2..],
-                row.values.totals,
-                index.created_raw(row.id),
-                row.values.modified,
-                strings,
-            );
+            if ui.is_rect_visible(row.pct_value) {
+                percentage_label(ui, row.pct_value, row.values.ratio);
+            }
+            numbers(ui, row, index, strings, pal.subtext);
         },
     );
 }
@@ -556,31 +552,28 @@ fn handle_row_interactions(
 
 fn numbers(
     ui: &Ui,
-    columns: &[Rect],
-    totals: fs_index::Totals,
-    created: i64,
-    modified: i64,
+    row: &VisibleTreeRow,
+    index: &fs_index::VolumeIndex,
     strings: &crate::i18n::Strings,
+    color: egui::Color32,
 ) {
-    let palette_values = palette(ui.ctx());
-    for (rect, text) in columns.iter().zip([
-        bytes(totals.logical),
-        bytes(totals.allocated),
-        compact_count(u64::from(totals.files) + u64::from(totals.dirs)),
-        compact_count(u64::from(totals.files)),
-        compact_count(u64::from(totals.dirs)),
-        created_date(created, strings),
-        date(modified),
-    ]) {
-        if rect.is_positive() {
-            c::cell_role(
-                ui,
-                *rect,
-                text,
-                palette_values.subtext,
-                true,
-                theme::TextRole::MonoSmall,
-            );
+    let totals = row.values.totals;
+    // Optional columns have zero width on narrow panes. Cull them before
+    // doing time-zone conversion and string formatting for every visible row.
+    for (i, &rect) in row.cols.iter().enumerate().skip(2) {
+        if !rect.is_positive() || !ui.is_rect_visible(rect) {
+            continue;
         }
+        let text = match i {
+            2 => bytes(totals.logical),
+            3 => bytes(totals.allocated),
+            4 => compact_count(u64::from(totals.files) + u64::from(totals.dirs)),
+            5 => compact_count(u64::from(totals.files)),
+            6 => compact_count(u64::from(totals.dirs)),
+            7 => created_date(index.created_raw(row.id), strings),
+            8 => date(row.values.modified),
+            _ => unreachable!(),
+        };
+        c::cell_role(ui, rect, text, color, true, theme::TextRole::MonoSmall);
     }
 }

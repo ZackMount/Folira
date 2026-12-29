@@ -952,3 +952,51 @@ fn large_name_sort_checks_unsampled_prefixes_non_utf8_ties_and_cancellation() ->
     assert_eq!(ids, expected);
     Ok(())
 }
+
+#[test]
+fn in_place_identity_changes_share_the_bounded_slot_journal() -> Result<()> {
+    let mut v = VolumeIndex::new(volume(), item(1, F::IS_DIR))?;
+    let dir = v.insert(Id::ROOT, b"workspace", item(2, F::IS_DIR))?;
+    let child = v.insert(dir, b"a.rs", item(3, F::empty()))?;
+    let base = v.reuse_epoch();
+    let mut folder = v.metadata(dir);
+    folder.inode += 1;
+    v.rekey_directory(dir, folder);
+    assert_eq!(v.reused_since(base).unwrap().collect::<Vec<_>>(), [dir]);
+    assert_eq!(v.take_rekeys(), [] as [Id; 0]);
+    assert_eq!(v.parent(child), dir);
+    let after_first = v.reuse_epoch();
+    v.track_removals();
+    v.edit_batch(|v| {
+        folder.inode += 1;
+        folder.created += 1;
+        folder.flags.toggle(F::DATA_DEVICE);
+        v.rekey_directory(dir, folder);
+        v.rekey_directory(dir, folder);
+        let mut file = v.metadata(child);
+        file.created += 1;
+        v.update(child, file);
+        file.modified += 10;
+        v.update(child, file);
+    });
+    assert_eq!(
+        v.reused_since(after_first).unwrap().collect::<Vec<_>>(),
+        [dir, child]
+    );
+    assert_eq!(v.take_rekeys(), [dir, child]);
+    assert_eq!(v.take_removals(), [] as [Id; 0]);
+    let epoch = v.reuse_epoch();
+    let mut file = v.metadata(child);
+    v.edit_batch(|v| {
+        for _ in 0..4096 {
+            file.created += 1;
+            v.update(child, file);
+        }
+    });
+    assert_eq!(v.reused_since(epoch).unwrap().count(), 4096);
+    file.created += 1;
+    v.update(child, file);
+    assert!(v.reused_since(epoch).is_none());
+    assert_eq!(v.reused_since(epoch + 1).unwrap().count(), 4096);
+    Ok(())
+}

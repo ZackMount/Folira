@@ -80,8 +80,9 @@ impl Catalog {
     pub(super) fn reconcile_rows(&mut self, id: VolumeId) -> bool {
         let loaded = self.volumes.get_mut(&id).expect("installed volume");
         let ids = loaded.coordinator.index.take_removals();
+        let rekeyed = loaded.coordinator.index.take_rekeys();
         let index = loaded.index();
-        if ids.is_empty() && index.changes().entries != index.revision().1 {
+        if ids.is_empty() && rekeyed.is_empty() && index.changes().entries != index.revision().1 {
             return false;
         }
         let removed = fs_query::volumes::Removed::new(&ids);
@@ -90,7 +91,7 @@ impl Catalog {
             self.publication += 1;
             self.result_dirty = true;
         }
-        let disk = Projection::retire(&mut self.disk, index, &removed);
+        let disk = Projection::retire(&mut self.disk, index, &removed, &rekeyed);
         search || disk
     }
 

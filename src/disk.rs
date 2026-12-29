@@ -232,6 +232,7 @@ impl Projection {
         published: &mut Arc<Self>,
         index: &Index,
         removed: &fs_query::volumes::Removed<'_>,
+        rekeyed: &[Id],
     ) -> bool {
         if !published
             .request
@@ -241,13 +242,14 @@ impl Projection {
             return false;
         }
         let empty = |&e: &u32| index.extension_stats()[e as usize].files == 0;
-        let first = if removed.is_empty() {
+        let rekeyed = fs_query::volumes::Removed::new(rekeyed);
+        let first = if removed.is_empty() && rekeyed.is_empty() {
             None
         } else {
             published
                 .tree
                 .iter()
-                .position(|(object, _)| removed.contains(object.id))
+                .position(|(object, _)| removed.contains(object.id) || rekeyed.contains(object.id))
         };
         let drop_ext = published.extensions.iter().any(empty);
         if first.is_none() && !drop_ext {
@@ -257,11 +259,18 @@ impl Projection {
         if let Some(start) = first {
             let tree = Arc::make_mut(&mut next.tree);
             let mut dest = start;
-            for i in start + 1..tree.len() {
-                if !removed.contains(tree[i].0.id) {
-                    tree[dest] = tree[i];
-                    dest += 1;
+            for i in start..tree.len() {
+                let (mut object, depth) = tree[i];
+                if removed.contains(object.id) {
+                    continue;
                 }
+                // Only the row takes the new stamp. Pending actions and selections
+                // still have to match the object the user originally chose.
+                if rekeyed.contains(object.id) {
+                    object = Object::new(index, object.id);
+                }
+                tree[dest] = (object, depth);
+                dest += 1;
             }
             tree.truncate(dest);
             next.reveal_row = next
@@ -427,31 +436,11 @@ impl Projection {
                 .filter(|(_, s)| s.files > 0)
                 .map(|(i, _)| i as u32)
                 .collect();
+            let order = crate::unified::Order::from(request);
             extensions.sort_unstable_by(|&a, &b| {
-                let ta = stats[a as usize];
-                let tb = stats[b as usize];
-                let ord = match request.ext_sort {
-                    ExtSort::Name => v.extension(a).cmp(v.extension(b)),
-                    ExtSort::Files => ta.files.cmp(&tb.files),
-                    ExtSort::Size => {
-                        let sa = if metric == Metric::Allocated {
-                            ta.allocated
-                        } else {
-                            ta.logical
-                        };
-                        let sb = if metric == Metric::Allocated {
-                            tb.allocated
-                        } else {
-                            tb.logical
-                        };
-                        sa.cmp(&sb)
-                    }
-                };
-                if request.ext_order == SortOrder::Desc {
-                    ord.reverse()
-                } else {
-                    ord
-                }
+                order.compare(stats[a as usize].into(), stats[b as usize].into(), || {
+                    v.extension(a).cmp(v.extension(b))
+                })
             });
             self.extensions = Arc::new(extensions);
         }
@@ -528,4 +517,66 @@ pub(crate) fn seed_wide_extensions(v: &mut Index) -> std::io::Result<Id> {
     v.finish_build();
     assert_eq!(v.ext(file), 65_536);
     Ok(file)
+}
+
+#[test]
+fn extension_projection_and_report_agree_on_ties_in_both_directions() -> std::io::Result<()> {
+    use crate::unified::{Amount, Order, ordered_extensions};
+    use fs_index::{Metadata, Volume};
+    let mut v = Index::new(
+        Volume {
+            id: VolumeId(7),
+            mount: "/".into(),
+            uuid: "ext".into(),
+            name: "Test".into(),
+        },
+        Metadata::default(),
+    )?;
+    for (n, name) in ["c.zzz", "a.aaa", "b", "d.mid", "e.mid"].iter().enumerate() {
+        v.insert(
+            Id::ROOT,
+            name.as_bytes(),
+            Metadata {
+                inode: n as u64 + 1,
+                logical: 5,
+                allocated: 4096,
+                ..Metadata::default()
+            },
+        )?;
+    }
+    let mut request = Request::new(&v);
+    let mut projection = Projection::default();
+    let mut ordering = Ordering::default();
+    for metric in [Metric::Allocated, Metric::Logical] {
+        request.metric = metric;
+        for sort in [ExtSort::Files, ExtSort::Size, ExtSort::Name] {
+            request.ext_sort = sort;
+            for direction in [SortOrder::Desc, SortOrder::Asc] {
+                request.ext_order = direction;
+                projection.build(&v, &request, &mut ordering);
+                let merged = v
+                    .extension_stats()
+                    .iter()
+                    .enumerate()
+                    .map(|(id, t)| (v.extension(id as u32).to_vec(), Amount::from(*t)))
+                    .collect();
+                let rows = ordered_extensions(
+                    merged,
+                    Order {
+                        metric,
+                        sort,
+                        direction,
+                    },
+                );
+                let expected: Vec<_> = rows.iter().map(|r| r.value.as_slice()).collect();
+                let visible: Vec<_> = projection
+                    .extensions
+                    .iter()
+                    .map(|&id| v.extension(id))
+                    .collect();
+                assert_eq!(visible, expected, "{metric:?} {sort:?} {direction:?}");
+            }
+        }
+    }
+    Ok(())
 }

@@ -125,12 +125,15 @@ impl Batch {
         mut commit: impl FnMut(FileReceipt) -> Result<()>,
         mut progress: impl FnMut(Outcome) -> Result<()>,
     ) -> Result<bool> {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(false);
-        }
         // Keep the indexed object attached through canonical parent pruning.
         // A successful receipt never has to look its identity up by path.
-        let (kept, _) = actions::top_level(&self.items, |entry| &entry.target.path);
+        let Some((kept, _)) = actions::top_level_until(
+            &self.items,
+            |entry| &entry.target.path,
+            || cancel.load(Ordering::Acquire),
+        ) else {
+            return Ok(false);
+        };
         let mut failures = Failures::default();
         for entry in kept {
             if cancel.load(Ordering::Acquire) {

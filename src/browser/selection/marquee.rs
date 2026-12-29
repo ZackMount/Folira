@@ -1,4 +1,4 @@
-use super::{BULK_THRESHOLD, Selection};
+use super::{BULK_THRESHOLD, Selection, VolumeSet};
 use crate::engine::Catalog;
 use fs_index::{EntryId as Id, GlobalEntryId as Key, VolumeId};
 
@@ -122,9 +122,7 @@ impl Selection {
                 next_primary = Some(p_key);
             }
         }
-        let chosen = next_primary.or_else(|| self.first_live_key(c));
-        self.set_primary(c, chosen);
-        self.refresh_summary_live(c);
+        self.finish_marquee_update(c, next_primary);
     }
 
     pub fn select_tree_range(
@@ -222,9 +220,7 @@ impl Selection {
                 next_primary = Some(p_key);
             }
         }
-        let chosen = next_primary.or_else(|| self.first_live_key(c));
-        self.set_primary(c, chosen);
-        self.refresh_summary_live(c);
+        self.finish_marquee_update(c, next_primary);
     }
 
     pub fn select_entries(
@@ -254,9 +250,16 @@ impl Selection {
         }
         let next_primary = primary
             .map(|entry| Key { volume, entry })
-            .filter(|&k| self.contains(k))
-            .or_else(|| self.first_live_key(c));
-        self.set_primary(c, next_primary);
+            .filter(|&k| self.contains(k));
+        self.finish_marquee_update(c, next_primary);
+    }
+
+    fn finish_marquee_update(&mut self, c: &Catalog, primary: Option<Key>) {
+        // Reusing bitsets during a cross-volume drag can leave a cleared mask
+        // for a volume outside the new rectangle. It must not be frozen as a source.
+        self.bulk
+            .retain(|_, set| !matches!(set, VolumeSet::Bits { count: 0, .. }));
+        self.set_primary(c, primary.or_else(|| self.first_live_key(c)));
         self.refresh_summary_live(c);
     }
 

@@ -1,4 +1,5 @@
 mod live;
+mod tail;
 use super::{
     layout::{
         AUTO_SNAP_MARGIN, MIN_NAME_WIDTH, NamePanState, TREE_PREFIX_W, columns, consume_name_wheel,

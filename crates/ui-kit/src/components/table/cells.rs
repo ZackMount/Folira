@@ -75,7 +75,7 @@ pub fn table_header(ui: &Ui, r: Rect) {
 
 pub(super) const PADDING: f32 = 6.;
 
-pub fn table_cell(ui: &Ui, r: Rect, text_str: impl std::fmt::Display, color: Color32, right: bool) {
+pub fn table_cell(ui: &Ui, r: Rect, text_str: impl AsRef<str>, color: Color32, right: bool) {
     cell_role(
         ui,
         r,
@@ -93,14 +93,14 @@ pub fn table_cell(ui: &Ui, r: Rect, text_str: impl std::fmt::Display, color: Col
 pub fn table_cell_strikethrough(
     ui: &Ui,
     r: Rect,
-    text_str: impl std::fmt::Display,
+    text_str: impl AsRef<str>,
     color: Color32,
     right: bool,
 ) {
     fitted(
         ui,
         r,
-        &text_str.to_string(),
+        text_str.as_ref(),
         CellStyle {
             padding: PADDING,
             color,
@@ -118,7 +118,7 @@ pub fn table_cell_strikethrough(
 pub fn cell_role(
     ui: &Ui,
     r: Rect,
-    text_str: impl std::fmt::Display,
+    text_str: impl AsRef<str>,
     color: Color32,
     right: bool,
     role: TextRole,
@@ -126,7 +126,7 @@ pub fn cell_role(
     fitted(
         ui,
         r,
-        &text_str.to_string(),
+        text_str.as_ref(),
         CellStyle {
             padding: PADDING,
             color,

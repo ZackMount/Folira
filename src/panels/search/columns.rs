@@ -131,12 +131,12 @@ pub(super) fn column_specs(view: &View<'_>) -> ([SearchColumnSpec; 7], usize) {
 
 use crate::app::search::col_label;
 
-pub(super) fn cells(rect: Rect, specs: &[SearchColumnSpec; 7], count: usize) -> [Rect; 7] {
+pub(super) fn cells(rect: Rect, specs: &[SearchColumnSpec]) -> [Rect; 7] {
     let mut left = rect.left();
-    let total: f32 = specs[..count].iter().map(|s| s.width).sum();
+    let total: f32 = specs.iter().map(|s| s.width).sum();
     let spare = (rect.width() - total).max(0.);
     let mut out = [Rect::NOTHING; 7];
-    for (i, spec) in specs[..count].iter().enumerate() {
+    for (i, spec) in specs.iter().enumerate() {
         let w = if i == 1 {
             spec.width + spare
         } else {
@@ -194,7 +194,7 @@ pub(super) fn header(
         }
     };
     ui_kit::layers::context_menu(&header_res, |ui| header_menu(ui, out));
-    let cell_rects = cells(rect, &specs, count);
+    let cell_rects = cells(rect, &specs[..count]);
     for (i, (&cell_rect, &spec)) in cell_rects[..count].iter().zip(&specs[..count]).enumerate() {
         let active_order = match model.filter.state.sort {
             fs_query::SearchSort::Column(col, ord) if col == spec.col => Some(ord),

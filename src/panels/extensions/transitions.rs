@@ -11,6 +11,21 @@ pub(super) fn key(report: &Distribution<'_>, i: usize) -> Key {
     Key::Extension(Id::new(report.value(i)))
 }
 
+pub(super) fn picked_row(
+    ui: &Ui,
+    id: Id,
+    report: &Distribution<'_>,
+    value: &[u8],
+) -> Option<usize> {
+    let hint = id.with("picked-row");
+    let previous = ui.ctx().data(|d| d.get_temp::<usize>(hint));
+    let index = report.position(value, previous)?;
+    if Some(index) != previous {
+        ui.ctx().data_mut(|d| d.insert_temp(hint, index));
+    }
+    Some(index)
+}
+
 pub(super) fn sync(
     view: &View<'_>,
     ui: &Ui,

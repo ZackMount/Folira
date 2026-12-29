@@ -1,5 +1,5 @@
 use super::{
-    BatchOutcome, ItemFailure, Target, ns_error_to_io, protected, top_level_targets,
+    BatchOutcome, ItemFailure, Target, ns_error_to_io, protected, top_level_until,
     transfer::cross_volume_move_with, unique_dest_path, url,
 };
 use objc2::rc::Retained;
@@ -176,7 +176,14 @@ fn verified_batch<T>(
     cancel: &AtomicBool,
     execute: impl Fn(&Target) -> io::Result<T>,
 ) -> BatchOutcome<T> {
-    let (selected, pruned) = top_level_targets(items);
+    let Some((selected, pruned)) =
+        top_level_until(items, |item| &item.path, || cancel.load(Ordering::Acquire))
+    else {
+        return BatchOutcome {
+            cancelled: items.iter().map(|item| item.path.clone()).collect(),
+            ..BatchOutcome::default()
+        };
+    };
     let mut outcome = BatchOutcome {
         skipped: pruned,
         ..BatchOutcome::default()

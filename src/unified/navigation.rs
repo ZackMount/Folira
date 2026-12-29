@@ -1,4 +1,7 @@
-use super::{Job, Jobs, Location, Outcome, ResultId, jobs::CHUNK};
+use super::{
+    Extension, Job, Jobs, Location, Origin, Outcome, ResultId, Root, Scope, SearchState,
+    jobs::CHUNK, stats::disk_search,
+};
 use crate::{
     browser::chain,
     disk::{Object, Request},
@@ -63,6 +66,24 @@ pub struct Position {
     pub key: Key,
 }
 impl Jobs {
+    /// The displayed volume projection can precede the statistics report. Capture
+    /// the same volume policy and ordering without queuing a second report.
+    pub(crate) fn volume_extension(
+        &self,
+        c: &Catalog,
+        request: &Request,
+        value: Vec<u8>,
+    ) -> Outcome<SearchState> {
+        self.capture(c, [request.volume], None)?;
+        let index = c.volumes[&request.volume].index();
+        let mut search = disk_search(Scope::Volumes(vec![Root::capture(index)]), request.metric);
+        search.extension = Some(Extension {
+            origin: Origin::Volume,
+            value,
+        });
+        Ok(search)
+    }
+
     /// # Errors
     /// Rejects an unavailable target, stale result or suspended worker.
     pub fn locate(&self, result: ResultId, target: &Location) -> Outcome<Job<Position>> {

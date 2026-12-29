@@ -101,6 +101,40 @@ fn ten_thousand_items_keep_identity_and_stop_after_the_current_item() -> Result<
 }
 
 #[test]
+fn cancelled_preparation_leaves_the_whole_selection_unprocessed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let batch = batch(
+        (0..31)
+            .map(|i| item(tmp.path().join(i.to_string()), i))
+            .collect(),
+    );
+    let logged = batch.run(
+        &AtomicBool::new(true),
+        |_| panic!("cancelled before execution"),
+        |_| panic!("no receipts before execution"),
+        |_| panic!("no completed items"),
+    )?;
+    let notice = summary(
+        FileActivity {
+            kind: batch.kind,
+            total: batch.items.len(),
+            done: 0,
+            failed: 0,
+            stopping: true,
+        },
+        None,
+        logged,
+        &EN,
+    );
+    assert!(
+        notice
+            .text(&EN)
+            .ends_with(&format!("{} 31", EN.file_not_run))
+    );
+    Ok(())
+}
+
+#[test]
 fn cancellation_does_not_discard_a_success_in_progress() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let queue = batch(

@@ -437,3 +437,89 @@ fn completed_parent_removes_only_its_descendants_from_mixed_selections() -> anyh
     }
     Ok(())
 }
+
+#[test]
+fn non_additive_marquee_discards_unselected_volume_masks() -> anyhow::Result<()> {
+    use fs_index::sort::{SortColumn, SortOrder};
+    let (_home, mut c) = fixture(8)?;
+    let (_other, mut second) = fixture(6)?;
+    let other = VolumeId(2);
+    let mut loaded = second.volumes.remove(&VOL).unwrap();
+    loaded.coordinator.index.volume.id = other;
+    c.volumes.insert(other, loaded);
+    let g = fs_query::executor::Generation::default();
+    c.rows = fs_query::volumes::VolumeSearch::default().prepare(
+        c.volumes.values().map(crate::engine::Loaded::index),
+        &fs_query::parser::parse("")?,
+        SortColumn::Name,
+        SortOrder::Asc,
+        &g,
+        g.next(),
+    )?;
+
+    let mut selected = Selection::default();
+    for panel in 0..3 {
+        selected.select_all_search(&c);
+        assert_eq!(selected.len(), 16);
+        let row = c
+            .page(0..c.rows.len())
+            .position(|k| k.volume == VOL && k.entry == Id(1))
+            .unwrap();
+        match panel {
+            0 => selected.select_search_range(&c, Some((row, row)), row, false, true),
+            1 => selected.select_tree_range(&c, VOL, Some((1, 1)), 1, false, true),
+            _ => selected.select_entries(&c, VOL, &[Id(1)], Some(Id(1)), false, true),
+        }
+        selected.end_marquee_with_catalog(&c);
+        assert_eq!(selected.len(), 1);
+        let (volumes, snapshot) = selected.freeze(&c).expect("valid single-volume export");
+        assert_eq!(volumes, [VOL]);
+        assert!(snapshot.contains(c.at(row)));
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_selection_invalidates_rekeyed_objects_not_ordinary_edits() -> anyhow::Result<()> {
+    use fs_index::EntryFlags as F;
+    let (_home, mut c) = fixture(8)?;
+    let mut files = Selection::default();
+    let mut full = Selection::default();
+    files.select_all_search(&c);
+    full.select_all_tree(&c, VOL);
+    assert_eq!((files.len(), full.len()), (8, 9));
+    let v = index_mut(&mut c);
+    let mut updated = v.metadata(Id(1));
+    updated.modified += 10;
+    updated.logical += 10;
+    v.update(Id(1), updated);
+    v.move_entry(Id(2), Id::ROOT, b"renamed.txt")?;
+    for selection in [&mut files, &mut full] {
+        selection.retain(&c);
+        assert!(selection.freeze(&c).is_some());
+    }
+    assert_eq!((files.len(), full.len()), (8, 9));
+    let v = index_mut(&mut c);
+    v.edit_batch(|v| {
+        let mut changed = v.metadata(Id(3));
+        changed.created += 1;
+        v.update(Id(3), changed);
+        let mut changed = v.metadata(Id(4));
+        changed.flags.toggle(F::DATA_DEVICE);
+        v.update(Id(4), changed);
+    });
+    for selection in [&mut files, &mut full] {
+        assert!(selection.freeze(&c).is_none());
+        selection.retain(&c);
+        assert!(selection.freeze(&c).is_some());
+        for id in 1..=8 {
+            let key = Key {
+                volume: VOL,
+                entry: Id(id),
+            };
+            assert_eq!(selection.contains(key), !matches!(id, 3 | 4));
+        }
+    }
+    assert_eq!((files.len(), full.len()), (6, 7));
+    Ok(())
+}

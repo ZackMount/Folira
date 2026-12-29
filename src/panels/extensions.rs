@@ -54,17 +54,15 @@ impl Distribution<'_> {
             Self::Projected(v, ids) => v.extension(ids[i]),
         }
     }
+    fn position(&self, value: &[u8], previous: Option<usize>) -> Option<usize> {
+        previous
+            .filter(|&i| i < self.len() && self.value(i) == value)
+            .or_else(|| (0..self.len()).find(|&i| self.value(i) == value))
+    }
     fn amount(&self, i: usize) -> Amount {
         match self {
             Self::Ready(rows) => rows[i].amount,
-            Self::Projected(v, ids) => {
-                let total = v.extension_stats()[ids[i] as usize];
-                Amount {
-                    logical: total.logical,
-                    allocated: total.allocated,
-                    files: u64::from(total.files),
-                }
-            }
+            Self::Projected(v, ids) => v.extension_stats()[ids[i] as usize].into(),
         }
     }
 }
@@ -162,8 +160,8 @@ fn draw_table(
     let selected_idx = model
         .insights
         .picked
-        .as_ref()
-        .and_then(|id| (0..report.len()).find(|&i| report.value(i) == id));
+        .as_deref()
+        .and_then(|value| transitions::picked_row(ui, scroll_id, report, value));
     let (scroll, explicit_offset) = prepare_list_scroll(
         ui,
         scroll_id,
@@ -593,6 +591,22 @@ fn source_line(ui: &mut Ui, label: &str, tip: &str, partial: bool, s: &crate::i1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picked_row_hint_is_verified_after_resorting_and_compaction() {
+        let row = |name: &[u8]| ExtensionRow {
+            value: name.to_vec(),
+            amount: Amount::default(),
+        };
+        let rows = [row(b"rs"), row(b"swift")];
+        let original = Distribution::Ready(&rows);
+        assert_eq!(original.position(b"swift", Some(1)), Some(1));
+        assert_eq!(original.position(b"rs", Some(1)), Some(0));
+        let compact = Distribution::Ready(&rows[1..]);
+        assert_eq!(compact.position(b"swift", Some(1)), Some(0));
+        assert_eq!(compact.position(b"rs", Some(0)), None);
+        assert_eq!(Distribution::Ready(&[]).position(b"rs", Some(0)), None);
+    }
 
     #[test]
     fn wide_projection_and_multi_volume_statistics_follow_names_after_reuse() -> anyhow::Result<()>

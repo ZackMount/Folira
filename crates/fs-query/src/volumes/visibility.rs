@@ -1,28 +1,42 @@
 use super::{EntryId, Key, MergedRows, Node, VolumeId, Word};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// Temporary membership for one journal slice. A sparse batch must not allocate
 /// a bitmap sized for a whole volume just because one high slot was deleted.
 pub struct Removed<'a> {
     ids: &'a [EntryId],
+    first_word: usize,
     bits: Vec<u64>,
 }
 
 impl<'a> Removed<'a> {
     #[must_use]
     pub fn new(ids: &'a [EntryId]) -> Self {
-        let mut bits = Vec::new();
-        if ids.len() > 4 {
-            for id in ids {
-                let word = id.0 as usize / 64;
-                if word >= bits.len() {
-                    bits.resize(word + 1, 0);
-                }
-                bits[word] |= 1 << (id.0 % 64);
-            }
+        if ids.len() <= 8 {
+            return Self {
+                ids,
+                first_word: 0,
+                bits: Vec::new(),
+            };
         }
-        Self { ids, bits }
+        // Siblings often occupy a short run near the end of a large volume.
+        // Only allocate the span that actually contains removed slots.
+        let (first_word, last_word) = ids
+            .iter()
+            .map(|id| id.0 as usize / 64)
+            .fold((usize::MAX, 0), |(lo, hi), word| {
+                (lo.min(word), hi.max(word))
+            });
+        let mut bits = vec![0; last_word - first_word + 1];
+        for id in ids {
+            bits[id.0 as usize / 64 - first_word] |= 1 << (id.0 % 64);
+        }
+        Self {
+            ids,
+            first_word,
+            bits,
+        }
     }
 
     #[must_use]
@@ -31,7 +45,7 @@ impl<'a> Removed<'a> {
             self.ids.contains(&id)
         } else {
             self.bits
-                .get(id.0 as usize / 64)
+                .get((id.0 as usize / 64).wrapping_sub(self.first_word))
                 .is_some_and(|w| w & (1 << (id.0 % 64)) != 0)
         }
     }
@@ -69,6 +83,79 @@ fn parent_position(words: &[Word], right: bool, i: usize) -> usize {
     lo * 64 + bits.trailing_zeros() as usize
 }
 
+// Small batches are common while file receipts arrive. Check entire runs
+// before enumerating matches so the compiler can compare IDs in parallel.
+fn scan_few<'a, const N: usize>(
+    ids: &'a [EntryId],
+    targets: &'a [EntryId; N],
+    base: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    const LANES: usize = 16;
+    let (blocks, tail) = ids.as_chunks::<LANES>();
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, block)| {
+            let mut hit = false;
+            for &id in block {
+                for &target in targets {
+                    hit |= id == target;
+                }
+            }
+            hit.then_some((base + i * LANES, block.as_slice()))
+        })
+        .chain(std::iter::once((base + blocks.len() * LANES, tail)))
+        .flat_map(move |(start, part)| {
+            part.iter()
+                .enumerate()
+                .filter_map(move |(i, id)| targets.contains(id).then_some(start + i))
+        })
+}
+
+fn single_hit(ids: &[EntryId], id: EntryId) -> Option<usize> {
+    const BLOCK: usize = 32_768;
+    let targets = [id];
+    if ids.len() < 4 * BLOCK {
+        return scan_few(ids, &targets, 0).next();
+    }
+    ids.par_chunks(BLOCK)
+        .enumerate()
+        .find_map_any(|(block, part)| scan_few(part, &targets, block * BLOCK).next())
+}
+
+fn batch_hits(ids: &[EntryId], removed: &Removed<'_>) -> Vec<usize> {
+    const BLOCK: usize = 65_536;
+    let scan_part = |(j, part): (usize, &[EntryId])| {
+        let base = j * BLOCK;
+        let mut out = Vec::new();
+        match removed.ids {
+            [a, b] => out.extend(scan_few(part, &[*a, *b], base)),
+            [a, b, c] => out.extend(scan_few(part, &[*a, *b, *c], base)),
+            [a, b, c, d] => out.extend(scan_few(part, &[*a, *b, *c, *d], base)),
+            [first, ..] if removed.bits.is_empty() => {
+                let mut targets = [*first; 8];
+                targets[..removed.ids.len()].copy_from_slice(removed.ids);
+                out.extend(scan_few(part, &targets, base));
+            }
+            _ => {
+                for (i, &id) in part.iter().enumerate() {
+                    if removed.contains(id) {
+                        out.push(base + i);
+                    }
+                }
+            }
+        }
+        out
+    };
+    if ids.len() < 2 * BLOCK {
+        return scan_part((0, ids));
+    }
+    ids.par_chunks(BLOCK)
+        .enumerate()
+        .flat_map_iter(scan_part)
+        .collect()
+}
+
 impl Node {
     fn positions(&self, volume: VolumeId, removed: &Removed<'_>) -> Option<Vec<usize>> {
         match self {
@@ -78,25 +165,9 @@ impl Node {
                 }
                 let ids = &source.ids;
                 let mut found = if let [id] = removed.ids {
-                    let pos = if ids.len() < 131_072 {
-                        ids.iter().position(|item| item == id)
-                    } else {
-                        ids.par_iter()
-                            .with_min_len(32768)
-                            .position_any(|item| item == id)
-                    };
-                    pos.into_iter().collect()
-                } else if ids.len() < 131_072 {
-                    ids.iter()
-                        .enumerate()
-                        .filter_map(|(i, &id)| removed.contains(id).then_some(i))
-                        .collect()
+                    single_hit(ids, *id).into_iter().collect()
                 } else {
-                    ids.par_iter()
-                        .enumerate()
-                        .with_min_len(32768)
-                        .filter_map(|(i, &id)| removed.contains(id).then_some(i))
-                        .collect::<Vec<_>>()
+                    batch_hits(ids, removed)
                 };
                 if source.reverse {
                     found.reverse();
@@ -141,32 +212,43 @@ impl MergedRows {
 
     /// Hide invalidated slots until the next full search. Old clones stay immutable.
     pub fn remove(&mut self, volume: VolumeId, removed: &Removed<'_>) -> bool {
-        let Some(mut holes) = self
+        if removed.is_empty() {
+            return false;
+        }
+        let Some(holes) = self
             .root
             .as_ref()
             .and_then(|r| r.positions(volume, removed))
         else {
             return false;
         };
-        if holes.is_empty() {
-            return false;
-        }
-        if !self.hidden.is_empty() {
-            holes.extend_from_slice(&self.hidden);
-            holes.sort_unstable();
-            holes.dedup();
-            if holes.len() == self.hidden.len() {
-                return false;
+        let old_len = self.hidden.len();
+        // The same deletion may reach us twice. Retain the original row order
+        // for pinned exports while reusing the live vector whenever possible.
+        match holes.as_slice() {
+            [] => return false,
+            [one] => {
+                let Err(at) = self.hidden.binary_search(one) else {
+                    return false;
+                };
+                Arc::make_mut(&mut self.hidden).insert(at, *one);
+            }
+            _ if old_len == 0 => self.hidden = Arc::new(holes),
+            _ => {
+                let indices = Arc::make_mut(&mut self.hidden);
+                let ordered = indices[old_len - 1] < holes[0];
+                indices.extend(holes);
+                if !ordered {
+                    indices.sort_unstable();
+                    indices.dedup();
+                    if indices.len() == old_len {
+                        return false;
+                    }
+                }
             }
         }
-        if self
-            .root
-            .as_ref()
-            .is_some_and(|root| root.len() == holes.len())
-        {
+        if self.is_empty() {
             *self = Self::default();
-        } else {
-            self.hidden = holes.into();
         }
         true
     }
@@ -197,5 +279,95 @@ impl MergedRows {
         root.for_each_source(&mut |volume, ids| {
             f(volume, ids, hidden.get(&volume).map_or(&[], Vec::as_slice));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volumes::Source;
+
+    #[test]
+    fn sparse_high_slots_only_allocate_the_covered_words() {
+        let ids = (0..12)
+            .map(|n| EntryId(u32::MAX - 60 - n))
+            .collect::<Vec<_>>();
+        let removed = Removed::new(&ids);
+        assert_eq!(removed.bits.len(), 2);
+        assert!(ids.iter().all(|&id| removed.contains(id)));
+        for id in [
+            EntryId::ROOT,
+            EntryId(u32::MAX - 59),
+            EntryId(u32::MAX - 72),
+        ] {
+            assert!(!removed.contains(id));
+        }
+    }
+
+    #[test]
+    fn multi_chunk_holes_preserve_pinned_order_across_runs_and_tails() {
+        let n = 2 * 65_536 + 17;
+        let volume = VolumeId(17);
+        let ids = Arc::new((0..n).map(EntryId).collect::<Vec<_>>());
+        for reverse in [false, true] {
+            let original = MergedRows {
+                root: Some(Arc::new(Node::Leaf(Source {
+                    volume,
+                    ids: ids.clone(),
+                    scores: None,
+                    reverse,
+                }))),
+                ..MergedRows::default()
+            };
+            let page = |rows: &MergedRows, range| {
+                rows.page(range, |_| unreachable!())
+                    .map(|k| k.entry)
+                    .collect::<Vec<_>>()
+            };
+            let mut rows = original.clone();
+            let all = page(&original, 0..usize::MAX);
+            let mut expected = all.clone();
+            assert!(!rows.remove(volume, &Removed::new(&[])));
+            let mut pinned = Vec::new();
+            for len in 1..=9usize {
+                let mut batch = vec![
+                    expected[len],
+                    expected[expected.len() - 2],
+                    expected[65_536],
+                    expected[31],
+                    expected[999],
+                    expected[70_002],
+                    expected[18],
+                    expected[19],
+                    expected[20],
+                ];
+                batch.truncate(len);
+                if len == 3 {
+                    batch[1] = batch[0];
+                }
+                let removed = Removed::new(&batch);
+                pinned.push((rows.clone(), expected.clone()));
+                assert!(rows.remove(volume, &removed));
+                assert!(!rows.remove(volume, &removed));
+                expected.retain(|id| !removed.contains(*id));
+                assert_eq!(page(&rows, 0..usize::MAX), expected);
+            }
+            let batch = &expected[25..expected.len() - 22];
+            assert!(rows.remove(volume, &Removed::new(batch)));
+            let joined: Vec<_> = expected[..25]
+                .iter()
+                .chain(&expected[expected.len() - 22..])
+                .copied()
+                .collect();
+            for start in 0..=joined.len() {
+                assert_eq!(page(&rows, start..usize::MAX), joined[start..]);
+            }
+            assert!(rows.remove(volume, &Removed::new(&joined)));
+            assert!(rows.is_empty());
+            for (archive, reference) in pinned {
+                assert_eq!(page(&archive, 0..usize::MAX), reference);
+            }
+            assert_eq!(page(&original, 0..usize::MAX), all);
+        }
     }
 }

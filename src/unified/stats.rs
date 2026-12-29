@@ -31,6 +31,36 @@ pub struct Order {
     pub sort: ExtSort,
     pub direction: SortOrder,
 }
+impl From<&crate::disk::Request> for Order {
+    fn from(request: &crate::disk::Request) -> Self {
+        Self {
+            metric: request.metric,
+            sort: request.ext_sort,
+            direction: request.ext_order,
+        }
+    }
+}
+impl Order {
+    // The volume projection can replace the report between two frames. Both
+    // must break numeric ties by the same name, including in descending order.
+    pub(crate) fn compare(
+        self,
+        a: Amount,
+        b: Amount,
+        names: impl FnOnce() -> std::cmp::Ordering,
+    ) -> std::cmp::Ordering {
+        let directed = |by: std::cmp::Ordering| match self.direction {
+            SortOrder::Asc => by,
+            SortOrder::Desc => by.reverse(),
+        };
+        let by = match self.sort {
+            ExtSort::Name => return directed(names()),
+            ExtSort::Size => a.bytes(self.metric).cmp(&b.bytes(self.metric)),
+            ExtSort::Files => a.files.cmp(&b.files),
+        };
+        directed(by).then_with(names)
+    }
+}
 impl Default for Order {
     fn default() -> Self {
         Self {
@@ -45,6 +75,15 @@ pub struct Amount {
     pub files: u64,
     pub logical: u64,
     pub allocated: u64,
+}
+impl From<fs_index::Totals> for Amount {
+    fn from(total: fs_index::Totals) -> Self {
+        Self {
+            files: total.files.into(),
+            logical: total.logical,
+            allocated: total.allocated,
+        }
+    }
 }
 impl Amount {
     #[must_use]
@@ -220,7 +259,7 @@ impl Jobs {
     }
 }
 
-fn disk_search(scope: Scope, metric: Metric) -> SearchState {
+pub(super) fn disk_search(scope: Scope, metric: Metric) -> SearchState {
     let col = if metric == Metric::Allocated {
         SortColumn::AllocSize
     } else {
@@ -242,11 +281,8 @@ impl VolumeTotals {
         let groups = v
             .extension_stats()
             .iter()
-            .map(|t| Amount {
-                files: t.files.into(),
-                logical: t.logical,
-                allocated: t.allocated,
-            })
+            .copied()
+            .map(Amount::from)
             .collect();
         Self {
             groups,
@@ -378,21 +414,6 @@ pub(crate) fn ordered_extensions(
         .into_iter()
         .map(|(value, amount)| ExtensionRow { value, amount })
         .collect();
-    rows.sort_unstable_by(|a, b| {
-        let by = match order.sort {
-            ExtSort::Name => a.value.cmp(&b.value),
-            ExtSort::Size => a
-                .amount
-                .bytes(order.metric)
-                .cmp(&b.amount.bytes(order.metric)),
-            ExtSort::Files => a.amount.files.cmp(&b.amount.files),
-        };
-        (if order.direction == SortOrder::Desc {
-            by.reverse()
-        } else {
-            by
-        })
-        .then_with(|| a.value.cmp(&b.value))
-    });
+    rows.sort_unstable_by(|a, b| order.compare(a.amount, b.amount, || a.value.cmp(&b.value)));
     rows
 }

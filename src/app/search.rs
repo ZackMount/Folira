@@ -4,6 +4,8 @@ pub(super) const ADVANCED_ID: &str = "advanced-search";
 pub(super) const LIBRARY_ID: &str = "search-library";
 pub(super) use advanced::Window as Advanced;
 mod export;
+#[cfg(test)]
+mod extension_tests;
 mod tasks;
 mod window;
 use super::{App, Context, dialogs::DialogResult};
@@ -43,6 +45,30 @@ impl Action {
     pub(crate) fn op(self) -> Op {
         Op::Search(Box::new(self))
     }
+}
+
+fn volume_extension_search(
+    jobs: &unified::Jobs,
+    model: &crate::browser::Model,
+    catalog: &crate::engine::Catalog,
+    value: Vec<u8>,
+) -> unified::Outcome<SearchState> {
+    use crate::panels::extensions::{Distribution, distribution};
+
+    // Use the same rows as the table and its keyboard cursor. In particular, a
+    // recycled slot can already mean a different suffix in a pending projection.
+    let request = model.disk.as_ref().ok_or(Error::Stale)?;
+    let (rows, _) = distribution(model, catalog).ok_or(Error::Stale)?;
+    let shown = match rows {
+        Distribution::Projected(index, ids) => index
+            .extension_id(&value)
+            .is_some_and(|id| index.extension_stats()[id as usize].files != 0 && ids.contains(&id)),
+        Distribution::Ready(rows) => rows.iter().any(|row| row.value == value),
+    };
+    if !shown {
+        return Err(Error::Stale);
+    }
+    jobs.volume_extension(catalog, request, value)
 }
 
 pub(crate) fn unavailable(reason: Unavailable, s: &Strings) -> &'static str {
@@ -381,6 +407,39 @@ impl App {
         ctx.request_repaint();
         Ok(())
     }
+    fn extension_search(
+        &self,
+        ctx: &Context,
+        value: Vec<u8>,
+    ) -> unified::Outcome<(SearchState, Option<unified::Extension>)> {
+        let model = &self.files.model;
+        let jobs = &self.files.engine.jobs;
+        if model.insights.origin == Origin::Volume {
+            let catalog = super::frame_read(ctx, &self.files.engine.catalog).ok_or(Error::Busy)?;
+            return Ok((volume_extension_search(jobs, model, &catalog, value)?, None));
+        }
+        let report = model.insights.extensions().ok_or(Error::Busy)?;
+        let row = report
+            .rows
+            .iter()
+            .position(|row| row.value == value)
+            .ok_or(Error::Stale)?;
+        // The extension text survives unrelated count changes within this view.
+        if !jobs.same_view(&report.snapshot)? {
+            return Err(Error::Stale);
+        }
+        let restore = if matches!(report.source, unified::Source::Results(_)) {
+            model
+                .insights
+                .previous_extension
+                .clone()
+                .or_else(|| report.base.extension.clone())
+        } else {
+            None
+        };
+        Ok((report.find(row)?, restore))
+    }
+
     pub(super) fn search_action(&mut self, ctx: &Context, action: Action) {
         let s = self.state.locale.strings();
         let mut state = self.files.model.filter.state.clone();
@@ -426,42 +485,13 @@ impl App {
                 self.files.model.insights.reset_pick();
                 self.files.model.selected.scroll_ext = Some(0);
             }
-            Action::FindExtension(value) => {
-                let Some(report) = self.files.model.insights.extensions() else {
-                    self.search_error(ctx, s.updating);
-                    return;
-                };
-                let next = report
-                    .rows
-                    .iter()
-                    .position(|row| row.value == value)
-                    .ok_or(Error::Stale)
-                    .and_then(|i| {
-                        // This constructs a new query from the extension text. Index edits
-                        // may change the count while the user double-clicks the same row.
-                        if !self.files.engine.jobs.same_view(&report.snapshot)? {
-                            return Err(Error::Stale);
-                        }
-                        report.find(i)
-                    });
-                match next {
-                    Ok(next) => {
-                        let restore = if matches!(report.source, unified::Source::Results(_)) {
-                            self.files
-                                .model
-                                .insights
-                                .previous_extension
-                                .clone()
-                                .or_else(|| report.base.extension.clone())
-                        } else {
-                            None
-                        };
-                        self.apply_search(ctx, next);
-                        self.files.model.insights.previous_extension = restore;
-                    }
-                    Err(e) => self.search_error(ctx, error_text(&e, s)),
+            Action::FindExtension(value) => match self.extension_search(ctx, value) {
+                Ok((next, restore)) => {
+                    self.apply_search(ctx, next);
+                    self.files.model.insights.previous_extension = restore;
                 }
-            }
+                Err(e) => self.search_error(ctx, error_text(&e, s)),
+            },
             Action::ClearExtension => {
                 state.extension = self.files.model.insights.previous_extension.take();
                 self.apply_search(ctx, state);

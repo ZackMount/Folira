@@ -179,7 +179,7 @@ impl Engine {
             presentation: ui_kit::macos::Presentation::Active,
             panels: 7,
             paint_refresh: Refresh::default(),
-            trash_write: None,
+            trash_write: trash_store::Pending::default(),
             feed: timeline.journal.clone(),
             target: target.clone(),
             ctx: ctx.clone(),
@@ -554,7 +554,7 @@ fn mounts_changed(prev: &[Mount], next: &[Mount]) -> bool {
 struct Worker {
     background_notices: Arc<AtomicBool>,
     paint_refresh: Refresh,
-    trash_write: Option<Instant>,
+    trash_write: trash_store::Pending,
     presentation: ui_kit::macos::Presentation,
     panels: u8,
     wake: WakeCallback,

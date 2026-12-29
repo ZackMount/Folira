@@ -94,7 +94,7 @@ impl Worker {
     }
 
     fn write<T>(
-        &self,
+        &mut self,
         id: VolumeId,
         delta: &mut Delta,
         repair: bool,
@@ -110,13 +110,12 @@ impl Worker {
         let old = c.index.changes();
         let before_edits = c.index.edits();
         let before_trash = c.index.trash_epoch();
-        let before_registry = c.trash_registry_revision();
         let state = c.state;
         let errors = c.local_errors;
         let denied_before = c.denied_events;
         let previous_totals =
             (self.panels & 4 != 0).then(|| c.index.totals(fs_index::EntryId::ROOT));
-        let result = edit(c);
+        let (result, edits_to_save) = c.capture_trash_edits(edit);
         delta.mark(
             Delta::PAINT,
             c.denied_events != denied_before
@@ -127,7 +126,6 @@ impl Worker {
         let edits = c.index.edits() - before_edits;
         let changed = edits != 0;
         let trash_changed = c.index.trash_epoch() != before_trash;
-        let registry_changed = c.trash_registry_revision() != before_registry;
         let transition = (state != c.state).then_some(c.state);
         let error = (errors != c.local_errors).then(|| (c.local_errors, c.last_denial.clone()));
         let mut events = c.take_events();
@@ -163,7 +161,10 @@ impl Worker {
         } else {
             self.metrics.max_write_us.fetch_max(elapsed, Relaxed);
         }
-        delta.mark(Delta::TRASH, registry_changed);
+        if !edits_to_save.is_empty() {
+            self.trash_write.record(edits_to_save);
+            delta.mark(Delta::TRASH, true);
+        }
         delta.mark(Delta::SEARCH, refresh);
         if changed {
             delta.changed += edits;
@@ -286,7 +287,7 @@ impl Worker {
 
     fn update_views(&mut self, delta: &Delta, search: &mut Refresh, disk: &mut Refresh) {
         if delta.has(Delta::TRASH) {
-            self.trash_write.get_or_insert_with(Instant::now);
+            self.trash_write.schedule();
         }
         self.paint_refresh.dirty |= delta.has(Delta::PAINT);
         search.dirty |= delta.has(Delta::SEARCH);
@@ -386,7 +387,7 @@ impl Worker {
         Ok(more || v.active.is_none() && !v.replay.is_empty())
     }
 
-    fn settle(&self, id: VolumeId, v: &mut Volume, delta: &mut Delta) -> Result<bool> {
+    fn settle(&mut self, id: VolumeId, v: &mut Volume, delta: &mut Delta) -> Result<bool> {
         let live = {
             let catalog = self.catalog.read().expect("catalog");
             let c = &catalog.volumes[&id].coordinator;

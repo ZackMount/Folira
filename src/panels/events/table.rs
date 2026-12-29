@@ -343,7 +343,7 @@ fn row(ui: &mut Ui, spec: RowSpec<'_>, out: &mut Vec<Op>) {
             c::cell_role(
                 ui,
                 cols[0],
-                time.format("%H:%M:%S%.6f"),
+                time.format("%H:%M:%S%.6f").to_string(),
                 pal.subtext,
                 false,
                 TextRole::MonoSmall,

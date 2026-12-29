@@ -19,6 +19,9 @@ use std::{
     thread,
 };
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone)]
 pub struct Repair {
     pub path: PathBuf,
@@ -79,6 +82,7 @@ impl Repair {
             cancel,
             job,
             merge: Merge::default(),
+            boundary: None,
             part: None,
         })
     }
@@ -88,6 +92,7 @@ pub struct RepairStream {
     cancel: Arc<ScanProgress>,
     job: thread::JoinHandle<io::Result<()>>,
     merge: Merge,
+    boundary: Option<Boundary>,
     part: Option<Part>,
 }
 #[derive(PartialEq, Eq, Debug)]
@@ -165,8 +170,28 @@ impl RepairStream {
         c: &mut IndexCoordinator,
         owners: Vec<Id>,
     ) -> io::Result<bool> {
+        let part = self.part.as_mut().expect("ready slice");
+        let continuation = matches!(part, Part::Rows(_) | Part::End(_));
+        if continuation
+            && let Some(boundary) = &self.boundary
+            && !boundary.current(c, self.merge.prune)
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         c.index.promote_hardlinks(owners);
-        self.merge.step(c, self.part.as_mut().expect("ready slice"))
+        let done = self.merge.step(c, part)?;
+        if let Part::Begin(path, _) = part
+            && done
+        {
+            self.boundary = Some(Boundary::new(
+                &c.index,
+                self.merge.directory.expect("committed directory"),
+                std::mem::take(path),
+            ));
+        } else if continuation && let Some(boundary) = &mut self.boundary {
+            boundary.advance(&c.index, self.merge.prune);
+        }
+        Ok(done)
     }
     // Release page storage after unlocking the catalog.
     pub fn advance(&mut self) {
@@ -183,6 +208,68 @@ impl RepairStream {
         self.job
             .join()
             .map_err(|_| io::Error::other("repair thread panicked"))?
+    }
+}
+
+// The catalog write lock is released between pages. A sibling journal edit
+// may be harmless, but neither the parent nor a paused prune cursor may be
+// followed into a recycled slot. The synchronous walk has no such boundary.
+struct Boundary {
+    path: PathBuf,
+    directory: Id,
+    identity: Metadata,
+    revision: (u64, u64),
+    trash: u64,
+    reuse: u64,
+    cursor_name: Vec<u8>,
+    cursor_identity: Option<Metadata>,
+}
+impl Boundary {
+    fn new(v: &VolumeIndex, directory: Id, path: PathBuf) -> Self {
+        Self {
+            path,
+            directory,
+            identity: v.metadata(directory),
+            revision: v.revision(),
+            trash: v.trash_epoch(),
+            reuse: v.reuse_epoch(),
+            cursor_name: Vec::new(),
+            cursor_identity: None,
+        }
+    }
+    fn advance(&mut self, v: &VolumeIndex, cursor: Option<Id>) {
+        self.revision = v.revision();
+        self.trash = v.trash_epoch();
+        self.reuse = v.reuse_epoch();
+        self.cursor_name.clear();
+        self.cursor_identity = cursor.map(|id| {
+            self.cursor_name.extend_from_slice(v.name(id));
+            v.metadata(id)
+        });
+    }
+    fn current(&self, c: &IndexCoordinator, cursor: Option<Id>) -> bool {
+        let v = &c.index;
+        if self.revision == v.revision() && self.trash == v.trash_epoch() {
+            return true;
+        }
+        if self.revision.0 != v.revision().0 || c.lookup(&self.path) != Some(self.directory) {
+            return false;
+        }
+        let unchanged = |id, old: Metadata| {
+            let now = v.metadata(id);
+            same_object(old, now)
+                && old.created == now.created
+                && !(old.flags ^ now.flags).contains(F::TRASHED)
+        };
+        unchanged(self.directory, self.identity)
+            && v.reused_since(self.reuse)
+                .is_some_and(|mut ids| !ids.any(|id| id == self.directory || cursor == Some(id)))
+            && cursor.is_none_or(|id| {
+                v.live(id)
+                    && v.parent(id) == self.directory
+                    && v.name(id) == self.cursor_name
+                    && self.cursor_identity.is_some_and(|old| unchanged(id, old))
+            })
     }
 }
 

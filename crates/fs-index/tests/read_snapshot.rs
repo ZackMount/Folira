@@ -94,6 +94,50 @@ impl Saved {
 }
 
 #[test]
+fn trash_bits_promote_to_history_per_reader_before_rename_removal_and_reuse() -> io::Result<()> {
+    let mut v = volume("/")?;
+    let dir = v.insert(Id::ROOT, b"project", item(2, F::IS_DIR))?;
+    let edited = v.insert(dir, b"draft", item(3, F::empty()))?;
+    let replaced = v.insert(dir, b"bundle", item(4, F::empty()))?;
+    let renamed = v.insert(dir, b"old", item(5, F::empty()))?;
+    let before = Saved::capture(&v);
+    assert_eq!(v.set_trashed_subtree(dir, true), 4);
+    let in_trash = Saved::capture(&v);
+    assert!(v.set_trashed_single(edited, false));
+    assert!(!v.set_trashed_single(edited, false));
+    let mixed = Saved::capture(&v);
+    v.update(
+        edited,
+        Metadata {
+            modified: 777,
+            ..item(3, F::IS_HIDDEN)
+        },
+    );
+    v.move_entry(renamed, Id::ROOT, b"moved")?;
+    v.remove(replaced);
+    let absent = Saved::capture(&v);
+    let new = v.insert(dir, b"new-folder", item(6, F::IS_DIR))?;
+    assert_eq!(new, replaced);
+    let child = v.insert(new, b"file", item(7, F::empty()))?;
+    let after = Saved::capture(&v);
+    for flag in [true, false, true] {
+        v.set_trashed_subtree(dir, flag);
+        v.set_trashed_single(renamed, flag);
+        for saved in [&before, &in_trash, &mixed, &absent, &after] {
+            saved.check(&v);
+        }
+    }
+    drop(mixed);
+    v.remove(child);
+    v.remove(dir);
+    v.compact_names();
+    for saved in [&before, &in_trash, &absent, &after] {
+        saved.check(&v);
+    }
+    Ok(())
+}
+
+#[test]
 fn independent_snapshots_preserve_missing_and_reused_slots() -> io::Result<()> {
     let mut v = volume("/")?;
     let id = v.insert(Id::ROOT, b"original", item(2, F::empty()))?;

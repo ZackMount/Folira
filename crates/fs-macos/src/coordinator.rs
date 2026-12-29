@@ -21,6 +21,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
+pub use trash::TrashEdit;
 const HISTORY: u32 = 0x10;
 const GAP: u32 = 7;
 const INVALIDATED: u32 = 8 | 32;
@@ -49,6 +50,7 @@ pub struct IndexCoordinator {
     policy: Arc<Policy>,
     watch: Watch,
     trash_registry_revision: u64,
+    trash_edits: Option<Vec<TrashEdit>>,
     trashed_by_original: std::collections::BTreeMap<PathBuf, TrashedItem>,
     trashed_by_trash: std::collections::HashMap<PathBuf, PathBuf>,
 }
@@ -225,6 +227,7 @@ impl IndexCoordinator {
             lost_events: 0,
             deferred: std::collections::VecDeque::new(),
             trash_registry_revision: 0,
+            trash_edits: None,
             trashed_by_original: std::collections::BTreeMap::new(),
             trashed_by_trash: std::collections::HashMap::new(),
         })
@@ -522,6 +525,7 @@ impl IndexCoordinator {
         let parent = path
             .parent()
             .and_then(|p| self.lookup(p))
+            .filter(|&id| self.index.is_dir(id))
             .ok_or_else(|| io::Error::other("unindexed parent"))?;
         let name = path
             .file_name()

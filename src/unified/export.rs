@@ -80,7 +80,7 @@ enum Content {
 /// One export request captured before presenting the native Save panel.
 pub(crate) struct PreparedExport {
     stamp: super::Snapshot,
-    frozen: Outcome<Pinned>,
+    frozen: Pinned,
     total: usize,
     content: Content,
     format: Format,
@@ -98,8 +98,21 @@ impl Jobs {
             destination,
             format,
         } = request;
-        let plan = self.prepare_export(&*self.catalog()?, from, format)?;
-        self.run_export(plan, destination)
+        // Direct callers historically receive a stale report on the job's
+        // completion channel. The desktop must reject it before asking for a path.
+        let report = match &from {
+            ExportFrom::Extensions(stats) => Some(stats.clone()),
+            _ => None,
+        };
+        let plan = self.prepare_export(&*self.catalog()?, from, format);
+        match (plan, report) {
+            (Err(Error::Stale), Some(stats)) => {
+                self.start(stats.snapshot.clone(), stats.rows.len(), |_| {
+                    Err(Error::Stale)
+                })
+            }
+            (plan, _) => self.run_export(plan?, destination),
+        }
     }
 
     pub(crate) fn prepare_export(
@@ -123,8 +136,9 @@ impl Jobs {
                 if !matches!(&format,Format::Csv(fields) if fields.is_empty()) {
                     return Err(Error::Invalid);
                 }
+                self.check(c, &stats.snapshot)?;
                 return Ok(PreparedExport {
-                    frozen: self.check(c, &stats.snapshot).map(|()| Pinned::owned()),
+                    frozen: Pinned::owned(),
                     total: stats.rows.len(),
                     stamp: stats.snapshot.clone(),
                     content: Content::Extensions(stats),
@@ -149,7 +163,7 @@ impl Jobs {
         };
         Ok(PreparedExport {
             stamp,
-            frozen: Ok(frozen),
+            frozen,
             total,
             content,
             format,
@@ -168,10 +182,6 @@ impl Jobs {
             content,
             format,
         } = plan;
-        let frozen = match frozen {
-            Ok(view) => view,
-            Err(error) => return self.start(stamp, total, move |_| Err(error)),
-        };
         self.spawn(stamp, total, Some(frozen), move |w| {
             write_export(w, &content, &format, destination, total)
         })

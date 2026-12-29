@@ -25,7 +25,29 @@ pub(super) fn path_exists_same_object(path: &Path, item: &TrashedItem) -> bool {
         && crate::apfs::normalize_birthtime(meta.st_birthtime()) == item.created
 }
 
+pub enum TrashEdit {
+    Store(TrashedItem),
+    Forget(TrashedItem),
+}
+
 impl IndexCoordinator {
+    /// Only collect registry edits made by the current journal or receipt slice.
+    /// Loading a snapshot or changing scope does not move files in or out of Trash.
+    ///
+    /// # Panics
+    /// The slice must not start another recording on the same coordinator.
+    pub fn capture_trash_edits<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<TrashEdit>) {
+        self.trash_edits = Some(Vec::new());
+        let result = edit(self);
+        (
+            result,
+            self.trash_edits.take().expect("active trash edit slice"),
+        )
+    }
+
     /// Registry changes include permanent removals, which do not toggle a live flag.
     #[must_use]
     pub fn trash_registry_revision(&self) -> u64 {
@@ -86,6 +108,9 @@ impl IndexCoordinator {
     pub(super) fn unregister_trashed_original(&mut self, orig: &Path) -> Option<TrashedItem> {
         let removed = self.trashed_by_original.remove(orig)?;
         self.trashed_by_trash.remove(&removed.trash_path);
+        if let Some(edits) = &mut self.trash_edits {
+            edits.push(TrashEdit::Forget(removed.clone()));
+        }
         self.trash_registry_revision = self.trash_registry_revision.wrapping_add(1);
         Some(removed)
     }
@@ -105,6 +130,9 @@ impl IndexCoordinator {
         item.trash_path.clone_from(&trash);
         if self.trashed_by_original.get(&orig) == Some(&item) {
             return false;
+        }
+        if let Some(edits) = &mut self.trash_edits {
+            edits.push(TrashEdit::Store(item.clone()));
         }
         if let Some(old) = self.trashed_by_original.insert(orig.clone(), item) {
             self.trashed_by_trash.remove(&old.trash_path);

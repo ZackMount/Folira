@@ -490,6 +490,16 @@ fn save_dialog_freezes_results_selection_and_extensions_together() -> anyhow::Re
         c.ticket += 1;
         c.publication += 1;
     }
+    // An already captured report is stable, but a second export cannot
+    // present a save panel based on a report that has since gone stale.
+    assert!(matches!(
+        fx.jobs.prepare_export(
+            &fx.catalog.read().unwrap(),
+            ExportFrom::Extensions(stats),
+            Format::Csv(Vec::new())
+        ),
+        Err(Error::Stale)
+    ));
     for (i, p) in plans.into_iter().enumerate() {
         let bytes = run_plan(&fx, p, &format!("actual-{i}"))?;
         assert!(bytes == reference[i], "changed rows in export {i}");

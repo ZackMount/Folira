@@ -280,12 +280,19 @@ fn paint_log_row(ui: &mut Ui, spec: LogRowSpec<'_>, state: &mut LogViewState) {
         c::cell_role(
             ui,
             cols[0],
-            time.format("%H:%M:%S"),
+            time.format("%H:%M:%S").to_string(),
             p.subtext,
             false,
             TextRole::Mono,
         );
-        c::cell_role(ui, cols[1], row.client_ip, p.text, false, TextRole::Mono);
+        c::cell_role(
+            ui,
+            cols[1],
+            row.client_ip.to_string(),
+            p.text,
+            false,
+            TextRole::Mono,
+        );
         c::cell_role(
             ui,
             cols[2],

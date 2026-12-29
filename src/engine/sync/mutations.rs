@@ -4,7 +4,64 @@ use super::super::{
 use super::Delta;
 use super::activity::MIN_CHANGES;
 use fs_index::VolumeId;
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+fn overlaps_repair(root: &Path, receipt: &FileReceipt) -> bool {
+    let overlaps = |path: &Path| path.starts_with(root) || root.starts_with(path);
+    overlaps(&receipt.original_path)
+        || overlaps(&receipt.target.path)
+        || match &receipt.change {
+            FileChange::Trashed(item) => overlaps(&item.trash_path),
+            FileChange::Restored(path) => overlaps(path),
+            FileChange::Removed => false,
+        }
+}
+
+#[test]
+fn receipt_overlaps_both_sides_and_descendants_of_a_repair() {
+    use fs_index::{EntryId, GlobalEntryId};
+    use fs_macos::actions::{Target, TrashedItem};
+
+    let mut receipt = FileReceipt {
+        key: GlobalEntryId {
+            volume: VolumeId(1),
+            entry: EntryId(4),
+        },
+        instance: 1,
+        target: Target {
+            path: "/staged/package".into(),
+            device: 1,
+            inode: 9,
+            created: 1,
+        },
+        original_path: "/project/build".into(),
+        change: FileChange::Removed,
+    };
+    for root in [
+        "/project",
+        "/project/build",
+        "/project/build/lib",
+        "/staged",
+        "/staged/package/lib",
+    ] {
+        assert!(overlaps_repair(Path::new(root), &receipt));
+    }
+    assert!(!overlaps_repair(Path::new("/project/build2"), &receipt));
+    receipt.change = FileChange::Restored("/restored/package".into());
+    assert!(overlaps_repair(Path::new("/restored"), &receipt));
+    receipt.change = FileChange::Trashed(TrashedItem {
+        original_path: receipt.original_path.clone(),
+        trash_path: "/trash/package".into(),
+        inode: 9,
+        device: 1,
+        created: 1,
+    });
+    assert!(overlaps_repair(Path::new("/trash"), &receipt));
+    assert!(!overlaps_repair(Path::new("/other"), &receipt));
+}
 
 impl Worker {
     pub(in crate::engine) fn reconcile_item(
@@ -56,9 +113,11 @@ impl Worker {
             batches.entry(receipt.key.volume).or_default().push(receipt);
         }
         for (id, batch) in batches {
-            if !self.activity.volumes.contains_key(&id) {
+            let Some(volume) = self.activity.volumes.get(&id) else {
                 continue;
-            }
+            };
+            let active = volume.active.as_ref().map(|job| job.path.clone());
+            let mut restart = false;
             let mut delta = Delta::default();
             let mut errors = Vec::new();
             let result = self.write(id, &mut delta, false, |c| {
@@ -72,6 +131,11 @@ impl Worker {
                         )
                     {
                         continue;
+                    }
+                    if !restart {
+                        restart = active
+                            .as_deref()
+                            .is_some_and(|root| overlaps_repair(root, &receipt));
                     }
                     match receipt.change {
                         FileChange::Trashed(item) => {
@@ -98,11 +162,22 @@ impl Worker {
             for error in errors {
                 self.failure(id, &error);
             }
-            self.activity
+            let volume = self
+                .activity
                 .volumes
                 .get_mut(&id)
-                .expect("installed volume")
-                .include_edits(&delta);
+                .expect("installed volume");
+            // Receipts bypass journal replay. Buffered pages can still contain
+            // the old directory tree, including entries the user just removed.
+            if restart && let Some(job) = volume.active.take() {
+                self.activity.retiring.push((id, job.stream.cancel()));
+                let c = self.catalog.read().expect("catalog");
+                let coordinator = &c.volumes[&id].coordinator;
+                volume
+                    .queue
+                    .enqueue(coordinator.repair(job.path, "gap"), Instant::now());
+            }
+            volume.include_edits(&delta);
             self.update_views(&delta, search, disk);
             self.paint_refresh.expedite();
             // FSEvents may have already applied this exact change. Bring forward

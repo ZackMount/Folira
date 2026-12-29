@@ -117,6 +117,7 @@ pub struct VolumeIndex {
     wide_dirs: FxHashMap<EntryId, HashTable<EntryId>>,
     free: Vec<EntryId>,
     removed: Option<Vec<EntryId>>,
+    rekeyed: Vec<EntryId>,
     reused: std::collections::VecDeque<EntryId>,
     reuse_epoch: u64,
     inodes: HashTable<EntryId>,
@@ -143,6 +144,7 @@ impl VolumeIndex {
             wide_dirs: FxHashMap::default(),
             free: Vec::new(),
             removed: None,
+            rekeyed: Vec::new(),
             reused: std::collections::VecDeque::new(),
             reuse_epoch: 0,
             inodes: HashTable::new(),
@@ -180,88 +182,24 @@ impl VolumeIndex {
     pub fn take_removals(&mut self) -> Vec<EntryId> {
         self.removed.as_mut().map_or_else(Vec::new, std::mem::take)
     }
-    /// Monotonic counter incremented when in-place `TRASHED` flags change without altering
-    /// tree structure, entry sizes, or Treemap block layout.
-    #[must_use]
-    pub fn trash_epoch(&self) -> u64 {
-        self.trash_epoch
+    /// Identity edits in place keep their position. A removal in the same
+    /// batch takes precedence, even if that slot is already live again.
+    pub fn take_rekeys(&mut self) -> Vec<EntryId> {
+        std::mem::take(&mut self.rekeyed)
     }
-    #[must_use]
-    pub fn is_trashed(&self, id: EntryId) -> bool {
-        self.flags(id).contains(F::TRASHED)
-    }
-    /// Toggle `EntryFlags::TRASHED` across `root` and all live descendants in place without
-    /// modifying entry sizes, ancestor rollups, sort views, or `generation`.
-    pub fn set_trashed_subtree(&mut self, root: EntryId, trashed: bool) -> usize {
-        if (root.0 as usize) >= self.slots() || !self.live(root) {
-            return 0;
-        }
-        let bit = F::TRASHED.bits();
-        let mut stack = vec![root];
-        let mut changed = 0usize;
-        while let Some(id) = stack.pop() {
-            let had = self.c.flags[id.i()] & bit != 0;
-            if had != trashed {
-                self.remember(id);
-                let slot = &mut self.c.flags[id.i()];
-                if trashed {
-                    *slot |= bit;
-                } else {
-                    *slot &= !bit;
-                }
-                changed += 1;
-            }
-            if self.is_dir(id) {
-                for child in self.children(id) {
-                    if self.live(child) {
-                        stack.push(child);
-                    }
-                }
-            }
-        }
-        if changed > 0 {
-            self.trash_epoch = self.trash_epoch.wrapping_add(1);
-        }
-        changed
-    }
-    /// Clear `EntryFlags::TRASHED` on a single entry (e.g. when restoring a child inside a
-    /// trashed directory recreates live ancestor directories).
-    pub fn set_trashed_single(&mut self, id: EntryId, trashed: bool) -> bool {
-        if (id.0 as usize) >= self.slots() || !self.live(id) {
-            return false;
-        }
-        let bit = F::TRASHED.bits();
-        let had = self.c.flags[id.i()] & bit != 0;
-        if had == trashed {
-            return false;
-        }
-        self.remember(id);
-        let slot = &mut self.c.flags[id.i()];
-        if trashed {
-            *slot |= bit;
-        } else {
-            *slot &= !bit;
-        }
-        self.trash_epoch = self.trash_epoch.wrapping_add(1);
-        true
-    }
-    /// Return all top-level live entries currently marked `TRASHED` (whose parent is not marked).
-    #[must_use]
-    pub fn trashed_roots(&self) -> Vec<EntryId> {
-        let bit = F::TRASHED.bits();
-        let tomb = F::TOMBSTONE.bits();
-        let mut out = Vec::new();
-        for (i, &flags) in self.c.flags.iter().enumerate() {
-            if flags & bit == 0 || flags & tomb != 0 {
-                continue;
-            }
-            let id = EntryId(i as u32);
-            let parent = self.parent(id);
-            if parent == EntryId::NONE || self.c.flags[parent.i()] & bit == 0 {
-                out.push(id);
-            }
-        }
-        out
+    /// Reserve the known scan batch sizes before merging worker arenas.
+    pub fn reserve(&mut self, entries: usize, name_bytes: usize) {
+        let c = &mut self.c;
+        c.parent.reserve_exact(entries);
+        c.next.reserve_exact(entries);
+        c.span.reserve_exact(entries);
+        c.flags.reserve_exact(entries);
+        c.logical.compact.reserve_exact(entries);
+        c.allocated.compact.reserve_exact(entries);
+        c.modified.compact.reserve_exact(entries);
+        c.created.compact.reserve_exact(entries);
+        c.inode.reserve_exact(entries);
+        self.names.lower.reserve_exact(name_bytes);
     }
     #[must_use]
     pub fn reuse_epoch(&self) -> u64 {

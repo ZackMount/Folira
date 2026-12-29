@@ -148,14 +148,19 @@ impl VolumeIndex {
             p = self.parent(p);
         }
     }
+    // Bulk selections have a slot mask instead of per-item stamps. In-place
+    // identity changes invalidate a bit just as freeing and reusing a slot does.
+    fn invalidate_identity(&mut self, n: Id) {
+        self.reuse_epoch += 1;
+        if self.reused.len() == 4096 {
+            self.reused.pop_front();
+        }
+        self.reused.push_back(n);
+    }
     fn allocate(&mut self) -> io::Result<Id> {
         if let Some(n) = self.free.pop() {
             self.remember(n);
-            self.reuse_epoch += 1;
-            if self.reused.len() == 4096 {
-                self.reused.pop_front();
-            }
-            self.reused.push_back(n);
+            self.invalidate_identity(n);
             return Ok(n);
         }
         let n = Id(u32::try_from(self.slots()).map_err(io::Error::other)?);
@@ -259,20 +264,6 @@ impl VolumeIndex {
     /// Propagates encoding and capacity errors.
     pub fn insert_known_links(&mut self, p: Id, name: &[u8], m: Metadata) -> io::Result<Id> {
         self.insert_inner(p, name, m, true)
-    }
-    /// Reserve the known scan batch sizes before merging worker arenas.
-    pub fn reserve(&mut self, entries: usize, name_bytes: usize) {
-        let c = &mut self.c;
-        c.parent.reserve_exact(entries);
-        c.next.reserve_exact(entries);
-        c.span.reserve_exact(entries);
-        c.flags.reserve_exact(entries);
-        c.logical.compact.reserve_exact(entries);
-        c.allocated.compact.reserve_exact(entries);
-        c.modified.compact.reserve_exact(entries);
-        c.created.compact.reserve_exact(entries);
-        c.inode.reserve_exact(entries);
-        self.names.lower.reserve_exact(name_bytes);
     }
     /// Parent IDs refer to preceding rows, with the root at zero.
     /// # Errors
@@ -437,6 +428,9 @@ impl VolumeIndex {
     }
     /// Refresh an existing inode. Replacement and type changes use remove/insert.
     pub fn update(&mut self, n: Id, m: Metadata) {
+        self.refresh_entry(n, m, false);
+    }
+    fn refresh_entry(&mut self, n: Id, m: Metadata, inode_changed: bool) {
         let linked = (self.flags(n) | m.flags).contains(F::MULTILINK) && !self.is_dir(n);
         if linked && !self.flags(n).contains(F::MULTILINK) {
             self.promote_link(n);
@@ -466,10 +460,13 @@ impl VolumeIndex {
             flags.set(F::MULTILINK, linked || m.flags.contains(F::MULTILINK));
             let flags = self.name_flags(x, flags, m.flags.contains(F::IS_HIDDEN));
             let dates = (before.modified, before.created) != (m.modified, m.created);
-            if !sizes && !dates && before.flags == flags {
+            if !inode_changed && !sizes && !dates && before.flags == flags {
                 continue;
             }
             self.remember(x);
+            if inode_changed {
+                self.c.inode[i] = m.inode;
+            }
             if sizes {
                 logical |= before.logical != m.logical;
                 allocated |= before.allocated != bytes;
@@ -484,6 +481,12 @@ impl VolumeIndex {
             self.c.created.set(x, m.created.cast_unsigned());
             self.c.flags[i] = flags.bits();
             let diff_flags = before.flags ^ flags;
+            if inode_changed || before.created != m.created || diff_flags.contains(F::DATA_DEVICE) {
+                self.invalidate_identity(x);
+                if self.removed.is_some() {
+                    self.rekeyed.push(x);
+                }
+            }
             dataless |= diff_flags.contains(F::IS_DATALESS);
             flags_changed |= diff_flags.intersects(F::IS_HIDDEN | F::IS_SYMLINK | F::IS_DATALESS);
             self.mark_dirty(x);
@@ -519,17 +522,7 @@ impl VolumeIndex {
     /// The target entry must be a live directory.
     pub fn rekey_directory(&mut self, n: Id, m: Metadata) {
         assert!(self.live(n) && self.is_dir(n));
-        let before = self.generation;
-        let inode_changed = self.c.inode[n.i()] != m.inode;
-        if inode_changed {
-            self.remember(n);
-            self.c.inode[n.i()] = m.inode;
-        }
-        self.update(n, m);
-        if inode_changed && self.generation == before {
-            self.mark_dirty(n);
-            self.invalidate();
-        }
+        self.refresh_entry(n, m, self.c.inode[n.i()] != m.inode);
     }
     /// Remove a non-root subtree. Transfer physical ownership before subtracting
     /// the subtree so links on either side of its boundary remain balanced.
@@ -540,10 +533,13 @@ impl VolumeIndex {
             self.flush_parent();
         }
         let nodes = self.subtree(n);
-        if self.has_readers() {
-            for &id in &nodes {
-                self.remember(id);
+        // A save panel can close while a large subtree is being removed.
+        // Check reader lifetimes between chunks, not once per descendant.
+        for batch in nodes.chunks(4096) {
+            if !self.has_readers() {
+                break;
             }
+            self.remember_batch(batch);
         }
         if let Some(removed) = &mut self.removed {
             removed.extend_from_slice(&nodes);
