@@ -59,7 +59,7 @@ fn highlight_storage_is_bounded_and_evicts_incrementally() {
     assert_eq!(render(&"x".repeat(1025), &[0..1, 1..2]).len(), 2);
     let many: Vec<_> = (0..32).map(|n| n..n + 1).collect();
     assert_eq!(render(&"y".repeat(32), &many).len(), 32);
-    HIGHLIGHTS.with_borrow(|cache| assert!(cache.entries.is_empty()));
+    HIGHLIGHTS.with_borrow(|cache| assert_eq!(cache.entries.len(), 0));
     for n in 0..=MAX_HIGHLIGHTS {
         let text = format!("Folder {n}");
         assert_eq!(render(&text, &[0..1, 1..2]).len(), 2);
@@ -67,9 +67,8 @@ fn highlight_storage_is_bounded_and_evicts_incrementally() {
     }
     HIGHLIGHTS.with_borrow(|cache| {
         assert_eq!(cache.entries.len(), MAX_HIGHLIGHTS);
-        assert_eq!(cache.order.len(), MAX_HIGHLIGHTS);
-        assert!(!cache.entries.contains_key("Folder 0"));
-        assert!(cache.entries.contains_key("Folder 1"));
+        assert!(cache.entries.get("Folder 0").is_none());
+        assert!(cache.entries.get("Folder 1").is_some());
     });
 }
 

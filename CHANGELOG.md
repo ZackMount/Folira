@@ -1,20 +1,22 @@
 # Changelog
 
-## v0.2.2 - Unreleased
+## v0.2.2 - 2026-12-30
 
 ### Improved
 
-- Move items to the Trash, put them back, or delete them permanently while you continue browsing. Cancel a batch to stop the remaining items.
-- Visible windows keep up with file changes while you work in another app.
-- CSV and text exports preserve names, paths, and sizes even if files change during export.
-- Search, sort, and view disk usage for more than 65,535 distinct file extensions on one volume.
+- Keep browsing while Folira moves items to the Trash, puts them back, or deletes them permanently. Cancel a batch to stop after the current item.
+- Search results and Disk Tree update as files change, even when another app is active.
+- Scrolling is smoother in wide windows, especially when search results include highlighted text in multiple languages.
+- CSV and text exports keep the names, paths, and sizes recorded when you start the export.
+- Search and disk analysis now support more than 65,535 distinct file extensions per volume.
 
 ### Fixed
 
-- Deleted items no longer leave blank rows in search results or the disk tree.
-- Keyboard navigation and drag selection stay aligned as rows move or disappear.
-- Restoring a batch reports items whose original location is unknown.
-- A new file at the same path no longer inherits the old file’s Trash status.
+- Fixed a crash when a folder was deleted during a scan.
+- Deleted items no longer leave blank rows in search results or Disk Tree.
+- Keyboard navigation and drag selection stay aligned when rows move or disappear.
+- Files that replace deleted items no longer inherit their selection or Trash status.
+- Put Back now reports a failure when an item’s original location is unknown.
 - The treemap returns smoothly to 1× after zooming or panning.
 
 ## v0.2.1 - 2026-12-23

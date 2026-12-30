@@ -4,7 +4,7 @@ use egui::pos2;
 
 mod cells;
 mod glyphs;
-pub use glyphs::{prepare_table_labels, prepare_table_matches, table_name_width};
+pub use glyphs::{prepare_table_labels, prepare_table_matches, table_name_width, value_cells};
 mod reorder;
 pub use reorder::{ReorderFrame, ReorderRows, table_label};
 mod scroll;
@@ -17,9 +17,10 @@ pub use stream::{FollowEdge, FollowResult, RowArrivals};
 
 pub use cells::{
     cell_role, column_edge, column_h_scrollbar, column_pan_edges, compact_cell, heading_cell,
-    highlighted_cell, highlighted_cell_styled, icon_at, marquee_rect, marquee_rect_alpha,
-    paint_highlighted_text, paint_spotlight, progress_bar, share_at, share_at_animated, share_bar,
-    swatch, table_cell, table_cell_strikethrough, table_cell_untruncated, table_header,
+    highlight_background, highlighted_cell, highlighted_cell_ink, highlighted_cell_styled, icon_at,
+    marquee_rect, marquee_rect_alpha, paint_highlighted_text, paint_spotlight, progress_bar,
+    share_at, share_at_animated, share_bar, swatch, table_cell, table_cell_strikethrough,
+    table_cell_untruncated, table_header,
 };
 
 /// Draw one texture batch while preserving the moving parent's opacity.

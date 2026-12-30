@@ -28,6 +28,7 @@ fn highlighted(
     text: &str,
     is_path: bool,
     in_trash: bool,
+    has_background: bool,
 ) {
     let palette_values = palette(ui.ctx());
     let normal = if in_trash && !is_path {
@@ -46,14 +47,10 @@ fn highlighted(
         return;
     }
     let strike = in_trash && !is_path;
-    c::highlighted_cell_styled(
-        ui,
-        rect,
-        text,
-        ranges,
-        strike.then_some(palette_values.red),
-        strike,
-    );
+    if !has_background {
+        c::highlight_background(ui, rect, text, ranges);
+    }
+    c::highlighted_cell_ink(ui, rect, text, strike.then_some(palette_values.red), strike);
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +66,7 @@ struct RowPlace {
 }
 
 struct VisibleSearchRow {
+    stationary: bool,
     key: fs_index::GlobalEntryId,
     dir: bool,
     in_trash: bool,
@@ -128,6 +126,7 @@ fn prepare_search_row(
     cols[0].min.x += theme::ICON + 4.;
     handle_search_row_interactions(view, &res, place, index, key, dir, out);
     Some(VisibleSearchRow {
+        stationary: place.enter_dy.abs() <= 0.05 && place.enter_alpha >= 1.,
         key,
         dir,
         in_trash,
@@ -158,6 +157,7 @@ fn paint_search_row_text(
     row: &VisibleSearchRow,
     specs: &[SearchColumnSpec],
     palette_values: ui_kit::tokens::Palette,
+    has_background: bool,
 ) {
     let index = catalog.volumes[&row.key.volume].index();
     let id = row.key.entry;
@@ -173,6 +173,7 @@ fn paint_search_row_text(
                 &name(index, id),
                 false,
                 row.in_trash,
+                has_background,
             ),
             Col::Path => {
                 let mut path = rect;
@@ -190,6 +191,7 @@ fn paint_search_row_text(
                         &row.full_path.to_string_lossy(),
                         true,
                         false,
+                        has_background,
                     );
                 }
             }
@@ -380,13 +382,42 @@ fn paint_batched_search_rows(
             })
         }),
     );
+    // Keep the original interleaving for animated rows and status badges.
+    // Otherwise draw untextured hits together before the glyph atlas pass.
+    let backgrounds = batched
+        .iter()
+        .any(|r| !r.name_hits.is_empty() || !r.path_hits.is_empty())
+        && batched
+            .iter()
+            .all(|r| r.stationary && view.model.issue_for(r.key).is_none());
+    if backgrounds {
+        for row in batched {
+            if !row.name_hits.is_empty() {
+                let index = catalog.volumes[&row.key.volume].index();
+                c::highlight_background(
+                    ui,
+                    row.cols[0],
+                    &name(index, row.key.entry),
+                    &row.name_hits,
+                );
+            }
+            if !row.path_hits.is_empty() {
+                c::highlight_background(
+                    ui,
+                    row.cols[1],
+                    &row.full_path.to_string_lossy(),
+                    &row.path_hits,
+                );
+            }
+        }
+    }
     // Pass 3: batch all CoreText labels into one contiguous texture run.
     c::paint_row_batch(
         ui,
         batched,
         |row| row.enter_alpha,
         |ui, row| {
-            paint_search_row_text(view, ui, catalog, row, specs, palette_values);
+            paint_search_row_text(view, ui, catalog, row, specs, palette_values, backgrounds);
         },
     );
 }

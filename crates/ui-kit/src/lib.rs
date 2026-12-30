@@ -13,5 +13,6 @@ pub mod motion;
 mod scroll_input;
 pub use scroll_input::install as install_scroll_input;
 pub mod text;
+mod text_cache;
 pub mod tiles;
 pub mod viewport;

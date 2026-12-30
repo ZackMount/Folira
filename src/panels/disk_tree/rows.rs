@@ -557,22 +557,27 @@ fn numbers(
     color: egui::Color32,
 ) {
     let totals = row.values.totals;
-    // Optional columns have zero width on narrow panes. Cull them before
-    // doing time-zone conversion and string formatting for every visible row.
-    for (i, &rect) in row.cols.iter().enumerate().skip(2) {
-        if !rect.is_positive() || !ui.is_rect_visible(rect) {
-            continue;
+    let count = |n| {
+        if n == 0 {
+            std::borrow::Cow::Borrowed("0")
+        } else {
+            std::borrow::Cow::Owned(compact_count(n))
         }
-        let text = match i {
-            2 => bytes(totals.logical),
-            3 => bytes(totals.allocated),
-            4 => compact_count(u64::from(totals.files) + u64::from(totals.dirs)),
-            5 => compact_count(u64::from(totals.files)),
-            6 => compact_count(u64::from(totals.dirs)),
-            7 => created_date(index.created_raw(row.id), strings),
-            8 => date(row.values.modified),
+    };
+    c::value_cells(
+        ui,
+        [2, 3, 4, 5, 6, 7, 8].map(|i| row.cols[i]),
+        theme::TextRole::MonoSmall,
+        color,
+        |i| match i {
+            0 => bytes(totals.logical).into(),
+            1 => bytes(totals.allocated).into(),
+            2 => count(u64::from(totals.files) + u64::from(totals.dirs)),
+            3 => count(u64::from(totals.files)),
+            4 => count(u64::from(totals.dirs)),
+            5 => created_date(index.created_raw(row.id), strings).into(),
+            6 => date(row.values.modified).into(),
             _ => unreachable!(),
-        };
-        c::cell_role(ui, rect, text, color, true, theme::TextRole::MonoSmall);
-    }
+        },
+    );
 }

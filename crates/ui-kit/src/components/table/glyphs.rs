@@ -1,13 +1,15 @@
 //! A table can replace every visible label on each frame. Keep the system's
 //! line layout but reuse glyph coverage instead of uploading entire lines.
+mod row;
 use super::super::sprites::SpriteAtlas;
+use crate::text_cache::TextCache;
 use crate::{
     macos::text::{self as native, FontStyle, glyphs},
     text,
     tokens::{self, TextRole},
 };
 use egui::{Align, Color32, ColorImage, Id, Mesh, Painter, Rect, Shape, TextureId, Vec2, vec2};
-use rustc_hash::FxHashMap;
+pub use row::value_cells;
 use std::{
     borrow::Cow,
     ops::Range,
@@ -54,8 +56,7 @@ struct Line {
 
 #[derive(Default)]
 struct Lines {
-    entries: FxHashMap<Arc<Key<'static>>, Arc<Line>>,
-    order: std::collections::VecDeque<Arc<Key<'static>>>,
+    entries: TextCache<Arc<Key<'static>>, Arc<Line>>,
     quads: usize,
 }
 
@@ -65,22 +66,11 @@ impl Lines {
     fn insert(&mut self, key: Key<'_>, line: Arc<Line>) {
         let key = key.into_owned();
         self.quads += line.quads.len();
-        if let Some(old) = self.entries.get_mut(&key) {
+        if let Some(old) = self.entries.insert(Arc::new(key), line) {
             self.quads -= old.quads.len();
-            *old = line;
-        } else {
-            let id = Arc::new(key);
-            self.order.push_back(Arc::clone(&id));
-            self.entries.insert(id, line);
         }
         while self.entries.len() > 1024 || self.quads > 64 * 1024 {
-            let oldest = self.order.pop_front().expect("glyph queue");
-            self.quads -= self
-                .entries
-                .remove(&oldest)
-                .expect("cached glyphs")
-                .quads
-                .len();
+            self.quads -= self.entries.evict().quads.len();
         }
     }
 }
@@ -150,14 +140,23 @@ impl Line {
         if self.quads.is_empty() {
             return;
         }
+        let base = self.origin(rect, align, scale);
+        paint.add(Shape::Mesh(self.mesh(base, color)));
+    }
+    fn origin(&self, rect: Rect, align: Align, scale: f32) -> Vec2 {
         let x = match align {
             Align::Min => rect.left(),
             Align::Max => rect.right() - self.width,
             Align::Center => rect.center().x - self.width * 0.5,
         };
         let y = rect.center().y + self.above_baseline;
-        let base = (vec2(x - 1., y) * scale).round() / scale;
-        paint.add(Shape::Mesh(self.mesh(base, color)));
+        (vec2(x - 1., y) * scale).round() / scale
+    }
+
+    fn append(&self, mesh: &mut Mesh, base: Vec2, color: Color32) {
+        for &(r, uv) in &self.quads {
+            mesh.add_rect_with_uv(r.translate(base), uv, color);
+        }
     }
 
     // A fast scroll visits most names just once. Retain a single positioned
@@ -173,9 +172,7 @@ impl Line {
         let mut mesh = Mesh::with_texture(self.texture);
         mesh.reserve_vertices(self.quads.len() * 4);
         mesh.reserve_triangles(self.quads.len() * 2);
-        for &(r, uv) in &self.quads {
-            mesh.add_rect_with_uv(r.translate(base), uv, color);
-        }
+        self.append(&mut mesh, base, color);
         let mesh = Arc::new(mesh);
         if let Some(hit) = hit {
             hit.mesh = Some(Arc::clone(&mesh));
@@ -220,18 +217,30 @@ fn cached(ctx: &egui::Context, key: Key<'_>, drawing: bool) -> Option<Arc<Line>>
     let cache = cache(ctx);
     Atlas::with(ctx, "folira-table-glyphs", |atlas| {
         let mut lines = cache.lock().expect("table glyph cache");
+        lines.line(ctx, atlas, key, drawing)
+    })
+}
+
+impl Lines {
+    fn line(
+        &mut self,
+        ctx: &egui::Context,
+        atlas: &mut Atlas,
+        key: Key<'_>,
+        drawing: bool,
+    ) -> Option<Arc<Line>> {
         // A batch can rotate the page between shaping and painting. Draw
         // previously prepared lines with their own page for this pass only.
         // The next pass will reshape them in parallel on the current page.
-        if let Some(line) = lines.entries.get(&key)
+        if let Some(line) = self.entries.get(&key)
             && (line.texture == atlas.texture_id() || drawing && atlas.held_for_pass(line.texture))
         {
             return Some(Arc::clone(line));
         }
         let line = Arc::new(Line::new(ctx, atlas, &key, &key.shape()?)?);
-        lines.insert(key, Arc::clone(&line));
+        self.insert(key, Arc::clone(&line));
         Some(line)
-    })
+    }
 }
 
 fn make_key<'a>(
@@ -240,6 +249,22 @@ fn make_key<'a>(
     role: TextRole,
     limit: Option<f32>,
 ) -> Option<Key<'a>> {
+    label_key(
+        label,
+        text::resolve_role(ctx, role, false),
+        limit,
+        tokens::palette(ctx).dark,
+        ctx.pixels_per_point().clamp(1., 4.),
+    )
+}
+
+fn label_key(
+    label: &str,
+    font: (FontStyle, f32, bool),
+    limit: Option<f32>,
+    dark: bool,
+    scale: f32,
+) -> Option<Key<'_>> {
     // Standalone punctuation uses the measured optical midpoint of all ink.
     if label.is_empty()
         || label.len() > 4096
@@ -248,15 +273,14 @@ fn make_key<'a>(
     {
         return None;
     }
-    let (style, size, system) = text::resolve_role(ctx, role, false);
-    let scale = ctx.pixels_per_point().clamp(1., 4.);
+    let (style, size, system) = font;
     Some(Key {
         text: Cow::Borrowed(label),
         style,
         size: size.to_bits(),
         system,
         limit: limit.map(|w| w.floor().to_bits()),
-        dark: tokens::palette(ctx).dark,
+        dark,
         scale: scale.to_bits(),
     })
 }
@@ -304,14 +328,17 @@ pub fn prepare_table_matches<'a>(
     ctx: &egui::Context,
     labels: impl Iterator<Item = (&'a str, Option<Rect>, &'a [Range<usize>])>,
 ) {
-    const BATCH: usize = 12;
+    const BATCH: usize = 8;
+    let font = text::resolve_role(ctx, TextRole::Body, false);
+    let scale = ctx.pixels_per_point().clamp(1., 4.);
+    let dark = tokens::palette(ctx).dark;
     let mut missing: Vec<_> = labels
         .filter_map(|(s, rect, ranges)| {
             let limit = rect.map(|r| r.shrink2(vec2(super::cells::PADDING, 0.)).width());
             if limit.is_some_and(|w| w < 1.) {
                 return None;
             }
-            make_key(ctx, s, TextRole::Body, limit).map(|k| (k, ranges))
+            label_key(s, font, limit, dark, scale).map(|k| (k, ranges))
         })
         .collect();
     if missing.is_empty() {
@@ -320,12 +347,23 @@ pub fn prepare_table_matches<'a>(
     let cache = cache(ctx);
     // Rotating the atlas retires the previous texture, including cached lines.
     Atlas::with(ctx, "folira-table-glyphs", |atlas| {
-        let state = cache.lock().expect("table glyph cache");
-        missing.retain(|(k, _)| {
-            state
+        let mut state = cache.lock().expect("table glyph cache");
+        state.entries.begin_batch();
+        native::highlight::begin_batch();
+        missing.retain(|(k, ranges)| {
+            let present = state
                 .entries
-                .get(k)
-                .is_none_or(|l| l.texture != atlas.texture_id())
+                .visible(k)
+                .is_some_and(|l| l.texture == atlas.texture_id());
+            let spans = !native::highlight::cacheable(&k.text, ranges)
+                || native::highlight::visible(
+                    &k.text,
+                    k.style,
+                    f32::from_bits(k.size),
+                    k.system,
+                    ranges,
+                );
+            !present || !spans
         });
     });
     if missing.len() < BATCH && !missing.iter().any(|(_, r)| !r.is_empty()) {
@@ -412,7 +450,7 @@ mod tests {
                     for text in &names {
                         let limit = cell.map(|r| r.width() - super::super::cells::PADDING * 2.);
                         let key = make_key(ctx, text, TextRole::Body, limit).unwrap();
-                        let cached = store.lock().unwrap().entries[&key].clone();
+                        let cached = store.lock().unwrap().entries.get(&key).unwrap().clone();
                         let native = key.shape().unwrap();
                         let serial = Atlas::with(ctx, "folira-table-glyphs", |atlas| {
                             Line::new(ctx, atlas, &key, &native).unwrap()
@@ -446,16 +484,16 @@ mod tests {
             for i in 0..1025 {
                 entries.insert(key(i), short.clone());
             }
-            assert_eq!(entries.order.len(), 1024);
-            assert!(!entries.entries.contains_key(&key(0)));
-            assert!(entries.entries.contains_key(&key(1)));
+            assert_eq!(entries.entries.len(), 1024);
+            assert!(entries.entries.get(&key(0)).is_none());
+            assert!(entries.entries.get(&key(1)).is_some());
             for i in 1..=1024 {
                 entries.insert(key(i), long.clone());
             }
-            assert_eq!(entries.order.len(), 512);
+            assert_eq!(entries.entries.len(), 512);
             assert_eq!(entries.entries.len(), 512);
             assert_eq!(entries.quads, 64 * 1024);
-            assert!(entries.entries.contains_key(&key(1024)));
+            assert!(entries.entries.get(&key(1024)).is_some());
         }));
     }
 

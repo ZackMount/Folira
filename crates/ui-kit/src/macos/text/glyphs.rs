@@ -248,8 +248,17 @@ where
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     let pool = POOL
         .get_or_init(|| {
+            // Leave CPU capacity for the index and render threads. Long mixed-script
+            // rows can occupy the shaping pool for most of a high-refresh frame.
+            let workers = match std::thread::available_parallelism() {
+                Ok(n) => n.get().div_ceil(2).clamp(2, 8),
+                Err(error) => {
+                    eprintln!("Unable to query CPU count for text layout: {error}");
+                    4
+                }
+            };
             match rayon::ThreadPoolBuilder::new()
-                .num_threads(4)
+                .num_threads(workers)
                 .thread_name(|i| format!("Folira text {i}"))
                 .build()
             {
@@ -264,7 +273,7 @@ where
     Some(pool.install(|| {
         items
             .par_iter()
-            .with_min_len(4)
+            .with_min_len(2)
             .map(|key| objc2::rc::autoreleasepool(|_| shape_one(key)))
             .collect()
     }))

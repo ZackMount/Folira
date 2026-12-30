@@ -2,8 +2,8 @@ use super::{
     ffi::{CTLineGetOffsetForStringIndex, CfRef, create_line},
     fonts::{CACHE, FontStyle},
 };
-use rustc_hash::FxHashMap;
-use std::{cell::RefCell, collections::VecDeque, ops::Range, ptr, rc::Rc};
+use crate::text_cache::TextCache;
+use std::{cell::RefCell, ops::Range, ptr, rc::Rc};
 #[cfg(test)]
 mod tests;
 
@@ -18,12 +18,29 @@ struct Highlight {
 
 #[derive(Default)]
 struct Highlights {
-    entries: FxHashMap<Rc<str>, Highlight>,
-    order: VecDeque<Rc<str>>,
+    entries: TextCache<Rc<str>, Highlight>,
 }
 
 thread_local! {
     static HIGHLIGHTS: RefCell<Highlights> = RefCell::default();
+}
+
+pub(crate) fn begin_batch() {
+    HIGHLIGHTS.with_borrow_mut(|cache| cache.entries.begin_batch());
+}
+
+pub(crate) fn visible(
+    text: &str,
+    style: FontStyle,
+    size: f32,
+    system: bool,
+    ranges: &[Range<usize>],
+) -> bool {
+    HIGHLIGHTS.with_borrow(|cache| {
+        cache.entries.visible(text).is_some_and(|hit| {
+            hit.font == (style, size.to_bits(), system) && hit.ranges.as_ref() == ranges
+        })
+    })
 }
 
 /// Returns horizontal `(start_x, end_x)` spans in points for UTF-8 byte ranges on a single line.
@@ -88,17 +105,9 @@ impl Highlights {
             ranges: ranges.into(),
             spans,
         };
-        if let Some(old) = self.entries.get_mut(text) {
-            *old = entry;
-        } else {
-            if self.order.len() == MAX_HIGHLIGHTS
-                && let Some(first) = self.order.pop_front()
-            {
-                self.entries.remove(&first);
-            }
-            let label = Rc::<str>::from(text);
-            self.order.push_back(Rc::clone(&label));
-            self.entries.insert(label, entry);
+        self.entries.insert(Rc::<str>::from(text), entry);
+        if self.entries.len() > MAX_HIGHLIGHTS {
+            self.entries.evict();
         }
     }
 }

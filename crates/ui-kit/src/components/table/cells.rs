@@ -213,6 +213,13 @@ pub fn highlighted_cell_styled(
     color_override: Option<Color32>,
     strikethrough: bool,
 ) {
+    highlight_background(ui, r, text_str, ranges);
+    highlighted_cell_ink(ui, r, text_str, color_override, strikethrough);
+}
+
+/// The background pass of a highlighted table cell. Rectangles and text are
+/// separable only while neighboring rows cannot overlap.
+pub fn highlight_background(ui: &Ui, r: Rect, text_str: &str, ranges: &[std::ops::Range<usize>]) {
     let p = palette(ui.ctx());
     let paint = ui.painter();
     let inner = r.shrink2(vec2(PADDING, 0.));
@@ -238,6 +245,17 @@ pub fn highlighted_cell_styled(
             );
         }
     }
+}
+
+/// Draw the same text after a batch of highlight backgrounds.
+pub fn highlighted_cell_ink(
+    ui: &Ui,
+    r: Rect,
+    text_str: &str,
+    color_override: Option<Color32>,
+    strikethrough: bool,
+) {
+    let p = palette(ui.ctx());
     let ink = color_override.unwrap_or_else(|| {
         if p.dark {
             mix(p.text, Color32::WHITE, 0.35)
@@ -245,40 +263,18 @@ pub fn highlighted_cell_styled(
             p.text
         }
     });
-    if !strikethrough
-        && super::glyphs::paint(
-            paint,
-            inner,
-            Align::Min,
-            text_str,
-            TextRole::Body,
-            ink,
-            true,
-        )
-    {
-        return;
-    }
-    if strikethrough {
-        text::paint_truncated_strikethrough(
-            paint,
-            inner,
-            Align::Min,
-            text_str,
-            TextRole::Body,
-            false,
-            ink,
-        );
-    } else {
-        text::paint_truncated(
-            paint,
-            inner,
-            Align::Min,
-            text_str,
-            TextRole::Body,
-            false,
-            ink,
-        );
-    }
+    fitted(
+        ui,
+        r,
+        text_str,
+        CellStyle {
+            padding: PADDING,
+            color: ink,
+            right: false,
+            role: TextRole::Body,
+            strikethrough,
+        },
+    );
 }
 
 /// Paint single-line truncated text with high-contrast yellow highlight pills behind `ranges`.
