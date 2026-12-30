@@ -199,7 +199,7 @@ impl Search {
                 generation.check(ticket)?;
                 let mut out = Vec::new();
                 for i in block * 8192..len.min((block + 1) * 8192) {
-                    let id = prior_ids.map_or_else(|| Id(i as u32), |xs| xs[i]);
+                    let id = prior_ids.map_or(Id(i as u32), |xs| xs[i]);
                     if !changed.contains(&id)
                         && (prior_ids.is_some() || index.live(id))
                         && plan.test(index, id, scratch, None)

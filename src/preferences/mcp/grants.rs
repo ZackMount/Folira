@@ -162,10 +162,13 @@ impl Row {
         }
         let extra = permissions(s, &grant.access);
         let label = summary(s, extra.len());
-        let scope = grant.access.folder.as_ref().map_or_else(
-            || std::borrow::Cow::Borrowed(s.mcp_all),
-            |folder| folder.display_path().to_string_lossy(),
-        );
+        let scope = grant
+            .access
+            .folder
+            .as_ref()
+            .map_or(std::borrow::Cow::Borrowed(s.mcp_all), |folder| {
+                folder.display_path().to_string_lossy()
+            });
         let subtitle = if self.duplicate {
             format!("{}  ·  {scope}", grant.short_id()).into()
         } else {

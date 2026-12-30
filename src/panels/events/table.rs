@@ -425,10 +425,12 @@ fn display_path<'a>(event: &LiveEvent, s: &Strings, path: &'a str) -> std::borro
     if !path.is_empty() {
         return path.into();
     }
-    event.process().and_then(|p| p.descriptor).map_or_else(
-        || std::borrow::Cow::Borrowed(s.no_path),
-        |fd| std::borrow::Cow::Owned(format!("FD {fd} · {}", s.no_path)),
-    )
+    event
+        .process()
+        .and_then(|p| p.descriptor)
+        .map_or(std::borrow::Cow::Borrowed(s.no_path), |fd| {
+            std::borrow::Cow::Owned(format!("FD {fd} · {}", s.no_path))
+        })
 }
 
 #[cfg(test)]

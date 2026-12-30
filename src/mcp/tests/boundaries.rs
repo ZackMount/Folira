@@ -12,8 +12,27 @@ use std::{fs, os::unix::fs::symlink, sync::Arc};
 
 #[test]
 fn events_respect_authority_pagination_and_independent_filters() -> Result<()> {
-    let f = Fixture::new()?;
+    let mut f = Fixture::new()?;
+    // The live journal may still receive the fixture's creation events. Give
+    // the deterministic sequence its own store before cloning the client.
+    Arc::get_mut(&mut f.server.client.backend)
+        .expect("sole fixture client")
+        .events = Arc::default();
     let client = f.restrict(&f.docs)?;
+    let modified = |id: u64, path| LiveEvent {
+        timestamp_us: id.cast_signed(),
+        kind: EventKind::Modified,
+        path,
+        origin: Origin::Journal {
+            volume: 0,
+            id,
+            flags: 0,
+            replay: false,
+            ext_id: 0,
+            before: Some(2),
+            after: Some(7),
+        },
+    };
     {
         let mut events = client.backend.events.write().expect("events");
         events.clear();
@@ -35,23 +54,19 @@ fn events_respect_authority_pagination_and_independent_filters() -> Result<()> {
         .into_iter()
         .enumerate()
         {
-            events.push(LiveEvent {
-                timestamp_us: i64::try_from(i)?,
-                kind: EventKind::Modified,
-                path,
-                origin: Origin::Journal {
-                    volume: 0,
-                    id: i as u64,
-                    flags: 0,
-                    replay: false,
-                    ext_id: 0,
-                    before: Some(2),
-                    after: Some(7),
-                },
-            });
+            events.push(modified(i as u64, path));
         }
         assert_eq!(events.len(), 0);
     }
+    // Reproduce a late notification for the other report.csv before page one.
+    let late = f.inner.join("report.csv");
+    f.server
+        .engine
+        .timeline
+        .store
+        .write()
+        .expect("live events")
+        .push(modified(5, late.clone()));
     let first = call(
         &client,
         "folira_events",
@@ -61,15 +76,25 @@ fn events_respect_authority_pagination_and_independent_filters() -> Result<()> {
     assert_eq!(first["items"][0]["path"], json!(f.file));
     assert_eq!(first["items"][1]["path"], json!(f.inner.join("a.csv")));
     assert!(first.get("journal_dropped").is_none());
+    let newer = call(&client, "folira_events", json!({"after":sequence}))?;
+    assert_eq!(newer["items"], json!([]));
+    client
+        .backend
+        .events
+        .write()
+        .expect("events")
+        .push(modified(6, late.clone()));
     let second = call(
         &client,
         "folira_events",
         json!({"before":first["next_before"]}),
     )?;
     assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["items"][0]["path"], json!(f.file));
     assert_eq!(second["next_before"], Value::Null);
     let newer = call(&client, "folira_events", json!({"after":sequence}))?;
-    assert_eq!(newer["items"], json!([]));
+    assert_eq!(newer["items"].as_array().unwrap().len(), 1);
+    assert_eq!(newer["items"][0]["path"], json!(late));
     assert!(call(&client, "folira_events", json!({"regex":true,"path":"["})).is_err());
     assert!(call(&client, "folira_events", json!({"kind":"oops"})).is_err());
     assert_eq!(client.backend.events.read().expect("events").len(), 0);

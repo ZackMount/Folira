@@ -259,14 +259,12 @@ fn scan_card(ui: &mut egui::Ui, s: &Strings, activity: &ScanActivity, dismiss: b
                                 c::truncate_label(ui, &title, p.text);
                             },
                         );
-                        if dismiss {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                c::icon_button(ui, c::Icon::Close, s.dismiss, false).clicked()
-                            })
-                            .inner
-                        } else {
-                            false
-                        }
+                        dismiss
+                            && ui
+                                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    c::icon_button(ui, c::Icon::Close, s.dismiss, false).clicked()
+                                })
+                                .inner
                     },
                 )
                 .inner;

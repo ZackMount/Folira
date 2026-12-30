@@ -115,7 +115,7 @@ fn compile_dup(ctx: CompileCtx<'_>, name: bool) -> Result<FxHashSet<Id>, Cancell
     let mut dup = FxHashSet::default();
     let count = ctx.scope.map_or_else(|| ctx.index.slots(), <[Id]>::len);
     for i in 0..count {
-        let id = ctx.scope.map_or_else(|| Id(i as u32), |ids| ids[i]);
+        let id = ctx.scope.map_or(Id(i as u32), |ids| ids[i]);
         if !ctx.index.live(id) {
             continue;
         }

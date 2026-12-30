@@ -423,13 +423,10 @@ impl Worker {
             state.extension.as_ref().map(|e| e.value.as_slice()),
             &*clock,
         );
-        self.query_deadline = result.as_ref().map_or_else(
-            |_| None,
-            |q| {
-                q.initial_refresh_delay()
-                    .map(|delay| Instant::now() + delay)
-            },
-        );
+        self.query_deadline = result.as_ref().map_or(None, |q| {
+            q.initial_refresh_delay()
+                .map(|delay| Instant::now() + delay)
+        });
         let c = self.catalog.read().expect("catalog");
         let resolution = self.filter.resolve(&c);
         self.query = result.as_ref().map_or_else(|_| None, |q| Some(q.clone()));

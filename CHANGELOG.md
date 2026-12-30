@@ -7,7 +7,7 @@
 - Keep browsing while Folira moves items to the Trash, puts them back, or deletes them permanently. Cancel a batch to stop after the current item.
 - Search results and Disk Tree update as files change, even when another app is active.
 - Scrolling is smoother in wide windows, especially when search results include highlighted text in multiple languages.
-- CSV and text exports keep the names, paths, and sizes recorded when you start the export.
+- Exported lists reflect the files as they were when you started the export, even if they change while you save.
 - Search and disk analysis now support more than 65,535 distinct file extensions per volume.
 
 ### Fixed
